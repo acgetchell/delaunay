@@ -1,70 +1,693 @@
 # Releasing delaunay
 
-Prepare each `vX.Y.Z` release in a dedicated PR. Acquire the declared local
-benchmark comparison once in Step 1. After merge, verify that original
-acquisition against clean final main and its signed Cargo evidence before tagging.
-The tag push prepares a draft. `just release-benchmarks "$TAG"` attaches the
-accepted archive without collecting timings. Review and publish the draft with
-`just release-publish "$TAG"`, then explicitly dispatch Cargo publication with
-`just release-upload "$TAG"` and approve its `crates-io` deployment.
-
-The original acquisition and approval records live outside the checkout.
-Back up the owner directory printed by `performance-release`; Git commits and
-Actions artifacts do not replace that independent record. Final publication,
-native adoption and the live evidence handoff are tracked in
-[v0.8.5 release tracker #696](https://github.com/acgetchell/delaunay/issues/696).
-
-The changelog is generated for the target tag before the tag exists, so the
-release process does not require a temporary local tag.
-
-Release recipes are content-idempotent where their inputs permit it. Repeating
-`update-version` on the same UTC date or repeating `performance-readme` for the
-same retained bundle produces no file changes. Rerunning `update-version` on a
-later UTC date intentionally advances the declared release date. Crossing
-midnight alone requires no update: the `declared` date policy allows preparation
-and tagging on different UTC days when citation and changelog dates agree.
-Acquisition retries require the original checkpoint; report and attachment retries reuse retained bytes.
-With unchanged history and configuration, repeating `changelog-release`
-reuses the declared citation date even after UTC midnight.
+Prepare each stable `vX.Y.Z` in a release PR and acquire its scientific benchmarks once. After merge, bind that acquisition to the
+signed Cargo evidence for the merge commit. Publish the benchmark archive on GitHub and approve the `delaunay` upload to crates.io.
 
 ## Contents
 
-- [Reusable CI evidence](#reusable-ci-evidence)
-- [Release command alignment](#release-command-alignment)
-- [Validate shared-tooling adoption](#validate-shared-tooling-adoption)
-- [Prepare the environment](#prepare-the-environment)
-- [Step 1: Prepare the release PR](#step-1-prepare-the-release-pr)
-- [Step 2: Publish after the PR is merged](#step-2-publish-after-the-pr-is-merged)
-  - [Verify the release commit before tagging](#2-verify-the-release-commit)
-  - [Inspect automatic draft preparation](#5-inspect-the-prepared-draft-github-release)
-- [Configure or verify Trusted Publishing](#configure-trusted-publishing-before-the-next-release)
+| [Step 1. Prepare the release PR](#step-1-prepare-the-release-pr) | [Step 2. Publish after the PR is merged](#step-2-publish-after-the-pr-is-merged) |
+| --- | --- |
+| [1.1 Prepare the environment][s1.1] | [2.1 Check out the merge commit][s2.1] |
+| [1.2 Land dependency maintenance][s1.2] | [2.2 Wait for CI on the merge commit][s2.2] |
+| [1.3 Create the release branch][s1.3] | [2.3 Accept the signed evidence][s2.3] |
+| [1.4 Update release metadata][s1.4] | [2.4 Back up the accepted evidence][s2.4] |
+| [1.5 Generate the changelog][s1.5] | [2.5 Create the annotated tag][s2.5] |
+| [1.6 Check the release version and date][s1.6] | [2.6 Push the annotated tag][s2.6] |
+| [1.7 Build dependency receipts][s1.7] | [2.7 Wait for draft preparation][s2.7] |
+| [1.8 Verify dependency provenance][s1.8] | [2.8 Stage the crate and benchmark assets][s2.8] |
+| [1.9 Prepare the benchmark comparison][s1.9] | [2.9 Dispatch benchmark verification][s2.9] |
+| [1.10 Acquire release benchmarks][s1.10] | [2.10 Wait for benchmark verification][s2.10] |
+| [1.11 Back up the acquisition][s1.11] | [2.11 Inspect the staged draft][s2.11] |
+| [1.12 Preview the README snapshot][s1.12] | [2.12 Record the draft review][s2.12] |
+| [1.13 Publish the README snapshot][s1.13] | [2.13 Publish the GitHub release][s2.13] |
+| [1.14 Dry-run the Cargo package][s1.14] | [2.14 Verify the immutable GitHub release][s2.14] |
+| [1.15 Inspect the candidate files][s1.15] | [2.15 Confirm Trusted Publishing][s2.15] |
+| [1.16 Stage the release artifacts][s1.16] | [2.16 Dispatch publication to crates.io][s2.16] |
+| [1.17 Review the staged diff][s1.17] | [2.17 Verify the deployment request][s2.17] |
+| [1.18 Commit the reviewed candidate][s1.18] | [2.18 Approve the crates.io deployment][s2.18] |
+| [1.19 Verify benchmark evidence][s1.19] | [2.19 Wait for the crate upload][s2.19] |
+| [1.20 Run the security checks][s1.20] | [2.20 Verify registry availability][s2.20] |
+| [1.21 Run local CI][s1.21] | [2.21 Compare the crate checksum][s2.21] |
+| [1.22 Review the outgoing changes][s1.22] | [2.22 Check default consumer resolution][s2.22] |
+| [1.23 Push the release branch][s1.23] | [2.23 Check consumer features][s2.23] |
+| [1.24 Open the release PR][s1.24] | [2.24 Test downstream triangle gluing][s2.24] |
+| [1.25 Merge the release PR][s1.25] | [2.25 Verify the Zenodo record][s2.25] |
+|   | [2.26 Complete the release tracker][s2.26] |
+|   | [2.27 Remove the local release branch][s2.27] |
+|   | [2.28 Remove the remote release branch][s2.28] |
+
+[Recovery guide](RECOVERING_RELEASES.md) · [Reusable CI evidence](#reusable-ci-evidence) · [Release command alignment](#release-command-alignment) ·
+[Tooling adoption](#validate-shared-tooling-adoption) · [Trusted Publishing](#configure-trusted-publishing-before-the-next-release)
+
+## Step 1. Prepare the release PR
+
+<a id="prepare-the-environment"></a>
+
+### 1.1 Prepare the environment
+
+From a clean Delaunay checkout, set the intended stable tag in Bash or zsh. Check that `origin` is `acgetchell/delaunay` and
+that your GitHub session has access.
+Use the [development setup](dev/commands.md#justfile-usage) before the first Just invocation.
+
+```bash
+TAG=vX.Y.Z
+git --no-pager remote -v
+gh auth status
+just setup
+```
+
+[Recovery for step 1.1](RECOVERING_RELEASES.md#11-prepare-the-environment).
+
+### 1.2 Land dependency maintenance
+
+Run `just update` in a separate maintenance PR before release preparation. Review both Cargo resolution roots, the uv lock and tool pins.
+After the changes land, start from a clean, current `main`.
+
+```bash
+git switch main
+git pull --ff-only origin main
+```
+
+[Recovery for step 1.2](RECOVERING_RELEASES.md#12-land-dependency-maintenance).
+
+<a id="1-create-the-release-branch"></a>
+
+### 1.3 Create the release branch
+
+```bash
+git switch -c "release/$TAG"
+```
+
+[Recovery for step 1.3](RECOVERING_RELEASES.md#13-create-the-release-branch).
+
+<a id="2-update-release-metadata"></a>
+
+### 1.4 Update release metadata
+
+```bash
+just update-version "$TAG"
+```
+
+Review the root and fixture lockfiles, Cargo and Python package metadata, README and active dependency examples, and `CITATION.cff`.
+Keep the concept DOI `10.5281/zenodo.16931097`. The recipe selects the predecessor from published stable GitHub releases and
+defaults the release date to today in UTC.
+
+[Recovery for step 1.4](RECOVERING_RELEASES.md#14-update-release-metadata).
+
+<a id="3-generate-the-release-changelog"></a>
+
+### 1.5 Generate the changelog
+
+```bash
+just changelog-release "$TAG"
+```
+
+Review `CHANGELOG.md` and any rotated `docs/archives/changelog/` files. The prospective tag uses the date in `CITATION.cff`.
+
+[Recovery for step 1.5](RECOVERING_RELEASES.md#15-generate-the-changelog).
+
+<a id="6-validate-the-release-branch"></a>
+
+### 1.6 Check the release version and date
+
+```bash
+just release-version-check
+```
+
+Check that the single target heading, citation date and package version agree.
+
+[Recovery for step 1.6](RECOVERING_RELEASES.md#16-check-the-release-version-and-date).
+
+### 1.7 Build dependency receipts
+
+```bash
+just release-dependency-builds
+```
+
+This prepares the local Python source-build receipts and fetches both locked Cargo graphs.
+
+[Recovery for step 1.7](RECOVERING_RELEASES.md#17-build-dependency-receipts).
+
+### 1.8 Verify dependency provenance
+
+```bash
+just release-dependencies
+```
+
+Verify the prepared dependencies on the machine that will acquire the release benchmarks.
+
+[Recovery for step 1.8](RECOVERING_RELEASES.md#18-verify-dependency-provenance).
+
+### 1.9 Prepare the benchmark comparison
+
+```bash
+just performance-prepare
+```
+
+Check the current package, previous stable tag and scientific workload before timing. RRT retains the acquisition outside the checkout.
+For a custom location, export `RRT_RELEASE_ACQUISITION` with an absolute path before preparation and restore it in each new release shell.
+
+[Recovery for step 1.9](RECOVERING_RELEASES.md#19-prepare-the-benchmark-comparison).
+
+<a id="4-generate-release-performance-measurements"></a>
+
+### 1.10 Acquire release benchmarks
+
+```bash
+just performance-release
+```
+
+Allow time for the 173-case release-signal comparison. Schema 6 runs a sequential baseline/current trial. Both libraries must pass discovery and scientific
+gates with the common harness. Progress defaults to a five-minute heartbeat. Check the promoted `docs/performance_current.md` and `docs/performance-runs/`.
+
+[Recovery for step 1.10](RECOVERING_RELEASES.md#110-acquire-release-benchmarks).
+
+### 1.11 Back up the acquisition
+
+Save the entire external acquisition directory, including `preparation.json`, `run.json`, `evidence.json`,
+`policy.json`, `publication.json` and both digest files.
+Record its absolute path. The default is `../release-handoffs/acgetchell/delaunay/$TAG/acquisition/`.
+
+[Recovery for step 1.11](RECOVERING_RELEASES.md#111-back-up-the-acquisition).
+
+### 1.12 Preview the README snapshot
+
+```bash
+just performance-readme --preview
+```
+
+Compare the four selected construction rows with the complete report.
+
+[Recovery for step 1.12](RECOVERING_RELEASES.md#112-preview-the-readme-snapshot).
+
+<a id="5-publish-the-readme-performance-snapshot"></a>
+
+### 1.13 Publish the README snapshot
+
+```bash
+just performance-readme
+```
+
+Review the marked section in `README.md` and `docs/assets/bench/release-performance.csv`. Both come from the retained run.
+
+[Recovery for step 1.13](RECOVERING_RELEASES.md#113-publish-the-readme-snapshot).
+
+### 1.14 Dry-run the Cargo package
+
+```bash
+just publish-check
+```
+
+This validates crates.io metadata and dry-runs the locked package with the release artifacts in the working tree.
+
+[Recovery for step 1.14](RECOVERING_RELEASES.md#114-dry-run-the-cargo-package).
+
+<a id="7-review-stage-and-commit-the-release-artifacts"></a>
+
+### 1.15 Inspect the candidate files
+
+```bash
+git --no-pager status --short --untracked-files=all
+git --no-pager diff
+```
+
+Inspect new files as well. Account for version metadata, root and fixture locks, changelog archives, README, CSV, performance report and run history.
+The external owner directory stays outside the commit.
+
+[Recovery for step 1.15](RECOVERING_RELEASES.md#115-inspect-the-candidate-files).
+
+### 1.16 Stage the release artifacts
+
+From the repository root, once every listed change belongs to the release, stage the complete candidate, including new run records and deletions.
+
+```bash
+git add -A -- .
+```
+
+If unrelated work is present, use `git add --` with the individually reviewed paths.
+
+[Recovery for step 1.16](RECOVERING_RELEASES.md#116-stage-the-release-artifacts).
+
+### 1.17 Review the staged diff
+
+```bash
+git --no-pager diff --cached --check
+git --no-pager diff --cached --stat
+git --no-pager diff --cached
+```
+
+Compare the index with the expected release artifacts, including the new benchmark files. Check for omitted unstaged or
+untracked outputs before committing.
+
+[Recovery for step 1.17](RECOVERING_RELEASES.md#117-review-the-staged-diff).
+
+### 1.18 Commit the reviewed candidate
+
+```bash
+git commit -m "chore(release): release $TAG"
+```
+
+Record the preparation SHA. The following gates run on that clean commit.
+
+[Recovery for step 1.18](RECOVERING_RELEASES.md#118-commit-the-reviewed-candidate).
+
+### 1.19 Verify benchmark evidence
+
+```bash
+just release-preflight
+```
+
+This checks the original acquisition and exact publication receipt against the clean preparation commit.
+
+[Recovery for step 1.19](RECOVERING_RELEASES.md#119-verify-benchmark-evidence).
+
+### 1.20 Run the security checks
+
+```bash
+just security
+```
+
+[Recovery for step 1.20](RECOVERING_RELEASES.md#120-run-the-security-checks).
+
+### 1.21 Run local CI
+
+```bash
+just ci
+```
+
+Retain the result for the same preparation commit.
+
+[Recovery for step 1.21](RECOVERING_RELEASES.md#121-run-local-ci).
+
+### 1.22 Review the outgoing changes
+
+Before sending the diff to CodeRabbit, confirm that the branch changes, staged and unstaged edits, and non-ignored untracked files all belong to this release.
+
+```bash
+just review origin/main
+```
+
+Retain the terminal result of the included review and the
+[receipt-backed review](dev/commands.md#local-coderabbit-review) for any large raw payload assigned to preflight.
+
+[Recovery for step 1.22](RECOVERING_RELEASES.md#122-review-the-outgoing-changes).
+
+<a id="8-push-the-branch-and-open-the-pr"></a>
+
+### 1.23 Push the release branch
+
+```bash
+git push -u origin "release/$TAG"
+```
+
+[Recovery for step 1.23](RECOVERING_RELEASES.md#123-push-the-release-branch).
+
+### 1.24 Open the release PR
+
+```bash
+gh pr create --repo acgetchell/delaunay --base main --head "release/$TAG" --title "chore(release): release $TAG"
+```
+
+Link the release tracker, acquisition and preparation SHA, preflight and push-gate results in the PR body.
+
+[Recovery for step 1.24](RECOVERING_RELEASES.md#124-open-the-release-pr).
+
+### 1.25 Merge the release PR
+
+Wait for required hosted checks and reviews on the final revision. Merge through the repository’s PR flow and record the PR number and merge SHA.
+
+[Recovery for step 1.25](RECOVERING_RELEASES.md#125-merge-the-release-pr).
+
+## Step 2. Publish after the PR is merged
+
+<a id="1-synchronize-main"></a>
+
+### 2.1 Check out the merge commit
+
+Set `RELEASE_COMMIT` to the full merge SHA from the release PR. Work from a clean checkout at that exact commit through tagging.
+
+```bash
+(
+  set -e
+  git switch main
+  git pull --ff-only origin main
+  git --no-pager show --no-patch "$RELEASE_COMMIT"
+  if [[ "$(git --no-pager rev-parse HEAD)" != "$RELEASE_COMMIT" ]]; then
+    echo 'Stop at step 2.1. HEAD differs from the release PR merge commit.' >&2
+    exit 1
+  fi
+  changes=$(git --no-pager status --porcelain --untracked-files=all)
+  if [[ -n "$changes" ]]; then
+    echo 'Stop at step 2.1. The release checkout has local changes.' >&2
+    exit 1
+  fi
+)
+```
+
+[Recovery for step 2.1](RECOVERING_RELEASES.md#21-check-out-the-merge-commit).
+
+### 2.2 Wait for CI on the merge commit
+
+Find the original push to `main`. Check the portable and three native build gates, Clippy and repository-rule SARIF, package producer and separate signer.
+Record the run and attempt that passed together.
+
+```bash
+gh run list --repo acgetchell/delaunay --workflow ci.yml --event push --branch main \
+  --commit "$RELEASE_COMMIT" --json databaseId,attempt,status,conclusion,url
+```
+
+[Recovery for step 2.2](RECOVERING_RELEASES.md#22-wait-for-ci-on-the-merge-commit).
+
+<a id="2-verify-the-release-commit"></a>
+<a id="4-verify-the-release-commit"></a>
+
+### 2.3 Accept the signed evidence
+
+```bash
+just release-evidence
+```
+
+Check the acceptance’s final commit, native run, attempt, artifact and crate checksum against the original benchmark acquisition.
+Record the external handoff path and the SHA-256 of the accepted crate.
+
+[Recovery for step 2.3](RECOVERING_RELEASES.md#23-accept-the-signed-evidence).
+
+### 2.4 Back up the accepted evidence
+
+Run `just release-status` and back up the entire commit directory it prints. Preserve its layout. Keep the candidate's `policy.json` and
+`acceptance.json` alongside `evidence/`, which contains the native `selection.json`, its own `acceptance.json` and the original signed artifact ZIP.
+
+[Recovery for step 2.4](RECOVERING_RELEASES.md#24-back-up-the-accepted-evidence).
+
+<a id="3-create-and-verify-the-annotated-tag"></a>
+<a id="2-create-and-verify-the-annotated-tag"></a>
+
+### 2.5 Create the annotated tag
+
+```bash
+just tag "$TAG"
+```
+
+Check the annotation and peeled commit against the accepted main commit.
+
+[Recovery for step 2.5](RECOVERING_RELEASES.md#25-create-the-annotated-tag).
+
+<a id="4-push-the-tag"></a>
+<a id="3-push-the-tag"></a>
+
+### 2.6 Push the annotated tag
+
+```bash
+git push origin "refs/tags/$TAG"
+```
+
+The tag push starts **Prepare GitHub release**.
+
+[Recovery for step 2.6](RECOVERING_RELEASES.md#26-push-the-annotated-tag).
+
+### 2.7 Wait for draft preparation
+
+Open attempt one of **Prepare GitHub release** for the tag push. Keep the original draft handoff, `draft-state` artifact,
+`draft-receipt.json` and `target.json`.
+
+```bash
+gh run list --repo acgetchell/delaunay --workflow prepare-release.yml --event push --branch "$TAG" \
+  --commit "$RELEASE_COMMIT" --json databaseId,attempt,status,conclusion,url
+```
+
+[Recovery for step 2.7](RECOVERING_RELEASES.md#27-wait-for-draft-preparation).
+
+<a id="6-attach-the-accepted-acquisition-and-review-the-draft"></a>
+<a id="6-run-benchmarks-and-review-the-draft"></a>
+<a id="29-stage-the-benchmark-assets"></a>
+
+### 2.8 Stage the crate and benchmark assets
+
+```bash
+just release-stage
+```
+
+From the clean tagged checkout, RRT verifies the original draft receipt and stages the signed `.crate`, canonical benchmark archive,
+`policy.json` and `acceptance.json`. Keep the printed draft URL and back up `staging.json`, `draft/target.json` and `transfer.json`
+in the commit directory from [step 2.4](#24-back-up-the-accepted-evidence). The transfer identifies each asset by name, ID, size and SHA-256.
+
+[Recovery for step 2.8](RECOVERING_RELEASES.md#28-stage-the-crate-and-benchmark-assets).
+
+<a id="210-dispatch-benchmark-attachment"></a>
+
+### 2.9 Dispatch benchmark verification
+
+Confirm the staged crate, benchmark archive, policy and acceptance may be retained as an Actions artifact for 30 days.
+
+```bash
+just release-benchmarks "$TAG"
+```
+
+Keep the run URL. RRT records the request in `benchmark-dispatch.json` and its run ID in `benchmark-dispatch.run.json` beside the transfer.
+Back up the commit directory again after the dispatch command returns, including the original request and any receipt.
+
+[Recovery for step 2.9](RECOVERING_RELEASES.md#29-dispatch-benchmark-verification).
+
+<a id="211-wait-for-benchmark-attachment"></a>
+
+### 2.10 Wait for benchmark verification
+
+Set `BENCHMARK_RUN_ID` to the number in the dispatch URL.
+
+```bash
+gh run watch "$BENCHMARK_RUN_ID" --repo acgetchell/delaunay --exit-status
+```
+
+Require attempt one to succeed. Its verifier authenticates the staged archive against the retained acquisition and the staged crate against signed CI bytes.
+The final `confirm-draft` job reads the draft again and checks every asset ID and digest against the original transfer.
+
+[Recovery for step 2.10](RECOVERING_RELEASES.md#210-wait-for-benchmark-verification).
+
+<a id="5-inspect-the-prepared-draft-github-release"></a>
+<a id="5-create-the-draft-github-release"></a>
+<a id="28-inspect-the-prepared-draft"></a>
+
+### 2.11 Inspect the staged draft
+
+```bash
+just release-inspect "$TAG"
+```
+
+Open the printed draft URL. Compare the numeric release ID, tag and commit with the original target.
+Read the title and notes against the changelog. Check the asset IDs, sizes and SHA-256 digests against the signed crate and the retained benchmark records.
+
+[Recovery for step 2.11](RECOVERING_RELEASES.md#211-inspect-the-staged-draft).
+
+<a id="212-review-the-draft-assets"></a>
+
+### 2.12 Record the draft review
+
+```bash
+just release-review "$TAG"
+```
+
+Check the recorded review against the inventory inspected in step 2.11. The receipt binds the original benchmark verification run, attempt and job.
+Keep exclusive control of the draft and assets through publication.
+
+[Recovery for step 2.12](RECOVERING_RELEASES.md#212-record-the-draft-review).
+
+<a id="7-publish-the-reviewed-draft-and-approve-cargo-publication"></a>
+
+### 2.13 Publish the GitHub release
+
+```bash
+just release-publish "$TAG"
+```
+
+Use the maintainer’s authenticated GitHub session. RRT checks the recorded review, captured draft and original benchmark verification before publication.
+
+[Recovery for step 2.13](RECOVERING_RELEASES.md#213-publish-the-github-release).
+
+### 2.14 Verify the immutable GitHub release
+
+```bash
+gh run list --repo acgetchell/delaunay --workflow verify-release.yml --event release \
+  --commit "$RELEASE_COMMIT" --json databaseId,attempt,status,conclusion,displayTitle,url
+```
+
+Wait for **Verify published GitHub release** for this exact tag and numeric release ID. Require attempt one to succeed and retain its
+`published-release-RUN_ID-1` receipt. This read-only workflow verifies the immutable release and its assets. The receipt is required for registry dispatch.
+
+[Recovery for step 2.14](RECOVERING_RELEASES.md#214-verify-the-immutable-github-release).
+
+### 2.15 Confirm Trusted Publishing
+
+Verify the live crates.io publisher for `acgetchell/delaunay`, `publish-crates.yml` and environment `crates-io`. Confirm the
+required reviewer and `v*` tag restriction.
+Record the settings in the release tracker. [Trusted Publishing setup](#configure-trusted-publishing-before-the-next-release)
+
+[Recovery for step 2.15](RECOVERING_RELEASES.md#215-confirm-trusted-publishing).
+
+### 2.16 Dispatch publication to crates.io
+
+```bash
+just release-upload "$TAG"
+```
+
+Open **Publish to crates.io** for that tag and commit. Keep its run ID and attempt.
+RRT journals the reviewed transfer and proof of the original published event before dispatch.
+
+[Recovery for step 2.16](RECOVERING_RELEASES.md#216-dispatch-publication-to-cratesio).
+
+### 2.17 Verify the deployment request
+
+Wait for the registry run’s `verify` job. Check its release, commit and attempt. It builds the package with Cargo's dry run,
+verifies the reproduced archive against the original dispatch proof, and records the runtime for the protected publisher.
+
+[Recovery for step 2.17](RECOVERING_RELEASES.md#217-verify-the-deployment-request).
+
+### 2.18 Approve the crates.io deployment
+
+In that run, choose **Review deployments**, select **crates-io**, and choose **Approve and deploy**.
+
+[Recovery for step 2.18](RECOVERING_RELEASES.md#218-approve-the-cratesio-deployment).
+
+### 2.19 Wait for the crate upload
+
+Wait for the approved `publish` job. It reproduces the crate with the verified runtime, checks the original dispatch proof and archive bytes,
+then requests a short-lived OIDC token. Native `cargo publish` packages the same locked checkout again for upload.
+Keep the post-upload checksum verification result even if Cargo times out.
+[RRT's Cargo publication contract](https://github.com/acgetchell/research-repo-tools/issues/291)
+
+[Recovery for step 2.19](RECOVERING_RELEASES.md#219-wait-for-the-crate-upload).
+
+<a id="8-verify-registry-availability-and-downstream-resolution"></a>
+
+### 2.20 Verify registry availability
+
+```bash
+just release-verify "$TAG"
+```
+
+Confirm the immutable release and its reviewed asset inventory. RRT compares the crates.io checksum with the exact staged crate.
+
+[Recovery for step 2.20](RECOVERING_RELEASES.md#220-verify-registry-availability).
+
+### 2.21 Compare the crate checksum
+
+Compare the crates.io checksum for the exact version with `archive.sha256` in the signed `validation.json` from the accepted main-push artifact.
+Record both values.
+
+```bash
+curl --fail --silent --show-error "https://crates.io/api/v1/crates/delaunay/${TAG#v}" | jq -er '.version.checksum'
+```
+
+[Recovery for step 2.21](RECOVERING_RELEASES.md#221-compare-the-crate-checksum).
+
+### 2.22 Check default consumer resolution
+
+Use the release toolchain and a fresh Cargo home. Run this and the next two steps from the tagged checkout in the same Bash or zsh session.
+Keep the printed consumer directory for recovery.
+
+```bash
+CONSUMER="$(mktemp -d)"
+printf '%s\n' "$CONSUMER"
+consumer_cargo() {
+  uv run --locked --no-sync --group dev research-repo-tools toolchain run --tool cargo -- \
+    env CARGO_HOME="$CONSUMER/cargo-home" cargo "$@"
+}
+consumer_cargo new --vcs none --name delaunay_release_check "$CONSUMER/project"
+MANIFEST="$CONSUMER/project/Cargo.toml"
+consumer_cargo add --manifest-path "$MANIFEST" "delaunay@=${TAG#v}"
+consumer_cargo check --locked --manifest-path "$MANIFEST"
+```
+
+[Recovery for step 2.22](RECOVERING_RELEASES.md#222-check-default-consumer-resolution).
+
+### 2.23 Check consumer features
+
+```bash
+consumer_cargo add --manifest-path "$MANIFEST" "delaunay@=${TAG#v}" \
+  --features bench,bench-logging,cli,count-allocations,diagnostics,slow-tests
+consumer_cargo check --locked --manifest-path "$MANIFEST"
+```
+
+[Recovery for step 2.23](RECOVERING_RELEASES.md#223-check-consumer-features).
+
+### 2.24 Test downstream triangle gluing
+
+```bash
+consumer_cargo add --manifest-path "$MANIFEST" --dev ciborium@0.2.2 serde_json@1
+mkdir -p "$CONSUMER/project/tests"
+git --no-pager show "${TAG}:tests/triangle_gluing.rs" > "$CONSUMER/project/tests/triangle_gluing.rs"
+consumer_cargo test --locked --manifest-path "$MANIFEST" --test triangle_gluing
+```
+
+Retain the result before dependent causal-triangulations releases.
+
+[Recovery for step 2.24](RECOVERING_RELEASES.md#224-test-downstream-triangle-gluing).
+
+<a id="9-verify-the-zenodo-release-metadata"></a>
+
+### 2.25 Verify the Zenodo record
+
+Open the version-specific Zenodo record under concept DOI `10.5281/zenodo.16931097`. Check its software version, including the leading `v`, and compare
+its publication date with `date-released` in `CITATION.cff`.
+
+[Recovery for step 2.25](RECOVERING_RELEASES.md#225-verify-the-zenodo-record).
+
+### 2.26 Complete the release tracker
+
+Record the tag, merge SHA, benchmark and publishing runs and attempts, registry URL and checksum, consumer test results and Zenodo record.
+Close the release tracker when its acceptance criteria are complete.
+
+[Recovery for step 2.26](RECOVERING_RELEASES.md#226-complete-the-release-tracker).
+
+<a id="10-remove-the-merged-release-branch"></a>
+
+### 2.27 Remove the local release branch
+
+After verification, switch back to `main` and delete the merged local branch.
+
+```bash
+git switch main
+git branch -d "release/$TAG"
+```
+
+[Recovery for step 2.27](RECOVERING_RELEASES.md#227-remove-the-local-release-branch).
+
+### 2.28 Remove the remote release branch
+
+If the PR merge left the branch on GitHub, remove that branch.
+
+```bash
+git push origin --delete "release/$TAG"
+```
+
+[Recovery for step 2.28](RECOVERING_RELEASES.md#228-remove-the-remote-release-branch).
+
+<a id="handling-fixes-found-during-preparation"></a>
+<a id="resuming-an-unpublished-release-after-another-pr"></a>
+
+## Recovering a failed run
+
+Use the [recovery guide](RECOVERING_RELEASES.md) for the interrupted numbered step. For a changed candidate, start with
+[corrections after acquisition](RECOVERING_RELEASES.md#correct-a-candidate-after-acquisition).
 
 ## Reusable CI evidence
 
-The published, locked `research-repo-tools==0.3.0` owns measurement, candidate,
-archive, signature and provider verification. Delaunay's adapters own its
-173-case scientific plan, independent local record selection, maintainer dispatch
-and Cargo reproduction.
+RRT v0.3.6 owns the release handoff from the first benchmark acquisition through registry verification. Delaunay declares the
+173 scientific cases, required native jobs, package features, archive name and approval environment.
 
-Main CI verifies clean default and all-feature packages after portable and native
-Linux/macOS/Windows checks. The package job retains its exact `.crate` and
-`validation.json` in an immutable producer handoff. A separate signer, with no
-checkout or project code, authenticates that artifact's ID, digest, run and
-attempt and signs the original manifest. The final `cargo-package-RUN_ID-ATTEMPT`
-artifact contains the original crate, manifest and `validation.sigstore.json`
-and is retained for 30 days. The guarantee remains `cargo-archive`.
+Trusted main CI verifies default and all-feature Cargo packages. A separate signer authenticates `cargo-producer-RUN_ID-ATTEMPT`
+by artifact ID, digest, run and attempt. The signed `release-evidence-RUN_ID-ATTEMPT` artifact retains
+the original crate, `validation.json` and Sigstore bundle for 30 days.
+The `cargo-archive` guarantee binds the archive and tool identities to the original commit and CI run.
 
-`just release-dependency-builds` prepares dependency receipts separately.
-`just release-evidence` only inspects existing inputs: no acquisition, scientific
-preflight, package reproduction or builds. It verifies the original acquisition
-digest and publication receipt, the entire candidate-to-final tree binding and
-live signed native evidence. Only the two declared report outputs and exact
-receipt-bound generated files may differ from Step 1.
+`just release-evidence` verifies the original acquisition digest, exact generated outputs and signed native selection against the clean final commit.
+The commit handoff stores the signed native evidence under `evidence/` and keeps `policy.json` and `acceptance.json` at its root.
+RRT checks those records again before tagging and staging.
 
-The canonical acceptance and matching `native.json` are frozen under
-`OWNER/final/COMMIT/reviewed/`. Repeating verification requires those same bytes.
-The acceptance binds the acquisition, final commit, native run/attempt/artifact
-and derived benchmark archive. Missing or replaced evidence fails closed.
+The common harness runs the 10/15/20/25/100 sample counts declared by Delaunay's release-signal plan on both source exports.
+Discovery has a 30-minute ceiling. Each scientific gate and timing command has a six-hour ceiling.
+Use `just performance-release --progress-cadence 60` for one-minute heartbeats during acquisition.
+The published archive retains `evidence/run.json`, `evidence/evidence.json`, `reuse.json` and the original samples under
+`criterion/trial-1/release-signal/`. To inspect a published comparison, use `just performance-github-assets "$TAG" "$BASELINE_TAG"` with its declared baseline.
 
 | Recipe | Purpose |
 | --- | --- |
@@ -74,20 +697,20 @@ and derived benchmark archive. Missing or replaced evidence fails closed.
 | `performance-prepare` | Capture release/ref assertions without timing |
 | `performance-release` | Acquire once, freeze owner records, promote reports |
 | `performance-resume` | Resume the original checkpoint, subject to shared recovery checks |
-| `performance-capture [OWNER]` | Retry original owner retention without acquisition |
-| `performance-promote`, `performance-readme` | Render retained evidence without acquisition |
-| `release-package` | Build and verify clean Cargo packages without uploading |
-| `release-assets OPERATION TAG [ARGS...]` | Inspect/capture targets through the isolated shared API |
-| `release-evidence [OWNER] [--selection NAME]` | Freeze or revalidate candidate and final-main acceptance |
-| `release-benchmarks TAG [OWNER]` | Stage inert records and dispatch exact-tag attachment |
-| `release-publish TAG [OWNER]` | Revalidate the original draft, acceptance and assets, then publish |
-| `release-upload TAG [OWNER] [--selection NAME]` | Explicitly dispatch Cargo upload with reviewed acceptance |
-| `release-verify TAG` | Verify published assets and the exact crates.io version |
-
-Named selections are immutable review records, not a latest-success selector.
-Original local acquisition identity remains distinct from the final-main
-signature. No editable, sibling or Git dependency override supplies release
-authority.
+| `performance-capture` | Retry retention from the original benchmark inputs |
+| `performance-promote`, `performance-readme` | Render retained evidence and publish README outputs |
+| `release-package DIRECTORY` | Verify the Cargo package and write the validated crate |
+| `release-evidence` | Accept or revalidate final-main evidence and the original acquisition |
+| `release-status` | Print the handoff directory and retained state for the current commit |
+| `release-assets ARGS` | Inspect the draft or recover its original writer journal with RRT’s release asset commands |
+| `release-run RECIPE [ARGS]` | Run a local release recipe with the pinned uv |
+| `release-stage` | Attach the signed crate, canonical benchmark archive, policy and acceptance to the original draft |
+| `release-benchmarks TAG [--recover-run RUN_ID]` | Dispatch staged benchmark verification or recover the original run |
+| `release-inspect TAG`, `release-review TAG` | Compare the live draft with retained records and record maintainer review |
+| `release-publish TAG` | Publish the reviewed draft from the maintainer’s session |
+| `release-recover-event TAG ARGS` | Recover an eligible original published-event setup failure with a reproduced crate |
+| `release-upload TAG [FAILED_RUN_ID]` | Open or recover the protected crates.io deployment |
+| `release-verify TAG` | Verify the immutable assets and crates.io checksum |
 
 ## Release command alignment
 
@@ -111,15 +734,11 @@ remaining fresh-consumer failures from that release.
   evidence. `tag` revalidates the saved acceptance and writes the annotation
   from the changelog section shown by `release-notes`. Delaunay binds the
   signed Cargo archive digest before tagging.
-- A tag push prepares a draft with generated notes. `release-benchmarks TAG`
-  attaches the accepted archive without acquisition. RRT authenticates
-  the draft handoff and journals the asset batch. Delaunay's dispatch command
-  stages those assets from the retained owner record.
-- `release-publish TAG` publishes the reviewed draft. `release-upload TAG`
-  freezes the same acceptance across `crates-io` approval and runs a nonbuilding
-  Cargo upload. Delaunay also proves matching-tool, byte-identical Cargo
-  reproduction before acquiring a registry token. After upload, RRT checks the
-  immutable release and registry from runner scratch using the accepted target.
+- A tag push prepares the draft using signed native evidence. `release-stage` attaches the signed crate and benchmark evidence.
+  `release-benchmarks TAG` verifies those exact bytes on the original dispatch.
+- `release-inspect TAG` and `release-review TAG` bind approval to the captured draft. `release-publish TAG` publishes it.
+  `verify-release.yml` retains the published event. `release-upload TAG` carries that event and the reviewed transfer across
+  deployment approval. The protected job reproduces the crate before requesting a crates.io token.
 
 ## Validate shared-tooling adoption
 
@@ -128,7 +747,7 @@ initial release command migration was tracked by
 [#693](https://github.com/acgetchell/delaunay/issues/693); its published-package,
 native and operational acceptance belongs to
 [#696](https://github.com/acgetchell/delaunay/issues/696). See the current
-[RRT adoption notes](dev/tooling_adoption.md#v030-release-command-adoption).
+[RRT adoption notes](dev/tooling_adoption.md#v036-release-workflow-adoption).
 
 Reconcile the manifest, lock, isolated runtime pins, Just recipes and composite
 actions against the published supplying package. A version bump does not rewrite
@@ -156,576 +775,6 @@ time and applicable approval waits from execution. Reuse eligible retained
 evidence only when its identity, context and freshness still match; command
 integration tests alone do not require another benchmark acquisition. Pending
 consumer validation does not block RRT publication.
-
-## Prepare the environment
-
-Set the target tag once:
-
-```bash
-TAG=vX.Y.Z
-```
-
-Verify GitHub authentication and the repository remotes, then synchronize
-`main`:
-
-```bash
-gh auth status
-git remote -v
-git switch main
-git pull --ff-only
-```
-
-Install or verify the declared development tools before running maintenance
-recipes. Shared setup installs managed tools and explicitly synchronizes `dev`;
-see [development commands](dev/commands.md#justfile-usage) for prerequisites:
-
-```bash
-just setup
-```
-
-Refresh Cargo dependency requirements, exact direct Python development-tool
-pins, lockfiles, and repository-owned Cargo tool pins before creating the
-release branch:
-
-```bash
-just update
-```
-
-`just update` upgrades uv through its installation owner and managed Cargo tool
-pins before updating dependencies. It advances exact direct dev pins, retains the
-shared tooling constraint, refreshes the full Python lock, and syncs dev with
-managed Rust. Cargo updates retain both the root and checkpoint fixture resolution
-roots. Failures stop later steps; completed updates remain for review and retry.
-
-Review any tracked dependency or tool changes and land them separately before
-continuing with the release PR, then synchronize `main` again. Dependency and
-tool upgrades remain independently reviewable; `just update-version`
-deliberately does not run `just update`.
-
-`update-version` and the release performance recipes use published, non-draft,
-non-prerelease GitHub Releases as the authoritative stable release history.
-
-## Step 1: Prepare the release PR
-
-Keep the release PR focused on version metadata, the generated changelog,
-benchmark artifacts, and release documentation. Major code changes should
-already be on `main`.
-
-### 1. Create the release branch
-
-```bash
-git switch -c "release/$TAG"
-```
-
-### 2. Update release metadata
-
-```bash
-just update-version "$TAG"
-```
-
-The recipe requires one stable `vX.Y.Z` target that is not older than a
-published stable GitHub Release and that has at least one earlier stable
-release. It infers the previous release and atomically synchronizes:
-
-- `Cargo.toml`, `Cargo.lock`, `pyproject.toml`, and `uv.lock` package versions;
-- `CITATION.cff` version and the current UTC `date-released`;
-- README dependency examples, preserving active navigation on `main`;
-- active documentation dependency and `cargo add` examples; and
-- the target changelog heading date when that generated heading already
-  exists.
-
-The complete edit is planned before any file is replaced and caught failures
-roll every changed file back. The recipe preserves the Zenodo all-versions
-concept DOI `10.5281/zenodo.16931097`; it does not add or rotate a
-version-specific DOI. It does not generate the changelog, run benchmarks, or
-upgrade dependencies.
-
-Review the resulting metadata diff before continuing.
-
-### 3. Generate the release changelog
-
-```bash
-just changelog-release "$TAG"
-```
-
-This generates `CHANGELOG.md` as though the target tag already existed,
-archives completed minor series under `docs/archives/changelog/`, and
-uses `date-released` already recorded in `CITATION.cff`. No `RELEASE_DATE`
-shell variable is needed. With this default-date path, the citation version must
-match the target tag and the date must be valid `YYYY-MM-DD`; invalid metadata
-stops generation before files change.
-
-Use `just changelog-preview --tag "$TAG"` for a read-only preview with the same
-date default. An explicit date is still available as the second argument to
-`changelog-release`, or as `--date YYYY-MM-DD` for the preview. An explicit
-date bypasses the shared citation lookup and version check; the shared
-generator still validates the supplied date. To advance the declared date
-deliberately, run `just update-version "$TAG" --date YYYY-MM-DD`
-before regenerating. Run the final version check to verify the heading matches
-Cargo metadata and the citation date. Review the generated changelog and archive
-changes; do not edit them manually.
-
-### 4. Generate release performance measurements
-
-After updating the package version and locking the final dependencies, prepare
-the local source-build receipts. Then capture independent release/ref assertions
-and acquire performance evidence:
-
-```bash
-just release-dependency-builds
-just performance-prepare
-just performance-release
-```
-
-The release acquisition checks dependency provenance before creating a benchmark
-checkpoint. Source-build receipts are tied to this checkout, interpreter,
-platform, and the contents of `pyproject.toml`, `uv.lock`, and
-`dependency-sources.toml`. Run `just release-dependency-builds` again when those
-inputs change, including after a release version bump. If acquisition stops here
-with a stale receipt, refresh the receipts, verify them with
-`just release-dependencies`, then rerun `just performance-release`.
-
-`performance-release` runs benchmarks locally and can take hours. The recipe
-defaults to one heartbeat every **300 seconds (five minutes)**; stage changes
-and failures are reported immediately. Use `--progress-cadence` to select a
-shorter or longer heartbeat interval in seconds:
-
-```bash
-just performance-release --progress-cadence 60
-just performance-release --progress-cadence 600
-```
-
-Preparation selects the current package and previous stable published release
-without timing, using reviewed tags already present locally. Schema 6 declares
-one sequential baseline/current trial and wraps the unchanged common-harness
-173-case plan with its 10/15/20/25/100 counts, native discovery and scientific gates.
-This preserves the existing acquisition budget; it does not claim counterbalancing.
-
-Read-only source exports preserve both original revisions. The current harness
-must compile against both libraries. Discovery and scientific gates pass before
-timing. Source, harness, workload, compiler, dependency or host changes invalidate
-the acquisition. Fresh and saved `retained` benchmark, estimate, sample and Tukey
-bytes must agree. Each discovery has a 30-minute ceiling; each phase gate and
-timing command has a six-hour ceiling. These are limits, not expected runtimes.
-
-Before any report promotion, the local owner freezes the preparation, complete-run
-v5 payload/envelope, candidate policy with no final commit, acquisition digest,
-publication receipt and its digest. By default these live under
-`~/.local/state/delaunay/acquisitions/TAG/CHECKPOINT_ID/`; a separate checkout/tag
-selection under `~/.local/state/delaunay/releases/` remembers the original owner.
-Use `--owner-directory PATH` to choose an external location for a new acquisition.
-Never reconstruct trusted assertions from an incoming archive.
-
-The only ordinary output exceptions are `README.md` and
-`docs/assets/bench/release-performance.csv`. They must remain outside current
-measured inputs and both harness/workload inventories. The library includes
-README only under `doc`/`doctest` configuration. Generated report/history JSON
-uses the exact shared publication receipt instead of a broad directory exemption.
-
-Successful promotion retains the complete history under `docs/performance-runs/`
-and updates `docs/performance_current.md`. Historical runs keep their original
-schemas and bytes; they are never upgraded into scheduled acquisitions.
-
-If only rendering failed, run `just performance-promote`, then
-`just performance-readme`. If owner capture failed, preserve all scratch and
-owner files; `just performance-capture OWNER` retries retained originals.
-`--retained-scratch` explicitly authorizes recovery of the original locally
-controlled scratch acquisition when the callback could not copy it. Never use
-that option to adopt incoming evidence. `just performance-resume` is acquisition
-recovery, not a rendering retry; interrupted unretained timings can require a
-new acquisition. Preserve the original diagnostic and checkpoint.
-
-### 5. Publish the README performance snapshot
-
-```bash
-just performance-readme --preview
-just performance-readme
-```
-
-The installed publisher consumes the retained complete run and independently
-captured preparation assertions. Consumer TOML selects four construction rows;
-the complete report retains every case. Publication updates the marked README
-section and its selected CSV without invoking Cargo or Criterion. It checks
-source, harness, configuration and retained selection freshness before replacing
-outputs, and restores the prior generation on caught failures. Preserve any
-reported recovery paths after interruption.
-
-### 6. Validate the release branch
-
-```bash
-just release-version-check
-just publish-check
-```
-
-`release-version-check` invokes the strict
-`research-repo-tools release check --final-release` gate, requiring exactly one current
-changelog heading whose date matches `CITATION.cff`. `publish-check` validates
-crates.io metadata and dry-runs the exact package from the intentionally dirty
-release worktree. Run the full PR push gate on the final staged changes below.
-
-### 7. Review, stage, and commit the release artifacts
-
-Inspect all changes before staging:
-
-```bash
-git status --short
-git --no-pager diff
-```
-
-Expected release artifacts include package metadata and lockfiles,
-`CITATION.cff`, `CHANGELOG.md`, `README.md`, `docs/performance_current.md`, and generated
-files under `docs/performance-runs/`, `docs/archives/changelog/`, and
-`docs/assets/bench/`. Stage only reviewed paths;
-do not stage unrelated work or the entire `docs/` tree without inspecting it.
-
-Inspect the staged release delta and confirm that the working tree contains
-only changes authorized for review. Run the full PR push gate:
-
-```bash
-git --no-pager diff --cached
-just security
-just ci
-just review origin/main
-```
-
-`just ci` includes lockfile, citation, documentation, Python tooling, tests,
-and benchmark-compilation checks. Address valid review findings and rerun
-the [gate](dev/commands.md#local-coderabbit-review) on the resulting changes.
-After all three checks pass for the final content, commit:
-
-```bash
-git commit -m "chore(release): release $TAG
-
-- Bump version to $TAG
-- Update citation and utility package metadata
-- Generate the release changelog
-- Update benchmark and performance artifacts
-- Update release documentation"
-```
-
-### 8. Push the branch and open the PR
-
-```bash
-git push -u origin "release/$TAG"
-```
-
-Use `chore(release): release $TAG` as the PR title and describe the PR as a
-focused release preparation without feature work.
-
-### Handling fixes found during preparation
-
-Finish metadata, changelog, tooling and implementation changes before acquisition.
-Whole-tree acceptance permits only declared outputs and receipt-bound generated
-files afterward. A measured-input or other undeclared change requires a new
-acquisition; report-only retries reuse the original run.
-
-Preserve the previous owner directory and selection. For a corrected candidate,
-use a fresh checkout and explicit external owner/checkpoint so the original
-checkout/tag selection cannot be silently replaced. Prepare again, acquire,
-publish the README and run the required checks. Never rewrite historical run bytes.
-
-### Resuming an unpublished release after another PR
-
-A corrected PR requires its own clean final-main acceptance before tagging.
-Do not repeat version or dependency changes solely to resume work.
-After draft preparation has captured a release ID, deleting a draft or replacing
-a tag does not reset the receipt protocol. Stop and preserve the original journal;
-use an explicitly reviewed recovery or a new release version. Never move a
-published tag or substitute a new draft for the captured target.
-
-## Step 2: Publish after the PR is merged
-
-### 1. Synchronize `main`
-
-```bash
-git switch main
-git pull --ff-only
-test -z "$(git status --porcelain --untracked-files=all)"
-RELEASE_COMMIT="$(git rev-parse HEAD)"
-git --no-pager show --no-patch "$RELEASE_COMMIT"
-```
-
-Confirm that `RELEASE_COMMIT` is the exact reviewed, merged release SHA. Keep the
-checkout at that commit through verification and tagging.
-
-<a id="4-verify-the-release-commit"></a>
-
-### 2. Verify the release commit
-
-```bash
-just release-evidence
-```
-
-Wait for successful portable checks and native `CI` builds on Linux, macOS and Windows, plus Clippy
-and repository-rule SARIF checks, for this exact commit before proceeding.
-These retain the declared Rust 1.100.0 baseline, Delaunay's numerical and
-topological regressions, feature coverage, examples and benchmark compilation.
-The publishing policy in `pyproject.toml` binds all six check names to GitHub
-Actions app ID `15368`. CodeRabbit and human review remain protected-PR
-requirements; CodeRabbit does not run on the merged `main` commit. Missing,
-pending, cancelled or failed native checks block publication. Also require the
-main-push package producer and separate signer to have completed in that same attempt.
-Manual CI dispatch cannot supply promotion evidence. If the original main-push
-run failed, rerun all its jobs within GitHub's 30-day rerun window. If no eligible
-run exists, land a new reviewed commit that triggers main-push CI before tagging
-and publishing it; do not move an already published tag.
-
-The main CI producer verifies clean default and all-feature packages and resolves
-the required published `la-stack` dependency from crates.io. Local evidence
-inspection downloads and checks its retained artifact without rebuilding. The local
-`publish-check` permits dirty release-PR artifacts; `release-package` and the
-upload workflow never use `--allow-dirty`.
-
-Evidence inspection works before a tag exists. Git push does not check CI.
-Missing evidence fails immediately; inspect the original run before retrying.
-If only native evidence must be renewed, explicitly review a new named acceptance
-with `just release-evidence --selection NAME`; the old record remains intact.
-A different final commit still must satisfy the original whole-tree binding. Earlier inspection does not replace publication-time and
-approval-time frozen evidence checks or byte-identical Cargo reproduction.
-
-<a id="2-create-and-verify-the-annotated-tag"></a>
-
-### 3. Create and verify the annotated tag
-
-```bash
-test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
-just tag "$TAG"
-test "$(git rev-parse "$TAG^{commit}")" = "$RELEASE_COMMIT"
-git --no-pager tag -l --format='%(contents)' "$TAG"
-```
-
-`just tag` runs `release-version-check` and revalidates the existing acceptance
-for the exact package tag before creating the annotation from its changelog
-section. If you reviewed a different named acceptance, pass the owner and
-selection as `just tag "$TAG" "$OWNER" NAME`. For a changelog larger than
-125 kB, the annotation points to the section.
-
-<a id="3-push-the-tag"></a>
-
-### 4. Push the tag
-
-```bash
-git push origin "$TAG"
-```
-
-<a id="5-create-the-draft-github-release"></a>
-
-### 5. Inspect the prepared draft GitHub release
-
-The tag push starts `Prepare GitHub release`. Wait for its successful completion:
-
-```bash
-gh run list --workflow prepare-release.yml --limit 5
-gh release view "$TAG" --repo acgetchell/delaunay --json tagName,name,body,isDraft,isPrerelease
-```
-
-Inspect the [preparation run](https://github.com/acgetchell/delaunay/actions/workflows/prepare-release.yml)
-and compare the draft body with `just release-notes "$TAG"`. Preparation checks
-the exact tag/ref/SHA, protected main ancestry, final package/citation metadata,
-generated notes, complete retained main evidence and separately required SARIF
-checks. Its bounded verification job passes only inert notes, policy and native
-selection to an isolated writer. The writer has no checkout, project environment,
-registry token or OIDC permission.
-
-The writer creates or captures the stable draft through RRT's authenticated
-handoff. Only the original tag-push attempt is eligible for automatic preparation.
-Retain the original handoff artifact locator and complete `draft-state` artifact.
-The separately retained `draft-receipt.json` and `target.json` serve the attachment
-workflow's receipt lookup.
-A failed or uncertain creation requires inspection of that journal; rerunning
-a workflow does not authorize a second draft. Attachment retrieves the original
-receipt and requires its native selection to match the pre-tag acceptance.
-
-Keep the release title identical to the tag, including its leading `v`.
-Leave it as a stable draft: publishing now would make the release immutable
-before the benchmark archive can be attached. GitHub recommends this
-[draft-first sequence for immutable releases](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases).
-
-<a id="6-run-benchmarks-and-review-the-draft"></a>
-
-### 6. Attach the accepted acquisition and review the draft
-
-From the clean tagged checkout with the original owner record:
-
-```bash
-just release-benchmarks "$TAG"
-```
-
-The command verifies the existing acceptance, retrieves the original draft
-receipt, derives the deterministic archive and stages four inert assets:
-policy, publication receipt, full acceptance and archive. It retains their exact
-asset IDs and SHA-256 values in `transfer.json`, outside the checkout, and sends
-that independent assertion in the maintainer's exact-tag workflow dispatch.
-
-The hosted fetch job executes no checkout code with draft-read/write credentials.
-A read-only verifier checks the original acquisition and full frozen acceptance.
-An isolated writer authenticates the same-run/attempt artifact and verifies the
-accepted bytes before attachment. No job runs benchmarks, preflight sampling or
-package builds. Retries may reuse identical bytes on the same captured draft;
-conflicting assets or a replaced draft stop the workflow.
-
-Wait for [Release Benchmarks](https://github.com/acgetchell/delaunay/actions/workflows/release-benchmarks.yml)
-to complete. Do not edit or publish the draft during attachment.
-The canonical archive is `delaunay-$TAG-criterion-baseline.tar.gz`. Its RRT v2
-layout retains `evidence/run.json`, `evidence/evidence.json`, `reuse.json` and
-original current samples under `criterion/trial-1/release-signal/`.
-Measured PR provenance remains distinct from final-main acceptance.
-
-The version-aware reader uses the published immutable candidate index and
-accepted archive. `just performance-github-assets "$TAG" "vA.B.C"` renders that
-original declared pair when the requested baseline matches; it does not combine
-unrelated scheduled acquisitions. Older metadata/flat-Criterion archives retain
-their existing historical reader.
-
-### 7. Publish the reviewed draft and approve Cargo publication
-
-After attachment completes, review the draft, generated notes and canonical
-archive on the [Releases page](https://github.com/acgetchell/delaunay/releases).
-Use the clean tagged checkout and your human GitHub CLI session:
-
-```bash
-just release-publish "$TAG"
-just release-upload "$TAG"
-gh run list --workflow publish-crates.yml --limit 5
-```
-
-Publication revalidates the existing acceptance, original draft receipt and
-attached archive, retains its ID/digest in `publication-transfer.json`, and
-publishes a canonical candidate index for future historical readers. The shared
-gate still requires exact source, notes, metadata, protected-main ancestry,
-native/SARIF checks and required assets. The final request addresses the original
-release ID, with every selected asset checked before and after publication.
-The historical reader's candidate index has its own retained ID/digest assertion.
-It neither selects another draft by tag nor recreates missing attachments.
-An unconfirmed response requires inspection of that original release before
-retrying. GitHub publication alone does not dispatch Cargo upload.
-
-`release-upload` sends the independent publication transfer and full acceptance
-digest through the maintainer's exact-tag dispatch. Before approval, a read-only
-job verifies the immutable published release and freezes that complete acceptance
-in an immutable Actions artifact. Approve the `crates-io` environment only after
-reviewing it.
-
-After approval the upload job authenticates that exact artifact/run/attempt,
-revalidates the same acceptance and assets, and proves registry absence.
-Credential-free `cargo package --locked --no-verify` must reproduce the retained
-crate byte for byte with matching producer Cargo/rustc identities. A mismatch
-stops before token acquisition. No benchmark or package build runs here.
-
-The OIDC upload job keeps its minimal pinned uv/Rust and locked `tooling` setup;
-it does not install the local Python project or resynchronize development groups.
-Only after the checks does it request the short-lived crates.io token and run
-`cargo publish --locked --package delaunay --registry crates-io --no-verify`.
-Cargo repackages the same source; it does not upload the downloaded crate file
-directly. Uploads remain serialized without cancellation. Visibility verification
-runs even after an uncertain upload response.
-
-The separate main signer has attestation permissions only. Draft and attachment
-writers have no registry credentials; the upload job has no repository-write
-permission. Delaunay retains its Cargo archive guarantee alongside the shared
-approval and upload flow.
-
-### 8. Verify registry availability and downstream resolution
-
-After the publishing workflow completes:
-
-```bash
-just release-verify "$TAG"
-```
-
-This checks dependency provenance, generated release notes, the baseline asset
-and the exact non-yanked crates.io version. The upload job uses the
-checkout-independent visibility check, which verifies the immutable release
-and completed baseline asset against the captured target. It allows up to seven
-registry observations at ten-second intervals and logs the registry archive
-SHA-256. Run this command from outside a checkout to repeat the visibility check.
-
-```bash
-uvx --no-config --isolated --python 3.15 --from research-repo-tools==0.3.0 \
-  research-repo-tools release visibility "$TAG" \
-  --repository acgetchell/delaunay --registry crates-io --package delaunay \
-  --required-asset "delaunay-$TAG-criterion-baseline.tar.gz" \
-  --target "$CAPTURED_TARGET" --attempts 7 --interval 10
-```
-
-Set `CAPTURED_TARGET` to the original `target.json` retained with the reviewed
-acceptance. Compare the reported SHA-256 with the retained main-produced crate.
-
-Check a clean consumer with a fresh Cargo home before dependent
-causal-triangulations releases:
-
-```bash
-CONSUMER="$(mktemp -d)"
-CARGO_HOME="$(mktemp -d)"; export CARGO_HOME
-RELEASE_CRATE="delaunay@=${TAG#v}"
-cargo init --vcs none --name delaunay_release_check "$CONSUMER"
-cargo add --manifest-path "$CONSUMER/Cargo.toml" "$RELEASE_CRATE"
-cargo check --locked --manifest-path "$CONSUMER/Cargo.toml"
-cargo add --manifest-path "$CONSUMER/Cargo.toml" "$RELEASE_CRATE" --all-features
-cargo check --locked --manifest-path "$CONSUMER/Cargo.toml"
-```
-
-Use a disposable shell for this check. Preserve the output and record the tag,
-commit, benchmark run, publishing run, registry URL/checksum and consumer results
-in [#696](https://github.com/acgetchell/delaunay/issues/696), including comparison of
-the registry checksum with the retained main-produced crate digest. Keep that
-tracker open until publication and downstream validation are complete.
-
-### Recovering a failed run
-
-Missing, expired, replaced, ambiguous or conflicting evidence stops promotion.
-Preserve the original acquisition, acceptance, draft journal and transfer records.
-Changed measurement inputs require a new acquisition. Rendering and attachment
-retries reuse accepted bytes; do not delete an asset to disguise a conflict.
-
-Owner-record writes serialize through a `.candidate-owner.lock` directory.
-An existing lock stops a competing or interrupted update. Let an active writer
-finish; after an interrupted process, inspect the retained records and any
-reported rollback files before manually removing only that lock directory.
-Recovery never replaces conflicting original assertions.
-
-If only native evidence expires, rerun all jobs of the original eligible main-push
-CI run within GitHub's rerun window, then separately review a new immutable
-selection with `just release-evidence --selection NAME`. Before a draft exists,
-use that selection for subsequent steps. Once a draft receipt exists, its native
-selection is fixed; a different selection cannot silently replace it.
-For an already published immutable release, explicit `release-upload` dispatch
-may bind a separately reviewed newer native acceptance to the same original
-acquisition and published assets. The full reviewed digest is checked before
-approval and the exact resulting bytes are pinned afterward. Original records
-and published assets remain unchanged.
-
-For uncertain draft creation, use the original handoff and complete state
-directory with the shared authenticated recovery procedure.
-[RRT draft recovery](https://github.com/acgetchell/research-repo-tools/blob/v0.3.0/docs/PREPARING_DRAFTS.md)
-A published release with missing required assets cannot be repaired by attachment.
-
-If the crates.io upload fails or Cargo times out, inspect the original run and
-exact version before retrying. The workflow checks visibility even after an
-upload failure but preserves the failed job result. A visible version makes a
-rerun stop before OIDC/upload; use `just release-verify` and the clean consumer
-check to finish verification. A registry transport/authentication error does not
-prove absence. After a visibility timeout, investigate the accepted-upload state
-before authorizing a rerun for the unchanged tag; never blindly retry an upload.
-Corrections to published source require a new version. Never move a published tag.
-
-### 9. Verify the Zenodo release metadata
-
-After the GitHub release has been archived by Zenodo, open the new
-version-specific record reached from concept DOI `10.5281/zenodo.16931097`.
-Check that its software version exactly matches `$TAG`, including the leading
-`v`, and its publication date matches `date-released` in `CITATION.cff`.
-The all-versions concept landing page alone is not evidence for the new record.
-Correct a mismatch before declaring the release complete.
-
-### 10. Remove the merged release branch
-
-After crates.io, GitHub, benchmark-asset and Zenodo verification succeed:
-
-```bash
-git branch -d "release/$TAG"
-git push origin --delete "release/$TAG"
-```
 
 ## Configure Trusted Publishing before the next release
 
@@ -789,3 +838,57 @@ versions** option as unchecked. This optional restriction is separate from
 publisher registration. Re-read live settings before changing them, preserving
 newer entries. Record v0.8.5 OIDC publication and downstream resolution in
 [release tracker #696](https://github.com/acgetchell/delaunay/issues/696).
+
+[s1.1]: #11-prepare-the-environment
+[s1.2]: #12-land-dependency-maintenance
+[s1.3]: #13-create-the-release-branch
+[s1.4]: #14-update-release-metadata
+[s1.5]: #15-generate-the-changelog
+[s1.6]: #16-check-the-release-version-and-date
+[s1.7]: #17-build-dependency-receipts
+[s1.8]: #18-verify-dependency-provenance
+[s1.9]: #19-prepare-the-benchmark-comparison
+[s1.10]: #110-acquire-release-benchmarks
+[s1.11]: #111-back-up-the-acquisition
+[s1.12]: #112-preview-the-readme-snapshot
+[s1.13]: #113-publish-the-readme-snapshot
+[s1.14]: #114-dry-run-the-cargo-package
+[s1.15]: #115-inspect-the-candidate-files
+[s1.16]: #116-stage-the-release-artifacts
+[s1.17]: #117-review-the-staged-diff
+[s1.18]: #118-commit-the-reviewed-candidate
+[s1.19]: #119-verify-benchmark-evidence
+[s1.20]: #120-run-the-security-checks
+[s1.21]: #121-run-local-ci
+[s1.22]: #122-review-the-outgoing-changes
+[s1.23]: #123-push-the-release-branch
+[s1.24]: #124-open-the-release-pr
+[s1.25]: #125-merge-the-release-pr
+[s2.1]: #21-check-out-the-merge-commit
+[s2.2]: #22-wait-for-ci-on-the-merge-commit
+[s2.3]: #23-accept-the-signed-evidence
+[s2.4]: #24-back-up-the-accepted-evidence
+[s2.5]: #25-create-the-annotated-tag
+[s2.6]: #26-push-the-annotated-tag
+[s2.7]: #27-wait-for-draft-preparation
+[s2.8]: #28-stage-the-crate-and-benchmark-assets
+[s2.9]: #29-dispatch-benchmark-verification
+[s2.10]: #210-wait-for-benchmark-verification
+[s2.11]: #211-inspect-the-staged-draft
+[s2.12]: #212-record-the-draft-review
+[s2.13]: #213-publish-the-github-release
+[s2.14]: #214-verify-the-immutable-github-release
+[s2.15]: #215-confirm-trusted-publishing
+[s2.16]: #216-dispatch-publication-to-cratesio
+[s2.17]: #217-verify-the-deployment-request
+[s2.18]: #218-approve-the-cratesio-deployment
+[s2.19]: #219-wait-for-the-crate-upload
+[s2.20]: #220-verify-registry-availability
+[s2.21]: #221-compare-the-crate-checksum
+[s2.22]: #222-check-default-consumer-resolution
+[s2.23]: #223-check-consumer-features
+[s2.24]: #224-test-downstream-triangle-gluing
+[s2.25]: #225-verify-the-zenodo-record
+[s2.26]: #226-complete-the-release-tracker
+[s2.27]: #227-remove-the-local-release-branch
+[s2.28]: #228-remove-the-remote-release-branch

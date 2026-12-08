@@ -101,8 +101,9 @@ def test_mixed_sampling_retains_canonical_ids_policy_and_provenance(tmp_path: Pa
     assert (displayed.group, displayed.benchmark) == ("predicates/hot", "insphere/3d")
     evidence = load_evidence(criterion / "delaunay-sample.json", criterion / "delaunay-evidence.json")
     source = dict(evidence.sources)["measurement"]
-    assert source.source_sha256
-    assert source.harness_sha256
+    for digest in (source.source_sha256, source.harness_sha256):
+        assert digest is not None
+        assert len(digest) == 64
     assert dict(source.context)["delaunay.scientific-preflight"] == "passed"
     assert dict(source.context)["delaunay.configuration-sha256"] == benchmark_utils._benchmark_configuration_digest(tmp_path)
     assert dict(source.context)["delaunay.measurement-plan-sha256"] == benchmark_utils._sampling_plan_digest(TARGETS, policy=policy)

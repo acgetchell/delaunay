@@ -4,7 +4,7 @@ import base64
 import hashlib
 import json
 import os
-import runpy
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -35,12 +35,12 @@ def handoff(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         "GITHUB_REF": f"refs/tags/{TAG}",
         "RELEASE_TAG": TAG,
         "RELEASE_COMMIT": SHA,
-        "VALIDATED_ATTEMPT": "1",
+        "HANDOFF_ATTEMPT": "1",
         "HANDOFF_ID": "456",
         "HANDOFF_SHA256": "b" * 64,
         "RUNNER_TEMP": tmp_path.as_posix(),
-        "ARTIFACT_ID": "456",
-        "ARTIFACT_DIGEST": "b" * 64,
+        "GITHUB_REPOSITORY_ID": "17",
+        "HANDOFF_DIGEST": "b" * 64,
         "PACKAGE_NAME": "delaunay-0.8.5.crate",
     }.items():
         monkeypatch.setenv(key, value)
@@ -91,13 +91,10 @@ def handoff(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             "run_attempt": 1,
             "head_sha": SHA,
             "head_branch": TAG,
-            "labels": ["ubuntu-latest"],
+            "labels": ["ubuntu-24.04"],
             "status": "completed",
             "conclusion": "success",
-            "steps": [
-                {"name": name, "status": "completed", "conclusion": "success"}
-                for name in ("Verify tagged source and freeze native evidence and notes", "Retain inert verified handoff")
-            ],
+            "steps": [{"name": name, "status": "completed", "conclusion": "success"} for name in ("Assert source and verify original signed evidence",)],
         }
     ]
 
@@ -170,19 +167,12 @@ def test_original_draft_writer_authenticates_handoff(
     elif failure == "rerun":
         handoff["rerun"] = True
     workflow = yaml.safe_load((ROOT / ".github/workflows/prepare-release.yml").read_bytes())
-    step = next(step for step in workflow["jobs"]["prepare"]["steps"] if "run" in step)
-    bootstrap = """uvx() { printf '%s\\n' "$@"; }\n"""
-    result = run_command("bash", ["-euc", bootstrap + step["run"]], cwd=tmp_path, env=os.environ.copy(), check=False)
-    if failure == "attempt":
-        assert result.returncode == 1
-        assert "requires the original exact tag push" in result.stderr
-        assert not (tmp_path / "handoff-policy.toml").exists()
-        return
-    assert result.returncode == 0, result.stderr
+    step = next(step for step in workflow["jobs"]["prepare"]["steps"] if "prepare-authenticated" in step.get("run", ""))
+    bootstrap = """python() { printf '%s\\n' "$@"; }\n"""
+    result = run_command("bash", ["-euc", bootstrap + step["run"]], cwd=tmp_path, env=os.environ.copy())
     args = result.stdout.splitlines()
-    prefix = "--no-config --isolated --no-cache --python 3.15 --from research-repo-tools==0.3.0 python -I -m research_repo_tools"
-    assert args[:11] == prefix.split()
-    status = main(args[11:])
+    assert args[:3] == ["-I", "-m", "research_repo_tools"]
+    status = main(args[3:])
     if failure == "none":
         assert status == 0, capsys.readouterr().err
         assert handoff["calls"] == ["download", "prepare"]
@@ -194,35 +184,66 @@ def test_original_draft_writer_authenticates_handoff(
     else:
         assert status == 1
         diagnostic = capsys.readouterr().err
-        assert any(message in diagnostic for message in ("original tag-push run", "artifact ID", "authoritative SHA-256"))
+        expected = {
+            "attempt": "validation attempt changed before artifact retrieval",
+            "digest": "authoritative SHA-256",
+            "artifact-id": "artifact ID",
+            "commit": "original tag-push run",
+            "history": "original tag-push run",
+            "rerun": "original tag-push run, attempt 1",
+        }
+        assert expected[failure] in diagnostic
         assert "prepare" not in handoff["calls"]
         assert not (tmp_path / "draft-state").exists()
 
 
-@pytest.mark.parametrize("failure", ["none", "attempt", "digest", "commit", "event", "rerun"])
-def test_cargo_signer_authenticates_original_producer(handoff: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
-    """The signer downloads only the exact current main producer's inert bytes."""
-    handoff["artifact"]["name"] = "cargo-producer-123-1"
-    handoff["run"].update(head_branch="main", path=".github/workflows/ci.yml")
-    if failure == "attempt":
-        monkeypatch.setenv("VALIDATED_ATTEMPT", "2")
-    elif failure == "digest":
-        handoff["artifact"]["digest"] = "sha256:" + "c" * 64
-    elif failure == "commit":
-        handoff["artifact"]["workflow_run"]["head_sha"] = "c" * 40
-    elif failure == "event":
-        handoff["run"]["event"] = "pull_request"
-    elif failure == "rerun":
-        handoff["rerun"] = True
-    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_bytes())
-    step = next(step for step in workflow["jobs"]["sign-package"]["steps"] if step.get("name") == "Authenticate the original package handoff")
-    script = tmp_path / "signer.py"
-    script.write_text(step["run"], encoding="utf-8")
-    if failure == "none":
-        runpy.run_path(str(script), run_name="__main__")
-        assert sorted(path.name for path in (tmp_path / "cargo-promotion").iterdir()) == ["delaunay-0.8.5.crate", "validation.json"]
-    else:
-        with pytest.raises(ValueError, match=r"different attempt|handoff identity changed|producer run changed|attempt changed"):
-            runpy.run_path(str(script), run_name="__main__")
-    if failure not in {"none", "rerun"}:
-        assert not handoff["calls"]
+@pytest.mark.parametrize("failure", ["none", "attempt", "digest", "commit", "event", "replaced-crate"])
+def test_cargo_signer_authenticates_original_producer(handoff: dict[str, Any], tmp_path: Path, failure: str) -> None:
+    """Execute the signer's final verification against a real crate file and manifest."""
+    artifact = handoff["artifact"]
+    artifact.update(name="cargo-producer-123-1", digest="sha256:" + ("c" if failure == "digest" else "b") * 64)
+    artifact["workflow_run"]["head_branch"] = "main"
+    if failure == "commit":
+        artifact["workflow_run"]["head_sha"] = "c" * 40
+    run = handoff["run"]
+    workflow_path = ".github/workflows/ci.yml"
+    run.update(head_branch="main", path=workflow_path, event="pull_request" if failure == "event" else "push")
+    package = tmp_path / os.environ["PACKAGE_NAME"]
+    data = b"original crate\r\n\xff"
+    package.write_bytes(data + b"replacement" if failure == "replaced-crate" else data)
+    manifest = {
+        "policy": {"repository": REPOSITORY},
+        "archive": {"file": package.name, "sha256": hashlib.sha256(data).hexdigest()},
+        "package": {"name": "delaunay", "version": "0.8.5"},
+        "run": {
+            "id": 123,
+            "run_attempt": 1,
+            "head_sha": SHA,
+            "event": "push",
+            "head_branch": "main",
+            "path": workflow_path,
+            "repository_id": 17,
+            "head_repository_id": 17,
+        },
+    }
+    (tmp_path / "validation.json").write_text(json.dumps(manifest), encoding="utf-8")
+    provider = f"""gh() {{
+    case "$2" in
+        */actions/runs/123) printf '%s' {shlex.quote(json.dumps(run))} ;;
+        */actions/artifacts/456) printf '%s' {shlex.quote(json.dumps(artifact))} ;;
+        *) return 99 ;;
+    esac
+}}
+"""
+    signer = yaml.safe_load((ROOT / workflow_path).read_bytes())["jobs"]["release-evidence"]
+    script = next(step["run"] for step in signer["steps"] if step.get("name") == "Capture successful native validation identities")
+    environment = os.environ | {
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_REF_NAME": "main",
+        "GITHUB_WORKFLOW_REF": f"{REPOSITORY}/{workflow_path}@refs/heads/main",
+        "HANDOFF_PREFIX": "cargo-producer",
+        "HANDOFF_ATTEMPT": "2" if failure == "attempt" else "1",
+    }
+    result = run_command("bash", ["-euc", provider + script], cwd=tmp_path, env=environment, check=False)
+    assert (result.returncode == 0) is (failure == "none"), result.stderr

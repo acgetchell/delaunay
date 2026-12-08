@@ -1,7 +1,7 @@
 # Shared tooling adoption
 
 The repository now pins the published
-[research-repo-tools v0.3.0](https://github.com/acgetchell/research-repo-tools/releases/tag/v0.3.0)
+[research-repo-tools v0.3.6](https://github.com/acgetchell/research-repo-tools/releases/tag/v0.3.6)
 PyPI distribution in runtime dependencies, the tooling/dev groups, and the
 notebook extra/group. `uv.lock` records exact registry artifacts and hashes.
 Python follows the shared package's 3.15 floor. Ruff, ty and pytest inherit exact
@@ -9,17 +9,11 @@ versions from the package's `python-tools` extra; no independent floating
 requirements remain. `pyproject.toml` owns the exact uv declaration used for
 the lock and consumer checks.
 
-The locked Semgrep runs in the same Python 3.15 environment. The uv overrides
-select patched MCP 1.30.0 and, on Windows, pywin32 312 with Python 3.15 wheels;
-Semgrep's own pins still select MCP 1.29.0 and pywin32 311. Its OpenTelemetry
-1.37 pins also require a compatible API/SDK/exporter 1.45.2 and instrumentation
-0.66b2 override set to address [GHSA-xcq7-p3pf-p88h][otel-advisory] and
-[GHSA-mf5v-w3w3-f6cg][otel-api-advisory]. Retire these
-overrides when Semgrep's constraints permit the patched dependencies directly.
-Native Linux and Windows execution must be verified by their CI jobs.
-
-[otel-advisory]: https://github.com/advisories/GHSA-xcq7-p3pf-p88h
-[otel-api-advisory]: https://github.com/advisories/GHSA-mf5v-w3w3-f6cg
+RRT also supplies the Rust channel in `rust-toolchain.toml`. Delaunay owns the
+component list and its published Cargo MSRV. The Semgrep environment follows
+the v0.3.6 compatibility overrides, including wcmatch 11.2 and Windows wheels
+for Python 3.15. The lock now resolves OpenTelemetry directly. The two native
+source-build receipts cover actionlint-py and PyYAML.
 
 The v0.8.5 candidate uses the published `la-stack` 0.5.4 with the `exact`
 feature and default features disabled. See the
@@ -42,6 +36,25 @@ the Windows notebook event-loop fix for
 [#661](https://github.com/acgetchell/delaunay/issues/661) and the
 [release-tooling migration](#v024-release-tooling-adoption) for
 [#653](https://github.com/acgetchell/delaunay/issues/653).
+
+## v0.3.6 release workflow adoption
+
+RRT's Cargo producer verifies the default and all-feature Delaunay packages. A separate signer authenticates the original main-push artifact
+(`cargo-producer-RUN_ID-ATTEMPT`) and uploads `release-evidence-RUN_ID-ATTEMPT` with the crate, validation manifest and Sigstore bundle.
+Delaunay declares the required native CI jobs and `cargo-archive` guarantee in `tooling/release-evidence.toml`.
+
+One local acquisition of the 173-case release-signal workload supplies the reports, README and benchmark archive.
+RRT binds that acquisition to signed CI evidence on the clean merge commit and authenticates the tag-push draft receipt.
+Staging attaches the signed crate, canonical benchmark archive, policy and acceptance to the draft. The dispatched benchmark
+workflow verifies the staged bytes. The maintainer inspects the draft, records the review, then publishes it.
+The read-only published-event workflow records the immutable release. A separate dispatch reproduces the crate before and after
+deployment approval, publishes to crates.io and verifies its checksum.
+
+`tooling/release-workflow.toml` declares the native and draft policies, benchmark asset name and dispatch workflows.
+`release-run` selects the repository's pinned uv for local controller actions. The shared release commands replace the
+local `cargo_release.py` and `release_candidate.py` controllers. `benchmark_history.py` reads the existing Delaunay archives,
+including v0.8.5, alongside the shared reader for new candidate archives.
+See the [release guide](../RELEASING.md) and [step-by-step recovery](../RECOVERING_RELEASES.md).
 
 ## v0.3.0 release command adoption
 
@@ -106,8 +119,7 @@ dependency receipt command remains available for contributor environments.
 
 The shared candidate handoff retains the original acquisition before report
 promotion, and shared batch staging journals the original asset IDs.
-Delaunay keeps its independent owner selection, full acceptance and historical
-asset checks, and its post-approval byte reproduction. The retired
+At v0.2.9 Delaunay kept its own owner selection, acceptance, historical asset checks and post-approval byte reproduction. The retired
 `prepare_release.py` and `release_benchmarks.py` scripts had no active callers.
 The single-checkout writer for legacy release metadata is also retired.
 Historical archive parsing and single-checkout scientific measurements remain.
@@ -130,20 +142,9 @@ checkout code. Pre-tag `release-evidence` only inspects: canonical acceptance
 and matching native selection are frozen outside the checkout. The original
 tag-push journal binds draft creation and later attachment.
 
-The canonical workflow supersedes the v0.2.4 recipe details recorded below:
-`release_candidate` owns local record selection and maintainer dispatch;
-shared public APIs own verification. `release-benchmarks` attaches accepted
-bytes without hosted measurement. `release-upload` explicitly carries the
-reviewed acceptance digest across environment approval. Credential-free Cargo
-reproduction and producer-tool equality still precede token acquisition.
-
-The candidate adapter serializes local owner-record writes around the shared
-failure-atomic file publisher. GitHub publication retains the shared release
-gates and checks all original asset identities, then sends only the lifecycle
-request to the captured release ID and verifies the published result. RRT 0.2.8's
-general publication command selects a fresh draft by tag, while its asset
-publisher can recreate a missing attachment; neither is used for this final
-sealed-candidate transition.
+At v0.2.8 the local candidate adapter selected the owner records, serialized writes around the shared
+failure-atomic publisher and checked asset identities before publication. Its historical evidence remains readable.
+The [v0.3.6 workflow](#v036-release-workflow-adoption) now owns candidate selection, staging, dispatch and publication.
 
 The version-aware historical reader preserves original measured provenance and
 all existing v0.8.4 evidence.
@@ -432,7 +433,7 @@ editable install, sibling checkout or private API is used.
 and the Cargo archive guarantee. Shared code now owns nested archive/source
 inspection, manifests, immutable artifact retrieval, run/attempt selection and
 frozen handoff comparison. `release_artifacts.py` is deleted;
-`cargo_release.py` retains only Cargo's paired dry-run locations, clean source
+At v0.2.4, `cargo_release.py` retained only Cargo's paired dry-run locations, clean source
 observation, published-event boundary and credential-free byte reproduction.
 `write_release_outputs` transports frozen evidence directly to `GITHUB_OUTPUT`,
 preserving previous records and failing on export errors. Just stdout remains
@@ -477,7 +478,7 @@ The tag-triggered preparation workflow verifies protected-main source, retained
 Cargo evidence, metadata/notes and exact-commit native/SARIF checks before draft
 creation. Retries validate the same mutable draft and body without touching
 assets. It does not publish. The guide verifies evidence before annotated tag
-creation/push, then uses explicit `release-benchmarks TAG` dispatch. The
+creation/push, then stages the accepted assets before the explicit `release-benchmarks TAG` dispatch. The
 [CI ownership inventory](ci_validation.md) records measured before-change costs,
 the portable/native split and deliberately disabled cross-commit reuse.
 
@@ -805,8 +806,8 @@ These follow-up results are native aarch64 macOS evidence.
 ## Dependabot automation
 
 The Dependabot caller pins the reviewed reusable workflow revision
-`33d5670a36607ea2454691cde035b6660d40c7cc` from
-`acgetchell/research-repo-tools` v0.3.0. Its reviewed `pull_request_target` job runs from trusted base
+`651c4b6abf9e2b5cc30c54e80940fb2393a89434` from
+`acgetchell/research-repo-tools` v0.3.6. Its reviewed `pull_request_target` job runs from trusted base
 definitions without checking out or executing PR code and receives no repository
 secrets. The local policy lists exact Cargo, uv, workflow, and composite-action
 files, including both checkpoint fixture resolution files.

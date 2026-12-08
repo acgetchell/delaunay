@@ -7,7 +7,7 @@ the separately required SARIF jobs retain their owners.
 `tooling/release-evidence.toml` requires portable, preparation, actual native
 stage and package jobs in the same trusted-main run/attempt. Native evidence
 names the stage jobs and their runner labels, not the Linux aggregate gates.
-The separate `sign-package` job authenticates the package producer's immutable
+The separate signer job authenticates the package producer's immutable
 artifact by ID, digest, run and attempt, signs its original manifest, and retains
 the crate, manifest and Sigstore bundle together. It executes no checkout code.
 
@@ -156,14 +156,11 @@ and `portable` from GitHub Actions app ID 15368; no live branch-rule mutation is
 needed. The package producer waits for all gates, and signed evidence separately
 requires every actual native stage, required step and native runner label.
 
-Shared v0.2.4 supplies opt-in signed PR/main reuse, but adoption here remains
-disabled. Equal trees do not establish equivalent workflow context. Main-push
-CI, complete attempts, immutable artifact identity, Cargo byte reproduction,
-frozen post-approval selection and OIDC/environment boundaries remain required.
-The new policy/schema cannot consume older adapter manifests: an eligible main
-run of the adoption commit or a later reviewed commit must produce fresh evidence.
+RRT requires trusted main-push CI and a complete attempt for the signed Cargo archive. The package producer and signer bind the
+archive to its commit, tools and native checks. A release using this policy needs a signed main-push run from the migration commit or later.
+
 Candidate acceptance additionally binds the independent local Step 1 acquisition
-and exact generated outputs. Hosted draft/attachment jobs do not measure.
-The full acceptance crosses the deployment approval boundary as an immutable
-artifact; Cargo reproduction still precedes token acquisition. Native adoption
+and exact generated outputs. The benchmark workflow authenticates the staged inputs from the original dispatch attempt. Maintainer review binds that
+run and the staged inventory to publication. The original published-event receipt and reviewed transfer cross the registry approval boundary.
+The protected job rechecks the reproduced crate before requesting a token. Native adoption
 and real handoff evidence remain gates in [release tracker #696](https://github.com/acgetchell/delaunay/issues/696).

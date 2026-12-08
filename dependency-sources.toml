@@ -20,11 +20,11 @@ cargo-owner = "rust"
 [sources.tooling]
 project = "python"
 package = "research-repo-tools"
-version = "0.3.0"
+version = "0.3.6"
 
 # Native payload pins follow the shared actionlint policy.
 [source-builds]
-packages = [ "actionlint-py", "pyyaml", "ruamel-yaml-clib" ]
+packages = [ "actionlint-py", "pyyaml" ]
 group = "build"
 
 [[source-builds.external]]

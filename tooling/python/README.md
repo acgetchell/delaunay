@@ -15,7 +15,7 @@ uv run --locked --managed-python --only-group tooling research-repo-tools setup
 ```
 
 The installed package and tooling/notebook groups pin
-`research-repo-tools==0.3.0`. Shared CLI commands and documented Python APIs own
+`research-repo-tools==0.3.6`. Shared CLI commands and documented Python APIs own
 setup, maintenance, source inventory, subprocesses, archive extraction, worktree
 lifecycle, Criterion parsing, file transactions and notebook infrastructure.
 Retained adapters own Delaunay science and policy. The
@@ -49,29 +49,16 @@ just tag vX.Y.Z
 uv run --locked --group dev research-repo-tools --help
 ```
 
-Cargo promotion retains default/all-feature package evidence from trusted main,
-with a separate signer that executes no checkout code. `cargo_release.py` owns
-Cargo dry-run locations and credential-free byte reproduction; installed RRT
-owns native run/attempt, signature and archive verification.
+Main-push Cargo CI verifies default and all-feature packages. RRT’s `release cargo-handoff` prepares the original crate and validation manifest.
+A separate signer authenticates the producer artifact and signs its manifest. The original benchmarks, their acquisition and publication digests,
+and the signed crate meet at `just release-evidence` on the clean merge commit.
 
-`release_candidate.py` owns the local acquisition record and explicit maintainer
-dispatch. `performance-release` freezes original schema-6 acquisition assertions
-and a publication receipt outside the checkout before report promotion.
-`release-evidence [OWNER] [--selection NAME]` verifies the whole-tree binding
-and signed final-main evidence, freezing canonical acceptance and native
-selection without acquisition, preflight or builds. Missing or changed records
-stop promotion.
+RRT prepares the draft and stages the crate, canonical benchmark archive, policy and acceptance. `just release-benchmarks TAG` dispatches
+verification of the staged bytes. `--recover-run RUN_ID` recovers a lost response using the original attempt’s retained inputs.
+After inspection and recorded review, publish the immutable GitHub release. The read-only published-event workflow supplies the receipt for
+`just release-upload TAG`. The protected publisher checks the original proof and reproduced crate before it requests a crates.io token.
+`benchmark_history.py` reads the released scientific evidence, including earlier Delaunay archives. [Release steps and recovery](../../docs/RELEASING.md)
 
-Tag pushes prepare drafts through isolated shared APIs and retain the original
-receipt. `release-benchmarks TAG` authenticates that receipt and dispatches
-attachment of the accepted archive without measuring. `release-publish TAG`
-revalidates the original records before GitHub publication.
-`release-upload TAG` explicitly dispatches registry publication with the full
-reviewed acceptance digest. After environment approval, the same acceptance
-must pass again, followed by byte-identical Cargo reproduction before token
-acquisition. See [release gates and recovery](../../docs/RELEASING.md).
-
-`release-assets` exposes the isolated shared CLI.
 `changelog-release` and tagged previews use `changelog.date-source = "citation"`.
 
 Changelog generation normalizes history and retains Unreleased and the latest
@@ -204,17 +191,14 @@ just update-tools
 just tools-check
 ```
 
-The aggregate upgrades tools before dependencies, audits all maintained final
-lockfiles, and stops on failure. Routine tool updates do not rerun bootstrap or
-shell setup. Cargo
-dependency updates retain both resolution roots. Python updates advance direct
-exact dev pins, refresh the full lock, and explicitly sync dev with managed Rust
-available. Included tooling pins stay fixed. Dependency-only recipes preserve
-tool declarations; tool-only recipes preserve dependency requirements and locks.
-uv upgrades through its installation owner. Just follows the shared package's
-`rust-just` pin; managed Cargo upgrades replace cargo-update and the legacy
-Just-variable reconciler. Change the shared package constraint explicitly through
-uv, refresh the lock, review its release notes, and rerun setup.
+`just update` upgrades tools before dependencies, updates both Cargo resolution roots, then checks every maintained lockfile.
+`just update-python-dependencies` asks the isolated RRT controller to adopt a compatible published supplier from `dependency-sources.toml`.
+A successful adoption updates its declaration, the exact Python requirements with their original extras, and `uv.lock` together. Rust follows the
+supplier's channel. With no eligible release, routine Python dependency updates continue at the current RRT pin.
+
+Review the supplier release notes and reconcile any separately reviewed workflow selectors and action SHAs with the new release.
+`just update-tools` preserves dependency requirements and lockfiles. uv upgrades through its installation owner, and Just uses the shared
+`rust-just` pin. [Dependency update commands](../../docs/dev/commands.md#justfile-usage)
 
 ## Declarative example checks
 

@@ -4,13 +4,21 @@ package = "delaunay"
 workflow = ".github/workflows/ci.yml"
 workflow-name = "CI"
 branch = "main"
-artifact-prefix = "cargo-package"
+artifact-prefix = "release-evidence"
 guarantee = "cargo-archive"
 path-in-vcs = ""
 
 [signing-job]
-name = "sign-package"
-steps = [ "Authenticate the original package handoff", "Sign the original Cargo manifest", "Retain the original signature", "Upload signed Cargo evidence" ]
+name = "release-evidence"
+steps = [
+    "Require the verified package producer",
+    "Download the verified package artifact",
+    "Capture successful native validation identities",
+    "Require successful native jobs from this attempt",
+    "Sign original main validation evidence",
+    "Retain the original signature",
+    "Upload signed validation evidence",
+]
 
 [[jobs]]
 name = "portable"
@@ -93,6 +101,6 @@ steps = [ "Set up shared tooling", "Verify native Rust host", "Run native valida
 runner-labels = [ "windows-latest" ]
 
 [[jobs]]
-name = "package"
-steps = [ "Verify clean default and all-feature Cargo packages", "Retain verified Cargo package", "Upload verified Cargo package" ]
-runner-labels = [ "ubuntu-latest" ]
+name = "release-package"
+steps = [ "Verify default and all-feature Cargo packages", "Prepare signing inputs from the validated package", "Retain original package and validation manifest" ]
+runner-labels = [ "ubuntu-24.04" ]

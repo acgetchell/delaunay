@@ -14,9 +14,6 @@ inputs:
   portable-only:
     description: Install only the tooling for the Linux portable checks.
     default: "false"
-  release-only:
-    description: Install locked release tooling outside the checkout and select only Cargo.
-    default: "false"
 
 runs:
   using: composite
@@ -28,7 +25,7 @@ runs:
         enable-cache: false
 
     - name: Select short Windows installation root
-      if: runner.os == 'Windows' && inputs.release-only != 'true'
+      if: runner.os == 'Windows'
       shell: pwsh
       run: |
         $ErrorActionPreference = "Stop"
@@ -37,7 +34,7 @@ runs:
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     - name: Cache managed Cargo compilation
-      if: inputs.cache == 'true' && inputs.release-only != 'true'
+      if: inputs.cache == 'true'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.os == 'Windows' && 'C:/rrt-build' || format('{0}/rrt-cargo-build', runner.temp) }}
@@ -47,12 +44,10 @@ runs:
           }}
 
     - name: Install the locked tooling package
-      if: inputs.release-only != 'true'
       shell: bash
       run: uv sync --locked --managed-python --only-group tooling
 
     - name: Install managed release binaries
-      if: inputs.release-only != 'true'
       shell: bash
       env:
         # Only the release API lookup receives this token; child processes do not.
@@ -72,7 +67,7 @@ runs:
         fi
 
     - name: Install declared tools from the locked package
-      if: inputs.release-only != 'true' && inputs.portable-only != 'true'
+      if: inputs.portable-only != 'true'
       shell: bash
       env:
         RESEARCH_REPO_TOOLS_CARGO_BUILD_HOME: ${{ runner.os == 'Windows' && 'C:/rrt-build' || format('{0}/rrt-cargo-build', runner.temp) }}
@@ -91,7 +86,7 @@ runs:
         uv run --locked --no-sync --no-python-downloads research-repo-tools --version
 
     - name: Install and export portable validation tools
-      if: inputs.release-only != 'true' && inputs.portable-only == 'true'
+      if: inputs.portable-only == 'true'
       shell: bash
       env:
         RESEARCH_REPO_TOOLS_CARGO_BUILD_HOME: ${{ runner.temp }}/rrt-cargo-build
@@ -104,22 +99,8 @@ runs:
         uv run --locked --no-sync --no-python-downloads research-repo-tools semgrep setup
         uv run --locked --no-sync --no-python-downloads research-repo-tools toolchain export "${cargo_tools[@]}" --tool dprint --tool rumdl
 
-    - name: Install locked release tools and export the Cargo selection
-      if: inputs.release-only == 'true'
-      shell: bash
-      run: |
-        set -euo pipefail
-        environment="$RUNNER_TEMP/release-tools"
-        UV_PROJECT_ENVIRONMENT="$environment" uv sync --locked --managed-python --no-default-groups --no-install-project
-        bin="$environment/bin"
-        if [[ "$RUNNER_OS" == "Windows" ]]; then
-            bin="$(cygpath -u "$environment/Scripts")"
-        fi
-        "$bin/research-repo-tools" toolchain sync --tool cargo
-        PATH="$bin:$PATH" "$bin/research-repo-tools" toolchain export --tool cargo
-
     - name: Cache consumer Rust builds
-      if: inputs.cache == 'true' && inputs.consumer-cache == 'true' && inputs.release-only != 'true'
+      if: inputs.cache == 'true' && inputs.consumer-cache == 'true'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |

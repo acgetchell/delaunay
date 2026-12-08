@@ -109,18 +109,18 @@ delaunay/
 │   ├── profiling-inputs.toml
 │   ├── release-assets.toml
 │   ├── release-evidence.toml
+│   ├── release-workflow.toml
 │   └── python/
 │       ├── README.md
+│       ├── benchmark_history.py
 │       ├── benchmark_models.py
 │       ├── benchmark_utils.py
-│       ├── cargo_release.py
 │       ├── notebook_utils.py
 │       ├── notebook_validation.py
 │       ├── notebook_validation_rendering.py
 │       ├── notebook_visualization.py
 │       ├── performance_artifacts.py
-│       ├── profiling_metadata.py
-│       └── release_candidate.py
+│       └── profiling_metadata.py
 ├── AGENTS.md
 ├── Cargo.toml
 ├── Cargo.lock
@@ -173,11 +173,9 @@ find . -type f \( -name "*.rs" -o -name "*.md" -o -name "*.toml" -o -name "*.yml
 - `docs/dev/` contains operational rules for agents and contributors, indexed
   by [`../dev/README.md`](../dev/README.md).
 - `docs/architecture/` contains focused architecture references.
-- `tooling/python/release_candidate.py` owns independent local release selection
-  and maintainer dispatch. The shared package owns draft preparation, remote
-  release identity and publication checks.
-- `tooling/python/cargo_release.py` retains native Cargo dry-run/reproduction
-  glue around the shared evidence APIs and declarative release policies.
+- `tooling/python/benchmark_history.py` reads released benchmark archives and verifies historical release identities.
+- `tooling/release-workflow.toml` selects RRT’s benchmark verification and publication workflows. RRT owns the release handoff,
+  draft and registry operations. Delaunay declares the required signed Cargo and benchmark evidence.
 - `.github/` contains issue templates, workflow definitions, and
   repository-integrated automation.
 

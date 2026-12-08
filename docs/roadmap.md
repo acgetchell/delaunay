@@ -14,10 +14,10 @@ tracks native validation, benchmark and package evidence, and publication.
 - [`TriangleGluing`](topology.md#intrinsic-2d-triangle-gluings) represents and
   edits intrinsic 2D surfaces with explicit edge identities, including parallel
   edges and loops.
-- Rust 1.100.0 is the minimum supported toolchain. The numerical backend is
+- Rust 1.100.1 is the minimum supported toolchain. The numerical backend is
   `la-stack` 0.5.4. The [adoption record](la_stack_adoption.md) retains the
   measurements and the bounds of the numerical comparisons.
-- The release workflow uses `research-repo-tools` 0.3.0. It carries one retained
+- The release workflow uses `research-repo-tools` 0.3.6. It carries one retained
   acquisition through reports, README publication, and release attachment.
   Cargo publication uses the explicit dispatch and approval in
   [RELEASING.md](RELEASING.md).

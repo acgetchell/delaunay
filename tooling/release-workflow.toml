@@ -1,0 +1,8 @@
+schema = 1
+native-policy = "tooling/release-evidence.toml"
+draft-receipt-policy = "tooling/draft-receipt.toml"
+benchmark-asset = "delaunay-v{version}-criterion-baseline.tar.gz"
+benchmark-workflow = "release-benchmarks.yml"
+benchmark-job = "confirm-draft"
+benchmark-step = "Retrieve exact independently selected draft assets"
+registry-workflow = ".github/workflows/publish-crates.yml"

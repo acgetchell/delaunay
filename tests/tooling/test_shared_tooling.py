@@ -13,10 +13,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+import yaml
 from research_repo_tools.cli import main
 from research_repo_tools.dependency_policy import load_policy
 from research_repo_tools.just_inspect import dry_run
 from research_repo_tools.process import run_command as run_safe_command
+from research_repo_tools.toolchain_config import shared_rust_channel
 
 import notebook_validation_rendering as validation_rendering
 
@@ -43,15 +45,19 @@ def write_stub(directory: Path, name: str, source: str) -> None:
 
 def test_published_pin_configuration_and_inventory() -> None:
     groups = MANIFEST["dependency-groups"]
-    assert groups["tooling"] == ["research-repo-tools[python-tools]==0.3.0"]
+    policy = tomllib.loads((ROOT / "dependency-sources.toml").read_bytes().decode())
+    supplier = policy["sources"]["tooling"]["version"]
+    assert groups["tooling"] == [f"research-repo-tools[python-tools]=={supplier}"]
     assert {"include-group": "tooling"} in groups["dev"]
-    assert version("research-repo-tools") == "0.3.0"
+    assert version("research-repo-tools") == supplier
     lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
     package = next(item for item in lock["package"] if item["name"] == "research-repo-tools")
-    assert package["version"] == "0.3.0"
+    assert package["version"] == supplier
     assert package["source"] == {"registry": "https://pypi.org/simple"}
-    policy = tomllib.loads((ROOT / "dependency-sources.toml").read_text(encoding="utf-8"))
-    assert policy["sources"]["tooling"]["version"] == package["version"]
+    assert MANIFEST["tool"]["research-repo-tools"]["toolchain"]["inherit-rust"] is True
+    assert tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"] == shared_rust_channel()
+    reusable = (ROOT / ".github/workflows/dependabot-auto-merge.yml").read_text(encoding="utf-8")
+    assert re.search(r"dependabot-approve\.yml@[0-9a-f]{40} # v" + re.escape(supplier) + r"$", reusable, re.MULTILINE)
     assert MANIFEST["tool"]["uv"]["required-version"].startswith("==")
     tools = MANIFEST["tool"]["research-repo-tools"]["toolchain"]["cargo"]
     assert all(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", pin) for pin in tools.values())
@@ -61,6 +67,22 @@ def test_published_pin_configuration_and_inventory() -> None:
     assert "pypdf" not in {package["name"] for package in lock["package"]}
     assert "just" not in tools
     assert "cargo-update" not in tools
+
+
+@pytest.mark.parametrize(
+    ("workflow", "job"),
+    [
+        ("ci", "release-package"),
+        ("prepare-release", "verify"),
+        ("publish-crates", "verify"),
+        ("release-benchmarks", "runtime"),
+        ("verify-release", "published-release"),
+    ],
+)
+def test_release_jobs_install_the_locked_tooling_group(workflow: str, job: str) -> None:
+    jobs = yaml.safe_load((ROOT / ".github/workflows" / f"{workflow}.yml").read_bytes())["jobs"]
+    commands = [line for step in jobs[job]["steps"] for line in step.get("run", "").splitlines()]
+    assert "uv sync --locked --managed-python --only-group tooling" in commands
 
 
 @pytest.fixture
@@ -97,6 +119,15 @@ def invoke_recipe(root: Path, recipe: str, *args: str) -> tuple[subprocess.Compl
     return result, calls
 
 
+def test_release_run_uses_external_uv_before_bootstrap(recording_recipes: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Put the recording uv first on PATH and require the installed uv to run both stages."""
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    result, calls = invoke_recipe(recording_recipes, "release-run", "--exec-uv", "", "--version")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split()[:2] == ["uv", MANIFEST["tool"]["uv"]["required-version"].removeprefix("==")]
+    assert calls == []
+
+
 @pytest.mark.parametrize("failure", [0, 1, 2])
 def test_packaged_rustdoc_selects_features_and_propagates_failure(recording_recipes: Path, monkeypatch: pytest.MonkeyPatch, failure: int) -> None:
     monkeypatch.setenv("FAIL_STEP", str(failure))
@@ -105,6 +136,15 @@ def test_packaged_rustdoc_selects_features_and_propagates_failure(recording_reci
     default = [*managed, "research-repo-tools", "validation", "cargo-docs", "delaunay"]
     assert calls == [default, [*default, "--all-features"]][: failure or None]
     assert result.returncode == (23 if failure else 0), result.stderr
+
+
+@pytest.mark.parametrize("directory", ["", "package evidence café"])
+def test_release_package_uses_managed_cargo_and_preserves_the_requested_directory(recording_recipes: Path, directory: str) -> None:
+    result, calls = invoke_recipe(recording_recipes, "release-package", *([directory] if directory else []))
+    assert result.returncode == 0, result.stderr
+    command = ["run", "--locked", "--no-sync", "research-repo-tools", "toolchain", "run", "--tool", "cargo", "--"]
+    expected = [*command, "research-repo-tools", "validation", "cargo-package", "--package", "delaunay"]
+    assert calls == [[*expected, "--output", directory] if directory else expected]
 
 
 def test_release_preparation_fetches_the_declared_cargo_graphs(recording_recipes: Path) -> None:
@@ -119,11 +159,10 @@ def test_release_preparation_fetches_the_declared_cargo_graphs(recording_recipes
     selected = ["run", "--locked", "--no-sync", "research-repo-tools", "toolchain", "run", "--tool", "cargo", "--"]
     assert calls == [
         ["sync", "--locked", "--group", "dev"],
-        [*selected, "just", "release-fetch-dependencies"],
-        [*selected, "uv", "run", "--locked", "--no-sync", "research-repo-tools", "release", "dependency-builds"],
+        ["run", "--locked", "--no-sync", "research-repo-tools", "release", "cargo-fetch"],
+        [*selected, "research-repo-tools", "release", "dependency-builds"],
     ]
-    assert "cargo fetch --locked\n" in dry_run(ROOT, "release-fetch-dependencies").stderr
-    assert f"cargo fetch --locked --manifest-path {FIXTURE_MANIFEST}" in dry_run(ROOT, "release-fetch-dependencies").stderr
+    assert "research-repo-tools release cargo-fetch" in dry_run(ROOT, "release-fetch-dependencies").stderr
 
 
 @pytest.mark.parametrize("stale", [False, True])
@@ -180,7 +219,21 @@ def update_commands(recipe: str) -> list[list[str]]:
             ["update", "--manifest-path", FIXTURE_MANIFEST],
         )
     ]
-    python = [[*UPDATE_PREFIX, "deps", "update-python", "--all-projects"]]
+    python = [
+        [
+            "run",
+            "--isolated",
+            "--locked",
+            "--only-group",
+            "tooling",
+            "research-repo-tools",
+            "deps",
+            "update-python",
+            "--all-projects",
+            "--adopt-supplier",
+            "tooling",
+        ]
+    ]
     audit = [
         ["run", "--locked", "--group", "dev", "research-repo-tools", "security", "osv", "uv.lock", "Cargo.lock", FIXTURE_MANIFEST.replace(".toml", ".lock")]
     ]
@@ -299,6 +352,66 @@ def test_installed_review_discovers_consumer_instructions_and_propagates_failure
 
 def test_real_release_configuration_is_valid() -> None:
     assert main(["--root", str(ROOT), "release", "check"]) == 0
+
+
+def test_branch_review_of_verified_payload_keeps_its_report_in_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run the public recipe on a disposable review tree and model only the provider."""
+    checkout, binaries = tmp_path / "review", tmp_path / "tools"
+    checkout.mkdir()
+    binaries.mkdir()
+    for name in ("justfile", "pyproject.toml", "AGENTS.md", ".coderabbit.yml"):
+        shutil.copyfile(ROOT / name, checkout / name)
+    shutil.copytree(ROOT / "just", checkout / "just")
+
+    def git(*args: str) -> str:
+        return run_safe_command(
+            "git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgSign=false", *args], cwd=checkout
+        ).stdout.strip()
+
+    git("init", "-b", "review-base")
+    hooks = tmp_path / "empty-hooks"
+    hooks.mkdir()
+    git("config", "--local", "core.hooksPath", str(hooks))
+    git("add", ".")
+    git("commit", "-m", "Review base")
+    base = git("rev-parse", "HEAD")
+    archived = Path("docs/performance-runs/runs/4045fd56b9eeb632ab730c4e1700eed87c897425fc4c5579c204a97c2ea0024d")
+    raw, report = (archived / "run.json").as_posix(), (archived / "report.md").as_posix()
+    assert (ROOT / raw).stat().st_size > 5_000_000
+    (checkout / archived).mkdir(parents=True)
+    for name in (raw, report):
+        shutil.copyfile(ROOT / name, checkout / name)
+    git("add", raw, report)
+    prepared_tree = git("write-tree")
+    git("--literal-pathspecs", "restore", "--source=HEAD", "--staged", "--worktree", "--", raw)
+    git("diff", "--cached", "--quiet", prepared_tree, "--", ".", f":(top,exclude,literal){raw}")
+    assert git("diff", "--cached", "--name-only", base) == report
+    write_stub(
+        binaries,
+        "uv",
+        "import subprocess, sys\nassert sys.argv[1:6] == ['run', '--locked', '--group', 'dev', 'research-repo-tools']\n"
+        "raise SystemExit(subprocess.run([sys.executable, '-I', '-m', 'research_repo_tools', *sys.argv[6:]], check=False).returncode)\n",
+    )
+    write_stub(
+        binaries,
+        "coderabbit",
+        "import json, os, sys\n"
+        "if sys.argv[1:] == ['--version']:\n    print('0.7.7')\n    sys.exit(0)\n"
+        "assert '--base=review-base' in sys.argv\n"
+        f"report = {report!r}\n"
+        "result = {'type': 'complete', 'status': 'review_completed', 'findings': 0, 'reviewedFiles': [report]}\n"
+        "if os.environ.get('SKIP_REPORT') == '1':\n"
+        "    result.update(reviewedFiles=[], unreviewedFiles=[{'path': report, 'reason': 'diff_too_large'}])\n"
+        "print(json.dumps(result))\n",
+    )
+    monkeypatch.setenv("PATH", str(binaries) + os.pathsep + os.environ["PATH"])
+    for skipped in (False, True):
+        monkeypatch.setenv("SKIP_REPORT", "1" if skipped else "0")
+        result, _ = invoke_recipe(checkout, "review", "review-base")
+        assert (result.returncode != 0) == skipped, result.stderr
+        if skipped:
+            assert report in result.stderr + result.stdout
+            assert "skipped 1 file" in result.stderr + result.stdout
 
 
 def test_active_document_rules_exclude_migrated_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

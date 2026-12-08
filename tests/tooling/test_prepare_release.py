@@ -16,19 +16,26 @@ WORKFLOW = ROOT / ".github/workflows/prepare-release.yml"
 REPOSITORY = "acgetchell/delaunay"
 TAG = "v0.8.4"
 SHA = "a" * 40
-PLANNER = "Verify tagged source and freeze native evidence and notes"
+PLANNER = "Assert source and verify original signed evidence"
 
 
-@pytest.mark.parametrize("external_policy", [False, True])
-def test_original_source_shell_uses_checkout_relative_policy(tmp_path: Path, *, external_policy: bool) -> None:
-    """The installed planner accepts the consumer shell and guards policy containment."""
+@pytest.mark.parametrize(("tag", "status"), [(TAG, 0), ("v10.20.0", 0), ("v0.08.4", 1), ("v0.8.4-rc.1", 1), ("v0.8.4+build", 1)])
+def test_tag_guard_runs_before_runtime_setup(tmp_path: Path, tag: str, status: int) -> None:
+    step = yaml.safe_load(WORKFLOW.read_bytes())["jobs"]["verify"]["steps"][0]
+    assert step["name"] == "Check the stable release tag"
+    result = run_command("bash", ["-euc", step["run"]], cwd=tmp_path, env=os.environ | {"GITHUB_REF_NAME": tag}, check=False)
+    assert result.returncode == status, result.stderr
+
+
+@pytest.mark.parametrize("source", ["main", "moved-tag", "outside-main"])
+def test_original_source_shell_checks_tag_before_planning(tmp_path: Path, source: str) -> None:
+    """Use the real workflow shell and installed planner, with synthetic Git and provider observations."""
     checkout, runner = tmp_path / "tag source café", tmp_path / "runner temp café"
     (checkout / "tooling").mkdir(parents=True)
     runner.mkdir()
     for name in ("Cargo.toml", "pyproject.toml", ".python-version", "tooling/release-evidence.toml"):
         shutil.copyfile(ROOT / name, checkout / name)
     policy = checkout / "tooling/release-evidence.toml"
-    (runner / "evidence.toml").write_bytes(policy.read_bytes())
     output = runner / "github-output"
     output.touch()
     fake_provider = runner / "provider.py"
@@ -50,17 +57,21 @@ sys.exit(main(sys.argv[1:]))
     )
     verify = yaml.safe_load(WORKFLOW.read_bytes())["jobs"]["verify"]["steps"]
     script = next(step["run"] for step in verify if step.get("name") == PLANNER)
-    if external_policy:
-        script = script.replace("tooling/release-evidence.toml", '"$RUNNER_TEMP/evidence.toml"')
-    bootstrap = f"""uvx() {{
-    [[ "$*" == '--no-config --isolated --no-cache --python 3.15 --from research-repo-tools==0.3.0 python -I -m research_repo_tools '* ]] || return 91
-    shift 11
+    interpreter = '"$RUNNER_TEMP/test-runtime/bin/python"'
+    assert script.count(interpreter) == 2
+    script = script.replace(interpreter, "runtime")
+    bootstrap = f"""runtime() {{
+    [[ "$1 $2 $3 $4" == '-I -B -m research_repo_tools' ]] || return 91
+    shift 4
+    if [[ "$4 $5" == 'evidence wait' ]]; then return 0; fi
     {shlex.quote(Path(sys.executable).as_posix())} -I {shlex.quote(fake_provider.as_posix())} "$@"
 }}
 git() {{
     case "$*" in
-        "--no-pager rev-parse "*) printf '%s\\n' "$GITHUB_SHA" ;;
-        "--no-pager merge-base --is-ancestor $GITHUB_SHA origin/main") ;;
+        "--no-pager rev-parse $GITHUB_REF^{{commit}}") printf '%s\\n' "$TAG_COMMIT" ;;
+        "--no-pager rev-parse $GITHUB_SHA^{{commit}}") printf '%s\\n' "$GITHUB_SHA" ;;
+        "--no-pager merge-base --is-ancestor $GITHUB_SHA origin/main"|"--no-pager merge-base --is-ancestor $TAG_COMMIT origin/main")
+            [[ "$SOURCE" != outside-main ]] ;;
         *) return 92 ;;
     esac
 }}
@@ -73,6 +84,8 @@ just() {{ exit 94; }}
 uv() {{ exit 95; }}
 """
     environment = os.environ | {
+        "SOURCE": source,
+        "TAG_COMMIT": "b" * 40 if source == "moved-tag" else SHA,
         "GITHUB_EVENT_NAME": "push",
         "GITHUB_REF": f"refs/tags/{TAG}",
         "GITHUB_SHA": SHA,
@@ -84,9 +97,10 @@ uv() {{ exit 95; }}
     }
     result = run_command("bash", ["-euc", bootstrap + script], cwd=checkout, env=environment, check=False)
     handoff = runner / "handoff/handoff.json"
-    if external_policy:
-        assert result.returncode == 1
-        assert "relative" in result.stderr
+    if source != "main":
+        assert result.returncode == 1, result.stderr
+        if source == "moved-tag":
+            assert "The fetched tag differs from the original push commit" in result.stderr
         assert not handoff.exists()
         assert output.read_bytes() == b""
     else:
@@ -107,6 +121,8 @@ def test_draft_job_retains_receipt_and_full_recovery_state() -> None:
     job = workflow["jobs"]["prepare"]
     assert job["needs"] == "verify"
     assert job["permissions"] == {"contents": "write", "actions": "read", "checks": "read"}
+    assert job["env"]["HANDOFF_ATTEMPT"] == "${{ needs.verify.outputs.attempt }}"
+    assert job["env"]["RUNTIME_DIGEST"] == "${{ needs.verify.outputs.runtime-policy }}"
     assert "environment" not in job
     assert not any(step.get("uses", "").startswith("actions/checkout@") for step in job["steps"])
     receipt, state = job["steps"][-2:]

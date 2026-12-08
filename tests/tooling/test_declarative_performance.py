@@ -15,36 +15,44 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+import tomli_w
 from research_repo_tools import (
+    candidate_handoff,
     candidate_reuse,
     common_measurement,
     dependency_provenance,
     measurement,
     performance_release,
     publication as publication_api,
+    release_backup,
+    release_evidence,
     release_interfaces,
+    release_publishing,
+    release_validation,
+    release_workflow,
     source_exports,
 )
+from research_repo_tools.cli import main
 from research_repo_tools.common_measurement import CompleteMeasurementPlan, DiscoveryPolicy, measure_prepared_pair, parse_plan, validate_run_policy
 from research_repo_tools.complete_runs import ratio_incompatibilities, render_run
+from research_repo_tools.config import load as load_config
 from research_repo_tools.evidence import deterministic_json, load_evidence, publish_evidence
 from research_repo_tools.files import replace_many
 from research_repo_tools.host_metadata import HostMetadata
 from research_repo_tools.measurement import load_measurement
-from research_repo_tools.performance_progress import ProgressReporter
 from research_repo_tools.performance_release import load_performance_release, load_readme_plan, prepare_performance
 from research_repo_tools.performance_reports import load_report_plan
 from research_repo_tools.process import run_command
 from research_repo_tools.publication import publish_publication
-from research_repo_tools.release_assets import GitHubRelease, ReleaseTarget
+from research_repo_tools.release_assets import GitHubRelease, ReleaseTarget, serialize_release_target
 from research_repo_tools.release_pairs import ReleasePair
 from research_repo_tools.scheduled_runs import ScheduledRun, select_trial
 from research_repo_tools.suite_measurement import SuiteMeasurementPlan
-from research_repo_tools.suite_runs import comparison_incompatibilities, parse_suite_run
+from research_repo_tools.suite_runs import SuiteRun, comparison_incompatibilities, parse_suite_run
 from research_repo_tools.trial_schedule import SequentialOrder, TrialSchedule
 
+import benchmark_history
 import benchmark_utils
-import release_candidate
 
 ROOT = Path(__file__).resolve().parents[2]
 COUNTS = (10, 12, 15, 20, 25, 100)
@@ -323,8 +331,10 @@ def publication_fixture(tmp_path: Path) -> SuiteMeasurementPlan:
     declaration = tomllib.loads((ROOT / "tooling/measurement-release-signal.toml").read_text(encoding="utf-8"))
     cases = declaration["suites"][0]["measurement"]["phases"]["current"]["sample-counts"]
     (tmp_path / "tooling").mkdir()
-    for name in ("performance-report.toml", "performance-publication.toml", "performance-release.toml", "release-evidence.toml"):
+    for name in ("performance-report.toml", "performance-publication.toml", "performance-release.toml", "release-evidence.toml", "release-workflow.toml"):
         shutil.copyfile(ROOT / "tooling" / name, tmp_path / "tooling" / name)
+    publishing = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["research-repo-tools"]["publishing"]
+    (tmp_path / "pyproject.toml").write_bytes(tomli_w.dumps({"tool": {"research-repo-tools": {"publishing": publishing}}}).encode())
     # The native executable, input paths, host and export boundary are modeled.
     # The counts, semantic IDs and publication selections are the consumer's.
     sections = [
@@ -366,26 +376,84 @@ def publication_fixture(tmp_path: Path) -> SuiteMeasurementPlan:
     return plan
 
 
-def model_source_reads(root: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, dict[str, bytes]]:
-    """Model immutable Git blobs, retaining actual export and native fixture execution."""
+def configure_series_fixture(root: Path, *, inaugural: bool) -> SuiteMeasurementPlan:
+    """Opt the fixture into an explicitly declared workload series with published history."""
+    series = "benchmark-series/release-signal.toml"
+    declaration = tomllib.loads((root / "tooling/measurement-release-signal.toml").read_text(encoding="utf-8"))
+    cases = declaration["suites"][0]["measurement"]["phases"]["current"]["sample-counts"]
+    declaration["benchmark-series"] = {
+        "id": "release-signal",
+        "first-release": "v0.8.3" if inaugural else "v0.8.2",
+        "workloads": {"release-signal": list(cases)},
+    }
+    if inaugural:
+        declaration["schema"] = 5
+        del declaration["schedule"]
+    (root / series).parent.mkdir()
+    (root / series).write_bytes(tomli_w.dumps(declaration).encode())
+    for name in ("performance-release", "performance-report", "performance-publication"):
+        path = root / "tooling" / f"{name}.toml"
+        config = tomllib.loads(path.read_text(encoding="utf-8"))
+        config["measurement"] = series
+        if name == "performance-release":
+            config["order"] = "version"
+        if name == "performance-publication" and inaugural:
+            del config["trial"], config["comparisons"], config["provenance"]["baseline"]
+            del config["table"]["comparison-columns"], config["table"]["ratio-headings"]
+            config["series"] = [item for item in config["series"] if item["name"] == "release-signal/current"]
+            config["references"] = [item for item in config["references"] if item["source"] != "previous-tag"]
+        path.write_bytes(tomli_w.dumps(config).encode())
+    plan = load_measurement(root, series)
+    assert isinstance(plan, SuiteMeasurementPlan)
+    return plan
+
+
+def source_revisions(root: Path, *, inaugural: bool) -> dict[str, dict[str, bytes]]:
     current = {
-        path.relative_to(root).as_posix(): path.read_bytes() for name in ("src", "benches", "tooling") for path in (root / name).rglob("*") if path.is_file()
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for name in ("src", "benches", "tooling", "benchmark-series")
+        for path in (root / name).rglob("*")
+        if path.is_file()
     }
     current.update({name: (root / name).read_bytes() for name in ("Cargo.toml", "README.md")})
     baseline = {**current, "src/lib.rs": b"// baseline scientific source\n"}
-    revisions = {"b" * 40: baseline, "a" * 40: current}
+    if inaugural:
+        del baseline["benchmark-series/release-signal.toml"]
+    elif (prior := baseline.get("benchmark-series/release-signal.toml")) is not None:
+        initial = tomllib.loads(prior.decode())
+        initial["schema"] = 5
+        del initial["schedule"]
+        baseline["benchmark-series/release-signal.toml"] = tomli_w.dumps(initial).encode()
+    return {"b" * 40: baseline, "a" * 40: current}
+
+
+def model_source_reads(root: Path, monkeypatch: pytest.MonkeyPatch, *, inaugural: bool = False) -> dict[str, dict[str, bytes]]:
+    """Model immutable Git blobs, retaining actual export and native fixture execution."""
+    revisions = source_revisions(root, inaugural=inaugural)
 
     def oid(data: bytes) -> bytes:
         return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data, usedforsecurity=False).hexdigest().encode()
 
-    def git(_directory: Path, *args: str, input: bytes | None = None) -> bytes:  # noqa: A002 - Match the subprocess byte-input interface.
+    def tree(*args: str) -> bytes:
+        if args[:2] == ("ls-tree", "--full-tree"):
+            name = args[-1]
+            data = revisions[args[3]][name]
+            return b"100644 blob " + str(len(data)).encode() + b" " + oid(data) + b"\n"
+        return b"".join(b"100644 blob " + oid(data) + b"\t" + name.encode() + b"\0" for name, data in sorted(revisions[args[-1]].items()))
+
+    def git(_directory: Path, *args: str, input: bytes | None = None) -> bytes:  # noqa: A002 - Match the Git fixture interface.
         if args == ("rev-parse", "--show-prefix"):
             return b""
         if args[0] == "rev-parse":
             ref = args[-1].removeprefix("refs/tags/").removesuffix("^{commit}")
             return ((ref if ref in revisions else "b" * 40 if ref == "v0.8.2" else next(reversed(revisions))) + "\n").encode()
         if args[0] == "ls-tree":
-            return b"".join(b"100644 blob " + oid(data) + b"\t" + name.encode() + b"\0" for name, data in sorted(revisions[args[-1]].items()))
+            return tree(*args)
+        if args[:2] == ("--literal-pathspecs", "ls-tree"):
+            name = args[-1]
+            return b"100644 blob " + oid(data) + b"\t" + name.encode() + b"\0" if (data := revisions[args[3]].get(name)) is not None else b""
+        if args[:2] == ("cat-file", "blob"):
+            return next(data for files in revisions.values() for data in files.values() if oid(data).decode() == args[2])
         assert args == ("cat-file", "--batch"), args
         assert input is not None
         blobs = {oid(data): data for files in revisions.values() for data in files.values()}
@@ -396,104 +464,152 @@ def model_source_reads(root: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str,
     return revisions
 
 
-def acquire_owned_fixture(root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Exercise the actual before-promotion hook and immutable retention over native fixtures."""
-    owner = root.parent / (root.name + "-owner")
-    monkeypatch.setattr(release_candidate, "selection_directory", lambda _root: root.parent / (root.name + "-selection"))
-    monkeypatch.setattr(release_candidate, "check_release_dependencies", lambda *_args, **_kwargs: ())
+def acquire_owned_fixture(root: Path, monkeypatch: pytest.MonkeyPatch, *, phases: int = 2) -> Path:
+    """Acquire with the installed controller and resume promotion from the same bytes."""
     monkeypatch.setattr(dependency_provenance, "check_release_dependencies", lambda *_args, **_kwargs: ())
-    release_candidate.acquire(root, owner, "target/checkpoint", resume=False, progress=ProgressReporter(mode="none"))
-    assert release_candidate.selected_owner(root) == owner
-    assert (owner / "publication.sha256").read_text(encoding="utf-8").strip() == hashlib.sha256((owner / "publication.json").read_bytes()).hexdigest()
+    monkeypatch.setattr(release_backup, "handoff_directory", lambda *_args: root.parent / (root.name + "-handoff"))
+    monkeypatch.delenv("RRT_RELEASE_ACQUISITION", raising=False)
+    owner = release_backup.acquisition_directory(root, benchmark_history.REPOSITORY, "v0.8.3")
+    arguments = ["--root", str(root), "performance"]
+    declaration = "tooling/performance-release.toml"
+    release = [*arguments, "release", declaration, "--release-intent", "--checkpoint", "target/checkpoint", "--progress", "none"]
+    if phases == 1:
+        # Stop after measurement, before the original owner receipt is written.
+        with monkeypatch.context() as interrupted:
+
+            def interrupt_capture(*_args: object, **_kwargs: object) -> None:
+                msg = "interrupted capture"
+                raise InterruptedError(msg)
+
+            interrupted.setattr(candidate_handoff, "capture_candidate_handoff", interrupt_capture)
+            assert main(release) != 0
+        assert not owner.exists()
+    else:
+        assert main(release) == 0
     events = (root / "events.log").read_bytes()
-    assert events.count(b":measure\n") == 2
-    monkeypatch.setattr(release_candidate, "measure_release", lambda *_args, **_kwargs: pytest.fail("publication retries must not acquire"))
-    release_candidate.capture(root, owner)
-    settings = load_performance_release(root, "tooling/performance-release.toml")
-    publish_publication(load_report_plan(root, settings.report, payload=settings.payload, manifest=settings.manifest))
+    assert events.count(b":measure\n") == phases
+    assert events.count(b":gate\n") >= phases
+    monkeypatch.setattr(common_measurement, "run_command_live", lambda *_args, **_kwargs: pytest.fail("publication retries must not acquire"))
+    assert main([*arguments, "capture", declaration, "--release-intent", "--promote"]) == 0
+    assert (owner / "publication.sha256").read_text(encoding="utf-8").strip() == hashlib.sha256((owner / "publication.json").read_bytes()).hexdigest()
+    assert main(release) != 0
     assert (root / "events.log").read_bytes() == events
     return owner
 
 
-def assert_final_candidate_binding(root: Path, owner: Path, revisions: dict[str, dict[str, bytes]], monkeypatch: pytest.MonkeyPatch) -> None:
-    """Use the installed whole-tree and archive verifier with only native CI modeled."""
-    final = {name: (root / name).read_bytes() for name in revisions["a" * 40]}
-    final.update({path.relative_to(root).as_posix(): path.read_bytes() for path in (root / "docs").rglob("*") if path.is_file()})
-    revisions["c" * 40] = final
-    monkeypatch.setattr(release_candidate, "resolve_revision", lambda *_args: "c" * 40)
-    monkeypatch.setattr(candidate_reuse, "require_release_checkout", lambda *_args: None)
-    monkeypatch.setattr(release_interfaces, "require_release_checkout", lambda *_args: None)
-    monkeypatch.setattr(release_interfaces, "resolve_revision", lambda *_args: "c" * 40)
+def model_signed_evidence(root: Path, commit: str, monkeypatch: pytest.MonkeyPatch) -> bytes:
+    """Supply exact-byte native evidence and the required final-commit check runs."""
+    signed = b"original CI evidence"
+    config = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["research-repo-tools"]["publishing"]
+    checks = [
+        {"id": index, "name": check["name"], "head_sha": commit, "app": {"id": check["app-id"]}, "status": "completed", "conclusion": "success"}
+        for index, check in enumerate(config["required-checks"], 1)
+    ]
+    monkeypatch.setattr(release_publishing, "_api", lambda *_args, **_kwargs: [{"total_count": len(checks), "check_runs": checks}])
     native = deterministic_json(
         {
             "policy": {
                 "guarantee": "cargo-archive",
-                "repository": "acgetchell/delaunay",
+                "repository": benchmark_history.REPOSITORY,
                 "event": "push",
                 "ref": "refs/heads/main",
-                "signing_job": "sign-package",
+                "signing_job": tomllib.loads((root / "tooling/release-evidence.toml").read_text(encoding="utf-8"))["signing-job"]["name"],
             },
             "package": {"name": "delaunay", "version": "0.8.3"},
-            "run": {"id": 123, "run_attempt": 1, "head_sha": "c" * 40, "path": ".github/workflows/ci.yml"},
-            "artifact": {"id": 456, "digest": "sha256:" + "d" * 64},
+            "run": {"id": 123, "run_attempt": 1, "head_sha": commit, "path": ".github/workflows/ci.yml"},
+            "artifact": {"id": 456, "digest": "sha256:" + hashlib.sha256(signed).hexdigest()},
         }
     )
 
-    def native_evidence(*_args: object, expected: bytes | None = None, **_kwargs: object) -> bytes:
+    def native_evidence(*_args: object, expected: bytes | None = None, backup: release_validation.ArtifactBackup | None = None, **_kwargs: object) -> bytes:
         if expected is not None:
             assert expected == native
+        if backup is not None:
+            path = backup.directory / "456.zip"
+            if backup.replay:
+                assert path.read_bytes() == signed
+            else:
+                path.write_bytes(signed)
         return native
 
+    monkeypatch.setattr(release_evidence, "verify_release_evidence", native_evidence)
     monkeypatch.setattr(candidate_reuse, "verify_release_evidence", native_evidence)
-    monkeypatch.setattr(common_measurement, "run_command_live", lambda *_args, **_kwargs: pytest.fail("Step 2 must not acquire, preflight or build"))
+    return native
+
+
+def assert_final_candidate_binding(root: Path, owner: Path, revisions: dict[str, dict[str, bytes]], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Accept final-main through the public RRT controller with synthetic original native evidence."""
+    commit = "c" * 40
+    final = {name: (root / name).read_bytes() for name in revisions["a" * 40]}
+    final.update({path.relative_to(root).as_posix(): path.read_bytes() for path in (root / "docs").rglob("*") if path.is_file()})
+    revisions[commit] = final
+    monkeypatch.setattr(candidate_reuse, "require_release_checkout", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(release_interfaces, "require_release_checkout", lambda *_args: None)
+    monkeypatch.setattr(release_interfaces, "resolve_revision", lambda *_args: commit)
+    monkeypatch.setattr(measurement, "resolve_revision", lambda *_args: commit)
+    monkeypatch.setattr(release_workflow, "require_release_checkout", lambda *_args: None)
+    monkeypatch.setattr(release_workflow, "run_git_command", lambda *args, **_kwargs: subprocess.CompletedProcess(args, 0, commit, ""))
+    native = model_signed_evidence(root, commit, monkeypatch)
     original_events = (root / "events.log").read_bytes()
-    accepted = release_candidate.verify(root, owner)
+    base = ["--root", str(root), "release"]
+    assert main([*base, "workflow", "preflight"]) == 0
+    accept = [*base, "evidence", "accept"]
+    state = release_backup.evidence_directory(root, benchmark_history.REPOSITORY, "v0.8.3", commit).parent
+    assert main(accept) == 0
+    accepted = state / "acceptance.json"
     selected = accepted.read_bytes()
-    assert (accepted.parent / "native.json").read_bytes() == native
-    assert release_candidate.verify_existing(root, owner, "reviewed").read_bytes() == selected
-    artifact = release_candidate.archive(owner, "c" * 40)
-    policy = candidate_reuse.parse_candidate_policy((accepted.parent / "policy.json").read_bytes())
-    retained = candidate_reuse.verify_candidate_archive(artifact, policy, selected)
-    assert retained.payload == (owner / "run.json").read_bytes()
+    assert (state / "evidence/selection.json").read_bytes() == native
+    assert main(accept) == 0
+    assert (state / "revalidated.json").read_bytes() == selected
+    # RRT stages the original measurements and acceptance on the same commit.
+    config = load_config(root=root)
+    workflow = tomllib.loads((root / "tooling/release-workflow.toml").read_text(encoding="utf-8"))
+    artifact = root / "delaunay-v0.8.3-criterion-baseline.tar.gz"
+    accepted_policy = (state / "policy.json").read_bytes()
+    for _attempt in range(2):
+        files = release_workflow._benchmark_files(config, state, workflow["benchmark-asset"], "v0.8.3")
+        assert files.keys() == {"policy.json", "acceptance.json", artifact.name}
+        assert files["policy.json"] == accepted_policy
+        assert files["acceptance.json"] == selected
+        artifact.write_bytes(files[artifact.name])
     original = artifact.read_bytes()
-    assert release_candidate.archive(owner, "c" * 40).read_bytes() == original
-    assert_published_candidate_reader(root, owner, accepted, artifact, monkeypatch)
+    for legacy in (False, True):
+        assert_published_candidate_reader(owner, accepted, artifact, monkeypatch, legacy=legacy)
     assert (root / "events.log").read_bytes() == original_events
     before = final["src/lib.rs"]
     final["src/lib.rs"] = b"// changed measured source\n"
     (root / "src/lib.rs").write_bytes(final["src/lib.rs"])
-    with pytest.raises(RuntimeError, match="candidate verification failed"):
-        release_candidate.verify_existing(root, owner, "reviewed")
+    assert main(accept) != 0
     final["src/lib.rs"] = before
     (root / "src/lib.rs").write_bytes(before)
     assert accepted.read_bytes() == selected
     assert artifact.read_bytes() == original
 
 
-def assert_published_candidate_reader(root: Path, owner: Path, accepted: Path, artifact: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Read the real derived archive through an immutable release, preserving measured source."""
-    target = ReleaseTarget(release_candidate.REPOSITORY, "v0.8.3", 42, "c" * 40, "v0.8.3")
-    sources = {
-        "policy": accepted.parent / "policy.json",
-        "publication": owner / "publication.json",
-        "acceptance": accepted,
-        "archive": artifact,
-    }
-    assets = {
-        role: release_candidate.AssetAssertion(f"{role}.bin", index, hashlib.sha256(path.read_bytes()).hexdigest())
-        for index, (role, path) in enumerate(sources.items(), 1)
-    }
-    original = release_candidate.DraftTransfer(
-        target,
-        (owner / "acquisition.sha256").read_text(encoding="utf-8").strip(),
-        (owner / "publication.sha256").read_text(encoding="utf-8").strip(),
-        release_candidate.OriginalAssets(assets["policy"], assets["publication"], assets["acceptance"], assets["archive"]),
-    )
-    transfer = release_candidate.PublicationTransfer(
-        original, release_candidate.AssetAssertion(artifact.name, 5, hashlib.sha256(artifact.read_bytes()).hexdigest())
-    )
-    payloads = {assets[role].name: path.read_bytes() for role, path in sources.items()}
-    payloads[f"delaunay-{target.tag}-candidate.json"] = release_candidate.serialize_transfer(transfer)
+def assert_published_candidate_reader(owner: Path, accepted: Path, artifact: Path, monkeypatch: pytest.MonkeyPatch, *, legacy: bool) -> None:
+    """Inspect a published layout after native CI artifacts have expired."""
+    target = ReleaseTarget(benchmark_history.REPOSITORY, "v0.8.3", 42, "c" * 40, "v0.8.3")
+    payloads = {"policy.json": (accepted.parent / "policy.json").read_bytes(), "acceptance.json": accepted.read_bytes(), artifact.name: artifact.read_bytes()}
+    directory = owner / "historical-reader"
+    directory.mkdir(exist_ok=True)
+    if legacy:
+        original = {"policy": "policy.json", "acceptance": "acceptance.json", "archive": "original.tar.gz", "publication": "publication.json"}
+        payloads["publication.json"] = (owner / "publication.json").read_bytes()
+        payloads["original.tar.gz"] = payloads[artifact.name]
+        selected = {**original, "attached": artifact.name}
+        assets = {
+            role: {"name": name, "id": list(payloads).index(name) + 1, "sha256": hashlib.sha256(payloads[name]).hexdigest()} for role, name in selected.items()
+        }
+        index = {
+            "schema": 1,
+            "target": json.loads(serialize_release_target(target)),
+            "acquisition": (owner / "acquisition.sha256").read_text(encoding="utf-8").strip(),
+            "publication": assets["publication"]["sha256"],
+            "assets": assets,
+        }
+        payloads[f"delaunay-{target.tag}-candidate.json"] = deterministic_json(index)
+    else:
+        payloads["delaunay-0.8.3.crate"] = b"signed fixture crate"
     release = GitHubRelease(
         target.repository,
         target.tag,
@@ -501,27 +617,29 @@ def assert_published_candidate_reader(root: Path, owner: Path, accepted: Path, a
         draft=False,
         immutable=True,
         prerelease=False,
-        assets=tuple((asset.name, asset.identifier, 1, asset.sha256) for _role, asset in transfer.role_assertions()),
         title=target.tag,
+        assets=tuple((name, i, len(data), hashlib.sha256(data).hexdigest()) for i, (name, data) in enumerate(payloads.items(), 1)),
+        asset_states=tuple((i, "uploaded") for i in range(1, len(payloads) + 1)),
     )
 
     def download(_root: Path, _repo: str, _tag: str, name: str, destination: Path, *, expected_sha256: str | None = None) -> None:
-        payload = payloads[name]
+        data = payloads[name]
         if expected_sha256 is not None:
-            assert hashlib.sha256(payload).hexdigest() == expected_sha256
-        destination.write_bytes(payload)
+            assert hashlib.sha256(data).hexdigest() == expected_sha256
+        destination.write_bytes(data)
 
     with monkeypatch.context() as patch:
-        patch.setattr(release_candidate, "lookup_release", lambda *_args: release)
-        patch.setattr(release_candidate, "download_release_asset", download)
-        directory = owner / "historical-reader"
-        directory.mkdir()
-        evidence = release_candidate.read_published_archive(root, target.tag, target.commit, artifact, directory)
+        reordered = replace(release, body="Updated release notes", assets=release.assets[::-1], asset_states=release.asset_states[::-1])
+        observations = iter((release, reordered))
+        patch.setattr(benchmark_history, "lookup_release", lambda *_args: next(observations))
+        patch.setattr(benchmark_history, "download_release_asset", download)
+        evidence = benchmark_history.read_published_archive(artifact.parent, target.tag, target.commit, artifact, directory)
         assert evidence.payload == (owner / "run.json").read_bytes()
         assert dict(evidence.sources)["current"].revision == "a" * 40
-        release = replace(release, assets=tuple((name, identifier + 100, size, digest) for name, identifier, size, digest in release.assets))
-        with pytest.raises(ValueError, match="asset identity differs"):
-            release_candidate.read_published_archive(root, target.tag, target.commit, artifact, directory)
+        changed = replace(release, assets=tuple((name, identifier + 100, size, digest) for name, identifier, size, digest in release.assets))
+        observations = iter((release, changed))
+        with pytest.raises(ValueError, match="immutable release changed"):
+            benchmark_history.read_published_archive(artifact.parent, target.tag, target.commit, artifact, directory)
 
 
 @pytest.fixture
@@ -542,11 +660,14 @@ def publication_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(publication_api, "run_git_bytes", git_read)
 
 
-@pytest.mark.usefixtures("publication_git")
-@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
-def test_consumer_preparation_strict_promotion_and_readme_publication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, newline: str) -> None:
-    """Execute the real report/README declarations over synthetic native observations."""
+def publication_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, newline: str, scenario: str
+) -> tuple[SuiteMeasurementPlan, dict[str, dict[str, bytes]]]:
+    """Provide a portable host and the original published release tree for each scenario."""
     plan = publication_fixture(tmp_path)
+    inaugural = scenario == "initial"
+    if scenario != "paired":
+        plan = configure_series_fixture(tmp_path, inaugural=inaugural)
     pair = ReleasePair("v0.8.3", "v0.8.2")
     # Model a complete, stable host before acquisition so the success path is
     # portable to restricted hosts; these synthetic timings make no speed claim.
@@ -563,20 +684,52 @@ def test_consumer_preparation_strict_promotion_and_readme_publication(tmp_path: 
     (tmp_path / "README.md").write_bytes(
         "prefix\n<!-- PERFORMANCE_RELEASE_TABLE:BEGIN -->\nold snapshot\n<!-- PERFORMANCE_RELEASE_TABLE:END -->\nsuffix\n".replace("\n", newline).encode()
     )
-    revisions = model_source_reads(tmp_path, monkeypatch)
-    settings = load_performance_release(tmp_path, "tooling/performance-release.toml")
+    revisions = model_source_reads(tmp_path, monkeypatch, inaugural=inaugural)
     # Read-only Git/ref/provider boundaries are modeled; no repository is created.
-    monkeypatch.setattr(performance_release, "select_measurement_pair", lambda *_args, **_kwargs: (pair, True))
+    if scenario == "paired":
+        monkeypatch.setattr(performance_release, "select_measurement_pair", lambda *_args, **_kwargs: (pair, True))
+    else:
+
+        def read(endpoint: str, *, repository: str) -> object:
+            assert repository == benchmark_history.REPOSITORY
+            if endpoint == "git/ref/tags/v0.8.2":
+                return {"ref": "refs/tags/v0.8.2", "object": {"type": "commit", "sha": "b" * 40}}
+            assert endpoint == "releases?per_page=100&page=1", endpoint
+            return [{"id": 1, "tag_name": "v0.8.2", "published_at": "2026-01-01T00:00:00Z", "draft": False, "prerelease": False}]
+
+        monkeypatch.setattr(release_validation, "api", read)
+        monkeypatch.setattr(release_interfaces, "api", read)
     monkeypatch.setattr(performance_release, "resolve_revision", lambda _root, ref: ("b" if ref == pair.baseline else "a") * 40)
     monkeypatch.setattr(performance_release, "run_git_bytes", lambda *_args, **_kwargs: subprocess.CompletedProcess([], 0, b"", b""))
+    return plan, revisions
+
+
+@pytest.mark.usefixtures("publication_git")
+@pytest.mark.parametrize(("newline", "scenario"), [("\n", "paired"), ("\r\n", "paired"), ("\n", "initial"), ("\n", "successor")])
+def test_consumer_preparation_strict_promotion_and_readme_publication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, newline: str, scenario: str) -> None:
+    """Execute the real report/README declarations over synthetic native observations."""
+    plan, revisions = publication_history(tmp_path, monkeypatch, newline, scenario)
+    settings = load_performance_release(tmp_path, "tooling/performance-release.toml")
+    inaugural = scenario == "initial"
     record = prepare_performance(tmp_path, settings)
-    assert record.identities == {"baseline": ("v0.8.2", "b" * 40), "current": ("v0.8.3", "a" * 40)}
-    owner = acquire_owned_fixture(tmp_path, monkeypatch)
+    identities = {"current": ("v0.8.3", "a" * 40)}
+    if not inaugural:
+        identities["baseline"] = ("v0.8.2", "b" * 40)
+    assert record.identities == identities
+    owner = acquire_owned_fixture(tmp_path, monkeypatch, phases=len(identities))
     retained = load_evidence(owner / "run.json", owner / "evidence.json")
-    assert isinstance(validate_run_policy(retained, plan, release=True), ScheduledRun)
-    trial = select_trial(retained, 1)
-    assert not comparison_incompatibilities(trial, ("baseline", "tds_new_2d/tds_new/500"), ("current", "tds_new_2d/tds_new/500"))
-    assert all(len(sample.cases) == 173 for _suite, _phase, sample, _source in parse_suite_run(trial).observations)
+    run = validate_run_policy(retained, plan, release=True)
+    if inaugural:
+        assert isinstance(run, SuiteRun)
+        assert run.series_baseline
+        observations = run.observations
+    else:
+        assert isinstance(run, ScheduledRun)
+        trial = select_trial(retained, 1)
+        assert not comparison_incompatibilities(trial, ("baseline", "tds_new_2d/tds_new/500"), ("current", "tds_new_2d/tds_new/500"))
+        observations = parse_suite_run(trial).observations
+    assert len(observations) == len(identities)
+    assert all(len(sample.cases) == 173 for _suite, _phase, sample, _source in observations)
     shutil.rmtree(tmp_path / "baseline")
     shutil.rmtree(tmp_path / "current")
     (tmp_path / settings.payload).unlink()
@@ -587,11 +740,12 @@ def test_consumer_preparation_strict_promotion_and_readme_publication(tmp_path: 
     readme = (tmp_path / "README.md").read_text(encoding="utf-8")
     assert readme.startswith("prefix\n")
     assert readme.endswith("\nsuffix\n")
-    assert "Baseline v0.8.2" in readme
+    assert ("Baseline v0.8.2" in readme) == (not inaugural)
     assert "Current v0.8.3" in readme
-    assert "5D construction (12 vertices)" in readme
-    assert "Baseline / current" in readme
-    assert "Selection coverage:\n\n- Baseline" in readme
+    measurements = "100<br>[90, 110]" if inaugural else "100<br>[90, 110] | 100<br>[90, 110] | 1"
+    assert f"| 5D construction (12 vertices) | {measurements} |" in readme.splitlines()
+    assert ("Baseline / current" in readme) == (not inaugural)
+    assert "Selection coverage:" in readme
     assert (tmp_path / "docs/assets/bench/release-performance.csv").is_file()
     run_command(
         "uv",
@@ -617,6 +771,12 @@ def test_consumer_preparation_strict_promotion_and_readme_publication(tmp_path: 
     assert not load_readme_plan(tmp_path, settings).changed_paths
     if newline == "\n":
         assert_final_candidate_binding(tmp_path, owner, revisions, monkeypatch)
+    assert_stale_publication_rejected(tmp_path)
+
+
+def assert_stale_publication_rejected(tmp_path: Path) -> None:
+    """Keep the reviewed README intact if scientific source changes after planning."""
+    settings = load_performance_release(tmp_path, "tooling/performance-release.toml")
     stale = load_readme_plan(tmp_path, settings)
     previous = (tmp_path / "README.md").read_bytes()
     (tmp_path / "src/lib.rs").write_text("// changed after measurement\n", encoding="utf-8")

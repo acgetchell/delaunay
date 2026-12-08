@@ -4754,7 +4754,7 @@ mod tests {
     #[test]
     fn test_canonicalize_vertices_transforms_coordinates() {
         let vertices = vec![
-            vertex!([2.5, 3.7]).unwrap(),  // → (0.5, 0.7)
+            vertex!([2.5, 3.7]).unwrap(),  // wraps once on each axis
             vertex!([1.8, -0.5]).unwrap(), // → (1.8, 2.5)
             vertex!([0.3, 0.2]).unwrap(),  // → (0.3, 0.2)
         ];
@@ -4765,7 +4765,12 @@ mod tests {
 
         assert_eq!(canonical.len(), 3);
         assert_relative_eq!(canonical[0].point().coords()[0], 0.5);
-        assert_relative_eq!(canonical[0].point().coords()[1], 0.7);
+        // Subtracting one period from the stored 3.7 is exact in binary64.
+        let expected_y = vertices[0].point().coords()[1] - 3.0;
+        assert_eq!(
+            canonical[0].point().coords()[1].to_bits(),
+            expected_y.to_bits()
+        );
         assert_relative_eq!(canonical[1].point().coords()[0], 1.8);
         assert_relative_eq!(canonical[1].point().coords()[1], 2.5);
         assert_relative_eq!(canonical[2].point().coords()[0], 0.3);

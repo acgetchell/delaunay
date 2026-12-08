@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import yaml
 from research_repo_tools.just_inspect import dry_run, inspect_justfile
-from research_repo_tools.process import run_command
+from research_repo_tools.process import resolve_executable, run_command
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -76,7 +76,7 @@ def test_native_tooling_failures_surface_before_scientific_test_buckets() -> Non
 def test_release_benchmark_dispatch_forwards_one_literal_tag(
     tmp_path: Path, native_console_scripts: Callable[[Path, str, dict[str, str]], Path], *, failure: bool
 ) -> None:
-    """Exercise actual recipe forwarding into the isolated adapter without shell interpolation."""
+    """Exercise actual recipe forwarding into the shared release controller without shell interpolation."""
     tag = "v0.9.0 $(touch SHOULD_NOT_EXIST); 'literal'"
     arguments = tmp_path / "arguments"
     outside = native_console_scripts(
@@ -85,18 +85,18 @@ def test_release_benchmark_dispatch_forwards_one_literal_tag(
         "def main():\n"
         '    Path(os.environ["ARGUMENTS"]).write_text(json.dumps(sys.argv), encoding="utf-8")\n'
         '    return int(os.environ["DISPATCH_EXIT"])\n',
-        {"uvx": "main"},
+        {"just": "main"},
     )
     (tmp_path / "justfile").write_text(f"import '{(ROOT / 'justfile').as_posix()}'\n", encoding="utf-8")
     result = run_command(
-        "just",
+        resolve_executable("just", cwd=ROOT),
         ["release-benchmarks", tag],
         cwd=tmp_path,
         env=os.environ | {"PATH": f"{outside}{os.pathsep}{os.environ['PATH']}", "ARGUMENTS": str(arguments), "DISPATCH_EXIT": "17" if failure else "0"},
         check=False,
     )
     assert result.returncode == (17 if failure else 0), result.stderr
-    assert json.loads(arguments.read_bytes())[-2:] == ["benchmarks", tag]
+    assert json.loads(arguments.read_bytes())[1:] == ["_release-controller", "release", "workflow", "benchmarks", tag]
     assert not (tmp_path / "SHOULD_NOT_EXIST").exists()
 
 
@@ -151,22 +151,22 @@ def test_cache_owners_keep_tool_preparation_and_native_stage_outputs_separate() 
     setup = yaml.safe_load((ROOT / ".github/actions/setup-just/action.yml").read_bytes())
     caches = {step["name"]: step for step in setup["runs"]["steps"] if step.get("uses", "").startswith("actions/cache@")}
     managed = caches["Cache managed Cargo compilation"]
-    assert managed["if"] == "inputs.cache == 'true' && inputs.release-only != 'true'"
+    assert managed["if"] == "inputs.cache == 'true'"
     assert "rrt-build" in managed["with"]["path"]
     assert "restore-keys" not in managed["with"]
     assert "inputs.portable-only == 'true' && 'portable-' || ''" in managed["with"]["key"]
     for required in ("runner.os", "runner.arch", "pyproject.toml", "rust-toolchain.toml", "uv.lock", "Cargo.lock"):
         assert required in managed["with"]["key"]
     consumer = caches["Cache consumer Rust builds"]
-    assert consumer["if"] == "inputs.cache == 'true' && inputs.consumer-cache == 'true' && inputs.release-only != 'true'"
+    assert consumer["if"] == "inputs.cache == 'true' && inputs.consumer-cache == 'true'"
     assert set(consumer["with"]["path"].split()) == {"target/debug", "target/release", "target/perf"}
     for field in ("key", "restore-keys"):
         for required in ("inputs.cache-scope", "runner.os", "runner.arch", "rust-toolchain.toml", "Cargo.lock"):
             assert required in consumer["with"][field]
     assert "github.sha" in consumer["with"]["key"]
     assert "github.sha" not in consumer["with"]["restore-keys"]
-    package = next(step for step in jobs["package"]["steps"] if step.get("uses") == "$/.github/actions/setup-just")
-    assert package["with"] == {"cache": "false", "release-only": "true"}
+    package = next(step for step in jobs["release-package"]["steps"] if step.get("uses", "").startswith("astral-sh/setup-uv@"))
+    assert package["with"]["enable-cache"] is False
 
 
 @pytest.mark.parametrize("failures", [0, 1, 2])
@@ -194,8 +194,8 @@ def test_portable_setup_matches_the_managed_checks() -> None:
     steps = {step["name"]: step for step in setup["runs"]["steps"]}
     full = steps["Install declared tools from the locked package"]
     portable = steps["Install and export portable validation tools"]
-    assert full["if"] == "inputs.release-only != 'true' && inputs.portable-only != 'true'"
-    assert portable["if"] == "inputs.release-only != 'true' && inputs.portable-only == 'true'"
+    assert full["if"] == "inputs.portable-only != 'true'"
+    assert portable["if"] == "inputs.portable-only == 'true'"
     observed = run_command("bash", ["-euc", "uv() { printf '%s\\n' \"$*\"; }\n" + portable["run"]])
     operations = [line.split(" research-repo-tools ", 1)[-1] for line in observed.stdout.splitlines()]
     commands = dry_run(ROOT, "ci-portable").stderr

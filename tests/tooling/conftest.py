@@ -21,7 +21,7 @@ import pytest
 from research_repo_tools.process import resolve_executable, run_command
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Generator
     from contextlib import AbstractContextManager
 
 # Ensure the scientific module source is on sys.path for test imports.
@@ -48,7 +48,7 @@ def temp_chdir() -> Callable[[os.PathLike[str] | str], AbstractContextManager[No
     """
 
     @contextmanager
-    def _temp_chdir_context(path: os.PathLike[str] | str) -> Iterator[None]:
+    def _temp_chdir_context(path: os.PathLike[str] | str) -> Generator[None]:
         """Context manager for temporarily changing working directory."""
         original_cwd = Path.cwd()
         target = Path(path)

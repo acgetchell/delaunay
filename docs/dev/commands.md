@@ -182,6 +182,17 @@ actionable findings, fixes, and any remaining issues in the handoff. An
 incomplete review blocks the push. Continue local validation while review
 is unavailable.
 
+For a release preparation commit, `just release-preflight [COMMIT]` verifies the
+original owner's acquisition and publication receipt against the clean checkout.
+Only the receipt's exact `docs/performance-runs/runs/<identity>/run.json` may
+be assigned to that preflight. Review its envelope, report, index, scientific
+interpretation and every other changed file. Retain the preparation and base
+commits, verified path, preflight result and terminal review record together.
+An unexpected skipped file blocks the push. Follow the
+[receipt-backed branch review procedure][rrt-payload-review] for a large payload.
+
+[rrt-payload-review]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.6/docs/REUSING_BENCHMARKS.md#reviewing-a-large-archived-payload
+
 Reuse a completed review when it covers the exact outgoing changes. Use
 `just review` against the PR base to cover outgoing commits and local changes.
 If that result only covers the committed changes, use `just review-uncommitted`
@@ -203,7 +214,7 @@ parameterized implementation helpers live in `just/helpers.just`.
 
 Tool declarations live in their authoritative consumer files: exact uv and Cargo
 tool pins in `pyproject.toml`, Python in `.python-version`, and Rust plus components
-in `rust-toolchain.toml`. `tooling` pins `research-repo-tools==0.3.0` from PyPI
+in `rust-toolchain.toml`. `tooling` pins `research-repo-tools==0.3.6` from PyPI
 and is included by `dev`. Before the first Just invocation, run:
 
 ```bash
@@ -256,22 +267,27 @@ owner and reconcile `tool.uv.required-version` before retrying.
 `update-dependencies` composes Cargo and Python updates while retaining tool pins.
 The Cargo override advances requirements and lockfiles for the root and isolated
 `tests/fixtures/checkpoint_no_float_roundtrip/` resolution roots. Python updates
-use shared `deps update-python --all-projects` to advance exact direct dev pins,
-preserve included tooling constraints and intentional ranges, refresh the entire
-`uv.lock`, and explicitly sync dev with managed Rust available, including when
+run `deps update-python --all-projects --adopt-supplier tooling` from the isolated
+locked tooling group. The updater discovers compatible published RRT releases,
+advances the source declaration and exact requirements with their existing extras,
+and inherits the supplier's Rust channel. With no eligible release it keeps
+the current supplier and continues dependency maintenance. The same run updates dev pins,
+preserves included tooling constraints and intentional ranges, refreshes the entire
+`uv.lock`, and explicitly syncs dev with managed Rust available, including when
 `default-groups = []`. Additional independent uv projects must be declared under
 `tool.research-repo-tools.deps.python-projects`; none are currently needed here.
 `update-tools` preserves dependency requirements and
 locks. Python updates preserve configured source/constraint policy, reject retained
 package downgrades, and restore selected Python projects on failure. Use the
-[shared Python adopter][rrt-dependency-updates] to advance the published package
-across runtime, optional, and group requirements. Reconcile the source policy,
-isolated recipe pins, and reusable workflow with the selected release. The same
+[shared Python adopter][rrt-dependency-updates] for supplier selection and recovery.
+Review the independently pinned release launchers and Dependabot workflow commit
+against the new release. When the Rust channel advances, reconcile the Cargo and
+Clippy MSRV declarations and active MSRV documentation. The same
 guide covers attested promotion of a temporary exact Git pin back to PyPI.
 `deps update-tools` is the separate
 legacy interface for user-installed tools; this repository uses managed TOML pins.
 
-[rrt-dependency-updates]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.0/docs/UPDATING_DEPENDENCIES.md
+[rrt-dependency-updates]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.6/docs/UPDATING_DEPENDENCIES.md
 
 Agents should **prefer running `just` commands instead of invoking the
 underlying tools directly**. The justfile ensures the correct flags,
@@ -624,8 +640,8 @@ It fails on missing or incompatible evidence without starting benchmarks.
 Repeated rendering of the same evidence produces the same report.
 
 `just bench`, `just bench-ci`, and `just bench-latest` select the same public API
-plan: `ci_performance_suite`, `circumsphere_containment`, and `locate`. Routine
-and release CI use that plan. Internal predicate-path, realization-component,
+plan covering `ci_performance_suite`, `circumsphere_containment`, and `locate`.
+The local release acquisition uses these targets. Internal predicate-path, realization-component,
 repair, allocation, and large-scale diagnostics are opt-in through a selected
 benchmark target or `just bench all`. The profiling workflow is manual-only,
 with one timing or allocation run per dispatch. Normal correctness tests remain
@@ -634,8 +650,7 @@ independent of this benchmark selection.
 Use `just bench-latest` when you need the curated release-signal Criterion
 suite for local saved-baseline comparisons. The recipe executes the immutable
 target/section/group plan in `tooling/python/benchmark_utils.py`, leaving
-`target/criterion/new` data suitable for `just bench-compare`; release CI and
-strict summary generation consume that same plan. The manual
+`target/criterion/new` data suitable for `just bench-compare`. The release acquisition and strict summary generation consume that same plan. The manual
 `topology_guarantee_construction` suite remains
 available through `just bench-save-baseline <tag> topology` and
 `cargo bench --locked --profile perf --bench topology_guarantee_construction`. Save the previous release
@@ -658,12 +673,9 @@ other callers of the release plan complete all preflights before sampling the
 first target. Fatal benchmark errors always print to stderr without requiring
 `bench-logging` or an enabled tracing subscriber.
 
-The GitHub release baseline workflow is dispatched explicitly with a stable
-tag after creating its mutable draft release. It authenticates the original
-local acquisition and frozen acceptance, verifies and attaches the derived
-archive, then leaves the draft for maintainer review and `just release-publish TAG`.
-Identical attachment retries preserve the original asset and draft identity; see
-[`../RELEASING.md`](../RELEASING.md).
+`just release-stage` attaches the signed crate, original benchmark archive, policy and acceptance to the captured draft.
+`just release-benchmarks TAG` dispatches hosted verification of those exact assets. After a lost response, recover the original run with
+`--recover-run RUN_ID`. [Release steps and recovery](../RELEASING.md#28-stage-the-crate-and-benchmark-assets)
 
 Manual `just bench-latest` runs use a 30-minute timeout for each target unless
 an override is supplied. Fresh runs use a private output tree and publish to
@@ -672,7 +684,7 @@ preflight precede sampling, and saved baselines are checked against the fresh
 raw files before evidence is retained. Paired `performance-release` discovery
 has a 30-minute ceiling per target; each phase gate and native timing command
 has a six-hour ceiling. Both gates complete before either phase is timed.
-The hosted attachment workflow performs no sampling. A local acquisition timeout
+The hosted verifier uses only retained measurements. A local acquisition timeout
 invalidates that phase; use the original checkpoint recovery procedure rather
 than treating partial Criterion output as release evidence.
 
@@ -704,8 +716,8 @@ absolute/one-sided results and suppress ratios.
 
 For release documentation, run `just performance-prepare` before
 `just performance-release`. Preparation captures independent release/ref
-assertions; release acquisition freezes the independent owner, acquisition digest
-and publication receipt outside the checkout before strict report promotion.
+assertions. The release acquisition freezes its digest and publication receipt in the original external owner before strict report promotion.
+Keep exclusive access to that directory through the release. Restore any `RRT_RELEASE_ACQUISITION` override when starting a new shell.
 `performance-resume` resumes the original checkpoint. `performance-capture`
 and `performance-promote` retry retention/rendering without collecting timings.
 `just performance-readme --preview` previews the separately published README
@@ -724,10 +736,9 @@ New report history lives under `docs/performance-runs/` with current report
 and old evidence remain byte-identical. Historical Delaunay asset inspection
 still uses `just performance-github-assets [CURRENT BASELINE]`, retaining
 original host/session metadata and suppressing ratios for separate hosted runs.
-The exact-tag single-run release workflow keeps its captured release ID/tag
-commit checks and explicit upload/publication boundary. Scientific single-run
+The published archive is bound to the captured release ID and tag commit. Scientific single-run
 summaries, construction diagnostics and saved-baseline checks retain their
-adapter because shared complete acquisition requires two phases.
+adapter for historical evidence that predates the shared benchmark-series contract.
 
 Before pushing Rust or benchmark changes, run the performance smoke guard
 alongside the PR push gate:
@@ -1221,37 +1232,18 @@ PR is merged:
 just tag vX.Y.Z
 ```
 
-Trusted main-push CI uses `just release-package` to verify clean default and
-all-feature Cargo packages without upload credentials, then `just release-artifact
-create OUTPUT` retains the archive and source/run/tool manifest for 30 days.
-Run `just release-dependency-builds` to authenticate the Python source builds
-and fetch both locked Cargo workspaces. `just release-dependencies` checks the
-prepared dependencies on the current host. `just release-evidence [ARGS...]`
-also checks the original acquisition, exact generated publication and signed
-native evidence against clean final main. It freezes acceptance and native
-selection outside the checkout, without builds or package reproduction.
-`--selection NAME` explicitly selects a new immutable review record.
-`release-publish` requires the original acceptance, draft receipt and attached
-archive before making the GitHub release immutable. `release-upload TAG`
-explicitly dispatches registry publication with the full reviewed acceptance digest.
-After deployment approval, `release-artifact verify --candidate DIRECTORY`
-rechecks that selection and requires byte-identical Cargo repackaging with
-matching producer tools before requesting a token. `just publish-check`
-remains the local metadata/package preview that permits uncommitted edits.
-`just release-gate TAG` requires the immutable published event, reviewed commit,
-native CI checks and benchmark asset; `just release-publish TAG` approves a
-reviewed draft through a human GitHub CLI session, and `just release-verify TAG`
-checks the release and exact registry version with bounded visibility polling.
-Follow [Releasing](../RELEASING.md) for account setup, sequence, and recovery.
+Trusted main-push CI verifies the default and all-feature Cargo package with `just release-package DIRECTORY`. RRT prepares the crate
+and source/run/tool manifest for signing. A checkout-free signer authenticates the producer artifact and retains the signed evidence for 30 days.
+Use `just publish-check` for the local dry run that permits uncommitted edits.
 
-After evidence inspection, tag creation and push, `Prepare GitHub release`
-passes signed native evidence and notes to an isolated writer, retaining the
-original draft receipt and release ID. Ambiguous tag pushes or attempts stop.
-`just release-benchmarks TAG` then dispatches `release-benchmarks.yml` with
-both `--ref TAG` and `-f tag=TAG`, plus the independently retained transfer.
-The workflow rejects another dispatch actor/ref/source SHA and authenticates
-the original asset IDs, digests and full acceptance. Writers execute only
-published RRT; no checkout code runs with attachment permissions.
-`just release-assets OPERATION TAG [ARGS...]` exposes the shared declarative
-preflight/verify/upload contract; upload requires its explicit approval flag and
-uses identical-byte retries. It is separate from the stricter benchmark adapter.
+`just release-dependency-builds` prepares Python source-build receipts and fetches both Cargo graphs. `just release-dependencies` verifies them.
+From the clean merge commit, `just release-evidence` binds the original acquisition and exact generated outputs to the signed main-push selection.
+`just release-status` locates the external handoff and its retained records.
+
+The tag push prepares the draft. `just release-stage` attaches the signed crate, canonical benchmark archive, policy and acceptance.
+`just release-benchmarks TAG` verifies that transfer on the original hosted dispatch. `just release-inspect TAG` compares the live draft
+with the recorded notes and asset inventory. `just release-review TAG` records approval, and `just release-publish TAG` publishes it.
+
+`verify-release.yml` authenticates the immutable release in response to its original published event. `just release-upload TAG` journals that proof
+and the reviewed transfer, then opens the protected registry deployment. Before and after approval, the publisher verifies the exact reproduced
+Cargo archive. `just release-verify TAG` checks the immutable inventory and crates.io checksum. [Release procedures and recovery](../RELEASING.md)

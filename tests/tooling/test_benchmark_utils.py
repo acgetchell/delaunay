@@ -506,7 +506,8 @@ def test_release_measurement_plan_matches_workflow_and_just_recipe() -> None:
     assert just_recipe_match is not None
     just_recipe = just_recipe_match.group()
 
-    assert "just release-receive" in workflow
+    assert "release workflow receive-benchmark" in workflow
+    assert "release workflow check-benchmark" in workflow
     assert "just bench-latest" not in workflow
     assert "cargo bench" not in workflow
     assert "benchmark-utils run-release-signal" in just_recipe
@@ -630,7 +631,7 @@ def test_measurement_child_routes_cargo_and_scientific_diagnostics_to_private_ou
     assert run.call_args.args[0][-2:] == ["--", "--save-baseline=last"]
     assert json.loads((criterion / benchmark_utils.MEASUREMENT_OUTPUT_FILE).read_bytes()) == {"ci_performance_suite": CI_MANIFEST_STDOUT}
     assert benchmark_utils._load_ci_performance_metrics(criterion)
-    assert benchmark_utils._load_ci_performance_manifest_ids(criterion)
+    assert benchmark_utils._load_ci_performance_manifest_ids(criterion) == {"boundary_facets/boundary_facets_3d/50"}
     assert benchmark_utils._load_ci_performance_run_metadata(criterion)["sampling_mode"] == "full"
     assert not (tmp_path / "target/criterion").exists()
     assert not (caller / "target").exists()
