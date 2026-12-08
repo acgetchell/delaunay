@@ -58,10 +58,13 @@ def workflow_trigger_paths(path: Path) -> tuple[set[str], set[str]]:
 
 def test_recipe_declarations_are_lexicographically_sorted() -> None:
     """Recipe source order should support direct lookup by name."""
+    recipes = inspect_justfile(REPO_ROOT).recipes
+    discovered = []
     for path in (JUSTFILE, HELPER_JUSTFILE):
-        names = RECIPE_DECLARATION.findall(path.read_text(encoding="utf-8"))
-
+        names = [name for name in RECIPE_DECLARATION.findall(path.read_text(encoding="utf-8")) if name in recipes]
         assert names == sorted(names), path
+        discovered.extend(names)
+    assert sorted(discovered) == sorted(recipes)
 
 
 def test_security_audit_covers_every_maintained_lockfile() -> None:
@@ -81,7 +84,7 @@ def test_bare_just_lists_every_public_command() -> None:
     listing = run_safe_command("just", ["--list"], cwd=REPO_ROOT)
     assert result.stdout == listing.stdout
     assert "release-publish tag" in result.stdout
-    assert "Publish a reviewed, benchmark-equipped draft" in result.stdout
+    assert "Publish the reviewed immutable inventory to GitHub" in result.stdout
     assert "_default" not in result.stdout
 
 
@@ -364,14 +367,15 @@ def test_canonical_performance_recipes_share_the_cross_repository_contract() -> 
     readme_command = dry_run(REPO_ROOT, "performance-readme")
     assert 'research-repo-tools performance readme tooling/performance-release.toml "$@"' in readme_command.stdout + readme_command.stderr
     for name, operation, configuration, options in (
-        ("performance-prepare", "prepare", "performance-release", ""),
+        ("performance-prepare", "prepare", "performance-release", " --release-intent --checkpoint target/bench-reports/release-checkpoint"),
         ("performance-doc", "promote", "performance-report", ""),
     ):
         command = dry_run(REPO_ROOT, name)
         assert f'research-repo-tools performance {operation} tooling/{configuration}.toml{options} "$@"' in command.stdout + command.stderr
     acquisition = dry_run(REPO_ROOT, "performance-release")
-    assert 'python tooling/python/release_candidate.py acquire --checkpoint target/bench-reports/release-checkpoint --progress-cadence 300 "$@"' in (
-        acquisition.stdout + acquisition.stderr
+    assert (
+        "research-repo-tools performance release tooling/performance-release.toml --release-intent "
+        '--checkpoint target/bench-reports/release-checkpoint --progress-cadence 300 "$@"' in (acquisition.stdout + acquisition.stderr)
     )
     local = dry_run(REPO_ROOT, "performance-local")
     assert "performance measure 'tooling/measurement-release-signal.toml'" in local.stdout + local.stderr
@@ -384,10 +388,7 @@ def test_canonical_performance_recipes_share_the_cross_repository_contract() -> 
 )
 def test_performance_release_default_cadence_allows_user_overrides(arguments: tuple[str, ...], expected: float) -> None:
     """Parse the real recipe's arguments without starting a benchmark workload."""
-    probe = (
-        "import sys; sys.path.insert(0, 'tooling/python'); from release_candidate import argument_parser; "
-        "print(argument_parser().parse_args(sys.argv[3:]).progress_cadence)"
-    )
+    probe = "import sys; from research_repo_tools.cli import parser; print(parser().parse_args(sys.argv[2:]).progress_cadence)"
     managed = f"{shlex.quote(Path(sys.executable).as_posix())} -c {shlex.quote(probe)}"
     result = run_safe_command(
         "just",
@@ -443,16 +444,9 @@ def test_release_recipes_forward_shared_policy_arguments() -> None:
     assert "research-repo-tools release check" not in rendered
     strict_check = dry_run(REPO_ROOT, "release-version-check")
     assert "research-repo-tools release check --final-release" in strict_check.stdout + strict_check.stderr
-    for name in ("tag", "tag-force"):
-        dependencies = {dependency["recipe"] for dependency in recipes[name]["dependencies"]}
-        assert {"release-version-check", "_release-candidate"} <= dependencies
-        injected = "v0.8.0; echo INJECTED"
-        command = dry_run(REPO_ROOT, name, (injected,))
-        tag_command = next(line for line in (command.stdout + command.stderr).splitlines() if "research-repo-tools changelog tag " in line)
-        expected = ["uv", "run", "--locked", "--group", "dev", "research-repo-tools", "changelog", "tag", injected]
-        if name == "tag-force":
-            expected.append("--force")
-        assert shlex.split(tag_command) == expected
+    for name, invocation in (("tag", 'just _release-controller changelog tag "$@"'), ("tag-force", 'just tag "$@" --force')):
+        command = dry_run(REPO_ROOT, name, ("v0.8.0",))
+        assert invocation in command.stderr
     command = dry_run(REPO_ROOT, "changelog-release", ("v0.9.0", "2026-10-04"))
     rendered = command.stdout + command.stderr
     assert "args=(--tag 'v0.9.0')" in rendered

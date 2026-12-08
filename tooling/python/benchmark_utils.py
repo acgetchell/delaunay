@@ -56,6 +56,7 @@ from research_repo_tools.release_pairs import PairMode, resolve_pair
 from research_repo_tools.releases import published_releases
 from research_repo_tools.worktrees import capture_snapshot
 
+from benchmark_history import read_published_archive
 from benchmark_models import (
     CircumspherePerformanceData,
     CircumsphereTestCase,
@@ -77,10 +78,9 @@ from performance_artifacts import (
     load_bundle_bytes,
     serialize_bundle,
 )
-from release_candidate import read_published_archive
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
 
 logger = logging.getLogger(__name__)
 
@@ -552,7 +552,7 @@ def _parse_ci_performance_metrics(stdout: str) -> dict[str, dict[str, int]]:
         if not line.startswith("api_benchmark_metric "):
             continue
         fields = dict(token.split("=", 1) for token in line.split()[1:] if "=" in token)
-        benchmark_id = fields.get("benchmark_id")
+        benchmark_id = fields.get("benchmark_id", "")
         if not benchmark_id:
             continue
         try:
@@ -1532,7 +1532,7 @@ class PerformanceSummaryGenerator:
             Current version string (e.g., "0.4.3") or "unknown" if not found
         """
         package_version = self._get_package_version()
-        if package_version:
+        if package_version is not None:
             return package_version
 
         try:
@@ -1583,8 +1583,8 @@ class PerformanceSummaryGenerator:
         """
         try:
             # Get the date of the latest version tag
-            tag_name = f"v{self.current_version}" if self.current_version != "unknown" else None
-            if tag_name:
+            if self.current_version != "unknown":
+                tag_name = f"v{self.current_version}"
                 cp = run_git_command(["log", "-1", "--format=%cd", "--date=format:%Y-%m-%d", tag_name], cwd=self.project_root)
                 log_output = cp.stdout.strip()
                 if log_output:
@@ -1905,7 +1905,7 @@ class PerformanceSummaryGenerator:
             results_by_group.setdefault(result.group_key, []).append(result)
 
         for group_key in CI_PERFORMANCE_SUITE_GROUP_ORDER:
-            group_results = results_by_group.get(group_key)
+            group_results = results_by_group.get(group_key, [])
             if not group_results:
                 continue
 
@@ -3284,7 +3284,7 @@ def _versioned_release_source(
     if source.commit != expected_commit:
         msg = f"release benchmark metadata commit {source.commit} does not match tag {normalized_tag} commit {expected_commit}"
         raise ValueError(msg)
-    if not source.git_clean:
+    if source.git_clean is not True:
         msg = f"release benchmark metadata for {normalized_tag} does not identify a clean checkout"
         raise ValueError(msg)
     clean_source_digest = hashlib.sha256(f"commit {expected_commit}\n".encode()).hexdigest()
@@ -3549,7 +3549,7 @@ def _prepare_github_release_assets(
 
 
 @contextmanager
-def _performance_workspace() -> Iterator[Path]:
+def _performance_workspace() -> Generator[Path]:
     """Retain the containing workspace when Git cannot remove either checkout."""
     directory = Path(tempfile.mkdtemp(prefix="delaunay-performance-")).resolve()
     try:

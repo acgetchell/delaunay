@@ -22,7 +22,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-    uses: acgetchell/research-repo-tools/.github/workflows/dependabot-approve.yml@33d5670a36607ea2454691cde035b6660d40c7cc # v0.3.0
+    uses: acgetchell/research-repo-tools/.github/workflows/dependabot-approve.yml@651c4b6abf9e2b5cc30c54e80940fb2393a89434 # v0.3.6
     with:
       repository: acgetchell/delaunay
       policy: >-
@@ -51,6 +51,7 @@ jobs:
             ".github/workflows/release-benchmarks.yml",
             ".github/workflows/rust-clippy.yml",
             ".github/workflows/semgrep-sarif.yml",
+            ".github/workflows/verify-release.yml",
             ".github/workflows/zizmor.yml"
           ]
         }}

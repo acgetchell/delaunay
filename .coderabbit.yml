@@ -32,10 +32,6 @@ reviews:
   # Deliberate violations are validated by repository-owned fixture checks.
   path_filters:
     - "!tests/semgrep/**"
-    # Immutable measurements and rendered reports are checked by shared evidence
-    # validators; their large generated diffs exceed hosted review limits.
-    - "!docs/performance-runs/runs/**"
-    - "!docs/performance_current.md"
   path_instructions:
     - path: "tooling/python/*.py"
       instructions: |

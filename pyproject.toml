@@ -27,12 +27,12 @@ classifiers = [
 # Project dependencies
 dependencies = [
     "packaging>=26.3",
-    "research-repo-tools==0.3.0",
+    "research-repo-tools==0.3.6",
 ]
 
 [project.optional-dependencies]
 notebooks = [
-    "research-repo-tools[notebooks,python-tools]==0.3.0",
+    "research-repo-tools[notebooks,python-tools]==0.3.6",
 ]
 
 [project.urls]
@@ -50,6 +50,7 @@ delaunay-profile-metadata = "profiling_metadata:main"
 [tool.setuptools]
 package-dir = { "" = "tooling/python" }
 py-modules = [
+    "benchmark_history",
     "benchmark_models",
     "benchmark_utils",
     "notebook_utils",
@@ -58,7 +59,6 @@ py-modules = [
     "notebook_visualization",
     "performance_artifacts",
     "profiling_metadata",
-    "release_candidate",
 ]
 
 [tool.setuptools.data-files]
@@ -250,7 +250,6 @@ disable = [
     "MD018",
     "MD024",
     "MD029",
-    "MD033",
     "MD037",
     "MD038",
     "MD041",
@@ -260,6 +259,11 @@ disable = [
 [tool.rumdl.MD013]
 line-length = 160
 
+# Heading anchors, interval line breaks, and generated benchmark report tables.
+# The construction guide permits its own validation diagrams locally.
+[tool.rumdl.MD033]
+allowed-elements = [ "a", "br", "table", "tbody", "td", "th", "thead", "tr" ]
+
 # Frozen renderer-2 reports retain their original bytes and lint exceptions.
 # Mutable reports and all new renderer-3 output use the full policy (#685).
 [tool.rumdl.per-file-ignores]
@@ -267,17 +271,17 @@ line-length = 160
 
 [dependency-groups]
 build = [
-    "cython==3.3.1",
-    "hatchling==1.32.4",
+    "cython==3.3.2",
+    "hatchling==1.33.0",
     "requests==2.34.2",
-    "semver==3.1.1",
+    "semver==3.2.1",
     "setuptools==84.2.1",
     "wheel==0.48.0",
 ]
-tooling = [ "research-repo-tools[python-tools]==0.3.0" ]
+tooling = [ "research-repo-tools[python-tools]==0.3.6" ]
 dev = [
     { include-group = "tooling" },
-    "research-repo-tools[python-tools,semgrep]==0.3.0",
+    "research-repo-tools[python-tools,semgrep]==0.3.6",
     "actionlint-py>=1.7.12.25",
     "pyyaml>=6.0.3",
     "shellcheck-py>=0.11.0.1",
@@ -285,7 +289,7 @@ dev = [
     "yamllint>=1.38.0",
 ]
 notebooks = [
-    "research-repo-tools[notebooks,python-tools]==0.3.0",
+    "research-repo-tools[notebooks,python-tools]==0.3.6",
     "ipykernel>=7.4.0",
     "jupyterlab>=4.6.4",
     "matplotlib>=3.11.2",
@@ -298,21 +302,15 @@ notebooks = [
 ]
 
 [tool.uv]
-required-version = "==0.13.9"
-# Semgrep 1.182.1 pins vulnerable MCP 1.29.0 and pywin32 311, whose wheels
-# stop at Python 3.14. Retain patched MCP 1.x and Python 3.15 Windows wheels.
+required-version = "==0.13.13"
+# RRT's published Semgrep compatibility set, including Python 3.15 Windows wheels.
+no-build-package = [ "semgrep" ]
 override-dependencies = [
     "jsonschema==4.26.0",
     "mcp==1.30.0",
-    # Semgrep's constraints retain GHSA-xcq7-p3pf-p88h and GHSA-mf5v-w3w3-f6cg.
-    # Keep the API, SDK, exporter and instrumentation on a compatible patched set.
-    "opentelemetry-api==1.45.2",
-    "opentelemetry-exporter-otlp-proto-http==1.45.2",
-    "opentelemetry-instrumentation-requests==0.66b2",
-    "opentelemetry-instrumentation-threading==0.66b2",
-    "opentelemetry-sdk==1.45.2",
     "pywin32==312; sys_platform == 'win32'",
     "tomli==2.5.0",
+    "wcmatch==11.2",
 ]
 
 [tool.uv.dependency-groups]
@@ -332,17 +330,18 @@ date-source = "citation"
 [tool.research-repo-tools.toolchain]
 inherit-python = true
 inherit-python-tools = true
+inherit-rust = true
 
 [tool.research-repo-tools.toolchain.binaries]
-dprint = "0.65.0"
+dprint = "0.66.2"
 gitleaks = "8.30.1"
 osv-scanner = "2.7.1"
-rumdl = "0.3.5"
+rumdl = "0.3.11"
 
 [tool.research-repo-tools.toolchain.cargo]
 cargo-audit = "0.23.0"
 cargo-edit = "0.13.14"
-cargo-llvm-cov = "0.9.1"
+cargo-llvm-cov = "0.9.4"
 cargo-machete = "0.10.1"
 cargo-nextest = "0.9.152"
 clippy-sarif = "0.8.0"
@@ -350,8 +349,8 @@ git-cliff = "2.14.2"
 samply = "0.13.1"
 sarif-fmt = "0.8.0"
 taplo-cli = "0.10.0"
-typos-cli = "1.52.2"
-zizmor = "1.32.0"
+typos-cli = "1.53.0"
+zizmor = "1.33.1"
 
 [tool.research-repo-tools.notebooks]
 group = "notebooks"
@@ -415,6 +414,7 @@ rustdoc-exclude = [ "docs/archive/**", "docs/api_design.md", "docs/dev/**" ]
 persona = "regular"
 
 [tool.research-repo-tools.release]
+published-dependencies = [ "research-repo-tools" ]
 date-policy = "declared"
 tag-policy = "canonical-stable"
 required-files = [ "Cargo.lock", "pyproject.toml", "uv.lock", "CITATION.cff", "README.md", "REFERENCES.md", "CHANGELOG.md" ]

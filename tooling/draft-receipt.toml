@@ -6,10 +6,10 @@ artifact-prefix = "draft-receipt"
 
 [[jobs]]
 name = "verify"
-steps = [ "Verify tagged source and freeze native evidence and notes", "Retain inert verified handoff" ]
-runner-labels = [ "ubuntu-latest" ]
+steps = [ "Assert source and verify original signed evidence" ]
+runner-labels = [ "ubuntu-24.04" ]
 
 [[jobs]]
 name = "prepare"
-steps = [ "Authenticate handoff and prepare the unpublished draft", "Retain journal even after an unconfirmed creation" ]
-runner-labels = [ "ubuntu-latest" ]
+steps = [ "Authenticate inert handoff and prepare unpublished draft", "Retain journal even after an unconfirmed creation" ]
+runner-labels = [ "ubuntu-24.04" ]

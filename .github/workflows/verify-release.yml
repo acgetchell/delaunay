@@ -1,0 +1,61 @@
+name: Verify published GitHub release
+run-name: Verify published release ${{ github.event.release.tag_name }} (release ${{ github.event.release.id }})
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  published-release:
+    if: >-
+      github.repository == 'acgetchell/delaunay' &&
+      github.event_name == 'release' &&
+      !github.event.release.draft &&
+      !github.event.release.prerelease
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      checks: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version-file: pyproject.toml
+          enable-cache: false
+          cache-python: false
+      - name: Bootstrap the exact locked tooling package
+        run: uv sync --locked --managed-python --only-group tooling
+      - name: Prepare configured Python source-build receipts
+        run: uv run --locked --no-sync research-repo-tools release dependency-builds
+      - name: Select the configured Cargo manifest and package
+        run: uv run --locked --no-sync research-repo-tools release cargo-target --github-env "$GITHUB_ENV"
+      - name: Install only pinned Rust and Cargo
+        run: uv run --locked --no-sync research-repo-tools toolchain sync --tool cargo
+      - name: Fetch all reviewed dependency graphs into the managed Cargo cache
+        run: uv run --locked --no-sync research-repo-tools release cargo-fetch
+      - name: Verify published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          uv run --locked --no-sync research-repo-tools toolchain run --tool cargo --
+          research-repo-tools release workflow event-receipt --output "$RUNNER_TEMP/published-release.json"
+      - name: Retain published release receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: published-release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/published-release.json
+          if-no-files-found: error
+          retention-days: 30

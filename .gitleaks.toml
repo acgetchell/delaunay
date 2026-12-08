@@ -54,3 +54,13 @@ regexes = [
     '''^tukey\.json": "WzcwOC4yNzA2ODcwNTkyMjUxLDcyNy4yNDM4MTYwNjQ0$''',
     '''^tukey\.json": "WzQyMzE0MTMuMDUyNTY0MTAxLDQ0MTgxMzMuMTQ4NTA0MjczLDQ5MTYwNTMu$''',
 ]
+
+[[rules.allowlists]]
+description = "Truncated Criterion Tukey field in the retained 4045fd56 run"
+condition = "AND"
+paths = [ '''(^|/)docs/performance-runs/runs/4045fd56b9eeb632ab730c4e1700eed87c897425fc4c5579c204a97c2ea0024d/run\.json$''' ]
+regexTarget = "match"
+regexes = [
+    # The complete field encodes four numeric fences starting with 1207.207043179675.
+    '''^tukey\.json": "WzEyMDcuMjA3MDQzMTc5Njc1LDEyNT$''',
+]

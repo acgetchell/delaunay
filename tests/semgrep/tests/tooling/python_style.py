@@ -69,7 +69,7 @@ def direct_process_spawning() -> None:
     # ruleid: delaunay.python.no-direct-subprocess-run-outside-wrapper
     subprocess.getstatusoutput("true")
     # ruleid: delaunay.python.no-direct-subprocess-run-outside-wrapper
-    os.system("true")  # ty: ignore[deprecated] - deliberate direct-spawn fixture.
+    os.system("true")
 
 
 async def direct_async_process_spawning() -> None:

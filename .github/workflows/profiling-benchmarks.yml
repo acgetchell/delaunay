@@ -1,7 +1,7 @@
 name: Comprehensive Profiling Benchmarks
 
-# Diagnostic profiling is opt-in. Public API performance is owned by
-# benchmarks.yml and release-benchmarks.yml through the same measurement plan.
+# Diagnostic profiling is opt-in. benchmarks.yml checks public API performance.
+# Release measurements run locally and release-benchmarks.yml verifies their attachment.
 on:
   workflow_dispatch:
     inputs:

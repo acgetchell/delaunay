@@ -1,84 +1,122 @@
 name: Publish to crates.io
+run-name: Publish ${{ inputs.tag }} to crates.io
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Published stable tag matching the workflow ref
+        description: Reviewed stable tag
         required: true
         type: string
-      candidate:
-        description: Independent publication-transfer.json with the canonical attached asset
+      transfer:
+        description: Complete reviewed staging transfer
         required: true
         type: string
-      acceptance:
-        description: SHA-256 of the full acceptance independently reviewed with just release-evidence
+      proof:
+        description: Independently selected published-event evidence and digests
         required: true
         type: string
 
 permissions:
   contents: read
 
-# Serialize all uploads for this crate, including reruns. Never cancel an upload.
 concurrency:
   group: publish-crates-delaunay
   cancel-in-progress: false
 
-env:
-  CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
-
 jobs:
   verify:
     if: >-
-      github.repository == 'acgetchell/delaunay' &&
+      github.repository == 'acgetchell/delaunay' && github.event_name == 'workflow_dispatch' &&
+      github.ref == format('refs/tags/{0}', inputs.tag) &&
       github.actor == 'acgetchell' && github.triggering_actor == 'acgetchell'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
       contents: read
       checks: read
       actions: read
     outputs:
-      artifact-id: ${{ steps.approval.outputs.artifact-id }}
-      artifact-digest: ${{ steps.approval.outputs.artifact-digest }}
-      validated-attempt: ${{ github.run_attempt }}
+      attempt: ${{ github.run_attempt }}
+      runtime-id: ${{ steps.runtime-artifact.outputs.artifact-id }}
+      runtime-digest: ${{ steps.runtime-artifact.outputs.artifact-digest }}
+      runtime-policy: ${{ steps.runtime.outputs.digest }}
+      runtime-uv: ${{ steps.runtime.outputs.uv }}
     steps:
+      - name: Record original dispatch inputs
+        run: |
+          jq --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            '{run: $run, attempt: $attempt, inputs}' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/registry-dispatch.json"
+      - name: Retain original dispatch inputs for recovery
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: registry-dispatch-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/registry-dispatch.json
+          if-no-files-found: error
+          retention-days: 30
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-
-      - name: Set up declared tools without caches
-        uses: $/.github/actions/setup-just
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
-          cache: "false"
-          release-only: "true"
-
-      - name: Prepare dependency provenance before inspection
-        run: just release-fetch-dependencies
-
-      - name: Verify the independently reviewed acceptance
+          version-file: pyproject.toml
+          enable-cache: false
+          cache-python: false
+      - name: Bootstrap the exact locked tooling package
+        run: uv sync --locked --managed-python --only-group tooling
+      - name: Prepare configured Python source-build receipts
+        run: uv run --locked --no-sync research-repo-tools release dependency-builds
+      - name: Select the configured Cargo manifest and package
+        run: uv run --locked --no-sync research-repo-tools release cargo-target --github-env "$GITHUB_ENV"
+      - name: Install only pinned Rust and Cargo
+        run: uv run --locked --no-sync research-repo-tools toolchain sync --tool cargo
+      - name: Fetch all reviewed dependency graphs into the managed Cargo cache
+        run: uv run --locked --no-sync research-repo-tools release cargo-fetch
+      - name: Build and verify the native package without publishing credentials
+        run: >-
+          uv run --locked --no-sync research-repo-tools toolchain run --tool cargo -- cargo publish --dry-run --locked
+          --target-dir "$RUNNER_TEMP/candidate" --registry crates-io
+          --manifest-path "$RRT_CARGO_MANIFEST" --package "$RRT_CARGO_PACKAGE"
+      - name: Verify the original dispatch and reproduced archive
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.tag }}
-          CANDIDATE_TRANSFER: ${{ inputs.candidate }}
-          CANDIDATE_ACCEPTANCE: ${{ inputs.acceptance }}
-        run: just release-receive "$RUNNER_TEMP/accepted-candidate" --published
-
-      - name: Freeze the full acceptance before approval
-        id: approval
+        run: >-
+          uv run --locked --no-sync research-repo-tools toolchain run --tool cargo --
+          research-repo-tools release workflow check-dispatch --target-dir "$RUNNER_TEMP/candidate"
+      - name: Record and test the minimal locked runtime
+        id: runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/runtime-bundle"
+          uv run --locked --no-sync research-repo-tools release runtime record --consumer --project . --output "$bundle"
+          digest=$(sha256sum "$bundle/runtime.json" | cut -d' ' -f1)
+          uv run --locked --no-sync research-repo-tools release runtime install --policy "$bundle/runtime.json" \
+            --sha256 "$digest" --directory "$RUNNER_TEMP/test-runtime"
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          uv --version | awk '{print "uv=" $2}' >> "$GITHUB_OUTPUT"
+      - name: Retain reviewed wheels and source-build evidence
+        id: runtime-artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: publication-acceptance-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/accepted-candidate/acceptance.json
-          retention-days: 30
+          name: release-runtime-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/runtime-bundle/
           if-no-files-found: error
+          retention-days: 30
 
   publish:
+    if: github.event_name == 'workflow_dispatch'
     needs: verify
-    runs-on: ubuntu-latest
+    env:
+      HANDOFF_PREFIX: release-runtime
+      HANDOFF_ATTEMPT: ${{ needs.verify.outputs.attempt }}
+      HANDOFF_ID: ${{ needs.verify.outputs.runtime-id }}
+      HANDOFF_DIGEST: ${{ needs.verify.outputs.runtime-digest }}
+      RUNTIME_DIGEST: ${{ needs.verify.outputs.runtime-policy }}
+      RUNTIME_UV: ${{ needs.verify.outputs.runtime-uv }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment: crates-io
     permissions:
@@ -87,78 +125,109 @@ jobs:
       actions: read
       id-token: write
     steps:
+      - name: Require verification from this dispatch attempt
+        env:
+          VERIFIED_ATTEMPT: ${{ needs.verify.outputs.attempt }}
+        run: |
+          if [ -z "$VERIFIED_ATTEMPT" ] || [ "$VERIFIED_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]; then
+            echo "Rerun all jobs of the original dispatch to verify this publishing attempt." >&2
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-
-      - name: Set up declared tools without caches
-        uses: $/.github/actions/setup-just
-        with:
-          cache: "false"
-          release-only: "true"
-
-      - name: Prepare native dependency provenance
-        run: just release-fetch-dependencies
-
-      - name: Require this exact approval receipt
+      - name: Authenticate the original runtime producer
+        shell: bash
         env:
-          VALIDATED_ATTEMPT: ${{ needs.verify.outputs.validated-attempt }}
-          ARTIFACT_ID: ${{ needs.verify.outputs.artifact-id }}
-          ARTIFACT_DIGEST: ${{ needs.verify.outputs.artifact-digest }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          [[ "$VALIDATED_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]] || exit 1
-          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
-          [[ "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]] || exit 1
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" \
-            | jq -e --arg digest "sha256:$ARTIFACT_DIGEST" --arg run "$GITHUB_RUN_ID" \
-              '.expired == false and .digest == $digest and (.workflow_run.id | tostring) == $run' >/dev/null
-
-      - name: Download the frozen approval receipt
+          [[ "$HANDOFF_ID" =~ ^[1-9][0-9]*$ && "$HANDOFF_DIGEST" =~ ^[0-9a-f]{64}$ ]] || { echo 'Invalid producer artifact ID or digest' >&2; exit 1; }
+          [[ "$HANDOFF_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]] || {
+            echo 'Producer attempt changed' >&2
+            if [[ "$HANDOFF_PREFIX" == cargo-producer ]]; then
+              echo 'Select Re-run all jobs so the Cargo package producer also runs in this attempt.' >&2
+            fi
+            exit 1
+          }
+          workflow=${GITHUB_WORKFLOW_REF#"$GITHUB_REPOSITORY/"}
+          workflow=${workflow%"@$GITHUB_REF"}
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" |
+            jq -e --arg path "$workflow" '
+              if (.id|tostring) != env.GITHUB_RUN_ID or (.run_attempt|tostring) != env.HANDOFF_ATTEMPT then error("Producer run or attempt changed")
+              elif (.path != $path and .path != ($path + "@" + env.GITHUB_REF_NAME) and .path != ($path + "@" + env.GITHUB_REF)) or
+                .event != env.GITHUB_EVENT_NAME or .head_sha != env.GITHUB_SHA or .head_branch != env.GITHUB_REF_NAME
+                then error("Producer workflow, event or ref changed")
+              elif .repository.full_name != env.GITHUB_REPOSITORY or .head_repository.full_name != env.GITHUB_REPOSITORY or
+                (.repository.id|tostring) != env.GITHUB_REPOSITORY_ID or .head_repository.id != .repository.id then error("Producer repository changed")
+              else true end' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$HANDOFF_ID" |
+            jq -e 'if (.id|tostring) != env.HANDOFF_ID or .name != (env.HANDOFF_PREFIX + "-" + env.GITHUB_RUN_ID + "-" + env.HANDOFF_ATTEMPT)
+                then error("Producer artifact ID or name changed")
+              elif .expired != false or (.size_in_bytes|type) != "number" or .size_in_bytes <= 0 then error("Producer artifact is expired or empty")
+              elif .digest != ("sha256:" + env.HANDOFF_DIGEST) then error("Producer artifact digest changed")
+              elif (.workflow_run | (.id|tostring) != env.GITHUB_RUN_ID or .head_sha != env.GITHUB_SHA or .head_branch != env.GITHUB_REF_NAME or
+                (.repository_id|tostring) != env.GITHUB_REPOSITORY_ID or .head_repository_id != .repository_id)
+                then error("Producer artifact belongs to a different run")
+              else true end' >/dev/null
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: ${{ env.RUNTIME_UV }}
+          enable-cache: false
+          cache-python: false
+      - name: Download the authenticated runtime bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.verify.outputs.artifact-id }}
-          path: ${{ runner.temp }}/approved-acceptance
+          artifact-ids: ${{ env.HANDOFF_ID }}
+          digest-mismatch: error
           merge-multiple: true
-
-      - name: Recheck evidence and registry absence after deployment approval
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.tag }}
-          CANDIDATE_TRANSFER: ${{ inputs.candidate }}
-          CANDIDATE_ACCEPTANCE: ${{ inputs.acceptance }}
+          path: ${{ runner.temp }}/runtime-bundle
+      - name: Install the producer's exact runtime wheels
+        shell: bash
+        working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail
-          just release-receive "$RUNNER_TEMP/accepted-candidate" --published --expected "$RUNNER_TEMP/approved-acceptance/acceptance.json"
-          research-repo-tools release registry "$RELEASE_TAG" --expect absent
-
-      - name: Reproduce the accepted Cargo bytes without credentials
+          bundle="$RUNNER_TEMP/runtime-bundle"
+          [[ "$RUNTIME_DIGEST" =~ ^[a-f0-9]{64}$ ]] || exit 1
+          [[ "$(sha256sum < "$bundle/runtime.json" | cut -d' ' -f1)" == "$RUNTIME_DIGEST" ]] || exit 1
+          jq -ber '.packages[] | "\(.name)==\(.version) --hash=sha256:\(.sha256)"' "$bundle/runtime.json" |
+            cmp - "$bundle/requirements.txt"
+          python=$(jq -er '.context | (.python | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))) +
+            (if (.abi | test("^(cpython-|cp)[0-9]+[a-z]*t[a-z]*(-|$)")) then "t" else "" end)' "$bundle/runtime.json")
+          uv venv --no-config --managed-python --python "$python" "$RUNNER_TEMP/release-tools"
+          uv pip sync --offline --no-config --no-cache --no-index --no-build --require-hashes --strict --link-mode copy \
+            --find-links "$bundle" --python "$RUNNER_TEMP/release-tools/bin/python" "$bundle/requirements.txt"
+          "$RUNNER_TEMP/release-tools/bin/python" -I -B -m research_repo_tools release runtime verify \
+            --policy "$bundle/runtime.json" --sha256 "$RUNTIME_DIGEST" --environment "$RUNNER_TEMP/release-tools"
+          echo "$RUNNER_TEMP/release-tools/bin" >> "$GITHUB_PATH"
+      - name: Select the configured Cargo manifest and package
+        run: research-repo-tools release cargo-target --github-env "$GITHUB_ENV"
+      - name: Install only pinned Rust and Cargo
+        run: research-repo-tools toolchain sync --tool cargo
+      - name: Fetch all reviewed dependency graphs into the managed Cargo cache
+        run: research-repo-tools release cargo-fetch
+      - name: Reproduce the checked archive without running a verification build
+        run: >-
+          research-repo-tools toolchain run --tool cargo -- cargo package --no-verify --locked --target-dir "$RUNNER_TEMP/candidate"
+          --manifest-path "$RRT_CARGO_MANIFEST" --package "$RRT_CARGO_PACKAGE"
+      - name: Verify the original dispatch and reproduced archive
         env:
           GH_TOKEN: ${{ github.token }}
-        run: just --set release_python 'python -I' release-artifact verify --candidate "$RUNNER_TEMP/accepted-candidate"
-
+        run: research-repo-tools toolchain run --tool cargo -- research-repo-tools release workflow check-dispatch --target-dir "$RUNNER_TEMP/candidate"
       - name: Obtain a short-lived crates.io token
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
-
-      # Original main CI built default/all-feature packages without upload credentials.
-      # Repackage the source whose bytes matched that retained Cargo archive.
-      - name: Package and upload verified source without building
+      - name: Package and upload the verified source without a credential-bearing build
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: cargo publish --locked --package delaunay --registry crates-io --no-verify
-
-      - name: Check visibility even after a Cargo upload timeout
+        run: >-
+          research-repo-tools toolchain run --tool cargo -- cargo publish --locked --no-verify --registry crates-io
+          --manifest-path "$RRT_CARGO_MANIFEST" --package "$RRT_CARGO_PACKAGE"
+      - name: Verify the published checksum even after a Cargo upload timeout
         if: ${{ !cancelled() && steps.auth.outcome == 'success' }}
-        working-directory: ${{ runner.temp }}
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
-        run: |
-          research-repo-tools release visibility "$RELEASE_TAG" \
-            --repository "$GITHUB_REPOSITORY" --registry crates-io --package delaunay \
-            --required-asset "delaunay-$RELEASE_TAG-criterion-baseline.tar.gz" \
-            --target accepted-candidate/target.json --attempts 7 --interval 10
+        run: research-repo-tools release verify "$RELEASE_TAG" --attempts 7 --interval 10 --require-crate-asset --publication-only
