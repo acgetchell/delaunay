@@ -22,7 +22,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-    uses: acgetchell/research-repo-tools/.github/workflows/dependabot-approve.yml@33d5670a36607ea2454691cde035b6660d40c7cc # v0.3.0
+    uses: acgetchell/research-repo-tools/.github/workflows/dependabot-approve.yml@55a6bb47a650e1c179dba46be73d4ad93a3e1ff3 # v0.3.5
     with:
       repository: acgetchell/delaunay
       policy: >-
