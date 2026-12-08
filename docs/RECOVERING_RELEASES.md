@@ -367,9 +367,10 @@ gh api --paginate "repos/acgetchell/delaunay/actions/runs/$PUBLISHED_EVENT_RUN/a
   --jq '.artifacts[] | [.id, .name, .digest, .expired] | @tsv'
 ```
 
-Hold crates.io dispatch and give those records to the RRT maintainer. RRT v0.3.6 accepts a successful first attempt with its original receipt,
-or a setup failure before verification and retention. A rerun advances the recorded attempt.
-[RRT's setup-failure recovery](https://github.com/acgetchell/research-repo-tools/issues/317)
+Hold crates.io dispatch if the original attempt verified the release but ended without a usable receipt. Give the RRT maintainer the retained
+records. Authenticated recovery for this case is tracked in [RRT #352](https://github.com/acgetchell/research-repo-tools/issues/352).
+RRT v0.3.6 accepts a successful first attempt with its original receipt, or a
+[setup failure before verification and retention](https://github.com/acgetchell/research-repo-tools/issues/317). A rerun advances the recorded attempt.
 
 [Return to step 2.14](RELEASING.md#214-verify-the-immutable-github-release).
 
