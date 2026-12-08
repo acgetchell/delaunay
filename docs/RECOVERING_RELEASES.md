@@ -220,7 +220,8 @@ run and artifact digests. Check the candidate `acceptance.json` in the parent di
 
 Inspect `git --no-pager cat-file -t "refs/tags/$TAG"` and `git --no-pager rev-parse "refs/tags/$TAG^{}"`. An existing annotated
 tag must resolve to the accepted SHA.
-If the metadata preflight fails, land the correction through the release PR and repeat steps 2.1–2.4 for its merge commit.
+If the metadata preflight fails, apply the fix, including any `CITATION.cff` change, on a correction branch.
+Follow [corrections after acquisition](#correct-a-candidate-after-acquisition) before merging the correction PR, then repeat steps 2.1–2.4 for its merge commit.
 Use `just tag-preview "$TAG" --commit "$RELEASE_COMMIT"` to verify that commit before creating the tag.
 If evidence or the tag conflicts, reconcile it before pushing.
 
@@ -505,11 +506,12 @@ If a branch still exists, compare its head with the merged PR before deleting it
 
 ## Correct a candidate after acquisition
 
-A changed measured input, harness, workload, compiler, dependency or host invalidates the comparison. Whole-tree acceptance allows only the two declared
-outputs (`README.md` and `docs/assets/bench/release-performance.csv`) and exact receipt-bound generated files. Reuse the
-original run for a rendering failure.
+A changed measured input, harness, workload, compiler, dependency or host invalidates the comparison. Step 2.3 allows differences from the
+acquired tree only for the two declared outputs (`README.md` and `docs/assets/bench/release-performance.csv`) and exact receipt-bound generated files.
+Apply metadata corrections outside those outputs, including a `CITATION.cff` date change, before starting a fresh acquisition.
+Reuse the original run for a rendering failure.
 
-After a completed acquisition, keep its owner directory, receipts and checkpoint in place. For a new acquisition after a verified input change:
+Keep the completed acquisition’s owner directory, receipts and checkpoint in place. Use the following steps for a fresh acquisition of the corrected candidate.
 
 1. Create a sibling backup directory and record its path in the tracker.
 
