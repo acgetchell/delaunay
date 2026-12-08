@@ -444,7 +444,11 @@ def test_release_recipes_forward_shared_policy_arguments() -> None:
     assert "research-repo-tools release check" not in rendered
     strict_check = dry_run(REPO_ROOT, "release-version-check")
     assert "research-repo-tools release check --final-release" in strict_check.stdout + strict_check.stderr
-    for name, invocation in (("tag", 'just _release-controller changelog tag "$@"'), ("tag-force", 'just tag "$@" --force')):
+    for name, invocation in (
+        ("tag", 'just _release-controller changelog tag "$@"'),
+        ("tag-force", 'just tag "$@" --force'),
+        ("tag-preview", 'just tag "$@" --dry-run'),
+    ):
         command = dry_run(REPO_ROOT, name, ("v0.8.0",))
         assert invocation in command.stderr
     command = dry_run(REPO_ROOT, "changelog-release", ("v0.9.0", "2026-10-04"))

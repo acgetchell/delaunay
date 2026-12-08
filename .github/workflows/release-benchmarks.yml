@@ -95,7 +95,7 @@ jobs:
   fetch:
     needs: runtime
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: &draft-job-minutes 210
     permissions: &draft-access
       actions: read
       contents: write
@@ -113,6 +113,7 @@ jobs:
     steps:
       - &authenticate-runtime
         name: Authenticate the original runtime producer
+        timeout-minutes: 5
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -148,12 +149,14 @@ jobs:
               else true end' >/dev/null
       - &setup-receiver-uv
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        timeout-minutes: 5
         with:
           version: ${{ env.RUNTIME_UV }}
           enable-cache: false
           cache-python: false
       - &download-runtime
         name: Download the authenticated runtime bundle
+        timeout-minutes: 10
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ env.HANDOFF_ID }}
@@ -162,6 +165,7 @@ jobs:
           path: ${{ runner.temp }}/runtime-bundle
       - &install-runtime
         name: Install the producer's exact runtime wheels
+        timeout-minutes: 15
         shell: bash
         working-directory: ${{ runner.temp }}
         run: |
@@ -181,6 +185,8 @@ jobs:
           echo "$RUNNER_TEMP/release-tools/bin" >> "$GITHUB_PATH"
       - &receive-draft
         name: Retrieve exact independently selected draft assets
+        # Four assets can each use three 10-minute reads. Allow time for identity checks and backoff.
+        timeout-minutes: 150
         env:
           GH_TOKEN: ${{ github.token }}
         working-directory: ${{ runner.temp }}
@@ -190,6 +196,7 @@ jobs:
 
       - name: Upload inert candidate input
         id: upload
+        timeout-minutes: 10
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: candidate-input-${{ github.run_id }}-${{ github.run_attempt }}
@@ -199,13 +206,7 @@ jobs:
 
   verify:
     needs: [fetch, runtime]
-    env:
-      HANDOFF_PREFIX: release-runtime
-      HANDOFF_ATTEMPT: ${{ needs.runtime.outputs.attempt }}
-      HANDOFF_ID: ${{ needs.runtime.outputs.runtime-id }}
-      HANDOFF_DIGEST: ${{ needs.runtime.outputs.runtime-digest }}
-      RUNTIME_DIGEST: ${{ needs.runtime.outputs.runtime-policy }}
-      RUNTIME_UV: ${{ needs.runtime.outputs.runtime-uv }}
+    env: *original-runtime
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -219,70 +220,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Authenticate the original runtime producer
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          [[ "$HANDOFF_ID" =~ ^[1-9][0-9]*$ && "$HANDOFF_DIGEST" =~ ^[0-9a-f]{64}$ ]] || { echo 'Invalid producer artifact ID or digest' >&2; exit 1; }
-          [[ "$HANDOFF_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]] || {
-            echo 'Producer attempt changed' >&2
-            if [[ "$HANDOFF_PREFIX" == cargo-producer ]]; then
-              echo 'Select Re-run all jobs so the Cargo package producer also runs in this attempt.' >&2
-            fi
-            exit 1
-          }
-          workflow=${GITHUB_WORKFLOW_REF#"$GITHUB_REPOSITORY/"}
-          workflow=${workflow%"@$GITHUB_REF"}
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" |
-            jq -e --arg path "$workflow" '
-              if (.id|tostring) != env.GITHUB_RUN_ID or (.run_attempt|tostring) != env.HANDOFF_ATTEMPT then error("Producer run or attempt changed")
-              elif (.path != $path and .path != ($path + "@" + env.GITHUB_REF_NAME) and .path != ($path + "@" + env.GITHUB_REF)) or
-                .event != env.GITHUB_EVENT_NAME or .head_sha != env.GITHUB_SHA or .head_branch != env.GITHUB_REF_NAME
-                then error("Producer workflow, event or ref changed")
-              elif .repository.full_name != env.GITHUB_REPOSITORY or .head_repository.full_name != env.GITHUB_REPOSITORY or
-                (.repository.id|tostring) != env.GITHUB_REPOSITORY_ID or .head_repository.id != .repository.id then error("Producer repository changed")
-              else true end' >/dev/null
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$HANDOFF_ID" |
-            jq -e 'if (.id|tostring) != env.HANDOFF_ID or .name != (env.HANDOFF_PREFIX + "-" + env.GITHUB_RUN_ID + "-" + env.HANDOFF_ATTEMPT)
-                then error("Producer artifact ID or name changed")
-              elif .expired != false or (.size_in_bytes|type) != "number" or .size_in_bytes <= 0 then error("Producer artifact is expired or empty")
-              elif .digest != ("sha256:" + env.HANDOFF_DIGEST) then error("Producer artifact digest changed")
-              elif (.workflow_run | (.id|tostring) != env.GITHUB_RUN_ID or .head_sha != env.GITHUB_SHA or .head_branch != env.GITHUB_REF_NAME or
-                (.repository_id|tostring) != env.GITHUB_REPOSITORY_ID or .head_repository_id != .repository_id)
-                then error("Producer artifact belongs to a different run")
-              else true end' >/dev/null
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          version: ${{ env.RUNTIME_UV }}
-          enable-cache: false
-          cache-python: false
-      - name: Download the authenticated runtime bundle
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ env.HANDOFF_ID }}
-          digest-mismatch: error
-          merge-multiple: true
-          path: ${{ runner.temp }}/runtime-bundle
-      - name: Install the producer's exact runtime wheels
-        shell: bash
-        working-directory: ${{ runner.temp }}
-        run: |
-          set -euo pipefail
-          bundle="$RUNNER_TEMP/runtime-bundle"
-          [[ "$RUNTIME_DIGEST" =~ ^[a-f0-9]{64}$ ]] || exit 1
-          [[ "$(sha256sum < "$bundle/runtime.json" | cut -d' ' -f1)" == "$RUNTIME_DIGEST" ]] || exit 1
-          jq -ber '.packages[] | "\(.name)==\(.version) --hash=sha256:\(.sha256)"' "$bundle/runtime.json" |
-            cmp - "$bundle/requirements.txt"
-          python=$(jq -er '.context | (.python | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))) +
-            (if (.abi | test("^(cpython-|cp)[0-9]+[a-z]*t[a-z]*(-|$)")) then "t" else "" end)' "$bundle/runtime.json")
-          uv venv --no-config --managed-python --python "$python" "$RUNNER_TEMP/release-tools"
-          uv pip sync --offline --no-config --no-cache --no-index --no-build --require-hashes --strict --link-mode copy \
-            --find-links "$bundle" --python "$RUNNER_TEMP/release-tools/bin/python" "$bundle/requirements.txt"
-          "$RUNNER_TEMP/release-tools/bin/python" -I -B -m research_repo_tools release runtime verify \
-            --policy "$bundle/runtime.json" --sha256 "$RUNTIME_DIGEST" --environment "$RUNNER_TEMP/release-tools"
-          echo "$RUNNER_TEMP/release-tools/bin" >> "$GITHUB_PATH"
+      - *authenticate-runtime
+      - *setup-receiver-uv
+      - *download-runtime
+      - *install-runtime
       - name: Require this retrieval attempt
         shell: bash
         env:
@@ -343,7 +284,7 @@ jobs:
   confirm-draft:
     needs: [runtime, verify]
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: *draft-job-minutes
     permissions: *draft-access
     env: *original-runtime
     steps:

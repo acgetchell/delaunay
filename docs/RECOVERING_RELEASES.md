@@ -220,6 +220,8 @@ run and artifact digests. Check the candidate `acceptance.json` in the parent di
 
 Inspect `git --no-pager cat-file -t "refs/tags/$TAG"` and `git --no-pager rev-parse "refs/tags/$TAG^{}"`. An existing annotated
 tag must resolve to the accepted SHA.
+If the metadata preflight fails, land the correction through the release PR and repeat steps 2.1–2.4 for its merge commit.
+Use `just tag-preview "$TAG" --commit "$RELEASE_COMMIT"` to verify that commit before creating the tag.
 If evidence or the tag conflicts, reconcile it before pushing.
 
 [Return to step 2.5](RELEASING.md#25-create-the-annotated-tag).
@@ -269,6 +271,13 @@ If the response was lost, find the original **Release Benchmarks** attempt for t
 ```bash
 gh run list --repo acgetchell/delaunay --workflow release-benchmarks.yml --event workflow_dispatch --branch "$TAG" \
   --commit "$RELEASE_COMMIT" --json databaseId,attempt,status,conclusion,url
+```
+
+If the lookup returns no run, keep `benchmark-dispatch.json`, `transfer.json` and any receipt. Hold redispatch while the
+original request’s outcome is uncertain. Reconcile the history with the RRT maintainer before proceeding.
+For a confirmed original run, set `BENCHMARK_RUN_ID` to its `databaseId` and recover the receipt.
+
+```bash
 just release-benchmarks "$TAG" --recover-run "$BENCHMARK_RUN_ID"
 ```
 

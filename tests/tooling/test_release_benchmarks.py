@@ -52,6 +52,10 @@ def test_staged_attachment_uses_only_the_original_dispatch_and_verified_runtime(
     assert confirm["env"] == fetch["env"]
     assert confirm["steps"] == fetch["steps"][:-1]
     assert confirm["steps"][-1]["name"] == policy["benchmark-step"]
+    assert verify["steps"][1:5] == fetch["steps"][:4]
+    assert confirm["steps"][-1]["timeout-minutes"] > 4 * 3 * 10
+    for job in (fetch, confirm):
+        assert sum(step["timeout-minutes"] for step in job["steps"]) < job["timeout-minutes"]
     assert "cargo bench" not in WORKFLOW.read_text(encoding="utf-8")
 
 

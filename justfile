@@ -1072,6 +1072,12 @@ tag version *args:
 tag-force version *args:
     just tag "$@" --force
 
+# Preview the annotated release tag for the selected commit.
+[group('release')]
+[positional-arguments]
+tag-preview version *args:
+    just tag "$@" --dry-run
+
 # Export a shared configuration or workflow template.
 [group('build and setup')]
 [positional-arguments]
