@@ -233,9 +233,22 @@ If both match, continue to draft preparation. Retry only after a successful look
 
 ### 2.7 Wait for draft preparation
 
-A failed or uncertain writer may already have created the draft. Preserve its handoff, complete `draft-state` journal and original release ID.
-Inspect that ID using [RRT’s authenticated recovery procedure][draft-recovery]. A workflow rerun or replacement draft cannot
-substitute for the original receipt.
+Set `WRITER_RUN_ID` to the original tag-push run from [step 2.7](RELEASING.md#27-wait-for-draft-preparation).
+Inspect attempt one and record its job conclusions and artifact IDs before another attempt changes the run history.
+
+```bash
+gh run view "$WRITER_RUN_ID" --repo acgetchell/delaunay --attempt 1 --json jobs,url
+gh api --paginate "repos/acgetchell/delaunay/actions/runs/$WRITER_RUN_ID/artifacts" \
+  --jq '.artifacts[] | [.id, .name, .digest, .expired] | @tsv'
+```
+
+If `verify` succeeded and `prepare` stopped before creating a draft or reserving its journal, preserve the
+`release-runtime-<run>-1` and `draft-handoff-<run>-1` artifacts and the writer log. Hold staging and give those records,
+the tag and commit to the RRT maintainer. RRT v0.3.6 permits fresh draft state only in the original run’s first attempt.
+
+If the writer may have created a draft, preserve the complete `draft-state` journal and inspect the release and provider history independently.
+With the original release ID and journal, follow [RRT’s authenticated recovery procedure][draft-recovery].
+If there is a pending journal and no matching draft, preserve the pending intent for maintainer reconciliation.
 
 [Return to step 2.7](RELEASING.md#27-wait-for-draft-preparation).
 
@@ -260,14 +273,17 @@ just release-benchmarks "$TAG" --recover-run "$BENCHMARK_RUN_ID"
 ```
 
 RRT compares the first attempt’s `benchmark-dispatch-<run>-1` input receipt with the retained request and transfer.
-If the journal is missing, restore the commit directory backed up after staging. Reconcile ambiguous history or a superseded attempt.
+If the journal is missing, restore a backup containing the original `benchmark-dispatch.json`. A backup taken before dispatch contains
+the staged transfer only. If that is the only backup, hold dispatch, preserve the existing run and its input receipt, and reconcile
+the original request with the RRT maintainer. Reconcile ambiguous history or a superseded attempt before continuing.
 [RRT benchmark recovery][benchmark-recovery]
 
 [Return to step 2.9](RELEASING.md#29-dispatch-benchmark-verification).
 
 ### 2.10 Wait for benchmark verification
 
-Reopen the original run via [step 2.9](RELEASING.md#29-dispatch-benchmark-verification). RRT retries transient asset reads within that attempt.
+Reopen the original run via [step 2.9](RELEASING.md#29-dispatch-benchmark-verification). RRT retries transient asset reads within that attempt,
+including during the final `confirm-draft` check.
 If the attempt finishes with a failure, hold publication and preserve the draft, asset IDs, `transfer.json`, dispatch receipt and failing job log.
 In RRT v0.3.6, `--recover-run` restores a lost dispatch receipt. Approval requires the original run to have succeeded on attempt one.
 Keep the acquisition and the dispatch journal intact. Recovery after an infrastructure failure during retrieval or verification

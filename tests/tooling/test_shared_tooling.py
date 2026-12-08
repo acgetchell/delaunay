@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+import yaml
 from research_repo_tools.cli import main
 from research_repo_tools.dependency_policy import load_policy
 from research_repo_tools.just_inspect import dry_run
@@ -55,10 +56,6 @@ def test_published_pin_configuration_and_inventory() -> None:
     assert package["source"] == {"registry": "https://pypi.org/simple"}
     assert MANIFEST["tool"]["research-repo-tools"]["toolchain"]["inherit-rust"] is True
     assert tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"] == shared_rust_channel()
-    # Privileged, checkout-independent launchers have their own reviewed selectors.
-    for path in (ROOT / "justfile", *(ROOT / ".github/workflows").glob("*.yml")):
-        pins = re.findall(r"research-repo-tools==([\d.]+)", path.read_text(encoding="utf-8"))
-        assert all(pin == supplier for pin in pins), path
     reusable = (ROOT / ".github/workflows/dependabot-auto-merge.yml").read_text(encoding="utf-8")
     assert re.search(r"dependabot-approve\.yml@[0-9a-f]{40} # v" + re.escape(supplier) + r"$", reusable, re.MULTILINE)
     assert MANIFEST["tool"]["uv"]["required-version"].startswith("==")
@@ -70,6 +67,22 @@ def test_published_pin_configuration_and_inventory() -> None:
     assert "pypdf" not in {package["name"] for package in lock["package"]}
     assert "just" not in tools
     assert "cargo-update" not in tools
+
+
+@pytest.mark.parametrize(
+    ("workflow", "job"),
+    [
+        ("ci", "release-package"),
+        ("prepare-release", "verify"),
+        ("publish-crates", "verify"),
+        ("release-benchmarks", "runtime"),
+        ("verify-release", "published-release"),
+    ],
+)
+def test_release_jobs_install_the_locked_tooling_group(workflow: str, job: str) -> None:
+    jobs = yaml.safe_load((ROOT / ".github/workflows" / f"{workflow}.yml").read_bytes())["jobs"]
+    commands = [line for step in jobs[job]["steps"] for line in step.get("run", "").splitlines()]
+    assert "uv sync --locked --managed-python --only-group tooling" in commands
 
 
 @pytest.fixture
@@ -104,6 +117,15 @@ def invoke_recipe(root: Path, recipe: str, *args: str) -> tuple[subprocess.Compl
     log = root / "calls.jsonl"
     calls: list[list[str]] = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
     return result, calls
+
+
+def test_release_run_uses_external_uv_before_bootstrap(recording_recipes: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Put the recording uv first on PATH and require the installed uv to run both stages."""
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    result, calls = invoke_recipe(recording_recipes, "release-run", "--exec-uv", "", "--version")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split()[:2] == ["uv", MANIFEST["tool"]["uv"]["required-version"].removeprefix("==")]
+    assert calls == []
 
 
 @pytest.mark.parametrize("failure", [0, 1, 2])
@@ -347,6 +369,9 @@ def test_branch_review_of_verified_payload_keeps_its_report_in_scope(tmp_path: P
         ).stdout.strip()
 
     git("init", "-b", "review-base")
+    hooks = tmp_path / "empty-hooks"
+    hooks.mkdir()
+    git("config", "--local", "core.hooksPath", str(hooks))
     git("add", ".")
     git("commit", "-m", "Review base")
     base = git("rev-parse", "HEAD")

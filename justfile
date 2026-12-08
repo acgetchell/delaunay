@@ -865,6 +865,7 @@ release-review tag *args:
     just _release-controller release workflow review "$@"
 
 # Invoke a Just recipe under the reviewed exact uv, including from a mismatched shell.
+[env("RRT_RELEASE_JUST", just_executable())]
 [env("RRT_RELEASE_JUSTFILE", justfile())]
 [env("RRT_RELEASE_PATH", env("PATH"))]
 [env("RRT_RELEASE_UV", env("UV", ""))]
@@ -872,9 +873,25 @@ release-review tag *args:
 [env("RRT_RELEASE_VIRTUAL_ENV", env("VIRTUAL_ENV", ""))]
 [group('release')]
 [positional-arguments]
-[script("uv", "run", "--no-config", "--no-project", "--isolated", "--python", ">=3.11,<4", "python", "-I")]
+[script("bash", "-euo", "pipefail")]
 release-run +args:
-    import os, re, shutil, subprocess, sys, tomllib
+    checkout=$(pwd -P)
+    case "$OSTYPE" in darwin*|msys*|cygwin*) shopt -s nocasematch ;; esac
+    release_uv=
+    while IFS= read -r candidate; do
+        [[ "$candidate" == /* && "$candidate" != "$checkout/"* ]] || continue
+        directory=$(cd -P -- "${candidate%/*}" && pwd -P) || continue
+        resolved=$(command -p realpath "$candidate") || continue
+        [[ "$directory/" != "$checkout/"* && "$resolved" != "$checkout/"* ]] || continue
+        release_uv=$resolved
+        break
+    done < <(type -aP uv)
+    if [[ -z "$release_uv" ]]; then
+        echo 'release-run requires uv outside the checkout on an absolute PATH entry' >&2
+        exit 1
+    fi
+    bootstrap=$(command -p cat <<'PY'
+    import os, re, subprocess, sys, tomllib
     from pathlib import Path
     with open("pyproject.toml", "rb") as manifest:
         tool = tomllib.load(manifest).get("tool")
@@ -891,33 +908,33 @@ release-run +args:
         else:
             os.environ.pop(key, None)
     selected = os.environ.pop("RRT_RELEASE_JUSTFILE")
-    args = sys.argv[1:]
-    uv_executable = "uv"
+    just_executable = os.environ.pop("RRT_RELEASE_JUST")
+    uv_executable, *args = sys.argv[1:]
+    checkout = Path(selected).resolve().parent
+    entries = (Path(entry) for entry in os.get_exec_path())
+    os.environ["PATH"] = os.pathsep.join([
+        str(Path(uv_executable).parent),
+        *(str(path) for path in entries if path.is_absolute() and not path.is_relative_to(checkout) and not path.resolve().is_relative_to(checkout)),
+    ])
+    if os.name == "nt":
+        os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"
     if args[0] == "--exec-uv":
         if len(args) < 3:
             sys.exit("release-run --exec-uv requires an environment argument and a uv command")
         environment, *arguments = args[1:]
-        checkout = Path(selected).resolve().parent
-        entries = (Path(entry) for entry in os.get_exec_path())
-        os.environ["PATH"] = os.pathsep.join(
-            str(path) for path in entries
-            if path.is_absolute() and not path.is_relative_to(checkout) and not path.resolve().is_relative_to(checkout)
-        )
-        if os.name == "nt":
-            os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"
-        uv_executable = shutil.which("uv")
-        if not uv_executable or Path(uv_executable).resolve().is_relative_to(checkout):
-            sys.exit("release-run requires uv outside the checkout on an absolute PATH entry")
         if environment:
             os.environ["VIRTUAL_ENV"] = environment
         command = [uv_executable, *arguments]
     else:
-        command = ["just", "--justfile", selected, *args]
+        command = [just_executable, "--justfile", selected, *args]
     if subprocess.check_output([uv_executable, "--version"], text=True).split()[:2] != ["uv", pin[2:]]:
         if args[0] == "--exec-uv":
             command = ["uv", *arguments]
         command = [uv_executable, "tool", "run", "--no-config", "--isolated", "--from", "uv" + pin, "--", *command]
     sys.exit(subprocess.run(command).returncode)
+    PY
+    )
+    exec "$release_uv" run --no-config --no-project --isolated --python '>=3.11,<4' python -I -c "$bootstrap" "$release_uv" "$@"
 
 # Stage the signed crate and original benchmark archive on the authenticated draft.
 [group('release')]

@@ -327,11 +327,21 @@ Wait for required hosted checks and reviews on the final revision. Merge through
 Set `RELEASE_COMMIT` to the full merge SHA from the release PR. Work from a clean checkout at that exact commit through tagging.
 
 ```bash
-git switch main
-git pull --ff-only origin main
-git --no-pager show --no-patch "$RELEASE_COMMIT"
-test "$(git --no-pager rev-parse HEAD)" = "$RELEASE_COMMIT"
-test -z "$(git --no-pager status --porcelain --untracked-files=all)"
+(
+  set -e
+  git switch main
+  git pull --ff-only origin main
+  git --no-pager show --no-patch "$RELEASE_COMMIT"
+  if [[ "$(git --no-pager rev-parse HEAD)" != "$RELEASE_COMMIT" ]]; then
+    echo 'Stop at step 2.1. HEAD differs from the release PR merge commit.' >&2
+    exit 1
+  fi
+  changes=$(git --no-pager status --porcelain --untracked-files=all)
+  if [[ -n "$changes" ]]; then
+    echo 'Stop at step 2.1. The release checkout has local changes.' >&2
+    exit 1
+  fi
+)
 ```
 
 [Recovery for step 2.1](RECOVERING_RELEASES.md#21-check-out-the-merge-commit).
@@ -434,6 +444,7 @@ just release-benchmarks "$TAG"
 ```
 
 Keep the run URL. RRT records the request in `benchmark-dispatch.json` and its run ID in `benchmark-dispatch.run.json` beside the transfer.
+Back up the commit directory again after the dispatch command returns, including the original request and any receipt.
 
 [Recovery for step 2.9](RECOVERING_RELEASES.md#29-dispatch-benchmark-verification).
 

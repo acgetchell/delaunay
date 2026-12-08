@@ -19,6 +19,14 @@ SHA = "a" * 40
 PLANNER = "Assert source and verify original signed evidence"
 
 
+@pytest.mark.parametrize(("tag", "status"), [(TAG, 0), ("v10.20.0", 0), ("v0.08.4", 1), ("v0.8.4-rc.1", 1), ("v0.8.4+build", 1)])
+def test_tag_guard_runs_before_runtime_setup(tmp_path: Path, tag: str, status: int) -> None:
+    step = yaml.safe_load(WORKFLOW.read_bytes())["jobs"]["verify"]["steps"][0]
+    assert step["name"] == "Check the stable release tag"
+    result = run_command("bash", ["-euc", step["run"]], cwd=tmp_path, env=os.environ | {"GITHUB_REF_NAME": tag}, check=False)
+    assert result.returncode == status, result.stderr
+
+
 @pytest.mark.parametrize("source", ["main", "moved-tag", "outside-main"])
 def test_original_source_shell_checks_tag_before_planning(tmp_path: Path, source: str) -> None:
     """Use the real workflow shell and installed planner, with synthetic Git and provider observations."""

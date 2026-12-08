@@ -25,6 +25,13 @@ jobs:
       artifact: ${{ steps.handoff.outputs.artifact-id }}
       digest: ${{ steps.handoff.outputs.artifact-digest }}
     steps:
+      - name: Check the stable release tag
+        shell: bash
+        run: |
+          if ! [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo 'Draft preparation requires a stable vMAJOR.MINOR.PATCH tag.' >&2
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
