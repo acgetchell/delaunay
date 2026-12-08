@@ -532,6 +532,12 @@ Keep the completed acquisition’s owner directory, receipts and checkpoint in p
    At [step 1.10](RELEASING.md#110-acquire-release-benchmarks), run `just performance-release --checkpoint "$NEW_CHECKPOINT"`.
    For an interruption, use the same owner and `just performance-resume --checkpoint "$NEW_CHECKPOINT"`.
 
+4. Repeat [step 1.12](RELEASING.md#112-preview-the-readme-snapshot) to preview the README snapshot from the new retained run.
+
+5. Repeat [step 1.13](RELEASING.md#113-publish-the-readme-snapshot) to regenerate the README table and CSV from that run.
+
+6. Before merging the correction PR, review its `README.md` benchmark table and `docs/assets/bench/release-performance.csv` against the new run’s report.
+
 A corrected merge commit needs its own native and benchmark acceptance.
 
 A series change requires its own measurement declaration, explicit first release and native case inventory.
