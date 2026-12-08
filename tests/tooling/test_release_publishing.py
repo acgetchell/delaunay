@@ -290,11 +290,51 @@ def test_upload_requires_a_receipt_from_the_published_github_event() -> None:
     assert "github.repository == 'acgetchell/delaunay'" in job["if"]
     assert "!github.event.release.draft" in job["if"]
     assert "!github.event.release.prerelease" in job["if"]
-    verify, retain = job["steps"][-2:]
+    verify, upload, retry, retain = job["steps"][-4:]
     assert 'release workflow event-receipt --output "$RUNNER_TEMP/published-release.json"' in verify["run"]
-    assert retain["with"]["name"] == "published-release-${{ github.run_id }}-${{ github.run_attempt }}"
-    assert retain["with"]["path"] == "${{ runner.temp }}/published-release.json"
-    assert retain["with"]["if-no-files-found"] == "error"
+    assert upload["with"]["name"] == "published-release-${{ github.run_id }}-${{ github.run_attempt }}"
+    assert upload["with"]["path"] == "${{ runner.temp }}/published-release.json"
+    assert upload["with"]["if-no-files-found"] == "error"
+    assert upload["with"]["overwrite"] is False
+    assert retry["uses"] == upload["uses"]
+    assert retry["with"] == upload["with"]
+    assert retry["if"] == "steps.upload.outcome == 'failure'"
+    assert upload["continue-on-error"] is retry["continue-on-error"] is True
+    assert retain["name"] == "Retain published release receipt"
+    assert upload["id"] == "upload"
+    assert retry["id"] == "retry"
+    assert retain["env"]["UPLOAD"] == "${{ steps.upload.outcome }}"
+    assert retain["env"]["RETRY"] == "${{ steps.retry.outcome }}"
+
+
+@pytest.mark.parametrize("case", ["uploaded", "retried", "lost-response", "different-receipt", "absent"])
+def test_original_event_receipt_retention(tmp_path: Path, case: str) -> None:
+    """Only a successful upload or identical bytes from the original run count as retained."""
+    workflow = yaml.safe_load((WORKFLOW.parent / "verify-release.yml").read_bytes())
+    step = workflow["jobs"]["published-release"]["steps"][-1]
+    original = tmp_path / "published-release.json"
+    original.write_bytes(b'{"release_id":42,"attempt":"1"}\n')
+    if case in {"lost-response", "different-receipt"}:
+        retained = tmp_path / "retained-receipt"
+        retained.mkdir()
+        (retained / original.name).write_bytes(original.read_bytes() if case == "lost-response" else b"other")
+    provider = """gh() {
+        [[ "$CASE" != uploaded && "$CASE" != retried ]] || return 91
+        [[ "$*" == "run download 123 --repo acgetchell/delaunay --name published-release-123-1 --dir $RUNNER_TEMP/retained-receipt" ]] || return 92
+        [[ "$CASE" != absent ]] || return 93
+    }
+"""
+    env = os.environ | {
+        "CASE": case,
+        "GITHUB_RUN_ID": "123",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_REPOSITORY": "acgetchell/delaunay",
+        "RUNNER_TEMP": tmp_path.as_posix(),
+        "UPLOAD": "success" if case == "uploaded" else "failure",
+        "RETRY": {"uploaded": "skipped", "retried": "success"}.get(case, "failure"),
+    }
+    result = run_command("bash", ["-euc", provider + step["run"]], cwd=tmp_path, env=env, check=False)
+    assert result.returncode == {"different-receipt": 1, "absent": 93}.get(case, 0), result.stderr
 
 
 @pytest.mark.parametrize("failure", ["none", "incomplete crate", "wrong checksum", "unpublished"])

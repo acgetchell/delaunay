@@ -22,7 +22,7 @@ def test_staged_attachment_uses_only_the_original_dispatch_and_verified_runtime(
     assert policy["benchmark-asset"] == "delaunay-v{version}-criterion-baseline.tar.gz"
     workflow = yaml.safe_load(WORKFLOW.read_bytes())
     jobs = workflow["jobs"]
-    assert set(jobs) == {"runtime", "fetch", "verify"}
+    assert set(jobs) == {"runtime", "fetch", "verify", "confirm-draft"}
     assert set(workflow[True]["workflow_dispatch"]["inputs"]) == {"tag", "digest", "transfer"}
     assert workflow["concurrency"]["cancel-in-progress"] is False
     runtime = jobs["runtime"]
@@ -46,6 +46,12 @@ def test_staged_attachment_uses_only_the_original_dispatch_and_verified_runtime(
     assert validation["env"]["HANDOFF_DIGEST"] == "${{ needs.fetch.outputs.artifact-digest }}"
     assert validation["env"]["HANDOFF_ID"] == "${{ needs.fetch.outputs.artifact-id }}"
     assert "release workflow check-benchmark" in verify["steps"][-1]["run"]
+    confirm = jobs[policy["benchmark-job"]]
+    assert confirm["needs"] == ["runtime", "verify"]
+    assert confirm["permissions"] == fetch["permissions"]
+    assert confirm["env"] == fetch["env"]
+    assert confirm["steps"] == fetch["steps"][:-1]
+    assert confirm["steps"][-1]["name"] == policy["benchmark-step"]
     assert "cargo bench" not in WORKFLOW.read_text(encoding="utf-8")
 
 

@@ -45,7 +45,7 @@ def invalid_index_payload(record: dict[str, Any], failure: str) -> str:
     return payload
 
 
-@pytest.mark.parametrize("failure", ["duplicate", "missing", "extra", "path", "bool-id", "digest", "alias", "attached", "nonfinite"])
+@pytest.mark.parametrize("failure", ["duplicate", "missing", "extra", "path", "bool-id", "digest", "alias", "attached", "archive-digest", "nonfinite"])
 def test_invalid_published_index(failure: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     target = ReleaseTarget(benchmark_history.REPOSITORY, TAG, 42, SHA, TAG)
     archive = f"delaunay-{TAG}-criterion-baseline.tar.gz"
@@ -53,6 +53,8 @@ def test_invalid_published_index(failure: str, tmp_path: Path, monkeypatch: pyte
         role: {"name": role, "id": index, "sha256": "d" * 64} for index, role in enumerate(("policy", "publication", "acceptance", "archive", "attached"), 1)
     }
     assets["attached"]["name"] = archive
+    if failure == "archive-digest":
+        assets["attached"]["sha256"] = "e" * 64
     record: dict[str, Any] = {
         "schema": 1,
         "target": json.loads(serialize_release_target(target)),
@@ -81,6 +83,7 @@ def test_invalid_published_index(failure: str, tmp_path: Path, monkeypatch: pyte
         "digest": "full SHA-256",
         "alias": "asset identity",
         "attached": "asset identity",
+        "archive-digest": "published archive or publication receipt differs from its original digest",
         "nonfinite": "nonfinite JSON number",
     }
 

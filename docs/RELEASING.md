@@ -281,12 +281,13 @@ Retain the result for the same preparation commit.
 
 ### 1.22 Review the outgoing changes
 
+Before sending the diff to CodeRabbit, confirm that the branch changes, staged and unstaged edits, and non-ignored untracked files all belong to this release.
+
 ```bash
 just review origin/main
 ```
 
-Confirm that the branch, working tree and non-ignored untracked files are all in scope. Run the included CodeRabbit review.
-Retain the terminal result and the
+Retain the terminal result of the included review and the
 [receipt-backed review](dev/commands.md#local-coderabbit-review) for any large raw payload assigned to preflight.
 
 [Recovery for step 1.22](RECOVERING_RELEASES.md#122-review-the-outgoing-changes).
@@ -447,6 +448,7 @@ gh run watch "$BENCHMARK_RUN_ID" --repo acgetchell/delaunay --exit-status
 ```
 
 Require attempt one to succeed. Its verifier authenticates the staged archive against the retained acquisition and the staged crate against signed CI bytes.
+The final `confirm-draft` job reads the draft again and checks every asset ID and digest against the original transfer.
 
 [Recovery for step 2.10](RECOVERING_RELEASES.md#210-wait-for-benchmark-verification).
 

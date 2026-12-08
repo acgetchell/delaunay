@@ -629,14 +629,15 @@ def assert_published_candidate_reader(owner: Path, accepted: Path, artifact: Pat
         destination.write_bytes(data)
 
     with monkeypatch.context() as patch:
-        patch.setattr(benchmark_history, "lookup_release", lambda *_args: release)
+        reordered = replace(release, body="Updated release notes", assets=release.assets[::-1], asset_states=release.asset_states[::-1])
+        observations = iter((release, reordered))
+        patch.setattr(benchmark_history, "lookup_release", lambda *_args: next(observations))
         patch.setattr(benchmark_history, "download_release_asset", download)
         evidence = benchmark_history.read_published_archive(artifact.parent, target.tag, target.commit, artifact, directory)
         assert evidence.payload == (owner / "run.json").read_bytes()
         assert dict(evidence.sources)["current"].revision == "a" * 40
         changed = replace(release, assets=tuple((name, identifier + 100, size, digest) for name, identifier, size, digest in release.assets))
         observations = iter((release, changed))
-        patch.setattr(benchmark_history, "lookup_release", lambda *_args: next(observations))
         with pytest.raises(ValueError, match="immutable release changed"):
             benchmark_history.read_published_archive(artifact.parent, target.tag, target.commit, artifact, directory)
 
@@ -741,11 +742,10 @@ def test_consumer_preparation_strict_promotion_and_readme_publication(tmp_path: 
     assert readme.endswith("\nsuffix\n")
     assert ("Baseline v0.8.2" in readme) == (not inaugural)
     assert "Current v0.8.3" in readme
-    assert "5D construction (12 vertices)" in readme
+    measurements = "100<br>[90, 110]" if inaugural else "100<br>[90, 110] | 100<br>[90, 110] | 1"
+    assert f"| 5D construction (12 vertices) | {measurements} |" in readme.splitlines()
     assert ("Baseline / current" in readme) == (not inaugural)
     assert "Selection coverage:" in readme
-    assert "90" in readme
-    assert "110" in readme
     assert (tmp_path / "docs/assets/bench/release-performance.csv").is_file()
     run_command(
         "uv",

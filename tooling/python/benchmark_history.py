@@ -3,13 +3,17 @@
 import hashlib
 import json
 import re
-from dataclasses import dataclass
-lazy from pathlib import Path
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
 
 from research_repo_tools.candidate_reuse import acquisition_assertion_digest, parse_candidate_policy, verify_candidate_archive
 from research_repo_tools.release_assets import GitHubRelease, ReleaseTarget, download_release_asset, lookup_release, parse_release_target
 from research_repo_tools.release_validation import parse_release_json
-lazy from research_repo_tools.evidence import Evidence
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from research_repo_tools.evidence import Evidence
 
 REPOSITORY = "acgetchell/delaunay"
 
@@ -87,6 +91,16 @@ def _staged_files(release: GitHubRelease, archive: str) -> _ArchiveFiles:
     return _ArchiveFiles(files["policy.json"], files["acceptance.json"], files[archive])
 
 
+def _archive_snapshot(release: GitHubRelease) -> GitHubRelease:
+    """Normalize editable release notes and asset listing order for comparison."""
+    return replace(
+        release,
+        body=None,
+        assets=tuple(sorted(release.assets, key=lambda asset: asset[1])),
+        asset_states=tuple(sorted(release.asset_states)),
+    )
+
+
 def read_published_archive(root: Path, tag: str, commit: str, archive: Path, directory: Path) -> Evidence:
     """Check historical measurements against their published policy, acceptance, and release identity."""
     release = lookup_release(root, REPOSITORY, tag)
@@ -113,7 +127,8 @@ def read_published_archive(root: Path, tag: str, commit: str, archive: Path, dir
         msg = "published policy differs from the original acquisition assertion"
         raise ValueError(msg)
     evidence = verify_candidate_archive(archive, policy, (directory / "acceptance.json").read_bytes(), target=target)
-    if lookup_release(root, REPOSITORY, tag) != release:
+    current = lookup_release(root, REPOSITORY, tag)
+    if _archive_snapshot(current) != _archive_snapshot(release):
         msg = "immutable release changed during archive inspection"
         raise ValueError(msg)
     return evidence

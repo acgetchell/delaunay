@@ -364,8 +364,8 @@ def test_branch_review_of_verified_payload_keeps_its_report_in_scope(tmp_path: P
     write_stub(
         binaries,
         "uv",
-        "import os, sys\nassert sys.argv[1:6] == ['run', '--locked', '--group', 'dev', 'research-repo-tools']\n"
-        "os.execv(sys.executable, [sys.executable, '-I', '-m', 'research_repo_tools', *sys.argv[6:]])\n",
+        "import subprocess, sys\nassert sys.argv[1:6] == ['run', '--locked', '--group', 'dev', 'research-repo-tools']\n"
+        "raise SystemExit(subprocess.run([sys.executable, '-I', '-m', 'research_repo_tools', *sys.argv[6:]], check=False).returncode)\n",
     )
     write_stub(
         binaries,

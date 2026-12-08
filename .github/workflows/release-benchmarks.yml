@@ -96,10 +96,10 @@ jobs:
     needs: runtime
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    permissions:
+    permissions: &draft-access
       actions: read
       contents: write
-    env:
+    env: &original-runtime
       HANDOFF_PREFIX: release-runtime
       HANDOFF_ATTEMPT: ${{ needs.runtime.outputs.attempt }}
       HANDOFF_ID: ${{ needs.runtime.outputs.runtime-id }}
@@ -111,7 +111,8 @@ jobs:
       artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
       attempt: ${{ github.run_attempt }}
     steps:
-      - name: Authenticate the original runtime producer
+      - &authenticate-runtime
+        name: Authenticate the original runtime producer
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -145,19 +146,22 @@ jobs:
                 (.repository_id|tostring) != env.GITHUB_REPOSITORY_ID or .head_repository_id != .repository_id)
                 then error("Producer artifact belongs to a different run")
               else true end' >/dev/null
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - &setup-receiver-uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: ${{ env.RUNTIME_UV }}
           enable-cache: false
           cache-python: false
-      - name: Download the authenticated runtime bundle
+      - &download-runtime
+        name: Download the authenticated runtime bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ env.HANDOFF_ID }}
           digest-mismatch: error
           merge-multiple: true
           path: ${{ runner.temp }}/runtime-bundle
-      - name: Install the producer's exact runtime wheels
+      - &install-runtime
+        name: Install the producer's exact runtime wheels
         shell: bash
         working-directory: ${{ runner.temp }}
         run: |
@@ -175,7 +179,8 @@ jobs:
           "$RUNNER_TEMP/release-tools/bin/python" -I -B -m research_repo_tools release runtime verify \
             --policy "$bundle/runtime.json" --sha256 "$RUNTIME_DIGEST" --environment "$RUNNER_TEMP/release-tools"
           echo "$RUNNER_TEMP/release-tools/bin" >> "$GITHUB_PATH"
-      - name: Retrieve exact independently selected draft assets
+      - &receive-draft
+        name: Retrieve exact independently selected draft assets
         env:
           GH_TOKEN: ${{ github.token }}
         working-directory: ${{ runner.temp }}
@@ -334,3 +339,16 @@ jobs:
         run: >-
           python -I -B -m research_repo_tools toolchain run --tool cargo --
           research-repo-tools release workflow check-benchmark --directory "$RUNNER_TEMP/incoming-candidate"
+
+  confirm-draft:
+    needs: [runtime, verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions: *draft-access
+    env: *original-runtime
+    steps:
+      - *authenticate-runtime
+      - *setup-receiver-uv
+      - *download-runtime
+      - *install-runtime
+      - *receive-draft

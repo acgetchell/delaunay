@@ -239,9 +239,6 @@ substitute for the original receipt.
 
 [Return to step 2.7](RELEASING.md#27-wait-for-draft-preparation).
 
-<a id="29-stage-the-benchmark-assets"></a>
-<a id="recover-staging"></a>
-
 ### 2.8 Stage the crate and benchmark assets
 
 Retry `just release-stage` from the same clean checkout and handoff. RRT uses `staging.json` to resume uploads against the original asset IDs.
@@ -250,8 +247,6 @@ If the original writer failed after creating the draft, independently confirm it
 A conflicting digest or release ID needs reconciliation before proceeding. [RRT draft recovery][draft-recovery]
 
 [Return to step 2.8](RELEASING.md#28-stage-the-crate-and-benchmark-assets).
-
-<a id="210-dispatch-benchmark-attachment"></a>
 
 ### 2.9 Dispatch benchmark verification
 
@@ -270,8 +265,6 @@ If the journal is missing, restore the commit directory backed up after staging.
 
 [Return to step 2.9](RELEASING.md#29-dispatch-benchmark-verification).
 
-<a id="211-wait-for-benchmark-attachment"></a>
-
 ### 2.10 Wait for benchmark verification
 
 Reopen the original run via [step 2.9](RELEASING.md#29-dispatch-benchmark-verification). RRT retries transient asset reads within that attempt.
@@ -281,8 +274,6 @@ Keep the acquisition and the dispatch journal intact. Recovery after an infrastr
 is tracked in [RRT #351](https://github.com/acgetchell/research-repo-tools/issues/351).
 
 [Return to step 2.10](RELEASING.md#210-wait-for-benchmark-verification).
-
-<a id="28-inspect-the-prepared-draft"></a>
 
 ### 2.11 Inspect the staged draft
 
@@ -297,8 +288,6 @@ Reconcile missing or changed assets against the original [staging journal](#28-s
 Review notes and title against the changelog and original receipt.
 
 [Return to step 2.11](RELEASING.md#211-inspect-the-staged-draft).
-
-<a id="212-review-the-draft-assets"></a>
 
 ### 2.12 Record the draft review
 
@@ -340,8 +329,22 @@ TARGET_DIR=$(mktemp -d) &&
   just release-recover-event "$TAG" --run-id "$PUBLISHED_EVENT_RUN" --target-dir "$TARGET_DIR"
 ```
 
-Preserve `recovered-event.json` in the commit handoff. Other failures, missing native evidence, or mismatched digests require reconciliation
-against the original immutable release before dispatch.
+Preserve `recovered-event.json` in the commit handoff.
+
+After successful verification, the job retries a failed upload once in the same attempt using the original name and bytes.
+If neither upload reports success, it checks the stored receipt against the verified file. If retention still fails,
+inspect the original attempt and its artifacts. Keep the run ID, release ID, tag, commit,
+logs and signed handoff. Record the artifact ID and digest if an upload appeared despite the failure.
+
+```bash
+gh run view "$PUBLISHED_EVENT_RUN" --repo acgetchell/delaunay --attempt 1
+gh api --paginate "repos/acgetchell/delaunay/actions/runs/$PUBLISHED_EVENT_RUN/artifacts" \
+  --jq '.artifacts[] | [.id, .name, .digest, .expired] | @tsv'
+```
+
+Hold crates.io dispatch and give those records to the RRT maintainer. RRT v0.3.6 accepts a successful first attempt with its original receipt,
+or a setup failure before verification and retention. A rerun advances the recorded attempt.
+[RRT's setup-failure recovery](https://github.com/acgetchell/research-repo-tools/issues/317)
 
 [Return to step 2.14](RELEASING.md#214-verify-the-immutable-github-release).
 
@@ -400,7 +403,9 @@ If approval already started the publisher, continue to [step 2.19](RELEASING.md#
 
 Inspect the original `publish` job and exact crates.io version. If the version is visible,
 proceed to [registry verification](RELEASING.md#220-verify-registry-availability).
-For a stopped publisher, first verify absence. Then rerun all jobs of the original deployment, so verification and approval belong to the same attempt.
+For a stopped publisher, set `REGISTRY_RUN_ID` to the `databaseId` of the original **Publish to crates.io** run for this tag and commit
+from the [step 2.16 dispatch history](#216-dispatch-publication-to-cratesio). Verify the version is absent, then rerun all jobs of that
+deployment so verification and approval belong to the same attempt.
 
 ```bash
 uv run --locked --no-sync --group dev research-repo-tools release registry "$TAG" --expect absent &&
@@ -478,9 +483,28 @@ A changed measured input, harness, workload, compiler, dependency or host invali
 outputs (`README.md` and `docs/assets/bench/release-performance.csv`) and exact receipt-bound generated files. Reuse the
 original run for a rendering failure.
 
-Preserve the previous acquisition directory, receipts and checkpoint. For a new acquisition after a verified input change, choose a fresh absolute
-`RRT_RELEASE_ACQUISITION` and checkpoint for the corrected preparation and acquisition. Record both paths in the tracker.
-Return to [benchmark preparation](RELEASING.md#19-prepare-the-benchmark-comparison). A corrected merge commit needs its own native and benchmark acceptance.
+After a completed acquisition, keep its owner directory, receipts and checkpoint in place. For a new acquisition after a verified input change:
+
+1. Create a sibling backup directory and record its path in the tracker.
+
+   ```bash
+   SCRATCH_BACKUP=$(mktemp -d "../delaunay-$TAG-scratch.XXXXXXXX") && printf '%s\n' "$SCRATCH_BACKUP"
+   ```
+
+2. Save the old preparation and move its completed payload and evidence together. If interrupted, check the scratch and backup directories for each file
+   and finish the move into the same backup. To resume the old acquisition, restore all three files to their original paths with the old owner and checkpoint.
+
+   ```bash
+   cp -p target/bench-reports/preparation.json "$SCRATCH_BACKUP/" &&
+     mv target/bench-reports/performance.run.json target/bench-reports/performance.evidence.json "$SCRATCH_BACKUP/"
+   ```
+
+3. Export a fresh absolute `RRT_RELEASE_ACQUISITION` and set `NEW_CHECKPOINT` to an unused checkpoint path below `target/bench-reports/`.
+   Record both in the tracker. At [step 1.9](RELEASING.md#19-prepare-the-benchmark-comparison), run `just performance-prepare --checkpoint "$NEW_CHECKPOINT"`.
+   At [step 1.10](RELEASING.md#110-acquire-release-benchmarks), run `just performance-release --checkpoint "$NEW_CHECKPOINT"`.
+   For an interruption, use the same owner and `just performance-resume --checkpoint "$NEW_CHECKPOINT"`.
+
+A corrected merge commit needs its own native and benchmark acceptance.
 
 A series change requires its own measurement declaration, explicit first release and native case inventory.
 The first release reports absolute timings with intervals. A compatible successor uses the schema-6 paired schedule. [Benchmark series policy][series]
