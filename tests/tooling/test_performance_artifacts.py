@@ -5,7 +5,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
-from research_repo_tools.complete_runs import CompletePolicy, parse_policy, serialize_policy
+from research_repo_tools.complete_runs import CompletePolicy, PerCaseCounts, UniformCount, parse_policy, serialize_policy
 from research_repo_tools.criterion import COMPARISON_SCHEMA, SAMPLE_SCHEMA, ConfidenceInterval, Estimate, Sample, parse_comparison, serialize_sample
 from research_repo_tools.criterion_inventory import CriterionInventory, parse_inventory, serialize_inventory
 from research_repo_tools.evidence import Evidence, Provenance, parse_evidence, serialize_evidence, sha256
@@ -425,12 +425,8 @@ def test_loader_rejects_count_policies_that_contradict_matching_plans(side: str,
     original.require_promotable()
     evidence = dict(original.measurements)[side]
     policy = parse_policy(dict(evidence.sources[0][1].context)["delaunay.sampling-policy"].encode())
-    changed_policy = (
-        replace(policy, sample_count=None, sample_counts=tuple((name, 2 if index == 0 else 100) for index, name in enumerate(policy.expected)))
-        if per_case
-        else replace(policy, sample_count=2)
-    )
-    changed = measurement_with_policy(evidence, changed_policy)
+    sampling = PerCaseCounts(tuple((name, 2 if index == 0 else 100) for index, name in enumerate(policy.expected))) if per_case else UniformCount(2)
+    changed = measurement_with_policy(evidence, replace(policy, sampling=sampling))
 
     with pytest.raises(ValueError, match="sampling policies contradict matching measurement plans"):
         load_bundle_bytes(*serialize_changed_measurement(original, side, changed), source="contradictory sample counts")
@@ -440,7 +436,7 @@ def test_loader_accepts_equivalent_uniform_and_per_case_counts() -> None:
     original = retained_bundle()
     evidence = dict(original.measurements)["current"]
     policy = parse_policy(dict(evidence.sources[0][1].context)["delaunay.sampling-policy"].encode())
-    changed = measurement_with_policy(evidence, replace(policy, sample_count=None, sample_counts=tuple((name, 100) for name in policy.expected)))
+    changed = measurement_with_policy(evidence, replace(policy, sampling=PerCaseCounts(tuple((name, 100) for name in policy.expected))))
 
     loaded = load_bundle_bytes(*serialize_changed_measurement(original, "current", changed), source="equivalent sample counts")
 
@@ -457,7 +453,7 @@ def test_loader_retains_different_counts_when_plans_are_non_comparable() -> None
     )
     evidence = dict(original.measurements)["current"]
     policy = parse_policy(dict(evidence.sources[0][1].context)["delaunay.sampling-policy"].encode())
-    changed = measurement_with_policy(evidence, replace(policy, sample_count=2))
+    changed = measurement_with_policy(evidence, replace(policy, sampling=UniformCount(2)))
 
     loaded = load_bundle_bytes(*serialize_changed_measurement(original, "current", changed), source="different measurement plans")
 
@@ -488,7 +484,7 @@ def test_retained_policy_comparison_projects_onto_shared_targets(missing_side: s
     policy = parse_policy(dict(evidence.sources[0][1].context)["delaunay.sampling-policy"].encode())
     changed = measurement_with_policy(
         evidence,
-        replace(policy, sample_count=None, sample_counts=tuple((name, 2 if name == extra.benchmark_id else 100) for name in policy.expected)),
+        replace(policy, sampling=PerCaseCounts(tuple((name, 2 if name == extra.benchmark_id else 100) for name in policy.expected))),
     )
 
     loaded = load_bundle_bytes(*serialize_changed_measurement(transitioning, full_side, changed), source="supported target transition")
@@ -701,7 +697,7 @@ def test_five_to_three_target_transition_preserves_shared_sampling_checks(shared
     shared_ids = {row.benchmark_id for row in original.rows}
     changed = measurement_with_policy(
         baseline,
-        replace(policy, sample_count=None, sample_counts=tuple((name, shared_sample_count if name in shared_ids else 2) for name in policy.expected)),
+        replace(policy, sampling=PerCaseCounts(tuple((name, shared_sample_count if name in shared_ids else 2) for name in policy.expected))),
     )
     payload, manifest = serialize_changed_measurement(transitioning, "baseline", changed)
 

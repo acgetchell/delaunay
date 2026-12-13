@@ -16,7 +16,7 @@ import yaml
 from research_repo_tools import changelog, config, dependency_provenance, release_assets, release_publishing
 from research_repo_tools.cli import main
 from research_repo_tools.process import run_command
-from research_repo_tools.registry import RegistryVersion
+from research_repo_tools.registry import AbsentVersion, PublishedCrate, RegistryVersion
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -161,13 +161,14 @@ def release_event(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, 
         title=TAG,
         body=changelog.notes(POLICY, TAG)[0],
         assets=((f"delaunay-{TAG}-criterion-baseline.tar.gz", 7, 100, "digest"),),
+        asset_states=((7, "uploaded"),),
     )
     monkeypatch.setattr(release_publishing, "lookup_release", lambda *_args: release)
 
     def published(root: Path, *, packages: tuple[str, ...] | None = None) -> tuple[dependency_provenance.DependencyIdentity, ...]:
         assert root == ROOT
         assert packages == ("research-repo-tools",)
-        return (dependency_provenance.DependencyIdentity("research-repo-tools", "0.3.6", "https://pypi.org/simple"),)
+        return (dependency_provenance.DependencyIdentity("research-repo-tools", "0.3.7", "https://pypi.org/simple"),)
 
     monkeypatch.setattr(dependency_provenance, "check_release_dependencies", published)
     return {"event": event, "path": event_file, "checks": checks}
@@ -350,13 +351,14 @@ def test_registry_verification_binds_checksum_to_uploaded_crate(
     release = replace(
         observed,
         assets=(*observed.assets, (f"delaunay-{VERSION}.crate", 8, 99, "c" * 64)),
-        asset_states=((7, "uploaded"), (8, "new" if failure == "incomplete crate" else "uploaded")),
+        asset_states=(*observed.asset_states, (8, "new" if failure == "incomplete crate" else "uploaded")),
     )
     monkeypatch.setattr(release_publishing, "lookup_release", lambda *_: release)
 
     def registry(name: str, package: str, version: str, *, attempts: int, interval: int) -> RegistryVersion:
         assert (name, package, version, attempts, interval) == ("crates-io", "delaunay", VERSION, 7, 10)
-        return RegistryVersion("crates-io", package, version, present=failure != "unpublished", checksum=("d" if failure == "wrong checksum" else "c") * 64)
+        status = AbsentVersion("crates-io") if failure == "unpublished" else PublishedCrate(("d" if failure == "wrong checksum" else "c") * 64)
+        return RegistryVersion(package=package, version=version, status=status)
 
     monkeypatch.setattr(release_publishing, "wait_for_version", registry)
     status = main(["--root", str(ROOT), *result.stdout.splitlines()])

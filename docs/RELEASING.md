@@ -671,7 +671,7 @@ Use the [recovery guide](RECOVERING_RELEASES.md) for the interrupted numbered st
 
 ## Reusable CI evidence
 
-RRT v0.3.6 owns the release handoff from the first benchmark acquisition through registry verification. Delaunay declares the
+RRT v0.3.7 owns the release handoff from the first benchmark acquisition through registry verification. Delaunay declares the
 173 scientific cases, required native jobs, package features, archive name and approval environment.
 
 Trusted main CI verifies default and all-feature Cargo packages. A separate signer authenticates `cargo-producer-RUN_ID-ATTEMPT`

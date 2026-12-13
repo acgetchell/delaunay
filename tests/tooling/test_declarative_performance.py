@@ -34,7 +34,7 @@ from research_repo_tools import (
 )
 from research_repo_tools.cli import main
 from research_repo_tools.common_measurement import CompleteMeasurementPlan, DiscoveryPolicy, measure_prepared_pair, parse_plan, validate_run_policy
-from research_repo_tools.complete_runs import ratio_incompatibilities, render_run
+from research_repo_tools.complete_runs import PerCaseCounts, ratio_incompatibilities, render_run
 from research_repo_tools.config import load as load_config
 from research_repo_tools.evidence import deterministic_json, load_evidence, publish_evidence
 from research_repo_tools.files import replace_many
@@ -134,6 +134,18 @@ def test_retained_report_migration_preserves_frozen_history() -> None:
     assert {path: path.read_bytes() for path in before} == before
 
 
+def test_release_signal_counts_match_retained_observations() -> None:
+    """Check both phases against the frozen v0.8.5 comparison, without rerunning benchmarks."""
+    archive = ROOT / "docs/performance-runs/runs/4045fd56b9eeb632ab730c4e1700eed87c897425fc4c5579c204a97c2ea0024d"
+    evidence = load_evidence(archive / "run.json", archive / "evidence.json")
+    observations = parse_suite_run(select_trial(evidence, 1)).observations
+    assert {phase for _, phase, _, _ in observations} == {"baseline", "current"}
+    for _, _, sample, _ in observations:
+        policy = benchmark_utils._sampling_policy(sample.policy.expected)
+        assert len(sample.cases) == 173
+        assert all(case.sample_count == policy.count_for(case.full_id) for case in sample.cases)
+
+
 def test_actual_declarations_preserve_scientific_counts_and_release_membership() -> None:
     plan = load_measurement(ROOT, "tooling/measurement-release-signal.toml")
     assert isinstance(plan, SuiteMeasurementPlan)
@@ -145,18 +157,20 @@ def test_actual_declarations_preserve_scientific_counts_and_release_membership()
     assert (plan.harness_mode, plan.backend, plan.saved_sample, plan.raw_files) == ("common", "export", "retained", ("tukey.json",))
     for phase in (plan.baseline, plan.current):
         assert isinstance(phase.policy, DiscoveryPolicy)
-        counts = dict(phase.policy.sample_counts)
+        assert isinstance(phase.policy.sampling, PerCaseCounts)
+        counts = dict(phase.policy.sampling.assignments)
         assert len(counts) == 173
         assert set(counts.values()) == {10, 15, 20, 25, 100}
-        assert dict(benchmark_utils._sampling_policy(tuple(counts)).sample_counts) == counts
+        assert benchmark_utils._sampling_policy(tuple(counts)).sampling == phase.policy.sampling
         assert tuple(suite.name for suite in phase.policy.discovery.suites) == benchmark_utils.RELEASE_SIGNAL_BENCH_TARGETS
         assert set(phase.policy.discovery.required) == set(counts)
         assert all(target not in phase.command for target in ("memory_footprint", "traversal", "validation_components", "hull_queries", "construction_scaling"))
     topology = load_measurement(ROOT, "tooling/measurement-topology.toml")
     assert isinstance(topology, CompleteMeasurementPlan)
-    counts = dict(topology.current.policy.sample_counts)
+    assert isinstance(topology.current.policy.sampling, PerCaseCounts)
+    counts = dict(topology.current.policy.sampling.assignments)
     assert {count for name, count in counts.items() if "/4d/" in name} == {12}
-    assert dict(benchmark_utils._sampling_policy(tuple(counts)).sample_counts) == counts
+    assert benchmark_utils._sampling_policy(tuple(counts)).sampling == topology.current.policy.sampling
     probe = dict(plan.measurement.probes)["build-policy"]
     assert dict(topology.measurement.probes)["build-policy"] == probe
     observed = run_command(
@@ -200,10 +214,11 @@ def test_release_harness_unifies_changed_fixtures_before_measurement(
     retained = measure_prepared_pair(tmp_path / "baseline", tmp_path / "current", plan, ReleasePair("v0.8.4", "v0.8.3"))
     run = validate_run_policy(retained, plan, release=True)
     assert not ratio_incompatibilities(retained)
+    assert isinstance(fixture.current.policy.sampling, PerCaseCounts)
     for phase, sample in run.phases:
         assert (tmp_path / phase / "src/lib.rs").read_bytes() == original_sources[phase]
         assert (tmp_path / phase / "benches/native.py").read_bytes() == current_harness
-        assert {case.full_id for case in sample.cases} == set(dict(fixture.current.policy.sample_counts))
+        assert {case.full_id: case.sample_count for case in sample.cases} == dict(fixture.current.policy.sampling.assignments)
     assert not (tmp_path / "baseline/benches/baseline_only.py").exists()
     assert (tmp_path / "events.log").read_text(encoding="utf-8").splitlines() == [
         "current:list",
@@ -234,7 +249,7 @@ def test_installed_independent_pair_preserves_native_harnesses_and_union_after_c
     for phase, sample in run.phases:
         assert (tmp_path / phase / "benches/native.py").read_bytes() == harness[phase]
         for case in sample.cases:
-            assert len(json.loads(case.sample)["times"]) == dict(sample.policy.sample_counts)[case.full_id]
+            assert len(json.loads(case.sample)["times"]) == sample.policy.count_for(case.full_id)
             assert dict(case.raw_files)["tukey.json"] == b"[1,2,3,4]\r\n"
     events = (tmp_path / "events.log").read_text(encoding="utf-8").splitlines()
     assert events == ["baseline:list", "current:list", "baseline:gate", "current:gate", "baseline:measure", "current:measure"]

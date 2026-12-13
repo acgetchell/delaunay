@@ -209,9 +209,12 @@ def test_portable_setup_matches_the_managed_checks() -> None:
         f"toolchain sync {cargo_tools}",
         "toolchain run --tool cargo -- rustup component add rustfmt",
         "sync --locked --managed-python --group dev",
-        "semgrep setup",
         f"toolchain export {cargo_tools} --tool dprint --tool rumdl",
     ]
+    scanner = steps["Verify the locked Semgrep scanner"]
+    assert "if" not in scanner
+    assert shlex.split(scanner["run"])[:-1] == ["uv", "run", "--locked", "--no-sync", "--no-python-downloads", "python", "-I", "-c"]
+    run_command("bash", ["-euc", scanner["run"]], cwd=ROOT)
 
 
 @pytest.mark.parametrize(("runner_os", "fallback"), [("Windows", "false"), ("Linux", "unset")])

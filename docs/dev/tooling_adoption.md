@@ -1,7 +1,7 @@
 # Shared tooling adoption
 
 The repository now pins the published
-[research-repo-tools v0.3.6](https://github.com/acgetchell/research-repo-tools/releases/tag/v0.3.6)
+[research-repo-tools v0.3.7](https://github.com/acgetchell/research-repo-tools/releases/tag/v0.3.7)
 PyPI distribution in runtime dependencies, the tooling/dev groups, and the
 notebook extra/group. `uv.lock` records exact registry artifacts and hashes.
 Python follows the shared package's 3.15 floor. Ruff, ty and pytest inherit exact
@@ -11,7 +11,7 @@ the lock and consumer checks.
 
 RRT also supplies the Rust channel in `rust-toolchain.toml`. Delaunay owns the
 component list and its published Cargo MSRV. The Semgrep environment follows
-the v0.3.6 compatibility overrides, including wcmatch 11.2 and Windows wheels
+the v0.3.7 compatibility overrides, including wcmatch 11.2 and Windows wheels
 for Python 3.15. The lock now resolves OpenTelemetry directly. The two native
 source-build receipts cover actionlint-py and PyYAML.
 

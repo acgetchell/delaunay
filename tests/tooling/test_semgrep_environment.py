@@ -9,22 +9,19 @@ from pathlib import Path
 
 import pytest
 from research_repo_tools import semgrep_tool
-from research_repo_tools.cli import main
 from research_repo_tools.process import run_command
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_scanner_setup_uses_standard_environment(capsys: pytest.CaptureFixture[str]) -> None:
-    """The shared setup path cannot acquire a scanner in another environment."""
-    previous_setup, previous_version, previous_path = semgrep_tool.setup, version("semgrep"), os.environ.get("PATH")
+def test_scanner_verification_uses_standard_environment() -> None:
+    """The shared verifier must select the scanner from the locked environment."""
+    previous_version, previous_path = version("semgrep"), os.environ.get("PATH")
     assert sys.version_info[:2] == (3, 15)
-    assert main(["--root", str(ROOT), "semgrep", "setup"]) == 0
+    scanner = semgrep_tool.verify(ROOT)
     expected = Path(sysconfig.get_path("scripts")) / ("semgrep.exe" if os.name == "nt" else "semgrep")
-    output = capsys.readouterr().out
-    assert f"Semgrep {version('semgrep')}: {expected}" in output
-    assert semgrep_tool.setup is previous_setup
-    assert previous_version == version("semgrep")
+    assert scanner.path.samefile(expected)
+    assert scanner.version == previous_version == version("semgrep")
     assert os.environ.get("PATH") == previous_path
 
 

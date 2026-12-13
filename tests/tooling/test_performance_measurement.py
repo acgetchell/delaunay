@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 from research_repo_tools import criterion_inventory, measurement
-from research_repo_tools.complete_runs import collect_complete_sample, parse_policy
+from research_repo_tools.complete_runs import PerCaseCounts, collect_complete_sample, parse_policy
 from research_repo_tools.evidence import load_evidence
 from research_repo_tools.host_metadata import HostMetadata
 
@@ -92,8 +92,7 @@ def test_mixed_sampling_retains_canonical_ids_policy_and_provenance(tmp_path: Pa
     assert native_boundary == [*(f"discover:{target}" for target in TARGETS), *(f"gate:{target}" for target in TARGETS), "measure"]
     criterion = tmp_path / "target/criterion"
     policy = parse_policy((criterion / benchmark_utils.MEASUREMENT_POLICY_FILE).read_bytes())
-    assert dict(policy.sample_counts) == CASES
-    assert policy.sample_count is None
+    assert policy.sampling == PerCaseCounts(tuple(CASES.items()))
     sample = collect_complete_sample(criterion, "last", policy)
     assert {case.full_id: case.sample_count for case in sample.cases} == CASES
     assert all(case.storage_path == case.full_id.replace("/", "_") for case in sample.cases)
@@ -364,7 +363,7 @@ def test_delaunay_policy_keeps_each_declared_group_count() -> None:
         "random/insphere_1000_queries": 100,
         **CASES,
     }
-    assert dict(benchmark_utils._sampling_policy(tuple(expected)).sample_counts) == expected
+    assert benchmark_utils._sampling_policy(tuple(expected)).sampling == PerCaseCounts(tuple(expected.items()))
 
 
 @pytest.mark.parametrize("stage", ["preflight", "sampling"])

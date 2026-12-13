@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypeIs, cast
 
 from research_repo_tools.archives import extract_archive as _safe_extract_tar
-from research_repo_tools.complete_runs import CompleteCase, CompletePolicy, collect_complete_sample, parse_policy, render_run, serialize_policy
+from research_repo_tools.complete_runs import CompleteCase, CompletePolicy, PerCaseCounts, collect_complete_sample, parse_policy, render_run, serialize_policy
 from research_repo_tools.criterion import (
     SAMPLE_SCHEMA,
     Comparison,
@@ -52,7 +52,7 @@ from research_repo_tools.host_metadata import capture_host, parse_host
 from research_repo_tools.measurement import MeasurementConfig, capture_provenance, measure_checkout
 from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics, run_command as run_safe_command, run_command_live
 from research_repo_tools.release_assets import download_release_asset
-from research_repo_tools.release_pairs import PairMode, resolve_pair
+from research_repo_tools.release_pairs import ExplicitPair, PairMode, parse_pair_selection, resolve_pair
 from research_repo_tools.releases import published_releases
 from research_repo_tools.worktrees import capture_snapshot
 
@@ -872,7 +872,7 @@ def _sampling_policy(expected: tuple[str, ...]) -> CompletePolicy:
         else:
             count = {"boundary_facets": 25, "convex_hull": 20, "convex_hull_queries": 20, "validation": 15, "incremental_insert": 15}.get(group, 100)
         counts.append((full_id, count))
-    return CompletePolicy(expected, sample_count=None, sample_counts=tuple(counts))
+    return CompletePolicy(expected, sampling=PerCaseCounts(tuple(counts)))
 
 
 def _preserve_saved_sample(sample: Path, replacement: str | None) -> bool:
@@ -2825,14 +2825,16 @@ def resolve_performance_request(options: PerformanceRequestOptions) -> ResolvedP
         if options.current_vs_latest
         else "explicit"
     )
-    pair = resolve_pair(
-        mode,
-        package_tag=_current_package_tag(options.repo_root) if requested_modes else options.current_tag or "v0.0.0",
-        releases=published_releases(options.repo_root) if requested_modes else (),
-        order="version" if options.infer_release else "published",
-        current=options.current_tag,
-        baseline=options.baseline_tag,
-    )
+    selection = parse_pair_selection(mode, current=options.current_tag, baseline=options.baseline_tag)
+    if isinstance(selection, ExplicitPair):
+        pair = resolve_pair(selection)
+    else:
+        pair = resolve_pair(
+            selection,
+            package_tag=_current_package_tag(options.repo_root),
+            releases=published_releases(options.repo_root),
+            order="version" if options.infer_release else "published",
+        )
     return ResolvedPerformanceRequest(
         current_tag=pair.current,
         baseline_tag=pair.baseline,

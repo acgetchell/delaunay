@@ -17,7 +17,7 @@ tracks native validation, benchmark and package evidence, and publication.
 - Rust 1.100.1 is the minimum supported toolchain. The numerical backend is
   `la-stack` 0.5.4. The [adoption record](la_stack_adoption.md) retains the
   measurements and the bounds of the numerical comparisons.
-- The release workflow uses `research-repo-tools` 0.3.6. It carries one retained
+- The release workflow uses `research-repo-tools` 0.3.7. It carries one retained
   acquisition through reports, README publication, and release attachment.
   Cargo publication uses the explicit dispatch and approval in
   [RELEASING.md](RELEASING.md).

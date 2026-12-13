@@ -548,7 +548,7 @@ The first release reports absolute timings with intervals. A compatible successo
 For an independent visibility check from outside the checkout, set `CAPTURED_TARGET` to the original `draft/target.json` from the commit handoff.
 
 ```bash
-uvx --no-config --isolated --python 3.15 --from research-repo-tools==0.3.6 \
+uvx --no-config --isolated --python 3.15 --from research-repo-tools==0.3.7 \
   research-repo-tools release visibility "$TAG" \
   --repository acgetchell/delaunay --registry crates-io --package delaunay \
   --required-asset "delaunay-$TAG-criterion-baseline.tar.gz" \

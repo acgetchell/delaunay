@@ -79,7 +79,7 @@ action-lint: _ensure-actionlint
 # Check shared Actions pin consistency and the repository's single CodeQL release.
 [group('validation')]
 action-pin-check:
-    uv run --locked --no-sync --no-python-downloads --offline --group dev python tooling/python/check_action_pins.py {{ actions_inputs }}
+    uv run --locked --no-sync --no-python-downloads --offline --group dev research-repo-tools actions check --policy .github/action-updates.toml {{ actions_inputs }}
 
 # Audit every maintained Python and Rust lockfile without executing dependency code.
 [group('security')]

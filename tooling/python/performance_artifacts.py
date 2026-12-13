@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, field as dataclass_field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal, cast
 
-from research_repo_tools.complete_runs import CompletePolicy, parse_policy
+from research_repo_tools.complete_runs import CompletePolicy, PerCaseCounts, parse_policy
 from research_repo_tools.criterion import (
     COMPARISON_SCHEMA,
     SAMPLE_SCHEMA,
@@ -782,11 +782,10 @@ def _measurement_timings(context: ArtifactContext, side: str, evidence: Evidence
         raise ValueError(msg)
     shared_targets = set(context.current_completed_targets) & set(context.baseline_completed_targets)
     shared_ids = tuple(name for target, names in inventory.suites if target in shared_targets for name in names if name in timings)
-    shared_policy = (
-        replace(policy, expected=shared_ids, sample_count=None, sample_counts=tuple((name, policy.count_for(name)) for name in shared_ids))
-        if shared_ids
-        else None
-    )
+    shared_policy = None
+    if shared_ids:
+        sampling = PerCaseCounts(tuple((name, policy.count_for(name)) for name in shared_ids))
+        shared_policy = replace(policy, expected=shared_ids, sampling=sampling)
     return timings, shared_policy
 
 

@@ -14,10 +14,9 @@ from research_repo_tools import action_updates
 from research_repo_tools.cli import main
 from research_repo_tools.process import run_command
 
-from check_action_pins import CODEQL, check_action_pins
-
 ROOT = Path(__file__).resolve().parents[2]
 POLICY = ROOT / ".github/settings/actions-selected.json"
+CODEQL = {"github/codeql-action/analyze", "github/codeql-action/init", "github/codeql-action/upload-sarif"}
 AUTH = "rust-lang/crates-io-auth-action"
 REVIEWED_COMMIT = "3268eb413133e2960fa4ae0e963ca76380c54cd9"
 SHA = "1" * 40
@@ -131,31 +130,40 @@ def test_privileged_references_remain_excluded_from_updater() -> None:
     assert json.loads(POLICY.read_bytes())["patterns_allowed"].count(f"{AUTH}@{REVIEWED_COMMIT}") == 1
 
 
+def test_codeql_subpaths_share_one_reviewed_release() -> None:
+    policy = tomllib.loads((ROOT / ".github/action-updates.toml").read_text(encoding="utf-8"))
+    (release,) = policy["consistency"]["releases"]
+    assert set(release["actions"]) == CODEQL
+
+
 @pytest.mark.parametrize(
     ("pin", "error"),
     [
-        (("actions/setup-just/action.yml", "astral-sh/setup-uv", "v10.3.3"), "inconsistent astral-sh/setup-uv"),
-        (("workflows/codeql.yml", "github/codeql-action/analyze", "v4.39.1"), "does not match explicit policy tag"),
-        (("workflows/codeql.yml", "github/codeql-action/analyze", "v4.39.3"), "must use the same release commit SHA"),
+        (("actions/setup-just/action.yml", "astral-sh/setup-uv", rf"@{SHA} # \2"), "inconsistent astral-sh/setup-uv"),
+        (("workflows/codeql.yml", "github/codeql-action/analyze", None), "declared identity 'github/codeql-action/analyze' is absent"),
+        (("workflows/codeql.yml", "github/codeql-action/analyze", r"@\1 # v4.39.1"), "does not match explicit policy tag"),
+        (("workflows/codeql.yml", "github/codeql-action/analyze", rf"@{SHA} # \2"), "differs from the reviewed release"),
     ],
 )
 def test_action_pin_check_rejects_drift(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
-    pin: tuple[str, str, str],
+    pin: tuple[str, str, str | None],
     error: str,
 ) -> None:
     """Exercise the installed checker across the composite, releases and policy targets."""
     inputs = [".github/workflows", ".github/actions/setup-just/action.yml"]
+    command = ["--root", str(tmp_path), "actions", "check", "--policy", ".github/action-updates.toml", *inputs]
     shutil.copytree(ROOT / ".github", tmp_path / ".github")
-    assert check_action_pins(tmp_path, inputs) == 0
-    file, identity, version = pin
+    assert main(command) == 0
+    file, identity, replacement = pin
     path = tmp_path / ".github" / file
     original = path.read_text(encoding="utf-8")
-    updated, count = re.subn(rf"{re.escape(identity)}@[0-9a-f]{{40}}\s+#\s+v[\d.]+", f"{identity}@{SHA} # {version}", original)
+    reference = f"{identity}{replacement}" if replacement is not None else "./.github/actions/setup-just"
+    updated, count = re.subn(rf"{re.escape(identity)}@([0-9a-f]{{40}})\s+#\s+(v[\d.]+)", reference, original)
     assert count == 1
     path.write_text(updated, encoding="utf-8", newline="\n")
-    assert check_action_pins(tmp_path, inputs) == 1
+    assert main(command) == 1
     assert error in capsys.readouterr().err
     assert path.read_bytes() == updated.encode()
 
@@ -164,7 +172,8 @@ def test_portable_ci_checks_the_same_action_scope_as_the_updater() -> None:
     """Follow the actual expanded recipe graph when changing checker scope."""
     checked = run_command("just", ["--dry-run", "ci-portable"], cwd=ROOT).stderr
     updated = run_command("just", ["--dry-run", "update-actions", "--dry-run"], cwd=ROOT).stderr
-    check_line = next(line for line in checked.splitlines() if "tooling/python/check_action_pins.py" in line)
+    check_line = next(line for line in checked.splitlines() if "actions check --policy .github/action-updates.toml" in line)
+    assert {"--offline", "--no-sync", "--no-python-downloads"} <= set(shlex.split(check_line))
     update_line = next(line for line in updated.splitlines() if "actions update --policy" in line)
     assert shlex.split(check_line)[-2:] == shlex.split(update_line)[-3:-1] == [".github/workflows", ".github/actions/setup-just/action.yml"]
 
@@ -186,7 +195,7 @@ def test_codeql_update_preview_preserves_adopted_workflow_pins(tmp_path: Path, m
     references: set[tuple[str, str, str]] = set()
     for workflow in (ROOT / ".github/workflows").glob("*.yml"):
         references.update(re.findall(r"uses:\s+(github/codeql-action/[a-z-]+)@([0-9a-f]{40})\s+#\s*(v\d+\.\d+\.\d+)", workflow.read_text(encoding="utf-8")))
-    assert {name for name, _sha, _version in references} == {f"github/codeql-action/{part}" for part in ("init", "analyze", "upload-sarif")}
+    assert {name for name, _sha, _version in references} == CODEQL
     assert len(references) == 3
     adopted = {name: (sha, version) for name, sha, version in references}
     actions = tomllib.loads((ROOT / ".github/action-updates.toml").read_bytes().decode())["actions"]

@@ -191,7 +191,7 @@ commits, verified path, preflight result and terminal review record together.
 An unexpected skipped file blocks the push. Follow the
 [receipt-backed branch review procedure][rrt-payload-review] for a large payload.
 
-[rrt-payload-review]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.6/docs/REUSING_BENCHMARKS.md#reviewing-a-large-archived-payload
+[rrt-payload-review]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.7/docs/REUSING_BENCHMARKS.md#reviewing-a-large-archived-payload
 
 Reuse a completed review when it covers the exact outgoing changes. Use
 `just review` against the PR base to cover outgoing commits and local changes.
@@ -214,7 +214,7 @@ parameterized implementation helpers live in `just/helpers.just`.
 
 Tool declarations live in their authoritative consumer files: exact uv and Cargo
 tool pins in `pyproject.toml`, Python in `.python-version`, and Rust plus components
-in `rust-toolchain.toml`. `tooling` pins `research-repo-tools==0.3.6` from PyPI
+in `rust-toolchain.toml`. `tooling` pins `research-repo-tools==0.3.7` from PyPI
 and is included by `dev`. Before the first Just invocation, run:
 
 ```bash
@@ -287,7 +287,7 @@ guide covers attested promotion of a temporary exact Git pin back to PyPI.
 `deps update-tools` is the separate
 legacy interface for user-installed tools; this repository uses managed TOML pins.
 
-[rrt-dependency-updates]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.6/docs/UPDATING_DEPENDENCIES.md
+[rrt-dependency-updates]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.7/docs/UPDATING_DEPENDENCIES.md
 
 Agents should **prefer running `just` commands instead of invoking the
 underlying tools directly**. The justfile ensures the correct flags,
@@ -1017,9 +1017,9 @@ omit the flag to apply them deliberately. This stage stays separate from
 workflow retain their dedicated review and are excluded from automatic updates.
 The updater and offline pin check cover `.github/workflows` and the setup-just
 composite. Use `just update-actions` for `setup-uv` and CodeQL version updates.
-Advance the three CodeQL policy targets together to the reviewed action release.
-The checker requires a common CodeQL SHA, matching explicit targets, and
-consistent `setup-uv` pins across both locations. Dependabot's routine version
+Advance all three CodeQL targets together with their `[[consistency.releases]]`
+tag and full commit. The shared offline `actions check` verifies each subpath
+against that release and requires consistent `setup-uv` pins across both locations. Dependabot's routine version
 updates exclude those four identities.
 
 `.github/settings/actions-selected.json` owns the explicit action identities and

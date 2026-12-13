@@ -107,7 +107,7 @@ def test_local_and_ci_setup_use_the_locked_package() -> None:
     assert "research-repo-tools toolchain sync" in action
     assert "research-repo-tools toolchain export" in action
     assert "cargo install" not in action
-    assert "research-repo-tools semgrep setup" in action
+    assert "from research_repo_tools.semgrep_tool import verify; verify(Path.cwd())" in action
     assert "uv run --locked --managed-python --only-group tooling research-repo-tools setup" in (REPO_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
     assert "CONTRIBUTING.md#getting-started" in (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     for workflow_name in ("audit.yml", "benchmarks.yml"):

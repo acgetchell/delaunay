@@ -874,6 +874,34 @@ def test_normalize_release_tag_rejects_saved_baseline_names() -> None:
         normalize_release_tag("last")
 
 
+def test_explicit_performance_request_normalizes_tags_without_discovery(tmp_path: Path) -> None:
+    options = PerformanceRequestOptions(
+        current_tag="0.8.0", baseline_tag="0.7.8", published_latest=False, infer_release=False, current_vs_latest=False, repo_root=tmp_path
+    )
+    with patch("benchmark_utils.published_releases", side_effect=AssertionError("unexpected release lookup")):
+        request = resolve_performance_request(options)
+        with pytest.raises(ValueError, match="must differ"):
+            resolve_performance_request(replace(options, baseline_tag="v0.8.0"))
+    assert (request.current_tag, request.baseline_tag, request.tags_to_fetch) == ("v0.8.0", "v0.7.8", ("v0.7.8",))
+
+
+@pytest.mark.parametrize("infer_release", [False, True])
+def test_performance_request_distinguishes_version_and_publication_order(tmp_path: Path, *, infer_release: bool) -> None:
+    (tmp_path / "Cargo.toml").write_text('[package]\nversion = "0.8.0"\n', encoding=UTF8)
+    releases = (
+        PublishedRelease("v0.7.9", datetime(2026, 2, 1, tzinfo=UTC)),
+        PublishedRelease("v0.7.8", datetime(2026, 3, 1, tzinfo=UTC)),
+    )
+    options = PerformanceRequestOptions(
+        current_tag=None, baseline_tag=None, published_latest=not infer_release, infer_release=infer_release, current_vs_latest=False, repo_root=tmp_path
+    )
+    with patch("benchmark_utils.published_releases", return_value=releases):
+        request = resolve_performance_request(options)
+    assert request.current_tag == ("v0.8.0" if infer_release else "v0.7.8")
+    assert request.baseline_tag == "v0.7.9"
+    assert request.tags_to_fetch == (("v0.7.9",) if infer_release else ("v0.7.8", "v0.7.9"))
+
+
 def test_resolve_performance_request_current_vs_latest_uses_package_version_and_latest_release(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
