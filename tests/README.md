@@ -77,6 +77,7 @@ tries to launch a manifest that Cargo did not package.
 
 ## Test Categories
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="property-tests"></a>
 
 ### 🎲 Property-Based Testing
@@ -530,9 +531,13 @@ not in the default test suite.
 
 ## Running Tests
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="all-integration-tests"></a>
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="individual-test-files"></a>
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="performance-considerations"></a>
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="test-output"></a>
 
 | Goal | Command |

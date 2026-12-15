@@ -2,7 +2,6 @@
 
 import errno
 import json
-import os
 import subprocess
 import sys
 import tomllib
@@ -111,7 +110,14 @@ def test_profile_metadata_cli_rejects_invalid_manifest_before_capture(
     assert "delaunay-profile-metadata:" in captured.err
     expected_path = repr(str(manifest_path)) if manifest is None else str(manifest_path)
     assert expected_path in captured.err
-    assert os.strerror(errno.ENOENT) in captured.err if manifest is None else "package.version" in captured.err
+    if manifest is None:
+        # Windows stat reports a localized WinError rather than the C runtime's strerror.
+        with pytest.raises(FileNotFoundError) as missing:
+            manifest_path.stat()
+        assert missing.value.errno == errno.ENOENT
+        assert str(missing.value) in captured.err
+    else:
+        assert "package.version" in captured.err
     assert "Traceback" not in captured.err
 
 

@@ -631,12 +631,11 @@ mod tests {
     use la_stack::UnrepresentableReason;
 
     use super::*;
+    use crate::geometry::predicates::{InSphere, insphere_distance};
     use crate::geometry::util::conversions::{ValueConversionFailureReason, safe_usize_to_scalar};
 
     #[test]
     fn translated_circumsphere_preserves_offset_and_inside_query() {
-        use crate::geometry::predicates::{InSphere, insphere_distance};
-
         for origin in [0.0, 2.0_f64.powi(53)] {
             let point = |x, y| Point::try_new([origin + x, origin + y]).unwrap();
             let triangle = |leg| [point(0.0, 0.0), point(leg, 0.0), point(0.0, leg)];

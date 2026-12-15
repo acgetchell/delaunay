@@ -3756,6 +3756,12 @@ mod tests {
             attempts,
             base_seed,
         };
+        for enabled in [false, true] {
+            assert_eq!(
+                quotient_search_budget(RetryPolicy::Disabled, enabled),
+                quotient_search_budget(debug, false)
+            );
+        }
         assert_eq!(quotient_search_budget(debug, false).0, 1);
         assert_eq!(quotient_search_budget(debug, true), (2, 7));
         assert_eq!(
@@ -4416,16 +4422,21 @@ mod tests {
         let topology =
             GlobalTopology::try_toroidal([1.0, 1.0], ToroidalConstructionMode::PeriodicImagePoint)
                 .unwrap();
-        let triangulation = DelaunayTriangulationBuilder::new(&vertices)
-            .try_toroidal([1.0, 1.0])
-            .unwrap()
-            .global_topology(topology)
-            .construction_options(deterministic_periodic_options())
-            .build_triangulation()
-            .unwrap();
+        for builder in [
+            DelaunayTriangulationBuilder::new(&vertices)
+                .try_toroidal([1.0, 1.0])
+                .unwrap(),
+            DelaunayTriangulationBuilder::new(&vertices).toroidal(ToroidalDomain::unit()),
+        ] {
+            let triangulation = builder
+                .global_topology(topology)
+                .construction_options(deterministic_periodic_options())
+                .build_triangulation()
+                .unwrap();
 
-        assert_eq!(triangulation.global_topology(), topology);
-        assert!(triangulation.validate_realization().is_ok());
+            assert_eq!(triangulation.global_topology(), topology);
+            assert!(triangulation.validate_realization().is_ok());
+        }
     }
 
     #[test]

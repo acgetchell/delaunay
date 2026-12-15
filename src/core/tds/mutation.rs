@@ -3562,6 +3562,33 @@ mod tests {
     }
 
     #[test]
+    fn stale_periodic_neighbor_clears_only_the_matching_lifted_slot() {
+        let (tds, _) = Tds::periodic_one_vertex_t2_for_test();
+        let keys: Vec<_> = tds.simplex_keys().collect();
+        let [first, second] = keys.as_slice() else {
+            panic!("the unit square has two triangles");
+        };
+        let simplex = tds.simplex(*first).unwrap();
+        let old = [Some(*second); 3];
+        // The two triangles share a vertical edge, a diagonal and a horizontal
+        // edge. All three have the same endpoint UUIDs and neighbor key.
+        for (facet, mirror) in [(0, 1), (1, 2), (2, 0)] {
+            let mut new = old;
+            new[facet] = None;
+            let mut updates = Vec::new();
+            tds.collect_stale_reciprocal_neighbor_updates(
+                *first,
+                simplex,
+                &old,
+                &new,
+                &mut updates,
+            )
+            .unwrap();
+            assert_eq!(updates, [(*second, mirror, None)]);
+        }
+    }
+
+    #[test]
     fn test_set_neighbors_by_key_updates_reciprocal_back_reference() {
         let mut tds: Tds<(), (), 2> = Tds::empty();
 

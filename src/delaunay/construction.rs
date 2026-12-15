@@ -6650,6 +6650,66 @@ mod tests {
             } => assert_eq!(uuid, dup_uuid),
             other => panic!("Expected DuplicateUuid error, got {other:?}"),
         }
+
+        // The statistics path must also stop at the original error. Only
+        // the initial simplex was inserted, even with retries available.
+        let options = ConstructionOptions::default()
+            .with_insertion_order(InsertionOrderStrategy::Input)
+            .with_initial_simplex_strategy(InitialSimplexStrategy::First)
+            .with_retry_policy(RetryPolicy::Shuffled {
+                attempts: NonZeroUsize::MIN,
+                base_seed: Some(7),
+            });
+        let err = DelaunayTriangulation::builder(&vertices)
+            .construction_options(options)
+            .build_with_statistics()
+            .unwrap_err();
+        assert_matches!(
+            err.error,
+            DelaunayTriangulationConstructionError::Triangulation {
+                source: DelaunayConstructionFailure::Tds {
+                    reason: TdsConstructionFailure::DuplicateUuid { uuid, .. },
+                },
+            } if uuid == dup_uuid
+        );
+        assert_eq!(err.statistics.inserted, 3);
+    }
+
+    #[test]
+    fn shuffled_statistics_preserve_degeneracy_after_retry_exhaustion() {
+        // No permutation of this input can form an initial triangle.
+        let vertices = [0.0, 1.0, 2.0, 3.0].map(|x| vertex![x, 0.0].unwrap());
+        let options = ConstructionOptions::default()
+            .with_insertion_order(InsertionOrderStrategy::Input)
+            .with_initial_simplex_strategy(InitialSimplexStrategy::First)
+            .with_retry_policy(RetryPolicy::DebugOnlyShuffled {
+                attempts: NonZeroUsize::MIN,
+                base_seed: Some(7),
+            });
+        let err = DelaunayTriangulation::builder(&vertices)
+            .construction_options(options)
+            .build_with_statistics()
+            .unwrap_err();
+        let DelaunayTriangulationConstructionError::Triangulation {
+            source:
+                DelaunayConstructionFailure::ShuffledRetryExhausted {
+                    attempt_count,
+                    source,
+                },
+        } = err.error
+        else {
+            panic!("expected shuffled retry exhaustion, got {:?}", err.error);
+        };
+        assert_eq!(attempt_count, 2);
+        assert_matches!(
+            *source,
+            DelaunayConstructionRetryFailure::Construction { source }
+                if matches!(*source, DelaunayTriangulationConstructionError::Triangulation {
+                    source: DelaunayConstructionFailure::GeometricDegeneracy { .. },
+                })
+        );
+        assert_eq!(err.statistics.inserted, 0);
+        assert_eq!(err.statistics.total_attempts, 0);
     }
 
     #[test]

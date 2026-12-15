@@ -209,6 +209,7 @@ def test_tag_replays_the_same_acceptance_and_managed_cache(
     assert git("rev-parse", f"refs/tags/{TAG}^{{commit}}") == commit
     annotation = git("for-each-ref", "--format=%(contents)", f"refs/tags/{TAG}")
     assert annotation
-    assert annotation in output
+    # Git stores LF in the tag. The CLI can print the same text with CRLF.
+    assert annotation.replace("\r\n", "\n") in output.replace("\r\n", "\n")
     assert "missing draft/target.json" in recipe("release-publish", TAG, success=False)
     assert acceptance.read_bytes() == (state / "revalidated.json").read_bytes() == original

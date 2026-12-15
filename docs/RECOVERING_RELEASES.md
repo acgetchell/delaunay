@@ -19,17 +19,20 @@ to restore the function and verify a fresh backup before resuming.
 
 ### 1.1 Start the release branch
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="11-prepare-the-environment"></a>
 **Prepare the environment.**
 Restore the pinned tools using the [development setup](dev/commands.md#justfile-usage). In a new shell, restore `TAG` and `RELEASE_TRACKER`.
 If the issue is closed or the milestone differs, find the open tracker for this release before continuing.
 Check the remote and authenticated account before resuming.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="12-land-dependency-maintenance"></a>
 **Land dependency maintenance.**
 If `just update` stopped, inspect its completed changes and finish them in the maintenance PR. If it ran during release preparation,
 preserve the diff and the original acquisition. Reconcile changed inputs before measuring or reusing results.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="13-create-the-release-branch"></a>
 **Create the release branch.**
 If the branch exists, inspect `git --no-pager log -1 "release/$TAG"` and its diff against `origin/main`. Resume the matching
@@ -39,25 +42,30 @@ branch after checking its worktree.
 
 ### 1.2 Verify metadata and dependencies
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="14-update-release-metadata"></a>
 **Update release metadata.**
 Inspect the diff and any rollback diagnostics. If retrying on a later UTC day, pass `--date YYYY-MM-DD` with the original declared date.
 For an intentional date change, regenerate the changelog before acquisition.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="15-generate-the-changelog"></a>
 **Generate the changelog.**
 Use `just changelog-preview --tag "$TAG"` to inspect the proposed notes. Correct the metadata or generation inputs, then regenerate the notes and archives.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="16-check-the-release-version-and-date"></a>
 **Check the release version and date.**
 Compare `Cargo.toml`, `CITATION.cff` and the generated heading. In [step 1.2](RELEASING.md#12-verify-metadata-and-dependencies),
 correct the metadata before regenerating notes.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="17-build-dependency-receipts"></a>
 **Build dependency receipts.**
 Restore the release checkout, interpreter and locked environment. Rebuild receipts after changes to `pyproject.toml`, `uv.lock`
 or `dependency-sources.toml`.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="18-verify-dependency-provenance"></a>
 **Verify dependency provenance.**
 Refresh stale or missing receipts at [step 1.2](RELEASING.md#12-verify-metadata-and-dependencies). Investigate a changed registry
@@ -67,11 +75,13 @@ source or digest before using it for measurement.
 
 ### 1.3 Acquire and back up benchmarks
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="19-prepare-the-benchmark-comparison"></a>
 **Prepare the benchmark comparison.**
 Check the release history, locally available tags and `target/bench-reports/preparation.json`. If acquisition has begun,
 inspect its checkpoint before repeating preparation.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="110-acquire-release-benchmarks"></a>
 **Acquire release benchmarks.**
 Inspect `target/bench-reports/release-checkpoint` on the acquiring machine. Resume a partial acquisition with `just performance-resume`.
@@ -79,6 +89,7 @@ If the original payload and envelope are complete but retention stopped, run `ju
 If the report is missing or its promotion stopped, run `just performance-promote` against the same outputs after capture.
 See [benchmark corrections](#correct-a-candidate-after-acquisition).
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="111-back-up-the-acquisition"></a>
 
 #### Back up the acquisition
@@ -94,34 +105,41 @@ from the original acquiring machine before using them.
 
 ### 1.4 Review and commit the candidate
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="112-preview-the-readme-snapshot"></a>
 **Preview the README snapshot.**
 If rows or identities disagree, inspect the retained run, consumer TOML and report. Recover incomplete promotion at
 [step 1.3](RELEASING.md#13-acquire-and-back-up-benchmarks).
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="113-publish-the-readme-snapshot"></a>
 **Publish the README snapshot.**
 Preserve any rollback paths. Recheck the preview and repeat publication against the same owner. If a measured input changed, follow
 [benchmark corrections](#correct-a-candidate-after-acquisition).
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="114-dry-run-the-cargo-package"></a>
 **Dry-run the Cargo package.**
 Read the Cargo metadata or packaging diagnostic. Fix source or packaged documentation before proceeding and reconcile any post-acquisition change.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="115-inspect-the-candidate-files"></a>
 **Inspect the candidate files.**
 Compare every path with the intended release outputs. Preserve unrelated work and resolve unexpected paths before staging or sending the diff for review.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="116-stage-the-release-artifacts"></a>
 **Stage the release artifacts.**
 If staging stopped or selected an unintended path, inspect `git --no-pager status --short`. Adjust the index by path,
 preserving working files, and repeat the staged review.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="117-review-the-staged-diff"></a>
 **Review the staged diff.**
 Correct an omission at [step 1.4](RELEASING.md#14-review-and-commit-the-candidate). For a content mismatch, correct the source or
 regenerate its output, then stage and inspect the complete diff again.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="118-commit-the-reviewed-candidate"></a>
 **Commit the reviewed candidate.**
 If the result is uncertain, use `git --no-pager show --stat HEAD` and `git --no-pager status --short` to determine whether the
@@ -132,20 +150,24 @@ If it does, record its full SHA as `PREPARATION_SHA` and continue to preflight. 
 
 ### 1.5 Run the push gates
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="119-verify-benchmark-evidence"></a>
 **Verify benchmark evidence.**
 Restore the original owner and clean commit. Use [benchmark corrections](#correct-a-candidate-after-acquisition) for a source,
 harness, workload or receipt mismatch.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="120-run-the-security-checks"></a>
 **Run the security checks.**
 Inspect the failing scanner and report. Fix a confirmed issue, reconcile any measured input change, and refresh all push gates on the final candidate.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="121-run-local-ci"></a>
 **Run local CI.**
 Use the failing recipe in [development commands](dev/commands.md) to diagnose the failure. After a correction, repeat the
 affected candidate steps and run full CI.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="122-review-the-outgoing-changes"></a>
 **Review the outgoing changes.**
 If the base is stale, refresh `origin/main` and review the final diff. Resolve unexpected skipped files or valid findings, then refresh the gates.
@@ -155,15 +177,18 @@ An incomplete review blocks the push. If CodeRabbit requests paid consent, follo
 
 ### 1.6 Open and merge the release PR
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="123-push-the-release-branch"></a>
 **Push the release branch.**
 Compare `git --no-pager rev-parse HEAD` with `git --no-pager ls-remote origin "refs/heads/release/$TAG"`.
 Continue with the PR if they match. If the remote differs, reconcile it before pushing.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="124-open-the-release-pr"></a>
 **Open the release PR.**
 Use `gh pr list --repo acgetchell/delaunay --state all --head "release/$TAG"` to find an existing PR before creating one.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="125-merge-the-release-pr"></a>
 **Merge the release PR.**
 While checks or reviews are pending, wait on the original PR. A merged PR needs no second merge.
@@ -176,11 +201,13 @@ Read `mergeCommit.oid` from the PR and verify its reviewed head. For a corrected
 
 ### 2.1 Accept signed evidence
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="21-check-out-the-merge-commit"></a>
 **Check out the merge commit.**
 If `main` has advanced, confirm the PR merge SHA belongs to `origin/main`, then use `git switch --detach "$RELEASE_COMMIT"` from a clean tree.
 Preserve local edits before switching.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="22-accept-and-back-up-the-signed-evidence"></a><a id="22-wait-for-ci-on-the-merge-commit"></a>
 
 #### Accept and back up the signed evidence
@@ -190,7 +217,9 @@ For a failed attempt, reconcile the cause before rerunning all its jobs within G
 If no eligible run can be recovered, land a new reviewed commit before tagging. See
 [exact-commit validation](dev/ci_validation.md#exact-commit-release-boundary).
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="23-accept-the-signed-evidence"></a>
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="24-back-up-the-accepted-evidence"></a>
 
 Use `just release-status` to locate the commit handoff. Restore the complete commit directory if already accepted.
@@ -206,6 +235,7 @@ Back up the original signed ZIP, `evidence/selection.json`, both acceptance reco
 
 ### 2.2 Tag the reviewed commit
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="23-create-and-verify-the-annotated-tag"></a><a id="25-create-the-annotated-tag"></a>
 
 #### Create and verify the annotated tag
@@ -227,6 +257,7 @@ just tag "$TAG" --acceptance "$ACCEPTANCE" --commit "$RELEASE_COMMIT"
 If metadata must change, make a correction PR and follow [corrections after acquisition](#correct-a-candidate-after-acquisition).
 Repeat [evidence acceptance](RELEASING.md#21-accept-signed-evidence) for the new merge commit.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="24-push-the-annotated-tag"></a><a id="26-push-the-annotated-tag"></a>
 **Push the annotated tag.**
 Use `git --no-pager ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}"`. Compare both the tag object and peeled commit with the local tag.
@@ -236,6 +267,7 @@ If both match, continue to draft preparation. Retry only after a successful look
 
 ### 2.3 Verify the original draft
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="2527-recover-the-original-draft"></a><a id="27-wait-for-draft-preparation"></a>
 
 #### Recover the original draft
@@ -267,6 +299,7 @@ Match both artifact names to the recorded run and attempt. Reconcile missing or 
 
 ### 2.4 Stage and verify the assets
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="28-stage-the-crate-and-benchmark-assets"></a><a id="recover-staging"></a>
 
 #### Stage the crate and benchmark assets
@@ -276,6 +309,7 @@ If the original writer failed after creating the draft, independently confirm it
 `just release-stage --recover-draft "$WRITER_RUN_ID" "$RELEASE_ID"`. Preserve the original draft receipt and journal.
 A conflicting digest or release ID needs reconciliation before proceeding. [RRT draft recovery][draft-recovery]
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="29-dispatch-benchmark-verification"></a>
 
 #### Dispatch benchmark verification
@@ -302,6 +336,7 @@ the staged transfer only. If that is the only backup, hold dispatch, preserve th
 the original request with the RRT maintainer. Reconcile ambiguous history or a superseded attempt before continuing.
 [RRT benchmark recovery][benchmark-recovery]
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="210-wait-for-benchmark-verification"></a>
 
 #### Wait for benchmark verification
@@ -326,6 +361,7 @@ For ambiguous requests, missing receipts, mismatched assets or verification fail
 
 ### 2.5 Review and publish on GitHub
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="211-inspect-the-staged-draft"></a>
 **Inspect the staged draft.**
 Check the exact ID from `draft/target.json` against the current inventory.
@@ -338,6 +374,7 @@ gh api --paginate "repos/acgetchell/delaunay/releases/$RELEASE_ID/assets" \
 Reconcile missing or changed assets against the original [staging journal](#28-stage-the-crate-and-benchmark-assets) and transfer.
 Review notes and title against the changelog and original receipt.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="212-record-the-draft-review"></a>
 **Record the draft review.**
 Confirm the original verification at [step 2.4](RELEASING.md#24-stage-and-verify-the-assets). Inspect the live draft and its receipts again
@@ -345,6 +382,7 @@ at [step 2.5](RELEASING.md#25-review-and-publish-on-github). Record the review o
 For a draft recovered at [step 2.4](#28-stage-the-crate-and-benchmark-assets), use
 `just release-review "$TAG" --recover-draft "$WRITER_RUN_ID" "$RELEASE_ID"` with the same IDs.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="213-publish-the-github-release"></a>
 
 #### Publish the GitHub release
@@ -362,6 +400,7 @@ If the writer required draft recovery at [step 2.4](#28-stage-the-crate-and-benc
 For a matching immutable release, skip publication and go directly to [published-event verification](#214-verify-the-immutable-github-release).
 Preserve `transfer.json` and the reviewed digests if the inventory or release ID differs.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="214-verify-the-immutable-github-release"></a>
 
 #### Verify the immutable GitHub release
@@ -401,11 +440,13 @@ Preserve `recovered-event.json` in the commit handoff. Continue only when RRT au
 
 ### 2.6 Request publication to crates.io
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="215-confirm-trusted-publishing"></a>
 **Confirm Trusted Publishing.**
 Compare live settings with the [reviewed account configuration](#trusted-publishing-setup).
 Have the crate owner correct a missing or mismatched registration before dispatch.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="216-dispatch-publication-to-cratesio"></a>
 
 #### Dispatch publication to crates.io
@@ -425,6 +466,7 @@ prevent a match, reconcile the history before approving.
 
 ### 2.7 Approve and watch the upload
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="217-verify-the-deployment-request"></a>
 
 #### Verify the deployment request
@@ -450,11 +492,13 @@ Record the job URLs and conclusions alongside the original dispatch receipt. If 
 and give the RRT maintainer the dispatch and attempt IDs for recovery. RRT requires a `failure` conclusion for replacement dispatch.
 Same-run recovery requires a publisher that previously started after successful verification.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="218-approve-the-cratesio-deployment"></a>
 **Approve the crates.io deployment.**
 If the browser fails to open, use the `url` from `gh run view`. Use `just release-upload "$TAG"` to reopen a pending deployment.
 If approval already started the publisher, continue to [watching the upload](RELEASING.md#27-approve-and-watch-the-upload).
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="219-wait-for-the-crate-upload"></a>
 
 #### Wait for the crate upload
@@ -474,27 +518,32 @@ just release-registry "$TAG" --expect absent &&
 
 ### 2.8 Check the published crate
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="220-verify-registry-availability"></a>
 **Verify registry availability.**
 Restore the commit handoff and repeat `just release-verify "$TAG"`. Inspect the [registry visibility](#repeat-registry-visibility)
 diagnostics before deciding whether an upload stopped or the registry is still serving an older response.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="221-compare-the-crate-checksum"></a>
 **Compare the crate checksum.**
 Reopen the artifact selected in [step 2.1](RELEASING.md#21-accept-signed-evidence) and confirm its run, attempt, crate
 version and signature. A genuine checksum mismatch requires investigation
 before downstream use. Published crate bytes are immutable.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="222-check-default-consumer-resolution"></a>
 **Check default consumer resolution.**
 Reopen the original consumer directory, restore the shell variables and function, and inspect its manifest and lock. Complete any missing setup once.
 Check the registry source, exact version and supported toolchain before retrying the failed Cargo command.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="223-check-consumer-features"></a>
 **Check consumer features.**
 Inspect the consumer’s declared features and lockfile. Reuse the same registry-resolved crate and rerun the feature check.
 Preserve the diagnostic for a supported configuration that fails.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="224-test-downstream-triangle-gluing"></a>
 **Test downstream triangle gluing.**
 Use the tagged test file and the same registry-resolved consumer. Preserve a reproducible failure in the release tracker.
@@ -504,21 +553,25 @@ Corrections to a published package require a new version.
 
 ### 2.9 Complete the release
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="225-verify-the-zenodo-record"></a>
 **Verify the Zenodo record.**
 If DOI resolution fails, open the [concept record](https://doi.org/10.5281/zenodo.16931097) directly.
 Wait for the version-specific record. Correct a metadata mismatch and keep the tracker open.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="226-complete-the-release-tracker"></a>
 **Complete the release tracker.**
 Reopen the tracker from the release PR. Check for missing artifacts or results and return to the action that owns them.
 If closure was interrupted, check its state before trying again.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="227-remove-the-local-release-branch"></a>
 **Remove the local release branch.**
 If the branch is already absent, continue to remote cleanup. If Git reports unmerged changes, compare the branch with the merged
 PR and preserve outstanding work.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="228-remove-the-remote-release-branch"></a>
 **Remove the remote release branch.**
 Check `git --no-pager ls-remote origin "refs/heads/release/$TAG"`. An empty successful lookup finishes cleanup.

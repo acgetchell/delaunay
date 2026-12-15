@@ -420,6 +420,7 @@ Selection coverage:
 <!-- Keep this explicit anchor stable across GitHub and rustdoc rendering. -->
 <!-- markdownlint-disable-next-line MD033 -->
 <a id="readme-limitations-and-roadmap"></a>
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="readme-limitations-and-open-issues"></a>
 
 ## 🛣️ Limitations and Open Issues

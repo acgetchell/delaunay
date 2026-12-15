@@ -11,7 +11,9 @@ The separate signer job authenticates the package producer's immutable
 artifact by ID, digest, run and attempt, signs its original manifest, and retains
 the crate, manifest and Sigstore bundle together. It executes no checkout code.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="timing-before-parallel-native-stages"></a>
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="earlier-portable-native-split-baseline"></a>
 
 The [archived CI timings](../archive/tooling_adoption.md#timing-before-parallel-native-stages)

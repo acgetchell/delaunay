@@ -1418,9 +1418,10 @@ pub fn generate_poisson_points_in_range<const D: usize>(
 
 #[cfg(test)]
 mod tests {
-    use std::{assert_matches, error::Error};
+    use std::{assert_matches, convert::Infallible, error::Error};
 
     use approx::assert_relative_eq;
+    use rand::TryRng;
 
     use super::*;
     use crate::geometry::coordinate_range::{CoordinateRangeBound, CoordinateRangeOrdering};
@@ -1532,8 +1533,8 @@ mod tests {
     #[test]
     fn extreme_ball_rejects_unrepresentable_corner_and_keeps_next_draw() {
         struct CornerThenCenter(usize);
-        impl rand::TryRng for CornerThenCenter {
-            type Error = std::convert::Infallible;
+        impl TryRng for CornerThenCenter {
+            type Error = Infallible;
             fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
                 self.0 += 1;
                 Ok(if self.0 <= 5 { 0 } else { 1 << 63 })

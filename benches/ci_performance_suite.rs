@@ -58,7 +58,6 @@ use delaunay::prelude::geometry::{
 use delaunay::prelude::query::ConvexHull;
 use delaunay::prelude::tds::Tds;
 use delaunay::prelude::triangulation::{Triangulation, TriangulationBuilder};
-use delaunay::vertices_from_points;
 use std::{env, hint::black_box, num::NonZeroUsize, sync::Once};
 
 /// Shared benchmark setup error helpers.
@@ -120,6 +119,15 @@ struct ProofBoundaryFixture<const D: usize> {
 
 fn finite_point<const D: usize>(coords: [f64; D]) -> Point<D> {
     Point::try_new(coords).or_abort()
+}
+
+// CI copies this harness onto the baseline. The point-slice helper changed
+// name and return type after v0.8.5, so use the shared constructor in setup.
+fn fixture_vertices<const D: usize>(points: &[Point<D>]) -> Vec<Vertex<(), D>> {
+    points
+        .iter()
+        .map(|point| Vertex::try_new(*point.coords()).or_abort())
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -455,7 +463,7 @@ where
         seed,
     )
     .or_abort();
-    let source_vertices = vertices_from_points(&points);
+    let source_vertices = fixture_vertices(&points);
     let attempts = retry_attempts(8);
     let options = ConstructionOptions::default().with_retry_policy(RetryPolicy::Shuffled {
         attempts,
@@ -556,7 +564,7 @@ fn prepare_inserts<const D: usize>(
         .or_abort(),
         Dataset::Adversarial => generate_adv_points::<D>(count, seed),
     };
-    vertices_from_points(&points)
+    fixture_vertices(&points)
 }
 
 fn find_seed_vertices<const D: usize>(
@@ -573,7 +581,7 @@ where
         let candidate_seed = start_seed.wrapping_add(offset as u64);
         let points =
             generate_random_points_in_range_seeded::<D>(count, bounds, candidate_seed).or_abort();
-        let vertices = vertices_from_points(&points);
+        let vertices = fixture_vertices(&points);
 
         let options = ConstructionOptions::default().with_retry_policy(RetryPolicy::Shuffled {
             attempts,
@@ -601,7 +609,7 @@ where
     AdaptiveKernel<f64>: ExactPredicates<D>,
 {
     let points = generate_adv_points::<D>(count, seed);
-    let vertices = vertices_from_points(&points);
+    let vertices = fixture_vertices(&points);
     let options = ConstructionOptions::default().with_retry_policy(RetryPolicy::Shuffled {
         attempts,
         base_seed: Some(seed),

@@ -28,7 +28,6 @@ use delaunay::prelude::construction::{
 use delaunay::prelude::generators::generate_random_points_in_range_seeded;
 use delaunay::prelude::geometry::{AdaptiveKernel, CoordinateRange, ExactPredicates, Point};
 use delaunay::prelude::tds::SimplexKey;
-use delaunay::vertices_from_points;
 use std::hint::black_box;
 use std::time::Duration;
 
@@ -80,7 +79,11 @@ where
     let points =
         generate_random_points_in_range_seeded::<D>(requested_vertices, point_bounds(), seed)
             .or_abort();
-    let vertices: Vec<Vertex<(), D>> = vertices_from_points(&points);
+    // The same harness runs on v0.8.5, before the point-slice helper was renamed.
+    let vertices: Vec<Vertex<(), D>> = points
+        .iter()
+        .map(|point| Vertex::try_new(*point.coords()).or_abort())
+        .collect();
     let triangulation = DelaunayTriangulationBuilder::new(&vertices)
         .build()
         .unwrap_or_else(|error| {

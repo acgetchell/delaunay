@@ -1185,10 +1185,17 @@ mod tests {
     #[test]
     fn periodic_span_compares_exact_difference_at_rounded_equality() {
         let delta = 2.0_f64.powi(-55);
-        for (min, spans) in [(delta, false), (0.0, true), (-delta, true)] {
+        for (min, max, spans) in [
+            (delta, 1.0, false),
+            (0.0, 1.0, true),
+            (-delta, 1.0, true),
+            (-1.0, -delta, false),
+            (-1.0, 0.0, true),
+            (-1.0, delta, true),
+        ] {
             let simplex = LabeledSimplexRealization::try_new(
                 [0, 1, 2],
-                [[min, 0.0], [1.0, 0.0], [min, 0.25]],
+                [[min, 0.0], [max, 0.0], [min, 0.25]],
             )
             .unwrap();
             assert_eq!(

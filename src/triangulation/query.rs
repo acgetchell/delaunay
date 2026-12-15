@@ -2504,6 +2504,7 @@ mod tests {
     use crate::core::tds::{Tds, TdsBuilder};
     use crate::delaunay_model::DelaunayTriangulation;
     use crate::geometry::kernel::{FastKernel, RobustKernel};
+    use crate::query::extract_edge_set;
     use crate::topology::traits::topological_space::{GlobalTopology, ToroidalConstructionMode};
     use crate::triangulation::builder::TriangulationBuilder;
     use crate::vertex;
@@ -2524,7 +2525,7 @@ mod tests {
             .unwrap();
         let edges: HashSet<_> = tri.edges().collect();
         assert_eq!(edges.len(), 18);
-        let pairs = crate::query::extract_edge_set(&tri).unwrap();
+        let pairs = extract_edge_set(&tri).unwrap();
         // Six distinct endpoint UUIDs give at most 15 unordered pairs.
         assert!(pairs.len() <= 15 && pairs.len() < edges.len());
         assert_eq!(tri.number_of_vertices(), 6);
@@ -2646,6 +2647,11 @@ mod tests {
             .unwrap();
         let keys: Vec<_> = tri.simplices().map(|(key, _)| key).collect();
         let query = Point::try_new([0.25, 0.25]).unwrap();
+        let missing = SimplexKey::from(KeyData::from_ffi(u64::MAX));
+        assert!(matches!(
+            tri.find_conflict_region(&query, missing),
+            Err(ConflictError::InvalidStartSimplex { simplex_key }) if simplex_key == missing
+        ));
         // Powers in ABC, ACD, ADE are -3/8, +1/8, -39/64.
         let region = tri.find_conflict_region(&query, keys[0]).unwrap();
         let found: Vec<_> = region

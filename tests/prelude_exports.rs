@@ -10,7 +10,9 @@
     reason = "tests preserve typed construction, repair, and delaunayize errors"
 )]
 
-use std::{assert_matches, error::Error, iter, mem::size_of, num::NonZeroUsize};
+use std::{
+    assert_matches, collections::HashSet, error::Error, iter, mem::size_of, num::NonZeroUsize,
+};
 
 use approx::{abs_diff_eq, assert_relative_eq};
 use slotmap::KeyData;
@@ -315,6 +317,10 @@ use delaunay::{
     DelaunayIncrementalBuilder as RootDelaunayIncrementalBuilder,
     DelaunayIncrementalBuilderError as RootDelaunayIncrementalBuilderError,
 };
+use delaunay::{
+    prelude, prelude::query as focused, query, vertices_from_points as root_vertices_from_points,
+};
+
 #[derive(Debug, thiserror::Error)]
 enum RootApiExportTestError {
     #[error(transparent)]
@@ -1331,11 +1337,7 @@ fn root_exports_cover_flattened_public_api() -> Result<(), RootApiExportTestErro
 }
 
 #[test]
-fn query_exports_cover_jaccard_comparisons()
--> Result<(), delaunay::prelude::query::JaccardComputationError> {
-    use delaunay::{prelude, prelude::query as focused, query};
-    use std::collections::HashSet;
-
+fn query_exports_cover_jaccard_comparisons() -> Result<(), focused::JaccardComputationError> {
     let cases = [
         (HashSet::from([1, 2]), HashSet::from([2]), 0.5, 0.5),
         (HashSet::from([1, 2, 3]), HashSet::from([3, 4]), 0.25, 0.75),
@@ -2707,7 +2709,7 @@ fn vertices_from_points_preserves_validated_points() -> Result<(), PreludeExport
     let points = [point, Point::try_new([f64::MAX, -1.0])?, point];
     let root_prelude_vertices = prelude_vertices_from_points(&points);
     let construction_prelude_vertices = construction_vertices_from_points(&points);
-    let mut ids = std::collections::HashSet::new();
+    let mut ids = HashSet::new();
     for vertices in [root_prelude_vertices, construction_prelude_vertices] {
         assert_eq!(vertices.len(), points.len());
         for (vertex, expected) in vertices.iter().zip(points) {
@@ -2720,7 +2722,7 @@ fn vertices_from_points_preserves_validated_points() -> Result<(), PreludeExport
             assert!(vertex.incident_simplex().is_none());
         }
     }
-    assert_eq!(delaunay::vertices_from_points::<2>(&[]), []);
+    assert_eq!(root_vertices_from_points::<2>(&[]), []);
     Ok(())
 }
 

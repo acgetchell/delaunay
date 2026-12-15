@@ -30,6 +30,7 @@ These guides describe the current `delaunay` crate. Follow
 - [Retained performance runs](performance-runs/README.md) list the complete benchmark evidence.
 - [`performance.md`](performance.md): legacy v0.8.0 benchmark report with limited provenance.
 - The [property test guide](../tests/README.md#property-tests) lists randomized invariants and explains how to reproduce a failure.
+- The [property testing summary](property_testing_summary.md) links to guidance for running and writing property tests.
 - [`../benches/README.md`](../benches/README.md): benchmark suites, perf-profile workflow, release summaries, and canary sizes.
 - [`RELEASING.md`](RELEASING.md): release workflow (changelog + benchmarks + publish).
 - [Upstream integration](dev/upstream_integration.md) explains which changes belong in la-stack, RRT or Delaunay.
