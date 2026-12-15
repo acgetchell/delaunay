@@ -296,8 +296,8 @@ mod tests {
     use crate::delaunay_model::DelaunayTriangulation;
     use crate::geometry::point::Point;
     use crate::triangulation::query::QueryError;
-    use crate::try_vertices_from_points;
     use crate::vertex;
+    use crate::vertices_from_points;
     use std::assert_matches;
 
     /// Counts one-sided raw facet incidences and rejects non-manifold multiplicities.
@@ -359,7 +359,7 @@ mod tests {
                 Point::try_new([1.0, 0.0]).expect("finite point coordinates"),
                 Point::try_new([0.5, 1.0]).expect("finite point coordinates"),
             ];
-            let vertices = try_vertices_from_points(&points).expect("finite point coordinates");
+            let vertices = vertices_from_points(&points);
             let dt = single_simplex_tds(&vertices);
 
             assert_eq!(
@@ -398,7 +398,7 @@ mod tests {
                 Point::try_new([0.0, 1.0, 0.0]).expect("finite point coordinates"),
                 Point::try_new([0.0, 0.0, 1.0]).expect("finite point coordinates"),
             ];
-            let vertices = try_vertices_from_points(&points).expect("finite point coordinates");
+            let vertices = vertices_from_points(&points);
             let dt = single_simplex_tds(&vertices);
 
             assert_eq!(
@@ -438,7 +438,7 @@ mod tests {
                 Point::try_new([0.0, 0.0, 1.0, 0.0]).expect("finite point coordinates"),
                 Point::try_new([0.0, 0.0, 0.0, 1.0]).expect("finite point coordinates"),
             ];
-            let vertices = try_vertices_from_points(&points).expect("finite point coordinates");
+            let vertices = vertices_from_points(&points);
             let dt = single_simplex_tds(&vertices);
 
             assert_eq!(
@@ -504,7 +504,7 @@ mod tests {
                 Point::try_new([0.0, 0.0, 0.0, 1.0, 0.0]).expect("finite point coordinates"),
                 Point::try_new([0.0, 0.0, 0.0, 0.0, 1.0]).expect("finite point coordinates"),
             ];
-            let vertices = try_vertices_from_points(&points).expect("finite point coordinates");
+            let vertices = vertices_from_points(&points);
             let dt = single_simplex_tds(&vertices);
 
             assert_eq!(
@@ -559,7 +559,7 @@ mod tests {
                 Point::try_new([0.0, 1.0, 0.0]).expect("finite point coordinates"),
                 Point::try_new([0.0, 0.0, 1.0]).expect("finite point coordinates"),
             ];
-            let vertices = try_vertices_from_points(&points).expect("finite point coordinates");
+            let vertices = vertices_from_points(&points);
             let dt = single_simplex_tds(&vertices);
 
             // Test one_sided_facets() normal path.
@@ -591,7 +591,7 @@ mod tests {
                 Point::try_new([0.0, 0.0, 1.0]).expect("finite point coordinates"),
                 Point::try_new([0.5, 0.5, 0.5]).expect("finite point coordinates"), // Second apex
             ];
-            let vertices = try_vertices_from_points(&points).expect("finite point coordinates");
+            let vertices = vertices_from_points(&points);
             let dt = two_tetrahedra_tds_3d(&vertices);
 
             // After robust cleanup and facet-sharing filtering, we may end up with a single simplex
@@ -686,7 +686,7 @@ mod tests {
             Point::try_new([0.0, 1.0, 0.0]).expect("finite point coordinates"),
             Point::try_new([0.0, 0.0, 1.0]).expect("finite point coordinates"),
         ];
-        let vertices = try_vertices_from_points(&points).expect("finite point coordinates");
+        let vertices = vertices_from_points(&points);
         let dt = single_simplex_tds(&vertices);
 
         // Build facet index
@@ -737,7 +737,7 @@ mod tests {
             Point::try_new([0.0, 1.0, 0.0]).expect("finite point coordinates"),
             Point::try_new([0.0, 0.0, 1.0]).expect("finite point coordinates"),
         ];
-        let vertices = try_vertices_from_points(&points).expect("finite point coordinates");
+        let vertices = vertices_from_points(&points);
         let dt = single_simplex_tds(&vertices);
         let facet = dt.one_sided_facets().unwrap().next().unwrap().unwrap();
         let facet_key = facet.key();
@@ -778,7 +778,7 @@ mod tests {
             Point::try_new([0.0, 1.0, 0.0]).expect("finite point coordinates"),
             Point::try_new([0.0, 0.0, 1.0]).expect("finite point coordinates"),
         ];
-        let vertices = try_vertices_from_points(&points).expect("finite point coordinates");
+        let vertices = vertices_from_points(&points);
         let dt = single_simplex_tds(&vertices);
         let foreign_dt = single_simplex_tds(&vertices);
         let foreign_facet = foreign_dt
@@ -806,7 +806,7 @@ mod tests {
             Point::try_new([0.0, 1.0, 0.0]).expect("finite point coordinates"),
             Point::try_new([0.0, 0.0, 1.0]).expect("finite point coordinates"),
         ];
-        let vertices = try_vertices_from_points(&points).expect("finite point coordinates");
+        let vertices = vertices_from_points(&points);
         let dt = single_simplex_tds(&vertices);
         let foreign_dt = single_simplex_tds(&vertices);
         let facet = dt.one_sided_facets().unwrap().next().unwrap().unwrap();
@@ -859,7 +859,7 @@ mod tests {
             Point::try_new([0.0, 1.0, 0.0]).expect("finite point coordinates"),
             Point::try_new([0.0, 0.0, 1.0]).expect("finite point coordinates"),
         ];
-        let vertices = try_vertices_from_points(&points).expect("finite point coordinates");
+        let vertices = vertices_from_points(&points);
         let mut dt: DelaunayTriangulation<_, (), (), 3> =
             DelaunayTriangulation::builder(&vertices).build().unwrap();
         let (simplex_key, _) = dt.tri.tds.simplices().next().unwrap();
@@ -894,7 +894,7 @@ mod tests {
             Point::try_new([0.0, 1.0, 0.0]).expect("finite point coordinates"),
             Point::try_new([0.0, 0.0, 1.0]).expect("finite point coordinates"),
         ];
-        let vertices = try_vertices_from_points(&points).expect("finite point coordinates");
+        let vertices = vertices_from_points(&points);
         let dt = single_simplex_tds(&vertices);
 
         // Test both methods return consistent results

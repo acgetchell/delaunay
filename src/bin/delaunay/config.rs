@@ -216,6 +216,15 @@ pub enum CliError {
         #[from]
         source: DelaunayTriangulationConstructionError,
     },
+    /// The requested Fibonacci-sphere input buffer could not be allocated.
+    #[error("cannot reserve {vertices} spherical points: {source}")]
+    SphericalPointAllocation {
+        /// Requested point count.
+        vertices: usize,
+        /// Allocation or capacity failure.
+        #[source]
+        source: std::collections::TryReserveError,
+    },
     /// Spherical Delaunay construction failed.
     #[error(transparent)]
     SphericalConstruction {

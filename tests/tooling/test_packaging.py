@@ -11,6 +11,8 @@ import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import pytest
+
 if TYPE_CHECKING:
     from typing import Any
 
@@ -179,10 +181,15 @@ def test_console_entry_point_import_closure_is_packaged() -> None:
     assert reachable <= packaged_modules
 
 
-def test_support_package_uses_its_own_readme(tmp_path: Path) -> None:
+@pytest.fixture(scope="module")
+def support_wheel(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, dict[str, Any]]:
+    """Build once, keeping each installation and consumer environment independent."""
+    return _build_support_wheel(Path(__file__).parents[2], tmp_path_factory.mktemp("support-wheel"))
+
+
+def test_support_package_uses_its_own_readme(support_wheel: tuple[Path, dict[str, Any]]) -> None:
     """Built Python metadata describes the support tools, not the Rust crate."""
-    repository = Path(__file__).parents[2]
-    wheel_path, configuration = _build_support_wheel(repository, tmp_path)
+    wheel_path, configuration = support_wheel
 
     assert configuration["project"]["readme"] == "tooling/python/README.md"
     with zipfile.ZipFile(wheel_path) as wheel:
@@ -195,10 +202,9 @@ def test_support_package_uses_its_own_readme(tmp_path: Path) -> None:
     assert description.startswith("# Python tooling\n")
 
 
-def test_installed_package_without_extras_supports_imports_and_commands(tmp_path: Path) -> None:
+def test_installed_package_without_extras_supports_imports_and_commands(tmp_path: Path, support_wheel: tuple[Path, dict[str, Any]]) -> None:
     """The sdist-built wheel works with only its declared base dependencies."""
-    repository = Path(__file__).parents[2]
-    wheel_path, configuration = _build_support_wheel(repository, tmp_path)
+    wheel_path, configuration = support_wheel
     assert "benchmark_history" in configuration["tool"]["setuptools"]["py-modules"]
     uv = shutil.which("uv")
     assert uv is not None
@@ -226,10 +232,10 @@ def test_installed_package_without_extras_supports_imports_and_commands(tmp_path
     _assert_installed_modules_and_commands(consumer, configuration, environment)
 
 
-def test_installed_notebook_extra_supports_default_lint_and_execute_modes(tmp_path: Path) -> None:
+def test_installed_notebook_extra_supports_default_lint_and_execute_modes(tmp_path: Path, support_wheel: tuple[Path, dict[str, Any]]) -> None:
     """The built wheel's notebook extra installs every advertised command mode."""
     repository = Path(__file__).parents[2]
-    wheel_path, configuration = _build_support_wheel(repository, tmp_path)
+    wheel_path, configuration = support_wheel
     assert set(configuration["project"]["optional-dependencies"]["notebooks"]) == {
         "research-repo-tools[notebooks,python-tools]==0.3.7",
     }
@@ -253,15 +259,20 @@ def test_installed_notebook_extra_supports_default_lint_and_execute_modes(tmp_pa
         f"[tool.uv]\nrequired-version = {json.dumps(configuration['tool']['uv']['required-version'])}\n",
         encoding="utf-8",
     )
+    venv = consumer / ".venv"
+    environment = os.environ.copy()
+    environment["UV_PROJECT_ENVIRONMENT"] = str(venv)
+    environment.pop("VIRTUAL_ENV", None)
+    environment.pop("PYTHONPATH", None)
     subprocess.run(  # noqa: S603 - resolved executable installs a test-built wheel in a disposable project.
         [uv, "sync", "--python", sys.executable],
+        env=environment,
         cwd=consumer,
         check=True,
         capture_output=True,
         text=True,
         timeout=120,
     )
-    venv = consumer / ".venv"
     notebook = consumer / "notebooks" / "smoke.ipynb"
     notebook.parent.mkdir()
     notebook.write_text(
@@ -285,9 +296,7 @@ def test_installed_notebook_extra_supports_default_lint_and_execute_modes(tmp_pa
         encoding="utf-8",
     )
     shared_cli = _venv_executable(venv, "research-repo-tools")
-    environment = os.environ.copy()
     environment["PATH"] = f"{shared_cli.parent}{os.pathsep}{environment.get('PATH', '')}"
-    environment.pop("PYTHONPATH", None)
 
     _assert_installed_modules_and_commands(consumer, configuration, environment)
 

@@ -4,6 +4,7 @@ import json
 import math
 import operator
 from dataclasses import replace
+from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -39,6 +40,45 @@ def visualization_artifact() -> dict[str, Any]:
         "simplices": [{"id": "tet", "vertex_ids": vertex_ids}],
         "adjacency": [{"simplex_id": "tet", "facet_index": index, "neighbor_simplex_id": None} for index in range(4)],
     }
+
+
+def test_hull_requires_matching_faces_and_exact_metadata(tmp_path: Path) -> None:
+    path = tmp_path / "mesh.json"
+    path.write_text(json.dumps(visualization_artifact()), encoding="utf-8")
+    mesh = load_visualization_3d(path)
+    faces = [{"coordinates": [list(mesh.coordinates[key]) for key in reversed(face)]} for face in mesh.boundary_faces]
+    hull = {"schema": "delaunay.convex_hull", "schema_version": 1, "dimension": 3, "vertex_count": 4, "simplex_count": 1, "facet_count": 4, "facets": faces}
+    assert len(visualization_module.convex_hull_facets(hull, mesh)) == 4
+    for field, value in (("dimension", 3.0), ("schema_version", 2), ("vertex_count", 5), ("simplex_count", True), ("facet_count", 0)):
+        with pytest.raises((TypeError, ValueError)):
+            visualization_module.convex_hull_facets({**hull, field: value}, mesh)
+    with pytest.raises(ValueError, match="boundary"):
+        visualization_module.convex_hull_facets({**hull, "facets": [faces[0]] * 4}, mesh)
+
+
+@pytest.mark.parametrize(("field", "value"), [("vertex_count", 3), ("simplex_count", True)])
+def test_visualization_counts_must_match(tmp_path: Path, field: str, value: int) -> None:
+    data = visualization_artifact()
+    data["metadata"][field] = value
+    path = tmp_path / "mesh.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises((ValueError, TypeError), match=field):
+        load_visualization_3d(path)
+
+
+def test_capped_geometry_retains_both_cloud_extremes() -> None:
+    points = list(range(-10, 11))
+    assert visualization_module.evenly_spaced(points, 3) == [-10, 0, 10]
+    uncapped = visualization_module.evenly_spaced(points, len(points))
+    assert uncapped == points
+    assert uncapped is not points
+
+
+def test_centroid_survives_cancellation_and_overflow() -> None:
+    for x, y, z in ((1e100, -1e100, 3e-250), (1e308, 1e308, 1e308)):
+        center = visualization_module.polygon_centroid(((x, 0.0, 0.0), (y, 1.0, 0.0), (z, 0.0, 1.0)))
+        expected = float((Fraction(x) + Fraction(y) + Fraction(z)) / 3)
+        assert math.isclose(center[0], expected, rel_tol=1e-15, abs_tol=0.0)
 
 
 def spherical_hero_artifact() -> dict[str, Any]:
@@ -299,6 +339,15 @@ def test_readme_figure_config_rejects_invalid_contract(field: str, value: object
         ReadmeFigureConfig(**values)
 
 
+def test_mesh_json_rejects_duplicate_keys_and_unrepresentable_integers(tmp_path: Path) -> None:
+    path = tmp_path / "mesh.json"
+    path.write_text('{"mesh":{"topology_kind":"Toroidal","topology_kind":"Euclidean"}}', encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate JSON field 'topology_kind'"):
+        visualization_module.load_json_object(path)
+    with pytest.raises(ValueError, match=r"vertex\.x exceeds"):
+        visualization_module.finite_coordinate(10**400, "vertex.x")
+
+
 def test_render_readme_figure_writes_png_and_reports_complete_counts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Rendering saves one output and reports both selected and total geometry."""
     pyplot = FakeReadmePyplot()
@@ -319,6 +368,25 @@ def test_render_readme_figure_writes_png_and_reports_complete_counts(tmp_path: P
     assert result.cutaway_edges_drawn <= result.total_edges == 5
     assert result.points_drawn == 5
     assert pyplot.shown
+    assert pyplot.closed
+
+    def fail_save(*_args: object, **_kwargs: object) -> None:
+        msg = "injected save failure"
+        raise OSError(msg)
+
+    pyplot.closed = False
+    monkeypatch.setattr(pyplot.figure_value, "savefig", fail_save)
+    with pytest.raises(OSError, match="injected save failure"):
+        render_readme_figure(readme_visualization(), hull_facets(), output_path, readme_config())
+    assert pyplot.closed
+
+    def interrupt(*_args: object, **_kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    pyplot.closed = False
+    monkeypatch.setattr(pyplot.figure_value, "add_subplot", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        render_readme_figure(readme_visualization(), hull_facets(), output_path, readme_config())
     assert pyplot.closed
 
 
@@ -466,6 +534,27 @@ def test_load_visualization_3d_rejects_non_integer_schema_version(tmp_path: Path
 
     with pytest.raises(TypeError, match="visualization schema_version must be an integer"):
         load_visualization_3d(path)
+
+
+def test_spherical_hero_rejects_pinched_vertex_links(tmp_path: Path) -> None:
+    artifact = spherical_hero_artifact()
+    # Two triangular bipyramids share both poles. Edge counts and Euler
+    # characteristic agree with a sphere, but each pole has two link cycles.
+    artifact["vertices"].extend([[0.6, 0.8, 0.0], [-0.6, -0.8, 0.0]])
+    artifact["simplices"] = [[pole, ring[i], ring[(i + 1) % 3]] for ring in ((0, 2, 6), (1, 3, 7)) for pole in (4, 5) for i in range(3)]
+    path = tmp_path / "pinched.json"
+    write_spherical_hero(path, artifact)
+    with pytest.raises(ValueError, match="one connected link"):
+        load_spherical_hero(path, expected_vertex_count=8)
+
+
+def test_spherical_hero_rejects_coincident_vertices(tmp_path: Path) -> None:
+    artifact = spherical_hero_artifact()
+    artifact["vertices"][1] = artifact["vertices"][0]
+    path = tmp_path / "duplicate.json"
+    write_spherical_hero(path, artifact)
+    with pytest.raises(ValueError, match="distinct coordinates"):
+        load_spherical_hero(path, expected_vertex_count=6)
 
 
 def test_load_spherical_hero_returns_validated_records(tmp_path: Path) -> None:

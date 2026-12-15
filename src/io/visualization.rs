@@ -16,7 +16,7 @@ use crate::topology::traits::topological_space::{GlobalTopology, TopologyKind};
 use crate::triangulation::Triangulation;
 use crate::triangulation::validation::TopologyGuarantee;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -275,7 +275,34 @@ pub struct PeriodicVisualizationData {
     /// Positive finite fundamental-domain lengths in dimension order.
     pub periods: Vec<f64>,
     /// Ordered lattice offsets for every simplex, keyed by its stable UUID.
+    #[serde(deserialize_with = "deserialize_offsets")]
     pub simplex_vertex_offsets: BTreeMap<Uuid, Vec<Vec<i8>>>,
+}
+
+fn deserialize_offsets<'de, De: Deserializer<'de>>(
+    deserializer: De,
+) -> Result<BTreeMap<Uuid, Vec<Vec<i8>>>, De::Error> {
+    struct OffsetVisitor;
+    impl<'de> de::Visitor<'de> for OffsetVisitor {
+        type Value = BTreeMap<Uuid, Vec<Vec<i8>>>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("one periodic offset list per simplex UUID")
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut offsets = BTreeMap::new();
+            while let Some((uuid, value)) = map.next_entry()? {
+                if offsets.insert(uuid, value).is_some() {
+                    return Err(de::Error::custom(format!(
+                        "duplicate periodic simplex UUID {uuid}"
+                    )));
+                }
+            }
+            Ok(offsets)
+        }
+    }
+    deserializer.deserialize_map(OffsetVisitor)
 }
 
 impl<const D: usize, VertexAttributes, SimplexAttributes, AdjacencyAttributes, GlobalAttributes>
@@ -292,6 +319,28 @@ impl<const D: usize, VertexAttributes, SimplexAttributes, AdjacencyAttributes, G
     /// coordinate values or arity, non-nil ids, connectivity, facet coverage,
     /// or reciprocal facet-compatible adjacency, including distinct reciprocal
     /// records for self-neighbor facets, are inconsistent.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
+    /// use delaunay::prelude::export::{ValidatedVisualizationData, VisualizationDataValidationError};
+    ///
+    /// # fn main() -> DelaunayResult<()> {
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let raw = dt.to_visualization_data()?;
+    /// let validated = raw.into_validated()?;
+    /// assert_eq!(validated.vertices().len(), 3);
+    /// let mut invalid = validated.into_raw();
+    /// invalid.metadata.schema_version = 0;
+    /// std::assert_matches!(
+    ///     ValidatedVisualizationData::try_from_raw(invalid),
+    ///     Err(VisualizationDataValidationError::InvalidSchemaVersion { actual: 0, .. })
+    /// );
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn into_validated(
         self,
     ) -> Result<
@@ -482,6 +531,28 @@ impl<const D: usize, VertexAttributes, SimplexAttributes, AdjacencyAttributes, G
     /// coordinate values or arity, non-nil ids, connectivity, facet coverage,
     /// or reciprocal facet-compatible adjacency, including distinct reciprocal
     /// records for self-neighbor facets, are inconsistent.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
+    /// use delaunay::prelude::export::{ValidatedVisualizationData, VisualizationDataValidationError};
+    ///
+    /// # fn main() -> DelaunayResult<()> {
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let raw = dt.to_visualization_data()?;
+    /// let validated = ValidatedVisualizationData::try_from_raw(raw)?;
+    /// assert_eq!(validated.vertices().len(), 3);
+    /// let mut invalid = validated.into_raw();
+    /// invalid.metadata.schema_version = 0;
+    /// std::assert_matches!(
+    ///     ValidatedVisualizationData::try_from_raw(invalid),
+    ///     Err(VisualizationDataValidationError::InvalidSchemaVersion { actual: 0, .. })
+    /// );
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn try_from_raw(
         mut raw: VisualizationData<
             D,
@@ -763,6 +834,14 @@ pub enum VisualizationDataValidationError {
         expected: usize,
         /// Supplied coordinate count.
         actual: usize,
+    },
+    /// A toroidal mesh cannot have a boundary facet.
+    #[error("toroidal simplex {simplex_id} facet {facet_index} has no neighbor")]
+    PeriodicBoundary {
+        /// Source simplex.
+        simplex_id: Uuid,
+        /// Slot missing its toroidal neighbor.
+        facet_index: usize,
     },
     /// Reciprocal periodic facets do not agree up to a common lattice translation.
     #[error(
@@ -1395,9 +1474,12 @@ fn validate_periodic_adjacency<SimplexAttributes, AdjacencyAttributes>(
             .push(record);
     }
     for record in adjacency {
-        let Some(neighbor_simplex_id) = record.neighbor_simplex_id else {
-            continue;
-        };
+        let neighbor_simplex_id = record.neighbor_simplex_id.ok_or(
+            VisualizationDataValidationError::PeriodicBoundary {
+                simplex_id: record.simplex_id,
+                facet_index: record.facet_index,
+            },
+        )?;
         let source_slot = (record.simplex_id, record.facet_index);
         let matches = facets_by_simplex[&neighbor_simplex_id]
             .iter()
@@ -1457,10 +1539,8 @@ fn periodic_facet_signature<Attributes>(
 
 /// Enforces the exported adjacency reciprocity contract.
 ///
-/// Ordinary neighbors reciprocate when the neighbor simplex has any record
-/// pointing back to the source simplex. For self-neighbors, the edge count must
-/// exceed the current record because the record itself cannot satisfy
-/// reciprocity.
+/// Every facet needs its own reverse record. Self-links pair within a
+/// single bucket, so their count must be positive and even.
 fn has_reciprocal_adjacency(
     neighbor_edge_counts: &HashMap<(Uuid, Uuid), usize>,
     simplex_id: Uuid,
@@ -1472,9 +1552,9 @@ fn has_reciprocal_adjacency(
         .unwrap_or(0);
 
     if neighbor_simplex_id == simplex_id {
-        reciprocal_count > 1
+        reciprocal_count > 0 && reciprocal_count.is_multiple_of(2)
     } else {
-        reciprocal_count > 0
+        neighbor_edge_counts.get(&(simplex_id, neighbor_simplex_id)) == Some(&reciprocal_count)
     }
 }
 
@@ -1552,6 +1632,22 @@ mod tests {
     use crate::topology::traits::topological_space::ToroidalConstructionMode;
     use crate::triangulation::builder::TriangulationBuilder;
     use slotmap::KeyData;
+
+    #[test]
+    fn duplicate_periodic_uuid_is_rejected_in_either_order() {
+        let uuid = Uuid::new_v4();
+        for (a, b) in [("[]", "[[0,0]]"), ("[[0,0]]", "[]")] {
+            let json = format!(
+                r#"{{"periods":[1,1],"simplex_vertex_offsets":{{"{uuid}":{a},"{uuid}":{b}}}}}"#
+            );
+            assert!(
+                serde_json::from_str::<PeriodicVisualizationData>(&json)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("duplicate periodic simplex UUID")
+            );
+        }
+    }
 
     #[test]
     fn periodic_export_preserves_implicit_zero_offset_charts() {

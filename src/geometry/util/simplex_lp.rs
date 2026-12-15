@@ -8,14 +8,15 @@
 
 use core::{array::from_fn, ops::ControlFlow};
 
-use la_stack::{BigInt, BigRational, FromPrimitive, Signed, column_basis, rational_dot};
+use la_stack::{BigRational, FromPrimitive, Signed, column_basis, rational_dot};
 
+use crate::core::collections::{MAX_PRACTICAL_DIMENSION_SIZE, SmallBuffer};
 use crate::geometry::matrix::{
     ExactF64Conversion, Interval, LaError, LaVector, Matrix, RationalMatrix, RationalVector,
     StackMatrixDispatchError, Tolerance, gram_matrix, solve_exact_runtime_system,
 };
 use crate::geometry::realization::{
-    LabeledSimplexRealization, SimplexIntersectionWitness, SimplexRealizationBuffer,
+    LabeledSimplexRealization, SharedFace, SimplexIntersectionWitness, SimplexRealizationBuffer,
 };
 
 /// Complete LP support for standalone simplex intersections through D=8.
@@ -27,93 +28,80 @@ const MAX_ACTIVE_SETS: usize = 50_000;
 pub(in crate::geometry) fn shared_face_fast_confinement<L, const D: usize>(
     first: &LabeledSimplexRealization<L, D>,
     second: &LabeledSimplexRealization<L, D>,
-    shared_labels: &[L],
+    face: SharedFace,
 ) -> bool
 where
-    L: Eq,
+    L: Clone + Eq,
 {
-    if shared_labels.is_empty() || shared_labels.len() >= D {
+    if !face.coincident || face.len() == 0 || face.len() >= D {
         return false;
     }
-    let shared_coordinates: Vec<_> = shared_labels
+    let shared_coordinates: SimplexRealizationBuffer<_> = first
+        .coordinates()
         .iter()
-        .map(|label| {
-            let first_index = first
-                .labels()
-                .iter()
-                .position(|candidate| candidate == label)?;
-            let second_index = second
-                .labels()
-                .iter()
-                .position(|candidate| candidate == label)?;
-            coordinates_are_identical(
-                &first.coordinates()[first_index],
-                &second.coordinates()[second_index],
-            )
-            .then_some(first.coordinates()[first_index])
-        })
-        .collect::<Option<_>>()
-        .unwrap_or_default();
-    if shared_coordinates.len() != shared_labels.len() {
-        return false;
-    }
+        .enumerate()
+        .filter(|&(i, _)| face.in_first(i))
+        .map(|(_, point)| *point)
+        .collect();
     let base = shared_coordinates[0];
-    let shared_deltas: Result<Vec<_>, _> = shared_coordinates[1..]
+    let shared_deltas: Result<SimplexRealizationBuffer<_>, _> = shared_coordinates[1..]
         .iter()
         .map(|coordinates| LaVector::try_new(from_fn(|axis| coordinates[axis] - base[axis])))
         .collect();
     let Ok(shared_deltas) = shared_deltas else {
         return false;
     };
-    let Some(gram) = shared_face_gram(&shared_deltas) else {
+    // Each simplex contributes at most D non-shared rays. Keep their order
+    // fixed so summation and separator refinement remain reproducible.
+    let mut rays = SmallBuffer::<[f64; D], { 2 * MAX_PRACTICAL_DIMENSION_SIZE }>::new();
+    for (i, coordinates) in first.coordinates().iter().enumerate() {
+        if face.in_first(i) {
+            continue;
+        }
+        rays.push(from_fn(|coordinate| {
+            coordinates[coordinate] - base[coordinate]
+        }));
+    }
+    for (i, coordinates) in second.coordinates().iter().enumerate() {
+        if face.in_second(i) {
+            continue;
+        }
+        rays.push(from_fn(|coordinate| {
+            base[coordinate] - coordinates[coordinate]
+        }));
+    }
+    if !shared_deltas.is_empty()
+        && la_stack::try_with_stack_matrix!(shared_deltas.len(), |shape| -> _ {
+            project_shared_face_rays(shape, &shared_deltas, &mut rays)
+        })
+        .is_err()
+    {
         return false;
-    };
+    }
 
     let mut axis = [0.0; D];
-    let mut normalized_rays = Vec::with_capacity(2 * D);
-    for (label, coordinates) in first.labels().iter().zip(first.coordinates()) {
-        if shared_labels.contains(label) {
-            continue;
+    for ray in &rays {
+        for (value, component) in axis.iter_mut().zip(ray) {
+            *value += component;
         }
-        let raw_ray = from_fn(|coordinate| coordinates[coordinate] - base[coordinate]);
-        let Some(ray) = project_ray_orthogonal_to_shared_face(raw_ray, &shared_deltas, &gram)
-        else {
-            return false;
-        };
-        for coordinate in 0..D {
-            axis[coordinate] += ray[coordinate];
-        }
-        push_normalized_ray::<D>(&mut normalized_rays, ray);
-    }
-    for (label, coordinates) in second.labels().iter().zip(second.coordinates()) {
-        if shared_labels.contains(label) {
-            continue;
-        }
-        let raw_ray = from_fn(|coordinate| base[coordinate] - coordinates[coordinate]);
-        let Some(ray) = project_ray_orthogonal_to_shared_face(raw_ray, &shared_deltas, &gram)
-        else {
-            return false;
-        };
-        for coordinate in 0..D {
-            axis[coordinate] += ray[coordinate];
-        }
-        push_normalized_ray::<D>(&mut normalized_rays, ray);
     }
     if axis.iter().all(|value| value.is_finite())
-        && provisional_axis_certifies_confinement(first, second, shared_labels, &axis)
+        && provisional_axis_certifies_confinement(first, second, face, &axis)
     {
         return true;
     }
 
+    // Normalize only when the unscaled separator failed certification.
+    rays.retain_mut(normalize_ray);
     let mut refined_axis = [0.0; D];
-    for ray in &normalized_rays {
+    for ray in &rays {
         for (value, component) in refined_axis.iter_mut().zip(ray) {
             *value += component;
         }
     }
     for _ in 0..16 {
         let mut adjusted = false;
-        for ray in &normalized_rays {
+        for ray in &rays {
             let Ok(projection) = LaVector::try_new(refined_axis)
                 .and_then(|axis| axis.dot(&LaVector::try_new(*ray)?))
             else {
@@ -132,73 +120,69 @@ where
         }
     }
     refined_axis.iter().all(|value| value.is_finite())
-        && provisional_axis_certifies_confinement(first, second, shared_labels, &refined_axis)
+        && provisional_axis_certifies_confinement(first, second, face, &refined_axis)
 }
 
-/// Keeps runtime Gram dispatch out of the single-shared-vertex path.
-fn shared_face_gram<const D: usize>(deltas: &[LaVector<D>]) -> Option<Vec<Vec<f64>>> {
-    if deltas.is_empty() {
-        return Some(Vec::new());
-    }
-    la_stack::try_with_stack_matrix!(deltas.len(), |mut matrix| -> Result<_, LaError> {
-        matrix = gram_matrix(&from_fn(|index| deltas[index]))?;
-        Ok(matrix
-            .into_rows()
-            .into_iter()
-            .map(Vec::from)
-            .collect::<Vec<_>>())
-    })
-    .ok()
-}
-
-/// Removes provisional components tangent to the shared affine face.
-fn project_ray_orthogonal_to_shared_face<const D: usize>(
-    mut ray: [f64; D],
-    shared_deltas: &[LaVector<D>],
-    gram: &[Vec<f64>],
-) -> Option<[f64; D]> {
-    if shared_deltas.is_empty() {
-        return Some(ray);
-    }
-    let vector = LaVector::try_new(ray).ok()?;
-    let residuals: Result<Vec<_>, _> = shared_deltas
+/// Project every ray with a single factorization of the shared face's Gram
+/// matrix. A rejected pivot or non-finite projection defers to the other
+/// certificates. No provisional direction decides an intersection by itself.
+fn project_shared_face_rays<const N: usize, const D: usize>(
+    _shape: Matrix<N>,
+    deltas: &[LaVector<D>],
+    rays: &mut [[f64; D]],
+) -> Result<(), LaError> {
+    let edges: [LaVector<D>; N] = from_fn(|index| deltas[index]);
+    let gram = gram_matrix(&edges)?;
+    let scale = gram
+        .as_rows()
         .iter()
-        .map(|delta| delta.dot(&vector))
-        .collect();
-    let correction = solve_f64_system(gram, &residuals.ok()?)?;
-    for (coordinate, value) in ray.iter_mut().enumerate() {
-        for (coefficient, delta) in correction.iter().zip(shared_deltas) {
-            *value = (-coefficient).mul_add(delta.as_array()[coordinate], *value);
+        .flatten()
+        .fold(1.0_f64, |max, x| max.max(x.abs()));
+    let factors = gram.lu(provisional_tolerance(scale)?)?;
+    for ray in rays {
+        let vector = LaVector::try_new(*ray)?;
+        let mut residuals = [0.0; N];
+        for (entry, delta) in residuals.iter_mut().zip(&edges) {
+            *entry = delta.dot(&vector)?;
         }
+        let correction = factors.solve(LaVector::try_new(residuals)?)?;
+        for (coordinate, value) in ray.iter_mut().enumerate() {
+            for (coefficient, delta) in correction.as_array().iter().zip(&edges) {
+                *value = (-coefficient).mul_add(delta.as_array()[coordinate], *value);
+            }
+        }
+        *ray = LaVector::try_new(*ray)?.into_array();
     }
-    ray.iter().all(|value| value.is_finite()).then_some(ray)
+    Ok(())
 }
 
 /// Certifies one provisional shared-face separator through a filtered or exact path.
 fn provisional_axis_certifies_confinement<L, const D: usize>(
     first: &LabeledSimplexRealization<L, D>,
     second: &LabeledSimplexRealization<L, D>,
-    shared_labels: &[L],
+    face: SharedFace,
     axis: &[f64],
 ) -> bool
 where
-    L: Eq,
+    L: Clone + Eq,
 {
-    if shared_labels.len() == 1 {
-        filtered_single_shared_vertex_confinement(first, second, shared_labels, axis)
+    if let Some((a, b)) = face.single_vertex() {
+        filtered_vertex_projections(first, second, a, b, axis)
     } else {
-        exact_shared_face_confinement_certificate(first, second, shared_labels, axis)
+        exact_shared_face_confinement_certificate(first, second, &face.labels(first), axis)
     }
 }
 
-/// Appends one finite unit ray for provisional separator refinement.
-fn push_normalized_ray<const D: usize>(rays: &mut Vec<[f64; D]>, ray: [f64; D]) {
-    let Ok(norm) = LaVector::try_new(ray).and_then(|vector| vector.norm()) else {
-        return;
+/// Keep only usable unit directions for provisional separator refinement.
+fn normalize_ray<const D: usize>(ray: &mut [f64; D]) -> bool {
+    let Ok(norm) = LaVector::try_new(*ray).and_then(|vector| vector.norm()) else {
+        return false;
     };
-    if norm > 0.0 {
-        rays.push(ray.map(|component| component / norm));
+    if norm <= 0.0 {
+        return false;
     }
+    *ray = ray.map(|component| component / norm);
+    true
 }
 
 /// Outcome of the exact linear-program intersection path.
@@ -492,6 +476,16 @@ where
     };
 
     if allow_confinement_certificate
+        && shared_labels.iter().all(|label| {
+            first
+                .labels()
+                .iter()
+                .position(|key| key == label)
+                .zip(second.labels().iter().position(|key| key == label))
+                .is_some_and(|(a, b)| {
+                    coordinates_are_identical(&first.coordinates()[a], &second.coordinates()[b])
+                })
+        })
         && intersection_is_confined_to_shared_face(
             second_vertices_in_first,
             first.labels(),
@@ -568,12 +562,12 @@ fn barycentric_coordinates<L, const D: usize>(
     simplex: &LabeledSimplexRealization<L, D>,
 ) -> Result<Vec<BigRational>, StackMatrixDispatchError> {
     if D == 0 {
-        return Ok(vec![rational_one()]);
+        return Ok(vec![BigRational::ONE]);
     }
 
     let origin = &simplex.coordinates()[0];
-    let mut matrix = vec![vec![rational_zero(); D]; D];
-    let mut rhs = vec![rational_zero(); D];
+    let mut matrix = vec![vec![BigRational::ZERO; D]; D];
+    let mut rhs = vec![BigRational::ZERO; D];
 
     for axis in 0..D {
         let origin_coordinate = rational_from_f64(origin[axis]);
@@ -587,9 +581,9 @@ fn barycentric_coordinates<L, const D: usize>(
     let lambdas = solve_rational_system(&matrix, &rhs)?;
     let lambda_sum = lambdas
         .iter()
-        .fold(rational_zero(), |sum, value| sum + value.clone());
+        .fold(BigRational::ZERO, |sum, value| sum + value.clone());
     let mut barycentric = Vec::with_capacity(D + 1);
-    barycentric.push(rational_one() - lambda_sum);
+    barycentric.push(BigRational::ONE - lambda_sum);
     barycentric.extend(lambdas);
     Ok(barycentric)
 }
@@ -684,15 +678,15 @@ fn intersection_vertex_for_active_set(
     let mut matrix = Vec::with_capacity(variable_count);
     let mut rhs = Vec::with_capacity(variable_count);
 
-    matrix.push(vec![rational_one(); variable_count]);
-    rhs.push(rational_one());
+    matrix.push(vec![BigRational::ONE; variable_count]);
+    rhs.push(BigRational::ONE);
 
     for &constraint in active_constraints {
         matrix.push(constraint_coefficients(
             second_vertices_in_first,
             constraint,
         ));
-        rhs.push(rational_zero());
+        rhs.push(BigRational::ZERO);
     }
 
     solve_rational_system(&matrix, &rhs)
@@ -705,8 +699,8 @@ fn constraint_coefficients(
 ) -> Vec<BigRational> {
     let variable_count = second_vertices_in_first.len();
     if constraint < variable_count {
-        let mut coefficients = vec![rational_zero(); variable_count];
-        coefficients[constraint] = rational_one();
+        let mut coefficients = vec![BigRational::ZERO; variable_count];
+        coefficients[constraint] = BigRational::ONE;
         return coefficients;
     }
 
@@ -731,7 +725,7 @@ fn alpha_from_beta(
     second_vertices_in_first: &[Vec<BigRational>],
 ) -> Vec<BigRational> {
     let variable_count = second_vertices_in_first.len();
-    let mut alpha = vec![rational_zero(); variable_count];
+    let mut alpha = vec![BigRational::ZERO; variable_count];
 
     for (beta_index, beta_value) in beta.iter().enumerate() {
         for (alpha_index, alpha_value) in alpha.iter_mut().enumerate() {
@@ -804,18 +798,18 @@ fn maximize_nonnegative_equality_linear_program(
         phase_row.extend(row.iter().cloned());
         phase_row.extend((0..constraint_count).map(|column| {
             if column == row_index {
-                rational_one()
+                BigRational::ONE
             } else {
-                rational_zero()
+                BigRational::ZERO
             }
         }));
         phase_matrix.push(phase_row);
     }
 
     let mut basis: Vec<usize> = (variable_count..total_variable_count).collect();
-    let mut phase_one_objective = vec![rational_zero(); total_variable_count];
+    let mut phase_one_objective = vec![BigRational::ZERO; total_variable_count];
     for coefficient in &mut phase_one_objective[variable_count..] {
-        *coefficient = -rational_one();
+        *coefficient = -BigRational::ONE;
     }
 
     let phase_one = revised_simplex_maximize(
@@ -840,7 +834,7 @@ fn maximize_nonnegative_equality_linear_program(
         return ExactLinearProgramResult::Failed;
     }
 
-    let mut phase_two_objective = vec![rational_zero(); total_variable_count];
+    let mut phase_two_objective = vec![BigRational::ZERO; total_variable_count];
     phase_two_objective[..variable_count].clone_from_slice(objective);
     match revised_simplex_maximize(
         &phase_matrix,
@@ -880,7 +874,7 @@ fn pivot_artificial_variables_out(
         let Ok(basic_solution) = solve_rational_system(&current_basis_matrix, rhs) else {
             return false;
         };
-        if basic_solution[basis_position] != rational_zero() {
+        if basic_solution[basis_position] != BigRational::ZERO {
             return false;
         }
 
@@ -894,7 +888,7 @@ fn pivot_artificial_variables_out(
             else {
                 continue;
             };
-            if direction[basis_position] != rational_zero() {
+            if direction[basis_position] != BigRational::ZERO {
                 replacement = Some(candidate);
                 break;
             }
@@ -986,7 +980,7 @@ fn revised_simplex_maximize_exact(
             }
         }
         let Some(entering) = entering else {
-            let mut solution = vec![rational_zero(); objective.len()];
+            let mut solution = vec![BigRational::ZERO; objective.len()];
             for (&variable, value) in basis.iter().zip(&basic_solution) {
                 solution[variable] = value.clone();
             }
@@ -1293,20 +1287,15 @@ fn exact_projection_bounds<L, const D: usize>(
     simplex: &LabeledSimplexRealization<L, D>,
     axis: &[BigRational],
 ) -> Option<(BigRational, BigRational)> {
-    let mut projections = simplex.coordinates().iter().map(|coordinates| {
-        coordinates
-            .iter()
-            .zip(axis)
-            .fold(rational_zero(), |sum, (coordinate, coefficient)| {
-                sum + rational_from_f64(*coordinate) * coefficient
-            })
-    });
-    let first = projections.next()?;
-    Some(
-        projections.fold((first.clone(), first), |(minimum, maximum), projection| {
-            (minimum.min(projection.clone()), maximum.max(projection))
-        }),
-    )
+    let mut projections = simplex
+        .coordinates()
+        .iter()
+        .map(|point| exact_projection(point, axis));
+    let first = projections.next()??;
+    projections.try_fold((first.clone(), first), |(minimum, maximum), projection| {
+        let value = projection?;
+        Some((minimum.min(value.clone()), maximum.max(value)))
+    })
 }
 
 /// Certifies confinement through one shared vertex with a floating-point error bound.
@@ -1347,6 +1336,18 @@ where
         return false;
     }
 
+    filtered_vertex_projections(first, second, first_shared_index, second_shared_index, axis)
+}
+
+/// Checks the margin for a vertex already proven to coincide in both operands.
+fn filtered_vertex_projections<L, const D: usize>(
+    first: &LabeledSimplexRealization<L, D>,
+    second: &LabeledSimplexRealization<L, D>,
+    first_shared_index: usize,
+    second_shared_index: usize,
+    axis: &[f64],
+) -> bool {
+    let first_shared = &first.coordinates()[first_shared_index];
     let Ok(axis): Result<[f64; D], _> = axis.try_into() else {
         return false;
     };
@@ -1367,8 +1368,8 @@ where
     let Ok(negative_margin) = Interval::try_from_subtraction(common.lower_bound(), 1.0) else {
         return false;
     };
-    for (label, coordinates) in first.labels().iter().zip(first.coordinates()) {
-        if label == shared_label {
+    for (i, coordinates) in first.coordinates().iter().enumerate() {
+        if i == first_shared_index {
             continue;
         }
         let Ok(vertex) = LaVector::try_new(*coordinates) else {
@@ -1377,15 +1378,12 @@ where
         let Ok(Some(projection)) = scaled_axis.dot_with_errbound(&vertex) else {
             return false;
         };
-        // For representable x, x > RN(y) implies x > y: rounding is
-        // monotone and RN(x) = x. This proves estimate - error > margin
-        // without constructing another endpoint. Overflow rejects the proof.
-        if projection.estimate() <= positive_margin.upper() + projection.absolute_error_bound() {
+        if projection.certified_greater_than(positive_margin) != Some(true) {
             return false;
         }
     }
-    for (label, coordinates) in second.labels().iter().zip(second.coordinates()) {
-        if label == shared_label {
+    for (i, coordinates) in second.coordinates().iter().enumerate() {
+        if i == second_shared_index {
             continue;
         }
         let Ok(vertex) = LaVector::try_new(*coordinates) else {
@@ -1394,9 +1392,8 @@ where
         let Ok(Some(projection)) = scaled_axis.dot_with_errbound(&vertex) else {
             return false;
         };
-        // The symmetric strict comparison proves estimate + error < margin.
-        // Overflow produces negative infinity and rejects the proof.
-        if projection.estimate() >= negative_margin.lower() - projection.absolute_error_bound() {
+        // A false greater-than certificate also admits equality.
+        if projection.upper_bound() >= negative_margin.lower() {
             return false;
         }
     }
@@ -1436,37 +1433,29 @@ where
     let Some(exact_axis) = exact_axis_through_shared_face(first, shared_labels, axis) else {
         return false;
     };
-    let first_offset = first
-        .labels()
-        .iter()
-        .zip(first.coordinates())
-        .map(|(label, coordinates)| {
+    let maximum_offset = |simplex: &LabeledSimplexRealization<L, D>, subtract: bool| {
+        let mut maximum = None;
+        for (label, coordinates) in simplex.labels().iter().zip(simplex.coordinates()) {
             let objective = if shared_labels.contains(label) {
-                rational_zero()
+                BigRational::ZERO
             } else {
-                rational_one()
+                BigRational::ONE
             };
-            objective - exact_projection(coordinates, &exact_axis)
-        })
-        .max();
-    let second_offset = second
-        .labels()
-        .iter()
-        .zip(second.coordinates())
-        .map(|(label, coordinates)| {
-            let objective = if shared_labels.contains(label) {
-                rational_zero()
+            let projection = exact_projection(coordinates, &exact_axis)?;
+            let offset = if subtract {
+                objective - projection
             } else {
-                rational_one()
+                objective + projection
             };
-            objective + exact_projection(coordinates, &exact_axis)
-        })
-        .max();
-    first_offset
-        .zip(second_offset)
-        .is_some_and(|(first_offset, second_offset)| {
-            first_offset + second_offset <= rational_zero()
-        })
+            if maximum.as_ref().is_none_or(|best| &offset > best) {
+                maximum = Some(offset);
+            }
+        }
+        maximum
+    };
+    maximum_offset(first, true)
+        .zip(maximum_offset(second, false))
+        .is_some_and(|(left, right)| left + right <= BigRational::ZERO)
 }
 
 /// Reconstructs a provisional axis in the shared face's exact affine nullspace.
@@ -1528,7 +1517,7 @@ where
     if provisional_affine.iter().any(|value| !value.is_finite()) {
         return None;
     }
-    let mut exact_affine = vec![rational_zero(); D + 1];
+    let mut exact_affine = vec![BigRational::ZERO; D + 1];
     for free_column in free_columns {
         let weight = rational_from_f64(provisional_affine[free_column]);
         exact_affine[free_column] += weight.clone();
@@ -1618,15 +1607,15 @@ fn phase_two_dual_proves_shared_face_confinement(
             phase_row.extend(row.iter().cloned());
             phase_row.extend((0..constraint_count).map(|column| {
                 if column == row_index {
-                    rational_one()
+                    BigRational::ONE
                 } else {
-                    rational_zero()
+                    BigRational::ZERO
                 }
             }));
             phase_row
         })
         .collect();
-    let mut phase_objective = vec![rational_zero(); total_variable_count];
+    let mut phase_objective = vec![BigRational::ZERO; total_variable_count];
     phase_objective[..variable_count].clone_from_slice(objective);
 
     let Some(current_basis_matrix) = basis_matrix(&phase_matrix, basis) else {
@@ -1647,21 +1636,19 @@ fn phase_two_dual_proves_shared_face_confinement(
     };
     let dual_is_feasible = (0..variable_count).all(|candidate| {
         rational_dot(&dual_solution, &matrix_column(matrix, candidate)).is_ok_and(|contribution| {
-            objective[candidate].clone() - contribution <= rational_zero()
+            objective[candidate].clone() - contribution <= BigRational::ZERO
         })
     });
     dual_is_feasible
-        && rational_dot(rhs, &dual_solution).is_ok_and(|value| value <= rational_zero())
+        && rational_dot(rhs, &dual_solution).is_ok_and(|value| value <= BigRational::ZERO)
 }
 
 /// Computes one exact projection along a finite candidate axis.
-fn exact_projection<const D: usize>(coordinates: &[f64; D], axis: &[BigRational]) -> BigRational {
-    coordinates
-        .iter()
-        .zip(axis)
-        .fold(rational_zero(), |sum, (coordinate, coefficient)| {
-            sum + rational_from_f64(*coordinate) * coefficient
-        })
+fn exact_projection<const D: usize>(
+    coordinates: &[f64; D],
+    axis: &[BigRational],
+) -> Option<BigRational> {
+    rational_dot(&coordinates.map(rational_from_f64), axis).ok()
 }
 
 /// Certifies exact primal feasibility and dual optimality for one candidate basis.
@@ -1698,7 +1685,7 @@ fn certify_optimal_basis(
         return None;
     }
 
-    let mut solution = vec![rational_zero(); objective.len()];
+    let mut solution = vec![BigRational::ZERO; objective.len()];
     for (&variable, value) in basis.iter().zip(&basic_solution) {
         solution[variable] = value.clone();
     }
@@ -1793,6 +1780,13 @@ fn solve_f64_system(matrix: &[Vec<f64>], rhs: &[f64]) -> Option<Vec<f64>> {
     .ok()
 }
 
+/// LU accepts an absolute threshold. Scale it by the original coefficient
+/// maximum (at least one). Rejecting a small pivot selects exact navigation,
+/// never a geometric singularity classification.
+fn provisional_tolerance(scale: f64) -> Result<Tolerance, LaError> {
+    Tolerance::try_new(1.0e-14 * scale)
+}
+
 /// Converts an admitted basis and supplies the LP's conservative pivot policy.
 fn solve_provisional_system<const N: usize>(
     mut stack_matrix: Matrix<N>,
@@ -1807,10 +1801,7 @@ fn solve_provisional_system<const N: usize>(
         }
     }
     let rhs = LaVector::try_new(from_fn(|index| rhs[index]))?;
-    // LU accepts an absolute threshold. Scale it by the original coefficient
-    // maximum; rejecting a small pivot selects exact navigation, never a
-    // geometric singularity classification.
-    let tolerance = Tolerance::try_new(1.0e-14 * scale)?;
+    let tolerance = provisional_tolerance(scale)?;
     stack_matrix
         .lu(tolerance)?
         .solve(rhs)
@@ -1935,21 +1926,12 @@ fn rational_from_f64(value: f64) -> BigRational {
         .expect("validated finite f64 coordinates must convert to BigRational")
 }
 
-/// Returns the additive identity used throughout exact barycentric arithmetic.
-fn rational_zero() -> BigRational {
-    BigRational::from_integer(BigInt::from(0))
-}
-
-/// Returns the multiplicative identity used throughout exact barycentric arithmetic.
-fn rational_one() -> BigRational {
-    BigRational::from_integer(BigInt::from(1))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::geometry::realization::{SimplexIntersectionFailure, validate_simplex_intersection};
     use approx::assert_abs_diff_eq;
+    use la_stack::BigInt;
     use proptest::prelude::*;
     use std::assert_matches;
 
@@ -1964,7 +1946,7 @@ mod tests {
     /// Select non-adjacent tableau columns, force pivoting, and recover a known
     /// non-dyadic solution. Re-multiplication is independent of elimination.
     fn assert_rational_basis_round_trip(dimension: usize) {
-        let mut tableau = vec![vec![rational_zero(); 2 * dimension]; dimension];
+        let mut tableau = vec![vec![BigRational::ZERO; 2 * dimension]; dimension];
         for (row, coefficients) in tableau.iter_mut().enumerate() {
             for column in row..dimension {
                 coefficients[2 * column + 1] =
@@ -2126,6 +2108,9 @@ mod tests {
     {
         match validate_simplex_intersection(first, second) {
             Ok(()) => IntersectionClassification::Valid,
+            Err(SimplexIntersectionFailure::InvalidLabels { source, .. }) => {
+                panic!("invalid fixture: {source}")
+            }
             Err(SimplexIntersectionFailure::UnsupportedDimension { dimension, max }) => {
                 panic!("agreement fixture dimension {dimension} exceeds exact support {max}");
             }
@@ -2296,10 +2281,10 @@ mod tests {
         provisional_axis[D - 1] = 1.0;
         let exact_axis = exact_axis_through_shared_face(&first, &shared, &provisional_axis)
             .expect("shared facet has an exact normal");
-        let shared_projection = exact_projection(&first.coordinates()[0], &exact_axis);
+        let shared_projection = exact_projection(&first.coordinates()[0], &exact_axis).unwrap();
         for coordinates in &first.coordinates()[..D] {
             assert_eq!(
-                exact_projection(coordinates, &exact_axis),
+                exact_projection(coordinates, &exact_axis).unwrap(),
                 shared_projection
             );
         }
@@ -2327,8 +2312,8 @@ mod tests {
         let mut ray = [0.0; D];
         ray[0] = 3.0e200;
         ray[1] = -4.0e200;
-        let mut rays = Vec::new();
-        push_normalized_ray(&mut rays, ray);
+        let mut rays = vec![ray];
+        rays.retain_mut(normalize_ray);
 
         assert_eq!(rays.len(), 1);
         let normalized = &rays[0];
@@ -2350,7 +2335,8 @@ mod tests {
         unit_ray[0] = 1.0;
         let mut rays = vec![unit_ray];
         for ray in [[0.0; D], [f64::MAX; D], [f64::INFINITY; D], [f64::NAN; D]] {
-            push_normalized_ray(&mut rays, ray);
+            rays.push(ray);
+            rays.retain_mut(normalize_ray);
             assert_eq!(rays.len(), 1);
             assert_eq!(rays[0].map(f64::to_bits), unit_ray.map(f64::to_bits));
         }
@@ -2419,6 +2405,46 @@ mod tests {
     separator_ray_tests!(2, 3, 4, 5);
 
     #[test]
+    fn active_set_shortcut_requires_coincident_shared_labels() {
+        let first =
+            LabeledSimplexRealization::try_new([0, 1, 2], [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
+                .unwrap();
+        for (labels, valid) in [([0, 3, 4], false), ([3, 0, 4], true)] {
+            let second =
+                LabeledSimplexRealization::try_new(labels, [[-1.0, -1.0], [0.0, 0.0], [-1.0, 0.0]])
+                    .unwrap();
+            for result in [
+                intersection_via_active_sets(&first, &second, &[0], None),
+                intersection_via_legacy_active_sets(&first, &second, &[0]),
+            ] {
+                match result {
+                    IntersectionLinearProgramResult::Valid => assert!(valid),
+                    IntersectionLinearProgramResult::Invalid(_) => assert!(!valid),
+                    other => panic!("unexpected failure: {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_face_projection_reuses_pivots_for_distinct_rays() {
+        let edges = [
+            LaVector::try_new([1.0, 0.0, 0.0]).unwrap(),
+            LaVector::try_new([1.0, 2.0, 0.0]).unwrap(),
+        ];
+        let mut rays = [[1.0, 3.0, -2.0], [4.0, -2.0, 1.0]];
+        project_shared_face_rays(Matrix::<2>::zero(), &edges, &mut rays).unwrap();
+        assert_eq!(
+            rays.map(|ray| ray.map(f64::to_bits)),
+            [[0.0, 0.0, -2.0], [0.0, 0.0, 1.0]].map(|ray| ray.map(f64::to_bits))
+        );
+        assert_matches!(
+            project_shared_face_rays(Matrix::<2>::zero(), &[edges[0]; 2], &mut rays),
+            Err(LaError::Singular { .. })
+        );
+    }
+
+    #[test]
     fn provisional_lp_bases_preserve_pivoting_and_scale_through_dimension_eight() {
         // An upper bidiagonal matrix with diagonal 2 and superdiagonal 1
         // maps the all-ones vector to [3, ..., 3, 2]. Rotating its rows
@@ -2467,13 +2493,13 @@ mod tests {
         assert!(solve_f64_system(&matrix, &rhs).is_none());
         let matrix = exact_matrix_from_f64(&matrix);
         let rhs: Vec<_> = rhs.into_iter().map(rational_from_f64).collect();
-        let objective = [rational_one(), rational_zero()];
+        let objective = [BigRational::ONE, BigRational::ZERO];
         let mut basis = [0, 1];
         assert_matches!(
             revised_simplex_maximize(&matrix, &rhs, &objective, 2, &mut basis),
             RevisedSimplexResult::Optimal { solution, objective_value }
-                if solution == vec![rational_one(), rational_one()]
-                    && objective_value == rational_one()
+                if solution == vec![BigRational::ONE, BigRational::ONE]
+                    && objective_value == BigRational::ONE
         );
     }
 
@@ -2496,6 +2522,16 @@ mod tests {
     }
 
     #[test]
+    fn exact_projection_distinguishes_zero_from_invalid_axes() {
+        let point = [1.0, -1.0];
+        let axis = [BigRational::ONE, BigRational::ONE];
+        assert_eq!(exact_projection(&point, &axis), Some(BigRational::ZERO));
+        assert_eq!(exact_projection(&point, &axis[..1]), None);
+        let invalid = BigRational::new_raw(BigInt::ONE, BigInt::ZERO);
+        assert_eq!(exact_projection(&point, &[invalid, BigRational::ONE]), None);
+    }
+
+    #[test]
     fn rational_lp_bases_round_trip_through_dimension_ten() {
         // Geometric D <= 8 uses LP systems as large as D + 2.
         for dimension in 1..=10 {
@@ -2505,8 +2541,8 @@ mod tests {
 
     #[test]
     fn rational_lp_basis_rejects_singular_malformed_and_unsupported_systems() {
-        let one = rational_one();
-        let zero = rational_zero();
+        let one = BigRational::ONE;
+        let zero = BigRational::ZERO;
         assert_eq!(solve_rational_system(&[], &[]), Ok(vec![]));
         assert_matches!(
             solve_rational_system(&[vec![one.clone()]], &[]),
@@ -2536,7 +2572,7 @@ mod tests {
     #[test]
     fn rational_high_order_solves_preserve_large_exponents() {
         for dimension in [9, 10] {
-            let mut matrix = vec![vec![rational_zero(); dimension]; dimension];
+            let mut matrix = vec![vec![BigRational::ZERO; dimension]; dimension];
             let expected: Vec<_> = (0..dimension)
                 .map(|i| BigRational::new(BigInt::from(i + 1), BigInt::from(3)))
                 .collect();
@@ -2585,7 +2621,7 @@ mod tests {
             let columns = shared_face_pivot_columns(&rows).unwrap();
             assert_eq!(columns, vec![0, 1]);
             let matrix = basis_matrix(&exact_matrix_from_f64(&rows), &columns).unwrap();
-            assert!(solve_rational_system(&matrix, &[rational_one(), rational_one()]).is_ok());
+            assert!(solve_rational_system(&matrix, &[BigRational::ONE, BigRational::ONE]).is_ok());
             let reversed = vec![rows[1].clone(), rows[0].clone()];
             assert_eq!(shared_face_pivot_columns(&reversed), Some(columns));
         }
@@ -2595,7 +2631,7 @@ mod tests {
         assert!(
             solve_rational_system(
                 &exact_matrix_from_f64(&near),
-                &[rational_one(), rational_one()]
+                &[BigRational::ONE, BigRational::ONE]
             )
             .is_ok()
         );
@@ -2615,12 +2651,12 @@ mod tests {
         let mut left = vec![third.clone(); 28];
         left[0] = huge.clone();
         left[27] = -huge;
-        let right = vec![rational_one(); 28];
+        let right = vec![BigRational::ONE; 28];
         assert_eq!(
             rational_dot(&left, &right).unwrap(),
             third * BigRational::from_integer(26.into())
         );
-        assert_eq!(rational_dot(&[], &[]).unwrap(), rational_zero());
+        assert_eq!(rational_dot(&[], &[]).unwrap(), BigRational::ZERO);
         assert_matches!(
             rational_dot(&left, &right[..27]),
             Err(LaError::DimensionMismatch {
@@ -2634,14 +2670,14 @@ mod tests {
     #[test]
     fn active_set_failure_never_becomes_empty_intersection() {
         let coordinates = vec![
-            vec![rational_one(), rational_zero()],
-            vec![rational_zero(), rational_one()],
+            vec![BigRational::ONE, BigRational::ZERO],
+            vec![BigRational::ZERO, BigRational::ONE],
         ];
         assert_matches!(
             visit_intersection_vertices(&coordinates, 0, |_| ControlFlow::Continue(())),
             Err(ActiveSetFailure::Budget { limit: 0 })
         );
-        let unsupported = vec![vec![rational_zero(); 11]; 11];
+        let unsupported = vec![vec![BigRational::ZERO; 11]; 11];
         assert_matches!(
             visit_intersection_vertices(&unsupported, MAX_ACTIVE_SETS, |_| ControlFlow::Continue(
                 ()
@@ -2670,12 +2706,12 @@ mod tests {
     #[test]
     fn active_set_budget_requires_completion_unless_a_witness_stops_the_search() {
         let coordinates = vec![
-            vec![rational_one(), rational_zero()],
-            vec![rational_zero(), rational_one()],
+            vec![BigRational::ONE, BigRational::ZERO],
+            vec![BigRational::ZERO, BigRational::ONE],
         ];
         let mut visited = 0;
         let result = visit_intersection_vertices(&coordinates, 1, |beta| {
-            assert_eq!(beta, &[rational_zero(), rational_one()]);
+            assert_eq!(beta, &[BigRational::ZERO, BigRational::ONE]);
             visited += 1;
             ControlFlow::Continue(())
         });
@@ -2684,7 +2720,7 @@ mod tests {
 
         let mut witnesses = 0;
         visit_intersection_vertices(&coordinates, 1, |beta| {
-            assert_eq!(beta, &[rational_zero(), rational_one()]);
+            assert_eq!(beta, &[BigRational::ZERO, BigRational::ONE]);
             witnesses += 1;
             ControlFlow::Break(())
         })
@@ -2805,24 +2841,24 @@ mod tests {
 
     #[test]
     fn exact_linear_program_runs_phase_one_and_phase_two() {
-        let matrix = vec![vec![rational_one(), rational_one()]];
-        let rhs = vec![rational_one()];
-        let objective = vec![rational_one(), rational_zero()];
+        let matrix = vec![vec![BigRational::ONE, BigRational::ONE]];
+        let rhs = vec![BigRational::ONE];
+        let objective = vec![BigRational::ONE, BigRational::ZERO];
 
         assert_matches!(
             maximize_nonnegative_equality_linear_program(&matrix, &rhs, &objective),
             ExactLinearProgramResult::Optimal {
                 objective_value,
                 ..
-            } if objective_value == rational_one()
+            } if objective_value == BigRational::ONE
         );
     }
 
     #[test]
     fn exact_linear_program_reports_phase_one_infeasibility() {
-        let matrix = vec![vec![rational_one()], vec![rational_one()]];
-        let rhs = vec![rational_one(), rational_one() + rational_one()];
-        let objective = vec![rational_one()];
+        let matrix = vec![vec![BigRational::ONE], vec![BigRational::ONE]];
+        let rhs = vec![BigRational::ONE, BigRational::ONE + BigRational::ONE];
+        let objective = vec![BigRational::ONE];
 
         assert_matches!(
             maximize_nonnegative_equality_linear_program(&matrix, &rhs, &objective),
@@ -2833,19 +2869,19 @@ mod tests {
     #[test]
     fn exact_linear_program_pivots_zero_artificial_variable_out_before_phase_two() {
         let matrix = vec![
-            vec![rational_one(), rational_zero()],
-            vec![rational_zero(), -rational_one()],
+            vec![BigRational::ONE, BigRational::ZERO],
+            vec![BigRational::ZERO, -BigRational::ONE],
         ];
-        let rhs = vec![rational_one(), rational_zero()];
-        let objective = vec![rational_one(), rational_zero()];
+        let rhs = vec![BigRational::ONE, BigRational::ZERO];
+        let objective = vec![BigRational::ONE, BigRational::ZERO];
 
         assert_matches!(
             maximize_nonnegative_equality_linear_program(&matrix, &rhs, &objective),
             ExactLinearProgramResult::Optimal {
                 solution,
                 objective_value,
-            } if solution == vec![rational_one(), rational_zero()]
-                && objective_value == rational_one()
+            } if solution == vec![BigRational::ONE, BigRational::ZERO]
+                && objective_value == BigRational::ONE
         );
     }
 
@@ -2854,14 +2890,14 @@ mod tests {
         let huge = BigRational::from_integer(BigInt::from(1_u8) << usize::from(u16::MAX));
         let matrix = vec![vec![huge.clone()]];
         let rhs = vec![huge];
-        let objective = vec![rational_one()];
+        let objective = vec![BigRational::ONE];
 
         assert_matches!(
             maximize_nonnegative_equality_linear_program(&matrix, &rhs, &objective),
             ExactLinearProgramResult::Optimal {
                 solution,
                 objective_value,
-            } if solution == vec![rational_one()] && objective_value == rational_one()
+            } if solution == vec![BigRational::ONE] && objective_value == BigRational::ONE
         );
     }
 
@@ -3047,14 +3083,14 @@ mod tests {
                         // Form exact differences from stored coordinates, without
                         // reusing the filter's separately rounded projections.
                         let gap = vertex.iter().zip(&axis).zip(&left.coordinates()[0]).fold(
-                            rational_zero(),
+                            BigRational::ZERO,
                             |sum, ((&value, &coefficient), &shared)| {
                                 sum + rational_from_f64(side * coefficient * 1024.0)
                                     * (rational_from_f64(value) - rational_from_f64(shared))
                             },
                         );
                         assert_eq!(gap, rational_from_f64(component * 1024.0 * scale));
-                        exact_margin_holds &= gap >= rational_one();
+                        exact_margin_holds &= gap >= BigRational::ONE;
                     }
                     assert_eq!(
                         filtered_single_shared_vertex_confinement(left, right, &[0], &axis),
@@ -3236,9 +3272,9 @@ mod tests {
 
     #[test]
     fn phase_two_dual_certificate_proves_zero_objective_bound() {
-        let matrix = vec![vec![rational_one(), rational_one()]];
-        let rhs = vec![rational_one()];
-        let objective = vec![rational_zero(), rational_zero()];
+        let matrix = vec![vec![BigRational::ONE, BigRational::ONE]];
+        let rhs = vec![BigRational::ONE];
+        let objective = vec![BigRational::ZERO, BigRational::ZERO];
 
         assert!(phase_two_dual_proves_shared_face_confinement(
             &matrix,

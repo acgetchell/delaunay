@@ -556,7 +556,7 @@ Primary references used throughout the topology and validation code:
    Springer, 1972.
 4. H. Edelsbrunner & J. Harer, *Computational Topology: An Introduction*, AMS, 2010.
 5. A. Zomorodian, *Topology for Computing*, Cambridge University Press, 2005.
-6. J. Stillwell, *Euler’s Gem: The Polyhedron Formula and the Birth of Topology*,
-   Princeton University Press, 2010.
+6. David S. Richeson, *Euler’s Gem: The Polyhedron Formula and the Birth of Topology*,
+   Princeton University Press, 2008.
 7. CGAL documentation (triangulation validation patterns and invariants):
    <https://doc.cgal.org/latest/Triangulation_3/index.html>

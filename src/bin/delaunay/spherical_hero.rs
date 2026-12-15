@@ -67,20 +67,27 @@ struct SphericalHeroExport {
     simplices: Vec<Vec<usize>>,
 }
 
+fn spherical_buffer(vertices: usize) -> Result<Vec<[f64; 3]>, CliError> {
+    let mut points = Vec::new();
+    points
+        .try_reserve_exact(vertices)
+        .map_err(|source| CliError::SphericalPointAllocation { vertices, source })?;
+    Ok(points)
+}
+
 /// Build and emit a deterministic `S^2` Delaunay triangulation in `R^3`.
 pub fn run(config: &SphericalHeroConfig) -> Result<(), CliError> {
     let vertex_count = config.vertices.get();
     let count = f64::from(vertex_count);
     let golden_angle = std::f64::consts::PI * (3.0 - 5.0_f64.sqrt());
-    let points = (0..vertex_count)
-        .map(|index| {
-            let position = f64::from(index) + 0.5;
-            let z = 1.0 - 2.0 * position / count;
-            let radial = (-z).mul_add(z, 1.0).sqrt();
-            let azimuth = golden_angle * f64::from(index);
-            [radial * azimuth.cos(), radial * azimuth.sin(), z]
-        })
-        .collect::<Vec<_>>();
+    let mut points = spherical_buffer(vertex_count as usize)?;
+    points.extend((0..vertex_count).map(|index| {
+        let position = f64::from(index) + 0.5;
+        let z = 1.0 - 2.0 * position / count;
+        let radial = (-z).mul_add(z, 1.0).sqrt();
+        let azimuth = golden_angle * f64::from(index);
+        [radial * azimuth.cos(), radial * azimuth.sin(), z]
+    }));
     let triangulation = SphericalDelaunayBuilder::<2>::try_new(points)?.build()?;
     let export = SphericalHeroExport {
         schema: SPHERICAL_HERO_EXPORT_SCHEMA,
@@ -100,4 +107,22 @@ pub fn run(config: &SphericalHeroConfig) -> Result<(), CliError> {
     };
     write_json_output(&export, config.output.as_ref())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
+
+    use super::*;
+
+    #[test]
+    fn spherical_capacity_overflow_is_a_typed_error() {
+        assert_matches!(
+            spherical_buffer(usize::MAX),
+            Err(CliError::SphericalPointAllocation {
+                vertices: usize::MAX,
+                ..
+            })
+        );
+    }
 }

@@ -46,7 +46,15 @@ def _checkout_git(executable: str | Path, args: list[str], *, cwd: Path, timeout
     return subprocess.CompletedProcess(args, 0, stdout=responses[tuple(args[len(options) :])], stderr=b"")
 
 
-@pytest.mark.parametrize(("recipe", "args", "option"), [("release-assets", ["preflight", "--help"], "--commit COMMIT"), ("tag", ["--help"], "--force")])
+@pytest.mark.parametrize(
+    ("recipe", "args", "option"),
+    [
+        ("release-assets", ["preflight", "--help"], "--commit COMMIT"),
+        ("release-recover-event", [TAG, "--help"], "--target-dir"),
+        ("release-registry", [TAG, "--help"], "--expect"),
+        ("tag", ["--help"], "--force"),
+    ],
+)
 def test_release_controller_excludes_checkout_and_relative_tools(
     tmp_path: Path, native_console_scripts: Callable[[Path, str, dict[str, str]], Path], recipe: str, args: list[str], option: str
 ) -> None:
@@ -171,7 +179,7 @@ def release_event(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, 
         return (dependency_provenance.DependencyIdentity("research-repo-tools", "0.3.7", "https://pypi.org/simple"),)
 
     monkeypatch.setattr(dependency_provenance, "check_release_dependencies", published)
-    return {"event": event, "path": event_file, "checks": checks}
+    return {"event": event, "path": event_file, "checks": checks, "release": release}
 
 
 def test_installed_gate_accepts_consumer_metadata_and_native_results(release_event: dict[str, Any]) -> None:
@@ -207,7 +215,7 @@ def test_wrong_release_identity_or_missing_asset_blocks_gate(release_event: dict
         monkeypatch.setattr(
             release_publishing,
             "lookup_release",
-            lambda *_args: release_publishing.GitHubRelease("acgetchell/delaunay", TAG, 42, draft=False, immutable=True, prerelease=False, assets=()),
+            lambda *_args: replace(release_event["release"], assets=(), asset_states=()),
         )
     else:
         release_event["event"]["release"][mismatch] = True
@@ -292,6 +300,7 @@ def test_upload_requires_a_receipt_from_the_published_github_event() -> None:
     assert "!github.event.release.draft" in job["if"]
     assert "!github.event.release.prerelease" in job["if"]
     verify, upload, retry, retain = job["steps"][-4:]
+    assert verify["name"] == "Verify published release"
     assert 'release workflow event-receipt --output "$RUNNER_TEMP/published-release.json"' in verify["run"]
     assert upload["with"]["name"] == "published-release-${{ github.run_id }}-${{ github.run_attempt }}"
     assert upload["with"]["path"] == "${{ runner.temp }}/published-release.json"

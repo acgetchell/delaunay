@@ -113,14 +113,10 @@ pub(super) type TriangulationBuildWithTopologyEvidence<K, U, V, const D: usize> 
 ///
 /// Strict construction performs no orientation mutation and allocates no
 /// rollback snapshot. Explicit canonicalizing construction may change stored
-/// simplex ordering and advance the TDS structural generation. It snapshots
-/// the canonical TDS before normalization, adding storage and copy work linear
-/// in the TDS representation. Either mode returns the exact input TDS in
-/// [`TriangulationBuildFailure`] when publication fails.
-///
-/// Both modes require vertex and simplex payloads to implement [`Clone`].
-/// Canonicalizing construction uses it for the recovery snapshot; strict
-/// construction performs no payload cloning.
+/// simplex ordering and advance the TDS structural generation. It journals
+/// the original structural records touched during normalization. Either mode
+/// returns the exact input TDS in [`TriangulationBuildFailure`] when publication
+/// fails. Neither mode clones vertex or simplex payloads.
 ///
 /// # Examples
 ///
@@ -244,8 +240,6 @@ impl<K, U, V, const D: usize> TriangulationBuilder<K, U, V, D> {
 impl<K, U, V, const D: usize> TriangulationBuilder<K, U, V, D>
 where
     K: Kernel<D, Scalar = f64>,
-    U: Clone,
-    V: Clone,
 {
     /// Promotes the configured TDS into a proof-bearing Levels 1–4 triangulation.
     ///

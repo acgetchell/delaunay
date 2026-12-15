@@ -965,7 +965,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// - Simplex UUID↔key mapping consistency
     /// - Simplices reference only valid vertex keys (no stale/missing vertex keys)
     /// - `Vertex::incident_simplex`, when present, must point at an existing simplex that contains the vertex.
-    /// - No duplicate simplices (same vertex set)
+    /// - Distinct simplex vertex sets modulo common periodic translation
     /// - Facet sharing invariant (each facet is shared by at most 2 simplices,
     ///   reported as [`TdsError::FacetSharingViolation`])
     /// - Neighbor consistency (topology + mutual neighbors)
@@ -1415,7 +1415,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         &self,
         facet_to_simplices: &FacetToSimplicesMap,
     ) -> Result<(), TdsError> {
-        self.validate_neighbor_pointers_match_facet_to_simplices_map(facet_to_simplices)?;
+        self.validate_facet_neighbor_pointers(facet_to_simplices)?;
 
         let simplex_vertices = self.build_simplex_vertex_sets()?;
         self.validate_neighbors_with_precomputed_vertex_sets(&simplex_vertices)
@@ -1577,7 +1577,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         Ok(())
     }
 
-    fn validate_neighbor_pointers_match_facet_to_simplices_map(
+    fn validate_facet_neighbor_pointers(
         &self,
         facet_to_simplices: &FacetToSimplicesMap,
     ) -> Result<(), TdsError> {
@@ -2025,9 +2025,9 @@ impl<U, V, const D: usize> Tds<U, V, D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::simplex::Simplex;
+
     use crate::core::tds::TdsBuilder;
-    use crate::core::tds::errors::{NeighborValidationError, TdsError};
+
     use crate::core::vertex::Vertex;
     use crate::vertex;
     use proptest::prelude::*;
@@ -3581,7 +3581,7 @@ mod tests {
         }
 
         let err = tds
-            .validate_neighbor_pointers_match_facet_to_simplices_map(&facet_to_simplices)
+            .validate_facet_neighbor_pointers(&facet_to_simplices)
             .unwrap_err();
 
         assert_matches!(
@@ -3623,7 +3623,7 @@ mod tests {
         }
 
         let err = tds
-            .validate_neighbor_pointers_match_facet_to_simplices_map(&facet_to_simplices)
+            .validate_facet_neighbor_pointers(&facet_to_simplices)
             .unwrap_err();
 
         assert_matches!(

@@ -10,7 +10,6 @@ resolution-markers = [
 overrides = [
     { name = "jsonschema", specifier = "==4.26.0" },
     { name = "mcp", specifier = "==1.30.0" },
-    { name = "pywin32", marker = "sys_platform == 'win32'", specifier = "==312" },
     { name = "tomli", specifier = "==2.5.0" },
     { name = "wcmatch", specifier = "==11.2" },
 ]

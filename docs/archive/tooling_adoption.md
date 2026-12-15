@@ -1,6 +1,11 @@
-# Shared tooling adoption
+# Shared tooling adoption history
 
-The repository now pins the published
+This archive records migrations through research-repo-tools v0.3.7. Versions,
+local adapters and test counts describe the release discussed in each section.
+Use [upstream integration](../dev/upstream_integration.md) for current ownership,
+upgrade checks and open requests.
+
+At the time of archiving, the repository pinned the published
 [research-repo-tools v0.3.7](https://github.com/acgetchell/research-repo-tools/releases/tag/v0.3.7)
 PyPI distribution in runtime dependencies, the tooling/dev groups, and the
 notebook extra/group. `uv.lock` records exact registry artifacts and hashes.
@@ -9,18 +14,18 @@ versions from the package's `python-tools` extra; no independent floating
 requirements remain. `pyproject.toml` owns the exact uv declaration used for
 the lock and consumer checks.
 
-RRT also supplies the Rust channel in `rust-toolchain.toml`. Delaunay owns the
-component list and its published Cargo MSRV. The Semgrep environment follows
-the v0.3.7 compatibility overrides, including wcmatch 11.2 and Windows wheels
-for Python 3.15. The lock now resolves OpenTelemetry directly. The two native
-source-build receipts cover actionlint-py and PyYAML.
+RRT supplies the Rust channel in `rust-toolchain.toml` and the root Cargo MSRV.
+Delaunay owns the component list and checks the checkpoint fixture and Clippy
+MSRVs against the same channel. The Semgrep environment uses RRT's compatibility
+overrides. The locked scanner supplies the Windows pywin32 requirement directly.
+The two native source-build receipts cover actionlint-py and PyYAML.
 
-The v0.8.5 candidate uses the published `la-stack` 0.5.4 with the `exact`
-feature and default features disabled. See the
-[numerical adoption record](../la_stack_adoption.md) for the earlier
-delegation changes and their measured comparisons.
+Both Cargo lockfiles select the published `la-stack` 0.6.0 with the `exact`
+feature and default features disabled. [PR #719](https://github.com/acgetchell/delaunay/pull/719)
+records the 0.6.0 benchmark results and reproduction commands.
 
-The la-stack 0.5.2 migration introduced 16-byte alignment through polynomial
+The [la-stack 0.5.2 migration](la_stack_adoption.md)
+introduced 16-byte alignment through polynomial
 errors. To contain that growth, `CoordinateConversionError::LinearAlgebraFailure`,
 `QualityError::EdgeLength`, `RandomPointGenerationError::VectorComputation`, and
 `SphericalPointError::AngleComputationFailed`
@@ -36,6 +41,23 @@ the Windows notebook event-loop fix for
 [#661](https://github.com/acgetchell/delaunay/issues/661) and the
 [release-tooling migration](#v024-release-tooling-adoption) for
 [#653](https://github.com/acgetchell/delaunay/issues/653).
+
+## v0.3.7 release workflow adoption
+
+The [benchmark workflow](../../.github/workflows/release-benchmarks.yml) prepares the locked runtime,
+retrieves the staged assets, verifies their bytes and finally checks the live draft inventory.
+RRT binds both successful checks to one attempt of the original dispatch. Only exhausted transient reads
+during retrieval or final confirmation qualify for `--resume-fetch`. A changed asset ID fails even if the digest matches.
+The [recovery guide](../RECOVERING_RELEASES.md) also covers authenticated recovery after a published-event
+setup or receipt retention failure. Live release evidence remains with [#696](https://github.com/acgetchell/delaunay/issues/696).
+
+New paired measurements, single-checkout runs and profiling records include RRT's Cargo build fingerprint.
+Historical evidence retains its original provenance. The [Actions updater](../dev/commands.md#github-actions-validation)
+can preview and apply reviewed setup-uv and CodeQL candidates together.
+
+`just semgrep-validate` checks the local rules and three shared workflow rules for checkout credentials,
+GitHub Script interpolation and locked uv syncs. Delaunay retains the trigger rule for its
+[reviewed Dependabot caller](#dependabot-automation).
 
 ## v0.3.6 release workflow adoption
 
@@ -144,7 +166,7 @@ tag-push journal binds draft creation and later attachment.
 
 At v0.2.8 the local candidate adapter selected the owner records, serialized writes around the shared
 failure-atomic publisher and checked asset identities before publication. Its historical evidence remains readable.
-The [v0.3.6 workflow](#v036-release-workflow-adoption) now owns candidate selection, staging, dispatch and publication.
+The [v0.3.6 workflow](#v036-release-workflow-adoption) moved candidate selection, staging, dispatch and publication to RRT.
 
 The version-aware historical reader preserves original measured provenance and
 all existing v0.8.4 evidence.
@@ -153,8 +175,121 @@ Synthetic fixtures exercise acquisition, publication, whole-tree binding,
 immutable transfers and Cargo reproduction. They do not establish native
 adoption or a real retained-evidence handoff. Those gates and final publication
 verification belong to [v0.8.5 tracker #696](https://github.com/acgetchell/delaunay/issues/696).
-The [release command comparison](../RELEASING.md#release-command-alignment)
+The [release command comparison](#release-command-alignment)
 records the published la-stack v0.5.3 reference and Delaunay's differences.
+
+## Release command alignment
+
+The released [la-stack v0.5.3 guide](https://github.com/acgetchell/la-stack/blob/7165ed562f2e4611d201e574fc1f600a8ad8b33e/docs/RELEASING.md),
+[recipes](https://github.com/acgetchell/la-stack/blob/7165ed562f2e4611d201e574fc1f600a8ad8b33e/justfile)
+and [workflows](https://github.com/acgetchell/la-stack/tree/7165ed562f2e4611d201e574fc1f600a8ad8b33e/.github/workflows)
+define the comparison for [#693](https://github.com/acgetchell/delaunay/issues/693).
+The tag resolves to `7165ed562f2e4611d201e574fc1f600a8ad8b33e`. Its non-yanked
+registry checksum matches the lockfile at the original Delaunay adoption
+revision [#699](https://github.com/acgetchell/delaunay/pull/699). At the time of archiving,
+the Cargo lockfiles resolved [la-stack 0.6.0](https://crates.io/crates/la-stack/0.6.0).
+The [v0.5.3 release record](https://github.com/acgetchell/la-stack/issues/333)
+links the successful native and signed package-evidence run and records the
+remaining fresh-consumer failures from that release.
+
+- `update-version`, `changelog-release`, `release-version-check` and
+  `publish-check` synchronize release metadata and validate the candidate.
+  One acquisition supplies reports and the README. Delaunay retains its
+  scientific workload and default/all-feature Cargo package checks.
+- `release-evidence` inspects the original acquisition and signed final-main
+  evidence. `tag` revalidates the saved acceptance and writes the annotation
+  from the changelog section shown by `release-notes`. Delaunay binds the
+  signed Cargo archive digest before tagging.
+- A tag push prepares the draft using signed native evidence. `release-stage` attaches the signed crate and benchmark evidence.
+  `release-benchmarks TAG` verifies those exact bytes on the original dispatch.
+- `release-inspect TAG` and `release-review TAG` bind approval to the captured draft. `release-publish TAG` publishes it.
+  `verify-release.yml` retains the published event. `release-upload TAG` carries that event and the reviewed transfer across
+  deployment approval. The protected job reproduces the crate before requesting a crates.io token.
+
+## Trusted Publishing setup
+
+[Issue #618](https://github.com/acgetchell/delaunay/issues/618) tracked the initial setup.
+On October 22, 2026, the authenticated crates.io settings confirmed the publisher
+for `acgetchell/delaunay`, workflow `publish-crates.yml`, owner ID `434849` and
+environment `crates-io`.
+GitHub API readback confirmed release immutability enabled, required
+`acgetchell` review with self-review permitted, administrator bypass disabled,
+and `v*` tags only. The Actions allowlist contained the exact reviewed
+authentication-action commit. These values matched the workflow on GitHub and
+the artifact-promotion changes.
+
+That readback recorded the crates.io **Require trusted publishing for all new
+versions** option as unchecked. This optional restriction is separate from
+publisher registration. The [v0.8.5 tracker](https://github.com/acgetchell/delaunay/issues/696)
+records the publication and downstream checks for that release.
+
+## Timing before parallel native stages
+
+The successful macOS job in [run 42962632632](https://github.com/acgetchell/delaunay/actions/runs/42962632632/job/130333440017)
+validated PR #697 head `1feadb9c52a9ff3e5403e7f8fff3e8bfe49ea903` through
+merge checkout `46573f3cd242377e807d4b197ccbf8bcbd1814a9` on November 11, 2026
+(UTC). It restored both managed-tool and consumer compilation caches. The job
+lasted about 70 minutes, including about 68 minutes in `ci-native`.
+
+| Sequential work | Observed interval |
+|-----|-----|
+| Python tests | 5m 03s |
+| Debug and release unit tests | 10m 21s |
+| Release integrations | 16m 55s, including 15m 49s compilation |
+| CLI, doctests, feature-only and allocation tests | 14m 56s |
+| Benchmark compilation | 13m 09s |
+| Examples through job cleanup | About 3m |
+| Earlier checks, figures and packaged docs | About 4m 17s |
+
+These command-to-command intervals include compilation and transition overhead.
+They exclude time queued before the job started and do not establish a matched
+cold/warm speedup. Splitting Python alone leaves most of the Rust critical path.
+The four hosted stages overlap substantial independent compilation and testing,
+but duplicate setup and some dependency compilation on separate runners.
+
+[Release tracker #696](https://github.com/acgetchell/delaunay/issues/696)
+records the v0.8.5 validation transferred from [#694](https://github.com/acgetchell/delaunay/issues/694).
+For new comparisons, keep validator and test coverage equivalent, record total
+runner usage and follow the [timing requirements](../dev/upstream_integration.md#release-workflow-validation).
+Local graph tests establish ordering and coverage. Measuring speed requires hosted runs.
+
+## Earlier portable/native split baseline
+
+The successful [main run 41002070260](https://github.com/acgetchell/delaunay/actions/runs/41002070260),
+attempt 1, validated commit `3444210e4f53d57efbd674be5c66283d82ea1a3b`
+on October 30, 2026 (UTC). GitHub job/step timestamps give:
+
+| Job | Setup | Validators/package verification | Total job |
+|-----|-------|---------------------------------|-----------|
+| Linux build | 48s | 57m 30s | 58m 43s |
+| macOS build | 11m 46s | 38m | 50m 26s |
+| Windows build | 5m 21s | 1h 51m 30s | 2h 3m 20s |
+| Clean package | 23m 46s | 54s | 24m 57s |
+
+The workflow elapsed about 2h 28m. This inventory is observed before-change
+evidence, not a prediction of savings. The existing
+[Windows log](https://github.com/acgetchell/delaunay/actions/runs/41002070260/job/123888535866)
+also provides these command-to-command intervals, including compilation and
+transition overhead:
+
+| Validator | Observed Windows interval |
+|-----------|---------------------------|
+| Production Semgrep | 10m 22s, ending at its successful report marker |
+| Semgrep fixtures | About 1m 30s, through the next correctness command |
+| Debug library units | About 7m 28s |
+| Release library units | About 9m 21s |
+| Release integrations | About 32m 05s |
+| CLI tests | About 3m 15s |
+| Feature-only debug/release units | About 11m 23s combined |
+| Python consumer tests | About 5m 41s |
+| Benchmark compilation | About 19m 18s |
+| Examples | About 5m 43s, through completion of the CI step |
+
+The production scan/fixtures move to their single owners; scientific test inputs
+and native compilation remain intact. After-change hosted timings require a run
+of the final merged commit; local checks do not establish that result. Clean
+package setup is still intentionally uncached; reducing its tool inventory is
+separate work.
 
 ## v0.2.5 scanner and generator adoption
 
@@ -479,8 +614,9 @@ Cargo evidence, metadata/notes and exact-commit native/SARIF checks before draft
 creation. Retries validate the same mutable draft and body without touching
 assets. It does not publish. The guide verifies evidence before annotated tag
 creation/push, then stages the accepted assets before the explicit `release-benchmarks TAG` dispatch. The
-[CI ownership inventory](ci_validation.md) records measured before-change costs,
-the portable/native split and deliberately disabled cross-commit reuse.
+[timing baselines](#timing-before-parallel-native-stages) record the earlier costs.
+The [CI ownership inventory](../dev/ci_validation.md) describes the portable/native
+split and the rules for reusing evidence.
 
 The published [consumer regression suite][shared-release-tests] covers generic
 archive safety/source metadata, run/job/artifact tampering, frozen approval
@@ -494,17 +630,9 @@ upstream; the retired local implementations are not imported.
 
 ## Ownership
 
-Consumers call the public CLI and documented Python APIs. Shared ownership now
-includes managed setup and credential isolation, dependency updates, release
-metadata, changelog policy, file discovery/batching, process execution, safe
-archive extraction, worktree lifecycle, Criterion parsing, file publication,
-notebook infrastructure, paper checks and native Tectonic discovery.
+The [upstream integration guide](../dev/upstream_integration.md) describes
+the current division of responsibilities.
 
-Delaunay retains scientific geometry, topology, workloads, benchmark eligibility,
-construction metrics, complete confidence intervals, provenance-based
-comparability, report interpretation, and geometric-mean README summaries.
-Active manuscript prose and production tooling live in
-[Papers/delaunay-validation](https://github.com/acgetchell/Papers/tree/main/delaunay-validation).
 No tracked scientific report, CSV/JSON baseline, notebook, PDF, or figure is
 refreshed by this adoption patch. The canonical macOS `just ci` leg regenerates
 temporary validation figures only to compare them with the tracked artifacts.
@@ -806,8 +934,8 @@ These follow-up results are native aarch64 macOS evidence.
 ## Dependabot automation
 
 The Dependabot caller pins the reviewed reusable workflow revision
-`651c4b6abf9e2b5cc30c54e80940fb2393a89434` from
-`acgetchell/research-repo-tools` v0.3.6. Its reviewed `pull_request_target` job runs from trusted base
+`b95d5b24b20e4682bf575c6d7bf6ddf61b9dd2ea` from
+`acgetchell/research-repo-tools` v0.3.7. Its reviewed `pull_request_target` job runs from trusted base
 definitions without checking out or executing PR code and receives no repository
 secrets. The local policy lists exact Cargo, uv, workflow, and composite-action
 files, including both checkpoint fixture resolution files.

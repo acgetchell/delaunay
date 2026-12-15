@@ -2,7 +2,7 @@
 
 [Issue #510](https://github.com/acgetchell/delaunay/issues/510) tracks
 insertion-local rollback. [PR #587](https://github.com/acgetchell/delaunay/pull/587)
-introduced the [TDS journal](../src/core/tds/rollback.rs). Public insertion and
+introduced the [TDS journal](../../../src/core/tds/rollback.rs). Public insertion and
 batch construction now journal the touched records while preserving owner
 identity and topology generation. If a journaled insertion fails, the Delaunay
 guard restores insertion state and invalidates the derived spatial index.
@@ -64,7 +64,7 @@ medians fell, 4D was slightly higher, and the 5D insertion intervals overlapped.
 
 ## Rejected insertion
 
-The same [3D benchmark fixture](../benches/insertion_rollback.rs) ran on all
+The same [3D benchmark fixture](../../../benches/insertion_rollback.rs) ran on all
 three revisions. Its kernel injects a typed conflict-predicate failure after
 public insertion stages the candidate vertex. Each timed attempt checks that
 error. Repeating insertions against the same owner includes any spatial-index
@@ -121,9 +121,9 @@ with the original keys, owner identity, and topology generation in 2D–5D.
 The Delaunay insertion regressions verify exact restoration after repair
 and validation failures. The incremental builder regression verifies that
 failed publication restores the spatial index before a successful retry.
-See the tests in [TDS rollback](../src/core/tds/rollback.rs),
-[Delaunay insertion](../src/delaunay/insertion.rs), and the
-[incremental builder](../src/delaunay/incremental_builder.rs).
+See the tests in [TDS rollback](../../../src/core/tds/rollback.rs),
+[Delaunay insertion](../../../src/delaunay/insertion.rs), and the
+[incremental builder](../../../src/delaunay/incremental_builder.rs).
 
 `just ci` passed on macOS, including the rollback regressions in debug and
 release profiles and compilation of the new rollback benchmark.

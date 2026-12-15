@@ -31,8 +31,7 @@ use crate::core::algorithms::locate::locate;
 use crate::core::algorithms::locate::verify_conflict_region_completeness;
 use crate::core::algorithms::locate::{
     ConflictError, LocateError, LocateFallbackReason, LocateResult, LocateStats,
-    extract_cavity_boundary, find_conflict_region, locate_by_scan, locate_with_stats,
-    locate_with_trace,
+    extract_cavity_boundary, find_conflict_region, locate_by_scan, locate_with_trace,
 };
 use crate::core::collections::spatial_hash_grid::HashGridIndex;
 use crate::core::collections::{
@@ -597,7 +596,9 @@ where
         transaction.commit();
         Ok(vertex_key)
     }
+}
 
+impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     /// Returns duplicate-detection telemetry if enabled via `DELAUNAY_DUPLICATE_METRICS`.
     ///
     /// This is a process-wide counter (across all triangulation instances). It reports how often
@@ -627,7 +628,11 @@ where
         }
         Some(duplicate_detection_metrics_state().snapshot())
     }
+}
 
+impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
+    Triangulation<K, U, V, D>
+{
     /// Runs detailed insertion with a scaffolding-specific degeneracy policy.
     ///
     /// Periodic image construction may retry a zero-volume realization while
@@ -745,16 +750,14 @@ where
     ) -> PreparedInsertion<U, D> {
         let original_coords = *vertex.point().coords();
         let original_uuid = vertex.uuid();
-        let mut hint = hint;
-        if hint.is_none()
-            && let Some(index_ref) = index.as_deref()
-        {
-            hint = self.select_locate_hint_from_hash_grid(&original_coords, index_ref);
-        }
-
+        // A previous rejected insertion can grow the grid. Its candidates may
+        // accelerate location, but must never set either geometric tolerance.
         let local_scale = self.estimate_local_perturbation_scale(&original_coords, hint);
         let duplicate_tolerance =
             self.estimate_duplicate_coordinate_tolerance(&original_coords, hint);
+        let hint = hint.or_else(|| {
+            self.select_locate_hint_from_hash_grid(&original_coords, index.as_deref()?)
+        });
         self.ensure_duplicate_index_cell_size(index, duplicate_tolerance);
 
         let stats = InsertionStatistics {
@@ -1424,10 +1427,10 @@ where
         telemetry_mode: InsertionTelemetryMode,
     ) -> Result<TryInsertImplOk, InsertionError> {
         let point = *vertex.point();
-        let location = match locate_with_stats(&self.tds, &self.kernel, &point, hint) {
-            Ok((location, stats)) => {
-                Self::record_locate_telemetry(telemetry, location, &stats);
-                Ok(location)
+        let location = match locate_with_trace(&self.tds, &self.kernel, &point, hint) {
+            Ok(trace) => {
+                Self::record_locate_telemetry(telemetry, trace.result, &trace.stats);
+                Ok(trace.result)
             }
             Err(error) => Err(error),
         };
@@ -2201,6 +2204,29 @@ where
         }
     }
 
+    /// Report verification failures without changing which insertions succeed.
+    #[cfg(feature = "diagnostics")]
+    fn trace_conflict_completeness(
+        &self,
+        point: &Point<D>,
+        start_simplex: SimplexKey,
+        computed: &SimplexKeyBuffer,
+    ) {
+        match verify_conflict_region_completeness(&self.tds, &self.kernel, point, computed) {
+            Ok(0) => {}
+            Ok(missed) => tracing::warn!(
+                missed,
+                bfs_conflict = computed.len(),
+                ?start_simplex,
+                ?point,
+                num_vertices = self.tds.number_of_vertices(),
+                num_simplices = self.tds.number_of_simplices(),
+                "try_insert_impl: INCOMPLETE conflict region at insertion"
+            ),
+            Err(error) => tracing::warn!(%error, ?start_simplex, "Conflict verification failed"),
+        }
+    }
+
     /// Records conflict-region size counters without touching timing fields.
     #[inline]
     fn record_conflict_region_telemetry(telemetry: &mut InsertionTelemetry, simplices: usize) {
@@ -2517,23 +2543,7 @@ where
 
                 #[cfg(feature = "diagnostics")]
                 if env::var_os("DELAUNAY_DEBUG_CONFLICT_VERIFY").is_some() {
-                    let missed = verify_conflict_region_completeness(
-                        &self.tds,
-                        &self.kernel,
-                        &point,
-                        &computed,
-                    );
-                    if missed > 0 {
-                        tracing::warn!(
-                            missed,
-                            bfs_conflict = computed.len(),
-                            start_simplex = ?start_simplex,
-                            point = ?point,
-                            num_vertices = self.tds.number_of_vertices(),
-                            num_simplices = self.tds.number_of_simplices(),
-                            "try_insert_impl: INCOMPLETE conflict region at insertion"
-                        );
-                    }
+                    self.trace_conflict_completeness(&point, start_simplex, &computed);
                 }
 
                 if computed.is_empty() {
@@ -3109,24 +3119,19 @@ where
 mod tests {
     use super::*;
     use crate::{
-        core::{
-            algorithms::locate::InternalInconsistencySite,
-            collections::spatial_hash_grid::HashGridIndex, simplex::Simplex,
-        },
+        core::algorithms::locate::InternalInconsistencySite,
         delaunay_model::DelaunayTriangulation,
         geometry::{
             kernel::{AdaptiveKernel, FastKernel},
-            point::Point,
             traits::coordinate::{
-                CoordinateConversionError, CoordinateConversionValue, DEFAULT_TOLERANCE_F64,
-                F64_MANTISSA_DIGITS,
+                CoordinateConversionError, CoordinateConversionValue, F64_MANTISSA_DIGITS,
             },
         },
         vertex,
     };
     use approx::assert_relative_eq;
     use slotmap::KeyData;
-    use std::{assert_matches, sync::Barrier, thread};
+    use std::{assert_matches, sync::mpsc, thread};
 
     /// Four collinear stored points cannot span a 4-simplex with one new point.
     /// Perturbing only the candidate raises the affine rank to at most two, so
@@ -3432,21 +3437,58 @@ mod tests {
         assert!(after.grid_candidates >= before.grid_candidates + 3);
     }
 
+    fn wait_for_checkpoints(receivers: Vec<mpsc::Receiver<()>>) -> Result<(), mpsc::RecvError> {
+        for receiver in receivers {
+            receiver.recv()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn metrics_checkpoint_disconnect_releases_waiters() {
+        let (exit, missing) = mpsc::channel();
+        let (checkpoint, paused) = mpsc::channel();
+        let (release, ready) = mpsc::channel::<()>();
+        thread::scope(|scope| {
+            scope.spawn(move || drop(exit));
+            scope.spawn(move || {
+                checkpoint.send(()).unwrap();
+                assert!(ready.recv().is_err());
+            });
+            assert!(wait_for_checkpoints(vec![paused, missing]).is_err());
+            drop(release);
+        });
+    }
+
     #[test]
     fn duplicate_detection_metrics_state_is_coherent_under_concurrent_updates() {
         const WORKER_COUNT: usize = 4;
         const RECORDS_PER_WORKER: usize = 200;
 
         let state = DuplicateDetectionMetricsState::default();
-        let start = Barrier::new(WORKER_COUNT + 1);
 
         thread::scope(|scope| {
+            // Dropping the senders on partial startup also releases every waiter.
+            let mut starts = Vec::new();
+            let mut checkpoints = Vec::new();
             for worker_id in 0..WORKER_COUNT {
+                // Each sender has exactly one owner. An early exit disconnects
+                // that worker's receiver even while others wait for release.
+                let (checkpoint, paused) = mpsc::channel();
+                checkpoints.push(paused);
                 let state = &state;
-                let start = &start;
+                let (start, ready) = mpsc::channel();
+                starts.push(start);
                 scope.spawn(move || {
-                    start.wait();
+                    if ready.recv().is_err() {
+                        return;
+                    }
                     for record_id in 0..RECORDS_PER_WORKER {
+                        if record_id == RECORDS_PER_WORKER / 2
+                            && (checkpoint.send(()).is_err() || ready.recv().is_err())
+                        {
+                            return;
+                        }
                         let used_grid = (worker_id + record_id) % 2 == 0;
                         state.record(used_grid, if used_grid { 3 } else { 0 }, !used_grid);
                         thread::yield_now();
@@ -3455,7 +3497,18 @@ mod tests {
             }
 
             // Release every ready worker together, then sample while updates run.
-            start.wait();
+            for start in &starts {
+                start.send(()).unwrap();
+            }
+            wait_for_checkpoints(checkpoints).unwrap();
+            let midway = state.snapshot();
+            assert_eq!(midway.total_checks, 400);
+            assert_eq!(midway.grid_used, 200);
+            assert_eq!(midway.grid_fallbacks, 200);
+            assert_eq!(midway.grid_candidates, 600);
+            for start in starts {
+                start.send(()).unwrap();
+            }
             for _ in 0..WORKER_COUNT * RECORDS_PER_WORKER {
                 let snapshot = state.snapshot();
                 assert_eq!(
@@ -3474,6 +3527,8 @@ mod tests {
         let expected_total = u64::try_from(WORKER_COUNT * RECORDS_PER_WORKER)
             .expect("small test workload fits in u64");
         assert_eq!(snapshot.total_checks, expected_total);
+        assert_eq!(snapshot.grid_used, expected_total / 2);
+        assert_eq!(snapshot.grid_fallbacks, expected_total / 2);
         assert_eq!(
             snapshot.total_checks,
             snapshot.grid_used + snapshot.grid_fallbacks

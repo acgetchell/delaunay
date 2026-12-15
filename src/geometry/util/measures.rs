@@ -12,14 +12,16 @@
 
 use std::array::from_fn;
 
-use num_traits::Float;
+use num_traits::{Float, Signed, Zero};
 
 use super::circumsphere::{
     CircumcenterError, CircumcenterFailureReason, DegenerateGeometry, DegenerateMeasure,
 };
 use super::conversions::{ValueConversionError, safe_usize_to_scalar};
 use crate::core::facet::FacetView;
-use crate::geometry::matrix::{LaError, LaVector, Matrix, Tolerance, gram_matrix};
+use crate::geometry::matrix::{
+    BigRational, ExactF64Conversion, LaError, LaVector, Matrix, Tolerance, gram_matrix,
+};
 use crate::geometry::point::Point;
 use crate::geometry::traits::coordinate::CoordinateConversionValue;
 use crate::tds::FacetError;
@@ -137,10 +139,53 @@ fn ensure_finite_measure_values<const N: usize>(
     Ok(())
 }
 
+/// The homogeneous determinant is six times the signed volume (up to row
+/// order). Using the original coordinates avoids rounding translated edges
+/// before either the error bound or the exact determinant is evaluated.
+fn tetrahedron_volume<const D: usize>(points: &[Point<D>]) -> Result<f64, CircumcenterError> {
+    let matrix = Matrix::<4>::try_from_rows(from_fn(|i| {
+        let p = points[i].coords();
+        [1.0, p[0], p[1], p[2]]
+    }))?;
+
+    // A certified sign alone is insufficient for a useful magnitude. Require
+    // the bound to fit the relative roundoff budget before normalizing.
+    match matrix.det_direct_with_errbound() {
+        Ok(Some(estimate))
+            if estimate.certified_nonzero_sign().is_some()
+                && estimate.absolute_error_bound()
+                    <= degeneracy_tolerance(estimate.determinant().abs()) =>
+        {
+            let volume = estimate.determinant().abs() / 6.0;
+            if volume.is_normal() {
+                return Ok(volume);
+            }
+        }
+        Ok(_) | Err(LaError::NonFinite { .. }) => {}
+        Err(source) => return Err(source.into()),
+    }
+
+    // Divide before rounding so that overflow in the determinant or underflow
+    // in a minor cannot erase a representable volume.
+    let det = matrix.det_exact()?;
+    if det.is_zero() {
+        return Err(CircumcenterError::InvalidMeasure {
+            reason: CircumcenterFailureReason::DegenerateSimplex {
+                measure: DegenerateMeasure::Volume,
+                degeneracy: DegenerateGeometry::CoplanarPoints,
+            },
+        });
+    }
+    let volume = (det.abs() / BigRational::from_integer(6.into())).to_rounded_f64()?;
+    ensure_positive_measure_value(volume, DegenerateMeasure::Volume)?;
+    Ok(volume)
+}
+
 /// Calculate the volume of a D-dimensional simplex.
 ///
 /// This function computes the D-dimensional volume of a simplex formed by D+1 points.
-/// Dimensions 1–3 use direct formulas; higher dimensions use a rounded Gram matrix
+/// Dimensions 1–2 use direct formulas. Dimension 3 uses the homogeneous determinant
+/// with an exact fallback. Higher dimensions use a rounded Gram matrix
 /// and LDLT determinant. Forming a Gram matrix squares the edge matrix's spectral
 /// condition number, so nearly dependent edges can lose numerical rank.
 /// For `D >= 4`, LDLT rejects pivots at or below `1e-12` times the largest Gram
@@ -173,8 +218,8 @@ fn ensure_finite_measure_values<const N: usize>(
 ///   direct formula, non-finite edge differences or measure intermediates, a
 ///   non-positive/non-finite Gram determinant, or normalization underflow to zero.
 ///   The [`CircumcenterFailureReason`] identifies the geometric failure.
-/// - [`CircumcenterError::LinearAlgebraFailure`] if checked Gram construction or
-///   LDLT fails. The preserved [`LaError`] distinguishes rejected pivots
+/// - [`CircumcenterError::LinearAlgebraFailure`] if the exact 3D volume cannot be
+///   rounded to a finite value or if checked Gram construction or LDLT fails. The preserved [`LaError`] distinguishes rejected pivots
 ///   ([`LaError::Singular`]), a rounded Gram matrix that is not positive
 ///   semidefinite ([`LaError::NotPositiveSemidefinite`]), and non-finite arithmetic
 ///   ([`LaError::NonFinite`]). Dot-product overflow retains the backend operation
@@ -183,8 +228,9 @@ fn ensure_finite_measure_values<const N: usize>(
 ///   factorial normalization cannot be represented as `f64`.
 ///
 /// Stored [`Point`] coordinates are already finite. Failures can still arise
-/// when subtracting coordinates or computing dot products; no exact fallback
-/// or certified error bound is provided for the measure.
+/// when subtracting coordinates or computing dot products. In 3D, cancellation,
+/// range loss, or a subnormal result triggers exact evaluation of the original
+/// coordinates. Division by six precedes rounding to the nearest `f64` on that path.
 ///
 /// # Examples
 ///
@@ -316,54 +362,7 @@ pub fn simplex_volume<const D: usize>(points: &[Point<D>]) -> Result<f64, Circum
             ensure_positive_measure_value(area, DegenerateMeasure::Area)?;
             Ok(area)
         }
-        3 => {
-            // 3D: Tetrahedron volume using triple scalar product / 6
-            let p0 = points[0].coords();
-            let p1 = points[1].coords();
-            let p2 = points[2].coords();
-            let p3 = points[3].coords();
-
-            // Edge vectors from p0
-            let v1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-            let v2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-            let v3 = [p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]];
-            ensure_finite_measure_values(&v1, DegenerateMeasure::Volume)?;
-            ensure_finite_measure_values(&v2, DegenerateMeasure::Volume)?;
-            ensure_finite_measure_values(&v3, DegenerateMeasure::Volume)?;
-
-            // Triple scalar product: v1 · (v2 × v3)
-            let cross_x = v2[2].mul_add(-v3[1], v2[1] * v3[2]);
-            let cross_y = v2[0].mul_add(-v3[2], v2[2] * v3[0]);
-            let cross_z = v2[1].mul_add(-v3[0], v2[0] * v3[1]);
-            ensure_finite_measure_values(&[cross_x, cross_y, cross_z], DegenerateMeasure::Volume)?;
-            let triple_product = v1[2].mul_add(cross_z, v1[1].mul_add(cross_y, v1[0] * cross_x));
-            ensure_finite_measure_value(triple_product, DegenerateMeasure::Volume)?;
-
-            // Volume = |triple product| / 6
-            let six = 6.0;
-            let volume = Float::abs(triple_product) / six;
-
-            // Check for degeneracy (coplanar points) using the expansion scale
-            // of the 3x3 determinant.
-            let triple_scale = Float::abs(v1[0] * v2[1] * v3[2])
-                + Float::abs(v1[0] * v2[2] * v3[1])
-                + Float::abs(v1[1] * v2[2] * v3[0])
-                + Float::abs(v1[1] * v2[0] * v3[2])
-                + Float::abs(v1[2] * v2[0] * v3[1])
-                + Float::abs(v1[2] * v2[1] * v3[0]);
-            ensure_finite_measure_value(triple_scale, DegenerateMeasure::Volume)?;
-            if is_zero_or_roundoff(triple_product, triple_scale) {
-                return Err(CircumcenterError::InvalidMeasure {
-                    reason: CircumcenterFailureReason::DegenerateSimplex {
-                        measure: DegenerateMeasure::Volume,
-                        degeneracy: DegenerateGeometry::CoplanarPoints,
-                    },
-                });
-            }
-
-            ensure_positive_measure_value(volume, DegenerateMeasure::Volume)?;
-            Ok(volume)
-        }
+        3 => tetrahedron_volume(points),
         _ => {
             // Higher dimensions: Use Gram matrix method
             simplex_volume_gram_matrix::<D>(points)
@@ -489,6 +488,15 @@ fn simplex_gram_matrix<const N: usize, const D: usize>(
     gram_matrix(&edges).map_err(CircumcenterError::from)
 }
 
+/// Use the dispatched matrix order for the intrinsic dimension of a volume or facet.
+fn simplex_gram_determinant<const N: usize, const D: usize>(
+    _shape: Matrix<N>,
+    points: &[Point<D>],
+) -> Result<f64, CircumcenterError> {
+    let gram = simplex_gram_matrix::<N, D>(points)?;
+    validate_gram_determinant(gram_determinant_ldlt(gram)?)
+}
+
 /// Calculate the volume of a D-dimensional simplex using the Gram matrix method.
 ///
 /// Shares checked edge/Gram construction with facet measurement while keeping
@@ -504,10 +512,7 @@ fn simplex_gram_matrix<const N: usize, const D: usize>(
 fn simplex_volume_gram_matrix<const D: usize>(
     points: &[Point<D>],
 ) -> Result<f64, CircumcenterError> {
-    let gram_matrix = simplex_gram_matrix::<D, D>(points)?;
-
-    // Compute Gram determinant with validation (LDLT exploits symmetry / PSD structure).
-    let det = validate_gram_determinant(gram_determinant_ldlt(gram_matrix)?)?;
+    let det = simplex_gram_determinant(Matrix::<D>::zero(), points)?;
 
     let volume_f64 = {
         let sqrt_det = det.sqrt();
@@ -861,9 +866,8 @@ fn facet_measure_gram_matrix<const D: usize>(
     // For a (D-1)-simplex realized in D dimensions, there are (D-1) edge vectors from
     // one vertex to the remaining vertices, so the Gram matrix is (D-1)×(D-1).
     let gram_dim = D - 1;
-    let det = try_with_la_stack_matrix!(gram_dim, |gram_matrix| {
-        gram_matrix = simplex_gram_matrix(points)?;
-        validate_gram_determinant(gram_determinant_ldlt(gram_matrix)?)
+    let det = la_stack::try_with_stack_matrix!(gram_dim, |shape| -> _ {
+        simplex_gram_determinant(shape, points)
     })?;
 
     let volume_f64 = {
@@ -1320,6 +1324,68 @@ mod tests {
         let area_eq = simplex_volume(&equilateral).unwrap();
         // Area = sqrt(3)/4 ≈ 0.433013
         assert_relative_eq!(area_eq, 0.433_013, epsilon = 1e-5);
+    }
+
+    #[test]
+    fn tetrahedron_volume_resolves_cancellation_before_classifying_coplanarity() {
+        // The base parallelogram has area exactly one ulp at 1, and the
+        // height is one. Swapping its edges reverses only the orientation.
+        let mut points = [
+            [0.0; 3],
+            [1.0, 1.0, 0.0],
+            [1.0, 1.0 + f64::EPSILON, 0.0],
+            [0.0, 0.0, 1.0],
+        ]
+        .map(|p| Point::try_new(p).unwrap());
+        for _ in 0..2 {
+            assert_eq!(
+                simplex_volume(&points).unwrap().to_bits(),
+                (f64::EPSILON / 6.0).to_bits()
+            );
+            points.swap(1, 2);
+        }
+    }
+
+    #[test]
+    fn tetrahedron_volume_divides_before_rounding_an_oversized_determinant() {
+        let points = [
+            [-f64::MAX, 0.0, 0.0],
+            [f64::MAX, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ]
+        .map(|p| Point::try_new(p).unwrap());
+        assert_eq!(
+            simplex_volume(&points).unwrap().to_bits(),
+            (f64::MAX / 3.0).to_bits()
+        );
+    }
+
+    #[test]
+    fn tiny_cross_products_preserve_coplanarity_and_volume() {
+        let m = 2.0_f64.powi(500);
+        let q = 2.0_f64.powi(-537);
+        let coplanar = [
+            [0.0; 3],
+            [m, 1.5 * m, 0.0],
+            [q, 1.5 * q, 0.0],
+            [0.0, 0.0, q],
+        ]
+        .map(|coords| Point::try_new(coords).unwrap());
+        assert_matches!(
+            simplex_volume(&coplanar),
+            Err(CircumcenterError::InvalidMeasure {
+                reason: CircumcenterFailureReason::DegenerateSimplex {
+                    degeneracy: DegenerateGeometry::CoplanarPoints,
+                    ..
+                }
+            })
+        );
+        let orthogonal = scaled_axis_simplex([m, q, 1.5 * q]);
+        assert_eq!(
+            simplex_volume(&orthogonal).unwrap().to_bits(),
+            2.0_f64.powi(-576).to_bits()
+        );
     }
 
     #[test]

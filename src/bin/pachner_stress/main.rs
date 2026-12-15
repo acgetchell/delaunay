@@ -19,16 +19,14 @@ use std::{
 use clap::{Parser, ValueEnum};
 use delaunay::{
     InvariantError,
+    flips::{FlipEdgeAdjacencyError, FlipFailureKind},
     prelude::{
         construction::{
             ConstructionOptions, DelaunayTriangulationBuilder,
             DelaunayTriangulationConstructionError, RetryPolicy, TopologyGuarantee, Vertex, vertex,
         },
         generators::{RandomPointGenerationError, generate_random_points_in_range_seeded},
-        geometry::{
-            CoordinateConversionError, CoordinateRange, CoordinateRangeError, ExactPredicates,
-            RobustKernel,
-        },
+        geometry::{CoordinateRange, CoordinateRangeError, ExactPredicates, RobustKernel},
         pachner::{
             EdgeKey, FacetHandle, FlipError, PachnerMove, PachnerMoveResult, PachnerMoves,
             RidgeHandle, SimplexKey, TriangleHandle, TriangleHandleError, VertexKey,
@@ -37,7 +35,7 @@ use delaunay::{
         tds::{FacetError, TdsError},
         triangulation::Triangulation,
     },
-    try_vertices_from_points,
+    vertices_from_points,
 };
 use num_traits::ToPrimitive;
 use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
@@ -446,12 +444,48 @@ impl PachnerStressArtifacts {
             });
         }
 
+        if let Some(summary) = &summary_json {
+            summary.json_destination_permissions()?;
+        }
         Ok(Self {
             progress_csv,
             summary_json,
             stdout,
         })
     }
+}
+
+/// The sampler caches handles between refreshes. A cached candidate may no
+/// longer exist, or the proposed local replacement may be inadmissible.
+fn expected_candidate_rejection(error: &FlipError) -> bool {
+    // A boundary edge can have the right number of incident simplices but
+    // an open link. Missing or inconsistent incidence records remain fatal.
+    if let FlipError::InvalidEdgeAdjacency { reason } = error {
+        return matches!(
+            reason.as_ref(),
+            FlipEdgeAdjacencyError::InvalidOppositeVertexIncidence { .. }
+        );
+    }
+    expected_candidate_kind(FlipFailureKind::from(error))
+}
+
+const fn expected_candidate_kind(kind: FlipFailureKind) -> bool {
+    matches!(
+        kind,
+        FlipFailureKind::BoundaryFacet
+            | FlipFailureKind::MissingSimplex
+            | FlipFailureKind::MissingVertex
+            | FlipFailureKind::InvalidRidgeMultiplicity
+            | FlipFailureKind::InvalidEdgeMultiplicity
+            | FlipFailureKind::InvalidTriangleMultiplicity
+            | FlipFailureKind::InvalidVertexMultiplicity
+            | FlipFailureKind::DegenerateSimplex
+            | FlipFailureKind::K1InsertionOutsideSimplex
+            | FlipFailureKind::NegativeOrientation
+            | FlipFailureKind::DuplicateSimplex
+            | FlipFailureKind::NonManifoldFacet
+            | FlipFailureKind::InsertedSimplexAlreadyExists
+    )
 }
 
 /// Compare artifact destinations without normalizing their exact component names.
@@ -461,25 +495,39 @@ fn artifact_paths_conflict(
 ) -> Result<bool, PachnerStressError> {
     let first_identity = artifact_path_identity(first.as_path())?;
     let second_identity = artifact_path_identity(second.as_path())?;
-    let first_exists = try_artifact_exists(first.as_path())?;
-    let second_exists = try_artifact_exists(second.as_path())?;
-    if first_exists && second_exists {
-        return same_file::is_same_file(first.as_path(), second.as_path()).map_err(|source| {
-            PachnerStressError::ArtifactCompareIdentity {
-                first: first.as_path().to_owned(),
-                second: second.as_path().to_owned(),
-                source,
-            }
-        });
-    }
-
-    if first_identity == second_identity {
+    // An output file cannot serve as the other output's parent directory.
+    let first_path = first_identity
+        .existing_prefix
+        .join(&first_identity.missing_suffix);
+    let second_path = second_identity
+        .existing_prefix
+        .join(&second_identity.missing_suffix);
+    if first_path.starts_with(&second_path) || second_path.starts_with(&first_path) {
         return Ok(true);
     }
-    if first_exists || second_exists {
-        return Ok(false);
+    // create_dir_all must create even a missing component later canceled by
+    // '..'. Never let it create a directory at the other output's path.
+    for (artifact, other) in [(first, &second_path), (second, &first_path)] {
+        for parent in artifact.as_path().ancestors().skip(1) {
+            if parent.file_name().is_some() && parent.parent().is_some() {
+                let identity = artifact_path_identity(parent)?;
+                if identity
+                    .existing_prefix
+                    .join(identity.missing_suffix)
+                    .starts_with(other)
+                {
+                    return Ok(true);
+                }
+            }
+        }
     }
-
+    if first_identity.missing_suffix.as_os_str().is_empty()
+        || second_identity.missing_suffix.as_os_str().is_empty()
+    {
+        return Ok(first_identity.missing_suffix.as_os_str().is_empty()
+            && second_identity.missing_suffix.as_os_str().is_empty()
+            && existing_prefixes_match(&first_identity, &second_identity)?);
+    }
     if !existing_prefixes_match(&first_identity, &second_identity)? {
         return Ok(false);
     }
@@ -627,6 +675,7 @@ fn probe_missing_artifact_collision(
         })?;
     let second = probe.directory().join(second_suffix);
     let conflict = match second.try_exists() {
+        Ok(true) if second.is_dir() => Ok(true),
         Ok(true) => same_file::is_same_file(&first, &second).map_err(|source| {
             PachnerStressError::ArtifactCollisionProbe {
                 operation: PachnerStressArtifactProbeOperation::CompareIdentity,
@@ -709,14 +758,6 @@ impl Drop for ArtifactCollisionProbe {
             let _ = fs::remove_dir_all(&self.directory);
         }
     }
-}
-
-fn try_artifact_exists(path: &Path) -> Result<bool, PachnerStressError> {
-    path.try_exists()
-        .map_err(|source| PachnerStressError::ArtifactInspect {
-            path: path.to_owned(),
-            source,
-        })
 }
 
 /// Initial triangulation metadata emitted before the stress workload starts.
@@ -1199,7 +1240,7 @@ where
         config.seed,
     )?;
     reporter.emit_stage(config, "convert_vertices_start", Some(points.len()), None)?;
-    let vertices = try_vertices_from_points(&points)?;
+    let vertices = vertices_from_points(&points);
     let options = ConstructionOptions::default().with_retry_policy(RetryPolicy::Shuffled {
         attempts: config.retry_attempts(),
         base_seed: Some(config.seed ^ 0xC0DE_0253_C0DE_0253),
@@ -1255,28 +1296,20 @@ fn run_pachner_round_trip_sequence<const D: usize>(
             continue;
         };
 
-        match dt.propose_pachner(request) {
-            Ok(proposal) => {
-                let Ok(forward) = proposal.attempt_on(dt) else {
-                    counters.record_proposal_rejection();
-                    maybe_validate_stress_step(
-                        dt,
-                        config,
-                        step,
-                        &mut counters,
-                        &mut reporter,
-                        sequence,
-                    )?;
-                    continue;
-                };
+        match dt
+            .propose_pachner(request)
+            .and_then(|proposal| proposal.attempt_on(dt))
+        {
+            Ok(forward) => {
                 counters.record_accepted_mutation();
                 let inverse = inverse_move_from_forward_result(dt, &forward)?;
                 let _inverse_result = dt.propose_pachner(inverse)?.attempt_on(dt)?;
                 counters.record_accepted_mutation();
             }
-            Err(_) => {
+            Err(error) if expected_candidate_rejection(&error) => {
                 counters.record_proposal_rejection();
             }
+            Err(error) => return Err(error.into()),
         }
 
         maybe_validate_stress_step(dt, config, step, &mut counters, &mut reporter, sequence)?;
@@ -1306,18 +1339,15 @@ fn run_pachner_random_walk_sequence<const D: usize>(
             continue;
         };
 
-        match dt.propose_pachner(request) {
-            Ok(proposal) => match proposal.attempt_on(dt) {
-                Ok(_) => {
-                    counters.record_accepted_mutation();
-                }
-                Err(_) => {
-                    counters.record_proposal_rejection();
-                }
-            },
-            Err(_) => {
+        match dt
+            .propose_pachner(request)
+            .and_then(|proposal| proposal.attempt_on(dt))
+        {
+            Ok(_) => counters.record_accepted_mutation(),
+            Err(error) if expected_candidate_rejection(&error) => {
                 counters.record_proposal_rejection();
             }
+            Err(error) => return Err(error.into()),
         }
 
         maybe_validate_stress_step(dt, config, step, &mut counters, &mut reporter, sequence)?;
@@ -1788,14 +1818,6 @@ enum PachnerStressError {
         source: RandomPointGenerationError,
     },
 
-    /// Point-to-vertex conversion failed.
-    #[error("failed to convert random points into vertices: {source}")]
-    CoordinateConversion {
-        /// Underlying coordinate conversion error.
-        #[from]
-        source: CoordinateConversionError,
-    },
-
     /// Delaunay construction failed.
     #[error("failed to construct initial Delaunay triangulation: {source}")]
     Construction {
@@ -1881,9 +1903,9 @@ enum PachnerStressError {
         source: TriangleHandleError,
     },
 
-    /// Two requested artifacts target the same file identity.
+    /// Requested artifacts share a file or one requires the other as a directory.
     #[error(
-        "progress CSV and summary JSON must use different paths; got {progress_path:?} and {summary_path:?}"
+        "progress CSV and summary JSON must use different paths with neither serving as a parent directory, got {progress_path:?} and {summary_path:?}"
     )]
     DuplicateArtifactPath {
         /// Requested progress CSV path.
@@ -1927,15 +1949,12 @@ fn validated_nonzero_count<E>(
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
+    use std::assert_matches;
+    use std::time::{SystemTime, UNIX_EPOCH};
     #[cfg(unix)]
     use std::{
         ffi::OsString,
         os::unix::{ffi::OsStringExt, fs::symlink},
-    };
-    use std::{
-        fs,
-        path::Path,
-        time::{SystemTime, UNIX_EPOCH},
     };
 
     fn target_artifact_path(label: &str, extension: &str) -> PathBuf {
@@ -2015,6 +2034,66 @@ mod tests {
     }
 
     #[test]
+    fn candidate_rejections_do_not_hide_internal_failures() {
+        assert!(expected_candidate_kind(FlipFailureKind::BoundaryFacet));
+        assert!(expected_candidate_kind(FlipFailureKind::MissingSimplex));
+        // Three tetrahedra around a boundary edge can form a path on four
+        // opposite vertices instead of the triangle required for a 3-2 move.
+        let open_link = FlipEdgeAdjacencyError::InvalidOppositeVertexIncidence {
+            expected_vertices: 3,
+            found_vertices: 4,
+            expected_occurrences: 2,
+        };
+        assert!(expected_candidate_rejection(&open_link.into()));
+        let corrupt_index = FlipEdgeAdjacencyError::MissingVertexIncidence {
+            vertex_key: VertexKey::default(),
+            simplex_key: SimplexKey::default(),
+        };
+        assert!(!expected_candidate_rejection(&corrupt_index.into()));
+        for kind in [
+            FlipFailureKind::PredicateFailure,
+            FlipFailureKind::StaleTopologyProposal,
+            FlipFailureKind::WrongTopologyOwner,
+        ] {
+            assert!(!expected_candidate_kind(kind));
+        }
+    }
+
+    #[test]
+    fn preflight_protects_existing_outputs_from_missing_parent_aliases() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("progress.csv");
+        let second = directory.path().join("summary.json");
+        fs::write(&first, b"saved").unwrap();
+        fs::hard_link(&first, &second).unwrap();
+        let alias = directory.path().join("absent/../summary.json");
+        let missing = directory.path().join("new");
+        for (a, b) in [(&first, &alias), (&missing, &missing.join("../other"))] {
+            for (progress, summary) in [(a, b), (b, a)] {
+                assert_matches!(
+                    PachnerStressArtifacts::try_new(
+                        Some(progress.clone()),
+                        Some(summary.clone()),
+                        false
+                    ),
+                    Err(PachnerStressError::DuplicateArtifactPath { .. })
+                );
+            }
+        }
+        assert!(
+            PachnerStressArtifacts::try_new(
+                Some(first.clone()),
+                Some(directory.path().to_owned()),
+                false
+            )
+            .is_err()
+        );
+        assert!(!missing.exists());
+        assert_eq!(fs::read(first).unwrap(), b"saved");
+        assert_eq!(fs::read(second).unwrap(), b"saved");
+    }
+
+    #[test]
     fn artifacts_reject_duplicate_paths_before_storage() {
         let path = PathBuf::from("target/notebooks/pachner/shared.csv");
         let error = PachnerStressArtifacts::try_new(Some(path.clone()), Some(path), true)
@@ -2035,6 +2114,23 @@ mod tests {
             summary_path,
             Path::new("target/notebooks/pachner/shared.csv")
         );
+    }
+
+    #[test]
+    fn reject_nested_artifacts_before_creating_either_output() {
+        let parent = target_artifact_path("nested-outputs", "json");
+        let child = parent.join("progress.csv");
+        for (progress, summary) in [(&child, &parent), (&parent, &child)] {
+            assert_matches!(
+                PachnerStressArtifacts::try_new(
+                    Some(progress.clone()),
+                    Some(summary.clone()),
+                    true
+                ),
+                Err(PachnerStressError::DuplicateArtifactPath { .. })
+            );
+            assert!(!parent.exists());
+        }
     }
 
     #[test]

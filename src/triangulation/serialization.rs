@@ -7,7 +7,7 @@
 //! not portable; keys and incidence are rebuilt from UUIDs. Untrusted metadata
 //! never supplies a high-dimensional PL-link proof.
 
-use crate::core::tds::{RawTdsSnapshot, Tds, ValidatedTdsSerialization};
+use crate::core::tds::{MAX_CBOR_PAYLOAD_DEPTH, RawTdsSnapshot, Tds, ValidatedTdsSerialization};
 use crate::core::traits::data_type::{DataDeserialize, DataSerialize};
 use crate::geometry::kernel::Kernel;
 use crate::topology::traits::topological_space::{GlobalTopology, ToroidalConstructionMode};
@@ -28,17 +28,35 @@ struct StoredPayload<T> {
     value: T,
 }
 
-/// Rejects CBOR's ambiguous null representation before it can change a payload on reload.
-fn contains_null(value: &CborValue) -> bool {
+/// Check the materialized payload once. Depth errors take precedence over
+/// ambiguous nulls even if the null appears in an earlier branch.
+fn check_payload<E: ser::Error>(
+    value: &CborValue,
+    remaining: usize,
+    has_null: &mut bool,
+) -> Result<(), E> {
     match value {
-        CborValue::Null => true,
-        CborValue::Array(values) => values.iter().any(contains_null),
-        CborValue::Map(entries) => entries
-            .iter()
-            .any(|(key, value)| contains_null(key) || contains_null(value)),
-        CborValue::Tag(_, value) => contains_null(value),
-        _ => false,
+        CborValue::Null => *has_null = true,
+        CborValue::Array(_) | CborValue::Map(_) | CborValue::Tag(_, _) if remaining == 0 => {
+            return Err(E::custom(
+                "triangulation payload exceeds the CBOR nesting limit",
+            ));
+        }
+        CborValue::Array(values) => {
+            for item in values {
+                check_payload(item, remaining - 1, has_null)?;
+            }
+        }
+        CborValue::Map(entries) => {
+            for (key, item) in entries {
+                check_payload(key, remaining - 1, has_null)?;
+                check_payload(item, remaining - 1, has_null)?;
+            }
+        }
+        CborValue::Tag(_, item) => check_payload(item, remaining - 1, has_null)?,
+        _ => {}
     }
+    Ok(())
 }
 
 /// Captures each borrowed payload once, so validation and encoding observe the same value.
@@ -46,7 +64,9 @@ fn capture_payload<T: Serialize, E: ser::Error>(
     payload: &T,
 ) -> Result<StoredPayload<CborValue>, E> {
     let value = CborValue::serialized(payload).map_err(E::custom)?;
-    if contains_null(&value) {
+    let mut has_null = false;
+    check_payload(&value, MAX_CBOR_PAYLOAD_DEPTH, &mut has_null)?;
+    if has_null {
         return Err(E::custom(
             "triangulation payload contains ambiguous CBOR null/unit data; use an explicitly tagged payload enum",
         ));
@@ -78,17 +98,28 @@ enum StoredToroidalMode {
     Explicit,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum StoredTopology {
-    Euclidean,
-    Toroidal {
-        period_bits: Vec<u64>,
-        mode: StoredToroidalMode,
-    },
-    Spherical,
-    Hyperbolic,
+#[expect(
+    clippy::empty_enums,
+    reason = "Serde generates an empty field enum for each topology that rejects all extra fields"
+)]
+mod topology_wire {
+    use super::StoredToroidalMode;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+    pub(super) enum StoredTopology {
+        Euclidean {},
+        Toroidal {
+            period_bits: Vec<u64>,
+            mode: StoredToroidalMode,
+        },
+        Spherical {},
+        Hyperbolic {},
+    }
 }
+
+use topology_wire::StoredTopology;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -108,8 +139,8 @@ struct SnapshotWire {
 /// Decoding validates UUID relationships and TDS invariants; it does not yet
 /// certify topology or realization. The kernel is chosen explicitly at restoration.
 /// Serialization through [`Triangulation`] borrows payloads and requires only
-/// `Serialize`, with no `Clone` bound. Promoting a decoded snapshot requires only
-/// `Clone` payloads, matching [`TriangulationBuilder`].
+/// `Serialize`. Both snapshot promotion and direct deserialization transfer
+/// ownership of payloads without requiring `Clone`.
 /// Present payloads containing null/unit values are rejected during serialization
 /// because CBOR cannot distinguish all nested `Option` states. Use explicit
 /// tagged enums for those values; an absent entity payload remains supported.
@@ -121,11 +152,7 @@ pub struct TriangulationSnapshot<U, V, const D: usize> {
     validation_policy: ValidationPolicy,
 }
 
-impl<U, V, const D: usize> TriangulationSnapshot<U, V, D>
-where
-    U: Clone,
-    V: Clone,
-{
+impl<U, V, const D: usize> TriangulationSnapshot<U, V, D> {
     /// Restores exact connectivity with the supplied kernel and proves Levels 1–4.
     ///
     /// UUIDs, simplex vertex order, neighbor slots, periodic lift offsets,
@@ -204,7 +231,7 @@ where
                 TopologyGuarantee::PLManifold => StoredGuarantee::PlManifold,
             },
             global_topology: match self.global_topology {
-                GlobalTopology::Euclidean => StoredTopology::Euclidean,
+                GlobalTopology::Euclidean => StoredTopology::Euclidean {},
                 GlobalTopology::Toroidal { domain, mode } => StoredTopology::Toroidal {
                     period_bits: domain
                         .periods()
@@ -218,8 +245,8 @@ where
                         ToroidalConstructionMode::Explicit => StoredToroidalMode::Explicit,
                     },
                 },
-                GlobalTopology::Spherical => StoredTopology::Spherical,
-                GlobalTopology::Hyperbolic => StoredTopology::Hyperbolic,
+                GlobalTopology::Spherical => StoredTopology::Spherical {},
+                GlobalTopology::Hyperbolic => StoredTopology::Hyperbolic {},
             },
             validation_policy: match self.validation_policy {
                 ValidationPolicy::Never => StoredPolicy::Never,
@@ -256,7 +283,7 @@ where
             )));
         }
         let global_topology = match wire.global_topology {
-            StoredTopology::Euclidean => GlobalTopology::Euclidean,
+            StoredTopology::Euclidean {} => GlobalTopology::Euclidean,
             StoredTopology::Toroidal { period_bits, mode } => {
                 let periods: [u64; D] = period_bits.try_into().map_err(|bits: Vec<u64>| {
                     de::Error::custom(format_args!("expected {D} periods, got {}", bits.len()))
@@ -272,8 +299,8 @@ where
                 )
                 .map_err(de::Error::custom)?
             }
-            StoredTopology::Spherical => GlobalTopology::Spherical,
-            StoredTopology::Hyperbolic => GlobalTopology::Hyperbolic,
+            StoredTopology::Spherical {} => GlobalTopology::Spherical,
+            StoredTopology::Hyperbolic {} => GlobalTopology::Hyperbolic,
         };
         let mut remaining = wire.tds.as_slice();
         let raw: RawTdsSnapshot<StoredPayload<U>, StoredPayload<V>, D> =
@@ -310,8 +337,8 @@ where
 impl<'de, K, U, V, const D: usize> Deserialize<'de> for Triangulation<K, U, V, D>
 where
     K: Kernel<D, Scalar = f64> + Default,
-    U: Clone + DataDeserialize,
-    V: Clone + DataDeserialize,
+    U: DataDeserialize,
+    V: DataDeserialize,
 {
     fn deserialize<De>(deserializer: De) -> Result<Self, De::Error>
     where
@@ -330,9 +357,7 @@ mod tests {
     use crate::geometry::kernel::RobustKernel;
     use crate::triangulation::builder::TriangulationBuilderError;
     use crate::triangulation::realization::TriangulationRealizationValidationError;
-    use crate::triangulation::validation::{
-        TopologyConstructionProvenance, ValidationConfigurationError,
-    };
+    use crate::triangulation::validation::ValidationConfigurationError;
     use crate::{DelaunayTriangulationBuilder, vertex};
     use serde_json::Value;
 
@@ -425,6 +450,24 @@ mod tests {
         })+ };
     }
     dimension_tests!(2, 3, 4, 5);
+
+    #[test]
+    fn triangulation_payload_depth_reserves_room_for_snapshot_fields() {
+        let mut value = CborValue::from(7);
+        for _ in 0..248 {
+            value = CborValue::Array(vec![value]);
+        }
+        let captured = capture_payload::<_, serde_json::Error>(&value).unwrap();
+        let mut bytes = Vec::new();
+        ciborium::ser::into_writer(&captured, &mut bytes).unwrap();
+        let restored: StoredPayload<CborValue> =
+            ciborium::de::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(restored.value, value);
+        for _ in 248..300 {
+            value = CborValue::Array(vec![value]);
+        }
+        assert!(capture_payload::<_, serde_json::Error>(&value).is_err());
+    }
 
     #[test]
     fn nested_null_payloads_are_rejected_before_encoding() {
@@ -615,18 +658,11 @@ mod tests {
             .unwrap();
         let snapshot: TriangulationSnapshot<NonClonePayload, NonClonePayload, 2> =
             serde_json::from_str(&serde_json::to_string(&tri).unwrap()).unwrap();
-        // The fixture's geometry is already certified. Only the transparent
-        // payload wrapper changes; no geometry or topology data is modified.
-        let non_clone = Triangulation {
-            kernel: RobustKernel::<f64>::new(),
-            tds: snapshot.tds,
-            topology_guarantee: snapshot.topology_guarantee,
-            global_topology: snapshot.global_topology,
-            validation_policy: snapshot.validation_policy,
-            topology_construction_provenance: TopologyConstructionProvenance::Unproven,
-        };
+        let non_clone = snapshot
+            .try_into_triangulation(RobustKernel::<f64>::new())
+            .unwrap();
         let encoded = serde_json::to_string(&non_clone).unwrap();
-        let decoded: TriangulationSnapshot<NonClonePayload, NonClonePayload, 2> =
+        let decoded: Triangulation<RobustKernel<f64>, NonClonePayload, NonClonePayload, 2> =
             serde_json::from_str(&encoded).unwrap();
         assert_eq!(
             decoded
@@ -637,6 +673,19 @@ mod tests {
             [7, 8, 9]
         );
         assert_eq!(non_clone.to_visualization_data().unwrap().vertices.len(), 3);
+    }
+
+    #[test]
+    fn payload_free_topologies_reject_toroidal_fields() {
+        let mut wire = serde_json::to_value(sample::<2>()).unwrap();
+        for kind in ["euclidean", "spherical", "hyperbolic"] {
+            wire["global_topology"] = serde_json::json!({
+                "kind": kind, "mode": "explicit", "period_bits": [1, 2]
+            });
+            let error = serde_json::from_value::<TriangulationSnapshot<u32, u32, 2>>(wire.clone())
+                .expect_err("incompatible topology fields must fail decoding");
+            assert!(error.to_string().contains("unknown field"), "{error}");
+        }
     }
 
     #[test]

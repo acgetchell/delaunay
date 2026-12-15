@@ -7,7 +7,7 @@ use super::{
     SimplexKey, Tds, TdsConstructionError, TdsError, TdsMutationError, TdsRollbackSavepoint,
     VertexKey,
 };
-use crate::core::collections::SimplexVertexKeyBuffer;
+use crate::core::collections::{SimplexVertexKeyBuffer, collect_bounded};
 use crate::core::simplex::{Simplex, SimplexValidationError};
 use crate::core::vertex::Vertex;
 use crate::refinement::RefinementError;
@@ -143,14 +143,46 @@ impl<U, V, const D: usize> TdsDraft<U, V, D> {
 
     /// Inserts an explicit maximal simplex into the unpublished workspace.
     ///
-    /// This operation validates simplex arity, vertex provenance, duplicate
-    /// connectivity, and facet multiplicity. Neighbor links and the cumulative
-    /// Levels 1–2 proof are derived by [`finish`](Self::finish).
+    /// Supply keys issued by this draft. The draft checks simplex arity, key
+    /// membership, duplicate connectivity, and facet multiplicity. A key from
+    /// another owner can name a live slot here, so membership alone cannot
+    /// establish its origin. [`finish`](Self::finish) derives neighbor links
+    /// and establishes the cumulative Levels 1–2 proof.
     ///
     /// # Errors
     ///
     /// Returns [`TdsDraftInsertionError`] when the keys do not form a simplex
     /// of dimension `D` or the simplex violates a local TDS invariant.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::geometry::CoordinateConversionError;
+    /// use delaunay::prelude::tds::{
+    ///     TdsConstructionError, TdsDraft, TdsDraftError, TdsDraftInsertionError,
+    /// };
+    ///
+    /// # #[derive(Debug, thiserror::Error)]
+    /// # enum ExampleError {
+    /// #     #[error(transparent)]
+    /// #     Coordinate(#[from] CoordinateConversionError),
+    /// #     #[error(transparent)]
+    /// #     Vertex(#[from] TdsConstructionError),
+    /// #     #[error(transparent)]
+    /// #     Simplex(#[from] TdsDraftInsertionError),
+    /// #     #[error(transparent)]
+    /// #     Publication(#[from] TdsDraftError),
+    /// # }
+    /// # fn main() -> Result<(), ExampleError> {
+    /// let mut draft = TdsDraft::<(), (), 2>::new();
+    /// let a = draft.insert_vertex(delaunay::vertex![0.0, 0.0]?)?;
+    /// let b = draft.insert_vertex(delaunay::vertex![1.0, 0.0]?)?;
+    /// let c = draft.insert_vertex(delaunay::vertex![0.0, 1.0]?)?;
+    /// draft.insert_simplex([a, b, c])?;
+    /// assert_eq!(draft.finish()?.number_of_simplices(), 1);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn insert_simplex(
         &mut self,
         vertices: impl IntoIterator<Item = VertexKey>,
@@ -159,17 +191,60 @@ impl<U, V, const D: usize> TdsDraft<U, V, D> {
     }
 
     /// Inserts an explicit maximal simplex and optional payload.
+    /// Use only keys from this draft, as in [`Self::insert_simplex`].
     ///
     /// # Errors
     ///
     /// Returns [`TdsDraftInsertionError`] when the keys do not form a simplex
     /// of dimension `D` or the simplex violates a local TDS invariant.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::geometry::CoordinateConversionError;
+    /// use delaunay::prelude::tds::{
+    ///     TdsConstructionError, TdsDraft, TdsDraftError, TdsDraftInsertionError,
+    /// };
+    ///
+    /// # #[derive(Debug, thiserror::Error)]
+    /// # enum ExampleError {
+    /// #     #[error(transparent)]
+    /// #     Coordinate(#[from] CoordinateConversionError),
+    /// #     #[error(transparent)]
+    /// #     Vertex(#[from] TdsConstructionError),
+    /// #     #[error(transparent)]
+    /// #     Simplex(#[from] TdsDraftInsertionError),
+    /// #     #[error(transparent)]
+    /// #     Publication(#[from] TdsDraftError),
+    /// # }
+    /// # fn main() -> Result<(), ExampleError> {
+    /// let mut draft = TdsDraft::<(), u8, 2>::new();
+    /// let a = draft.insert_vertex(delaunay::vertex![0.0, 0.0]?)?;
+    /// let b = draft.insert_vertex(delaunay::vertex![1.0, 0.0]?)?;
+    /// let c = draft.insert_vertex(delaunay::vertex![0.0, 1.0]?)?;
+    /// let key = draft.insert_simplex_with_data([a, b, c], Some(7))?;
+    /// let tds = draft.finish()?;
+    /// assert_eq!(tds.simplex(key).and_then(|s| s.data()), Some(&7));
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn insert_simplex_with_data(
         &mut self,
         vertices: impl IntoIterator<Item = VertexKey>,
         data: Option<V>,
     ) -> Result<SimplexKey, TdsDraftInsertionError> {
-        let vertex_keys: SimplexVertexKeyBuffer = vertices.into_iter().collect();
+        let expected = D.saturating_add(1);
+        let (vertex_keys, actual): (SimplexVertexKeyBuffer, _) =
+            collect_bounded(vertices, expected);
+        if actual != expected {
+            return Err(TdsDraftInsertionError::SimplexCreation {
+                source: SimplexValidationError::VertexCountMismatch {
+                    actual,
+                    expected,
+                    dimension: D,
+                },
+            });
+        }
         let simplex = Simplex::try_new_with_data(vertex_keys, data)
             .map_err(|source| TdsDraftInsertionError::SimplexCreation { source })?;
         self.storage
@@ -351,6 +426,27 @@ mod tests {
             tds.construction_state(),
             crate::core::tds::TriangulationConstructionState::Constructed
         );
+    }
+
+    #[test]
+    fn draft_rejects_unbounded_arity_without_mutation() {
+        let mut draft: TdsDraft<(), (), 2> = TdsDraft::new();
+        let key = draft.insert_vertex(vertex![0.0, 0.0].unwrap()).unwrap();
+        let keys = std::iter::repeat_n(key, 4)
+            .chain(std::iter::from_fn(|| panic!("read beyond excess vertex")));
+        assert_matches!(
+            draft.insert_simplex(keys),
+            Err(TdsDraftInsertionError::SimplexCreation {
+                source: SimplexValidationError::VertexCountMismatch { actual: 4, .. }
+            })
+        );
+        assert!(
+            draft
+                .insert_simplex(std::iter::repeat_n(key, usize::MAX))
+                .is_err()
+        );
+        assert_eq!(draft.number_of_vertices(), 1);
+        assert_eq!(draft.number_of_simplices(), 0);
     }
 
     #[test]

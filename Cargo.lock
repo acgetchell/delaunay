@@ -558,11 +558,12 @@ dependencies = [
 
 [[package]]
 name = "la-stack"
-version = "0.5.4"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "880e36fd5576f67e0c6a1f21c841fd1de79d52aa2f8ae88fc97645546a6539ba"
+checksum = "1332a7e42a19cdcb8532ee63b3c23878e65989f367160f8493f87bb29ac809b0"
 dependencies = [
  "num-bigint",
+ "num-integer",
  "num-rational",
  "num-traits",
 ]

@@ -9,7 +9,8 @@
 //! **`AdaptiveKernel`** (default) — best for Delaunay triangulation.
 //! Provably correct predicates with zero configuration. Insphere uses
 //! Simulation of Simplicity (`SoS`) to break cospherical ties
-//! deterministically, so every query returns a definitive ±1.
+//! deterministically for well-formed inputs in dimensions 1 through 6.
+//! In dimension zero the lifted polynomial vanishes, yielding a typed error.
 //!
 //! **`RobustKernel`** — exact-arithmetic predicates that preserve explicit
 //! `BOUNDARY`/`DEGENERATE` signals and can run opt-in diagnostic consistency
@@ -153,10 +154,10 @@ pub trait Kernel<const D: usize>: Clone {
     /// - `0`: Point is on the circumsphere according to the kernel's predicate
     /// - `+1`: Point is inside the circumsphere
     ///
-    /// **Note:** [`AdaptiveKernel`] resolves boundary cases via Simulation
-    /// of Simplicity and never returns `0` for insphere. Generic code
-    /// should handle all three values but must not *rely* on receiving `0`
-    /// for boundary inputs.
+    /// Check the unperturbed simplex orientation before interpreting zero as
+    /// cosphericity. A flat simplex has no unique circumsphere. [`FastKernel`]
+    /// can reject it, [`RobustKernel`] returns zero, and [`AdaptiveKernel`]
+    /// uses Simulation of Simplicity for exact ties.
     ///
     /// # Arguments
     ///
@@ -171,7 +172,10 @@ pub trait Kernel<const D: usize>: Clone {
     ///
     /// Returns `CoordinateConversionError` if:
     /// - The number of simplex points is not exactly D+1
-    /// - Coordinate conversion fails
+    /// - The predicate does not support the dimension or coordinate conversion fails
+    /// - [`FastKernel`] detects a degenerate simplex with zero orientation
+    /// - [`AdaptiveKernel`] returns [`CoordinateConversionError::DegenerateSimplex`]
+    ///   in dimension zero because the lifted symbolic polynomial vanishes
     ///
     /// # Examples
     ///
@@ -275,7 +279,7 @@ pub trait Kernel<const D: usize>: Clone {
 ///
 /// - [`AdaptiveKernel`] — exact arithmetic + Simulation of Simplicity
 ///   (never returns `0` for distinct points)
-/// - [`RobustKernel`] — exact Bareiss arithmetic (may return `0` for
+/// - [`RobustKernel`] — filtered-exact arithmetic (may return `0` for
 ///   boundary/degenerate), diagnostic checks, and higher-dimensional fallbacks
 /// - [`FastKernel`] — filtered-exact arithmetic with explicit
 ///   boundary/degenerate results and no diagnostic cross-check
@@ -328,7 +332,7 @@ impl_exact_predicates_for_supported_dims!(0, 1, 2, 3, 4, 5, 6);
 
 /// Lean filtered-exact kernel.
 ///
-/// `FastKernel` uses provable f64 filters and falls back to exact Bareiss
+/// `FastKernel` uses provable f64 filters and falls back to exact
 /// determinant signs when a filter is inconclusive. It therefore preserves
 /// explicit `BOUNDARY`/`DEGENERATE` results and implements [`ExactPredicates`]
 /// through D ≤ 6.
@@ -567,8 +571,9 @@ impl<const D: usize> Kernel<D> for RobustKernel<f64> {
 /// - **Provable error bounds** on the fast filter (no heuristic tolerance)
 /// - **`SoS` orientation** — finite degenerate ties are broken deterministically
 ///   and return ±1, including repeated coordinate values
-/// - **`SoS` insphere** — cospherical ties are broken deterministically,
-///   so every insphere query returns ±1 (never 0/BOUNDARY)
+/// - **`SoS` insphere** — for `1 ≤ D ≤ 6`, cospherical ties receive a
+///   deterministic sign (±1). In dimension zero the lifted polynomial
+///   vanishes and tie-breaking returns a typed degeneracy error.
 ///
 /// If you need exact `BOUNDARY`/`DEGENERATE` signals without symbolic
 /// tie-breaking, use [`RobustKernel`] via
@@ -577,16 +582,15 @@ impl<const D: usize> Kernel<D> for RobustKernel<f64> {
 /// # Evaluation strategy
 ///
 /// **Orientation** (exact + `SoS` tie-breaking):
-/// 1. **Fast filter**: `det_direct()` + `det_errbound()` for D ≤ 3
-///    (the homogeneous matrix has order `D + 1`)
-/// 2. **Exact arithmetic**: `det_sign_exact()` using integer arithmetic,
-///    with direct expansion through matrix order 4 and Bareiss elimination above it
+/// 1. [`la_stack::Matrix::det_sign_exact`] filters the homogeneous determinant for D ≤ 3.
+/// 2. The same call resolves uncertain signs and higher dimensions with exact
+///    integer expansion through order four and Bareiss elimination above it.
 /// 3. **`SoS` tie-breaking**: Simulation of Simplicity for degenerate cases
 ///
 /// **Insphere** (exact + `SoS` tie-breaking):
-/// 1. **Fast filter**: outward-rounded intervals on query-relative coordinates
-///    through D = 6
-/// 2. **Exact arithmetic**: rational query-relative determinant evaluation
+/// 1. **Fast filter** uses outward-rounded intervals for displacements from
+///    the first simplex vertex, with the query displacement last, through D = 6.
+/// 2. **Exact arithmetic** evaluates that same determinant over rationals.
 /// 3. **`SoS` tie-breaking**: Simulation of Simplicity for cospherical cases
 ///
 /// # Examples
@@ -736,7 +740,6 @@ impl<const D: usize> Kernel<D> for AdaptiveKernel<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geometry::point::Point;
 
     // =========================================================================
     // GENERIC HELPER FUNCTIONS

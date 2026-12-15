@@ -16,6 +16,7 @@ import benchmark_utils
 
 CASES = {
     "validation/validate_3d/750": 15,
+    "validation/validate_3d/1000": 15,
     "predicates/sos_degenerate/insphere_5d": 10,
     "predicates/hot/insphere/3d": 100,
 }
@@ -44,7 +45,7 @@ def native_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[str
     (tmp_path / "benches").mkdir()
     for target in TARGETS:
         (tmp_path / "benches" / f"{target}.rs").write_text("// workload\n", encoding="utf-8")
-    (tmp_path / "Cargo.toml").write_text('[package]\nversion = "0.8.2"\n', encoding="utf-8")
+    (tmp_path / "Cargo.toml").write_text('[package]\nname = "delaunay"\nversion = "0.8.2"\n', encoding="utf-8")
     (tmp_path / "Cargo.lock").write_text('[[package]]\nname = "criterion"\nversion = "0.7.0"\n', encoding="utf-8")
     (tmp_path / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.99.0"\n', encoding="utf-8")
     events: list[str] = []
@@ -75,6 +76,8 @@ def native_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[str
         assert criterion != tmp_path / "target/criterion"
         for full_id, count in CASES.items():
             write_case(criterion, full_id, count, saved=saved)
+        manifest = benchmark_utils._ci_performance_manifest_ids_path(criterion)
+        manifest.write_text("validation/validate_3d/750\nvalidation/validate_3d/1000\n", encoding="utf-8")
         output = criterion / benchmark_utils.MEASUREMENT_OUTPUT_FILE
         output.write_text(json.dumps(dict.fromkeys(TARGETS, "scientific diagnostics")), encoding="utf-8")
         return subprocess.CompletedProcess(args, 0)
@@ -96,7 +99,10 @@ def test_mixed_sampling_retains_canonical_ids_policy_and_provenance(tmp_path: Pa
     sample = collect_complete_sample(criterion, "last", policy)
     assert {case.full_id: case.sample_count for case in sample.cases} == CASES
     assert all(case.storage_path == case.full_id.replace("/", "_") for case in sample.cases)
-    displayed = benchmark_utils._criterion_estimates_by_id(criterion, "last")["predicates/hot/insphere/3d"]
+    saved = benchmark_utils._criterion_estimates_by_id(criterion, "last")
+    assert saved == {case.full_id: case for case in sample.cases}
+    rows = benchmark_utils.collect_performance_rows(criterion, "last", scope="all-benches")
+    displayed = next(row for row in rows if row.benchmark_id == "predicates/hot/insphere/3d")
     assert (displayed.group, displayed.benchmark) == ("predicates/hot", "insphere/3d")
     evidence = load_evidence(criterion / "delaunay-sample.json", criterion / "delaunay-evidence.json")
     source = dict(evidence.sources)["measurement"]
@@ -107,7 +113,7 @@ def test_mixed_sampling_retains_canonical_ids_policy_and_provenance(tmp_path: Pa
     assert dict(source.context)["delaunay.configuration-sha256"] == benchmark_utils._benchmark_configuration_digest(tmp_path)
     assert dict(source.context)["delaunay.measurement-plan-sha256"] == benchmark_utils._sampling_plan_digest(TARGETS, policy=policy)
     assert parse_policy(dict(source.context)["delaunay.sampling-policy"].encode()) == policy
-    assert benchmark_utils._load_fresh_measurement(criterion) == evidence
+    assert benchmark_utils._load_fresh_measurement(criterion)[0] == evidence
 
 
 def test_duplicate_targets_fail_before_any_native_work(tmp_path: Path, native_boundary: list[str]) -> None:
@@ -140,7 +146,7 @@ def test_retained_evidence_cannot_certify_changed_release_inputs(
         benchmark_utils._load_fresh_measurement(criterion)
 
 
-@pytest.mark.parametrize("failure", ["missing", "extra", "count", "saved", "source", "gate"])
+@pytest.mark.parametrize("failure", ["short-manifest", "missing", "extra", "count", "saved", "source", "gate"])
 def test_successful_process_is_insufficient_measurement_evidence(
     tmp_path: Path,
     native_boundary: list[str],
@@ -157,7 +163,9 @@ def test_successful_process_is_insufficient_measurement_evidence(
         result = original(command, args, cwd=cwd, timeout=timeout)
         criterion = Path(args[args.index("--criterion-dir") + 1])
         directory = criterion / "validation_validate_3d_750"
-        if failure == "missing":
+        if failure == "short-manifest":
+            benchmark_utils._ci_performance_manifest_ids_path(criterion).write_text("validation/validate_3d/750\n", encoding="utf-8")
+        elif failure == "missing":
             (directory / "new/sample.json").unlink()
         elif failure == "extra":
             write_case(criterion, "validation/unexpected", 15)
@@ -176,14 +184,11 @@ def test_successful_process_is_insufficient_measurement_evidence(
             raise subprocess.CalledProcessError(101, ["cargo", "bench", "--test"])
 
         monkeypatch.setattr(benchmark_utils, "run_cargo_live", fail_gate)
-    with pytest.raises((ValueError, subprocess.CalledProcessError)):
+    with pytest.raises((ValueError, subprocess.CalledProcessError), match="runtime manifest" if failure == "short-manifest" else None):
         benchmark_utils._measure_suite(tmp_path, TARGETS, save_baseline="last")
     assert not (tmp_path / "target/criterion/delaunay-evidence.json").exists()
     assert prior.read_bytes() == b"retain on failure\r\n"
-    if failure == "gate":
-        assert "measure" not in native_boundary
-    else:
-        assert "measure" in native_boundary
+    assert ("measure" in native_boundary) == (failure != "gate")
 
 
 def test_latest_measurement_retains_saved_baseline_and_replaces_stale_new_rows(tmp_path: Path, native_boundary: list[str]) -> None:
@@ -195,7 +200,7 @@ def test_latest_measurement_retains_saved_baseline_and_replaces_stale_new_rows(t
     benchmark_utils._measure_suite(tmp_path, TARGETS)
     assert {path: (criterion / path).read_bytes() for path in saved} == saved
     assert not (criterion / "validation_removed/new").exists()
-    assert benchmark_utils._load_fresh_measurement(criterion).payload
+    assert benchmark_utils._load_fresh_measurement(criterion)[0].payload
 
 
 @pytest.mark.parametrize(
@@ -206,6 +211,7 @@ def test_latest_measurement_retains_saved_baseline_and_replaces_stale_new_rows(t
         ("benchmark.json", None),
         ("sample.json", None),
         ("estimates.json", b"[]"),
+        ("estimates.json", None),
     ],
 )
 def test_invalid_preserved_sample_fails_before_native_work(
@@ -244,7 +250,7 @@ def test_invalid_replaced_samples_do_not_block_measurement(tmp_path: Path, nativ
 
     assert "measure" in native_boundary
     assert not (criterion / "validation_old").exists()
-    assert benchmark_utils._load_fresh_measurement(criterion).payload
+    assert benchmark_utils._load_fresh_measurement(criterion)[0].payload
 
 
 @pytest.mark.parametrize("old_name", ["Last", "New", "Base", "Change"])
@@ -277,7 +283,7 @@ def test_saved_baseline_preservation_respects_filesystem_aliases(tmp_path: Path,
 
     for directory in criterion.glob("*/last"):
         assert (directory / "tukey.json").read_bytes() == b"[1,2,3,4]\r\n"
-    assert benchmark_utils._load_fresh_measurement(criterion).payload
+    assert benchmark_utils._load_fresh_measurement(criterion)[0].payload
 
 
 @pytest.mark.parametrize("names", [("Release", "release"), ("café",), ("café",)])

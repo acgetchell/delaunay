@@ -127,7 +127,7 @@ fn main() {
     let options = ConstructionOptions::default()
         .with_batch_repair_policy(DelaunayRepairPolicy::EveryN(every_four));
 
-    let _builder = DelaunayTriangulationBuilder::<(), (), 3>::new(&[])
+    let _builder = DelaunayTriangulationBuilder::<(), 3>::new(&[])
         .construction_options(options);
 }
 ```
@@ -258,10 +258,15 @@ fn main() -> Result<(), DiagnosticExampleError> {
 ## Pachner Move API: simplex barycenter insert point
 
 For a k=1 insert into an existing simplex, use `simplex_barycenter` to derive a
-topology-aware interior point from the live triangulation. In Euclidean
-triangulations this is the arithmetic average of the simplex vertices; in
+topology-aware candidate from the live triangulation. In Euclidean
+triangulations this is the arithmetic average of the simplex vertices. In
 periodic image-point triangulations the method lifts through stored periodic
 offsets before averaging and canonicalizing back into the domain.
+
+The exact barycenter is interior, but rounding can put the candidate on a
+facet. For example, the triangle with vertices `(1, 0)`, `(1 + f64::EPSILON, 1)`,
+and `(1, 2)` has no representable interior x coordinate. Handle a possible
+rejection when `propose_pachner` checks strict containment.
 
 ```rust
 use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};

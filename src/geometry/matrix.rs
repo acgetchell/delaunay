@@ -2,7 +2,7 @@
 //!
 //! This module is Delaunay's boundary around the stack-allocated linear algebra
 //! functionality provided by `la-stack`.  Geometry code should depend on the
-//! local [`Matrix`] alias, checked access helpers, determinant filters, and
+//! local [`Matrix`] alias, checked access helpers, and
 //! error conversions here rather than reaching into `la-stack` internals
 //! directly.
 //!
@@ -48,9 +48,9 @@
 pub use la_stack::LaError;
 use la_stack::Matrix as LaMatrix;
 pub(crate) use la_stack::{
-    BigRational, DEFAULT_SINGULAR_TOL, DeterminantSign, DeterminantWithErrorBound,
-    ExactF64Conversion, Interval, IntervalDeterminantSign, IntervalMatrix, RationalMatrix,
-    RationalVector, Signed, SingularityReason, Tolerance, Vector as LaVector, gram_matrix,
+    BigRational, DEFAULT_SINGULAR_TOL, DeterminantSign, ExactF64Conversion, Interval,
+    IntervalDeterminantSign, IntervalMatrix, RationalMatrix, RationalVector, Signed,
+    SingularityReason, Tolerance, Vector as LaVector, gram_matrix,
 };
 use thiserror::Error;
 
@@ -153,17 +153,6 @@ impl From<LaError> for StackMatrixDispatchError {
     }
 }
 
-/// Dispatch a runtime matrix dimension to a stack matrix, returning an error if unsupported.
-///
-/// Unsupported upstream dispatch dimensions are converted from [`LaError`], so callers
-/// may return [`StackMatrixDispatchError`] directly or a public error type that implements
-/// `From<LaError>` and `From<StackMatrixDispatchError>`.
-macro_rules! try_with_la_stack_matrix {
-    ($k:expr, |$m:ident| $body:block) => {{
-        la_stack::try_with_stack_matrix!($k, |mut $m| -> _ $body)
-    }};
-}
-
 /// Write one finite entry into a stack matrix, preserving backend diagnostics.
 ///
 /// This wrapper is the boundary where predicate matrix construction rejects
@@ -193,9 +182,10 @@ pub(crate) fn solve_exact_runtime_system(
     if dimension == 8 {
         return Some(solve_exact_f64_basis(Matrix::<8>::zero(), matrix, rhs));
     }
-    Some(try_with_la_stack_matrix!(dimension, |stack_matrix| {
-        solve_exact_f64_basis(stack_matrix, matrix, rhs)
-    }))
+    Some(la_stack::try_with_stack_matrix!(
+        dimension,
+        |stack_matrix| -> _ { solve_exact_f64_basis(stack_matrix, matrix, rhs) }
+    ))
 }
 
 /// Adapts an admitted original-coordinate system to the exact binary64 solver.
@@ -214,23 +204,6 @@ fn solve_exact_f64_basis<const N: usize>(
         .solve_exact(rhs)
         .map(|solution| solution.into_array().into_iter().collect())
         .map_err(Into::into)
-}
-
-/// Return a determinant and its certified error bound when the f64 fast filter supports the matrix size.
-///
-/// `Ok(None)` means the closed-form direct determinant path is unavailable or
-/// inconclusive for this matrix size, including arithmetic overflow or
-/// underflow-sensitive evaluation. Callers should continue to exact arithmetic;
-/// `la-stack` matrices are finite by construction.
-#[inline]
-pub(crate) fn matrix_fast_filter<const D: usize>(
-    m: &Matrix<D>,
-) -> Result<Option<DeterminantWithErrorBound>, StackMatrixDispatchError> {
-    match m.det_direct_with_errbound() {
-        Ok(Some(estimate)) => Ok(Some(estimate)),
-        Ok(None) | Err(LaError::NonFinite { .. }) => Ok(None),
-        Err(source) => Err(source.into()),
-    }
 }
 
 #[cfg(test)]
@@ -265,10 +238,10 @@ mod tests {
     use std::assert_matches;
 
     #[test]
-    fn try_with_la_stack_matrix_returns_err_on_unsupported_dim() {
+    fn stack_matrix_dispatch_preserves_unsupported_dimension() {
         let k = MAX_STACK_MATRIX_DIM + 1;
         let res: Result<(), StackMatrixDispatchError> =
-            try_with_la_stack_matrix!(k, |_m| { Ok(()) });
+            la_stack::try_with_stack_matrix!(k, |_| -> _ { Ok(()) });
         assert_matches!(
             res,
             Err(StackMatrixDispatchError::UnsupportedDim {

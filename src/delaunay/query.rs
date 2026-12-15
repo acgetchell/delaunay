@@ -58,7 +58,7 @@ pub enum SimplexDataFillError {
         /// Live simplex key with no supplied data.
         simplex_key: SimplexKey,
     },
-    /// The secondary map contains a key that is not live in this triangulation.
+    /// The secondary map contains a non-live key or mismatched simplex UUID.
     #[error("secondary simplex data contains stale simplex key {simplex_key:?}")]
     StaleSimplexData {
         /// Stale or foreign simplex key supplied by the secondary map.
@@ -666,8 +666,8 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// frame using the simplex's stored periodic offsets, averages those lifted
     /// coordinates, and then canonicalizes the result back into the topology's
     /// coordinate domain. For a valid nondegenerate simplex, the lifted
-    /// barycenter lies in the simplex-local interior; the returned [`Point`] is
-    /// the canonical coordinate representative to use with
+    /// exact barycenter lies in the simplex-local interior. The rounded [`Point`]
+    /// may land on a facet. Check the proposal before attempting
     /// [`PachnerMove::K1Insert`](crate::pachner::PachnerMove::K1Insert).
     ///
     /// # Errors
@@ -967,6 +967,9 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
 
     /// Fills every existing simplex from a complete secondary map.
     ///
+    /// Pair each payload with its simplex UUID. Slot keys alone can collide
+    /// across owners, even when the payload map appears complete.
+    ///
     /// The method preflights the entire map before mutating canonical simplex
     /// storage. It returns [`SimplexDataFillError::StaleSimplexData`] if the
     /// map contains a key that does not belong to this triangulation, and
@@ -1003,7 +1006,7 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     ///         .build()?;
     /// let mut data = SimplexSecondaryMap::new();
     /// for (simplex_key, simplex) in dt.simplices() {
-    ///     data.insert(simplex_key, simplex.number_of_vertices());
+    ///     data.insert(simplex_key, (simplex.uuid(), simplex.number_of_vertices()));
     /// }
     ///
     /// dt.try_fill_simplex_data_from(&data)?;
@@ -1015,13 +1018,18 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// ```
     pub fn try_fill_simplex_data_from(
         &mut self,
-        data: &SimplexSecondaryMap<V>,
+        data: &SimplexSecondaryMap<(Uuid, V)>,
     ) -> Result<(), SimplexDataFillError>
     where
         V: DataCopy,
     {
-        for (simplex_key, _) in data {
-            if !self.tri.tds.contains_simplex(simplex_key) {
+        for (simplex_key, (uuid, _)) in data {
+            if self
+                .tri
+                .tds
+                .simplex(simplex_key)
+                .is_none_or(|simplex| simplex.uuid() != *uuid)
+            {
                 return Err(SimplexDataFillError::StaleSimplexData { simplex_key });
             }
         }
@@ -1033,7 +1041,7 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
             .map(|simplex_key| {
                 data.get(simplex_key)
                     .copied()
-                    .map(|simplex_data| (simplex_key, simplex_data))
+                    .map(|(_, simplex_data)| (simplex_key, simplex_data))
                     .ok_or(SimplexDataFillError::MissingSimplexData { simplex_key })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -1296,10 +1304,7 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     pub fn try_set_topology_guarantee(
         &mut self,
         guarantee: TopologyGuarantee,
-    ) -> Result<(), ValidationConfigurationError>
-    where
-        K: Kernel<D, Scalar = f64>,
-    {
+    ) -> Result<(), ValidationConfigurationError> {
         self.tri.try_set_topology_guarantee(guarantee)
     }
 
@@ -1329,8 +1334,10 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
 
     /// Sets the automatic global Delaunay validation policy.
     ///
-    /// This affects future incremental insertions; it does not perform an
-    /// immediate global Delaunay check.
+    /// The new schedule applies to future insertions. Changing it runs no
+    /// immediate check. Euclidean triangulations without proof of complete
+    /// point-set coverage still check all vertices after each insertion that
+    /// leaves simplices. A local cavity cannot rule out distant conflicts.
     ///
     /// # Examples
     ///
@@ -2320,7 +2327,8 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     ///
     /// Returns [`ConflictError::UnsupportedTopology`] for non-Euclidean owners.
     /// Other [`ConflictError`] variants identify a stale start simplex,
-    /// inconsistent structural data, or an unclassifiable conflict boundary.
+    /// inconsistent structural data, or a failed predicate. Boundary extraction
+    /// can fail separately when calling [`ConflictRegion::boundary`].
     ///
     /// # Examples
     ///
@@ -3245,6 +3253,33 @@ mod tests {
     }
 
     #[test]
+    fn foreign_simplex_payloads_with_matching_slots_are_rejected() {
+        let triangle = |x| {
+            let vertices = [
+                vertex![x, 0.0].unwrap(),
+                vertex![x + 1.0, 0.0].unwrap(),
+                vertex![x, 1.0].unwrap(),
+            ];
+            DelaunayTriangulationBuilder::new(&vertices)
+                .simplex_data_type::<usize>()
+                .build()
+                .unwrap()
+        };
+        let source = triangle(0.0);
+        let mut target = triangle(3.0);
+        target.fill_simplex_data(|_, _| 7);
+        let (key, simplex) = source.simplices().next().unwrap();
+        assert_ne!(target.simplex(key).unwrap().uuid(), simplex.uuid());
+        let mut data = SimplexSecondaryMap::new();
+        data.insert(key, (simplex.uuid(), 99));
+        assert_eq!(
+            target.try_fill_simplex_data_from(&data),
+            Err(SimplexDataFillError::StaleSimplexData { simplex_key: key })
+        );
+        assert_eq!(target.simplex(key).unwrap().data(), Some(&7));
+    }
+
+    #[test]
     fn test_try_fill_simplex_data_from_updates_all_live_simplices() {
         let vertices: Vec<Vertex<(), 2>> = vec![
             vertex!([0.0, 0.0]).unwrap(),
@@ -3262,7 +3297,7 @@ mod tests {
 
         let mut data = SimplexSecondaryMap::new();
         for (simplex_key, simplex) in dt.simplices() {
-            data.insert(simplex_key, simplex.number_of_vertices());
+            data.insert(simplex_key, (simplex.uuid(), simplex.number_of_vertices()));
         }
 
         dt.try_fill_simplex_data_from(&data).unwrap();
@@ -3324,7 +3359,10 @@ mod tests {
         let Some((first_simplex_key, _)) = dt.simplices().next() else {
             panic!("fixture should contain at least one simplex");
         };
-        data.insert(first_simplex_key, 3);
+        data.insert(
+            first_simplex_key,
+            (dt.simplex(first_simplex_key).unwrap().uuid(), 3),
+        );
 
         let err = dt.try_fill_simplex_data_from(&data).unwrap_err();
         assert_matches!(err, SimplexDataFillError::MissingSimplexData { .. });
@@ -3350,10 +3388,10 @@ mod tests {
 
         let mut data = SimplexSecondaryMap::new();
         for (simplex_key, simplex) in dt.simplices() {
-            data.insert(simplex_key, simplex.number_of_vertices());
+            data.insert(simplex_key, (simplex.uuid(), simplex.number_of_vertices()));
         }
         let stale = SimplexKey::from(KeyData::from_ffi(0xFEED));
-        data.insert(stale, 99);
+        data.insert(stale, (Uuid::nil(), 99));
 
         let err = dt.try_fill_simplex_data_from(&data).unwrap_err();
         assert_matches!(

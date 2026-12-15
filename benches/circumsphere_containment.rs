@@ -29,7 +29,7 @@ pub mod bench_utils;
 use bench_utils::{OrAbort, OrAbortWithContext, abort_benchmark};
 
 fn finite_point<const D: usize>(coords: [f64; D]) -> Point<D> {
-    Point::try_new(coords).unwrap_or_else(|_| std::process::abort())
+    Point::try_new(coords).or_abort()
 }
 
 fn coordinate_range(min: f64, max: f64) -> CoordinateRange<f64> {

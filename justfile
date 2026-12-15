@@ -23,8 +23,36 @@ release_entrypoint := '''
     from research_repo_tools.config import load
     from research_repo_tools.release_runtime import isolated_release_runtime
 
-    with isolated_release_runtime(load()):
-        raise SystemExit(entrypoint())
+    settings = load()
+    with isolated_release_runtime(settings):
+        import os, sys
+        from pathlib import Path
+        from research_repo_tools.measurement import resolve_revision
+        from research_repo_tools.process import run_git_bytes
+        from research_repo_tools.release_backup import evidence_directory
+
+        if sys.argv[1:3] != ["changelog", "tag"] or any(flag in sys.argv for flag in ("--help", "-h", "--dry-run")):
+            raise SystemExit(entrypoint())
+
+        # Bind creation and the postcondition to the same clean checkout.
+        for key in list(os.environ):
+            if key.upper().startswith("GIT_"):
+                del os.environ[key]
+        tag = sys.argv[3]
+        commit = resolve_revision(settings.root, "HEAD")
+        if sys.argv[4:5] == ["--acceptance"]:
+            expected = evidence_directory(settings.root, settings.publishing.repository, tag, commit).parent / "acceptance.json"
+            if len(sys.argv) < 6 or not expected.is_file() or Path(sys.argv[5]).resolve() != expected:
+                sys.exit(f"Restore the reviewed candidate acceptance at {expected} before tagging.")
+            del sys.argv[4:6]
+        if not any(arg == "--commit" or arg.startswith("--commit=") for arg in sys.argv[4:]):
+            sys.argv.extend(["--commit", commit])
+        if status := entrypoint():
+            sys.exit(status)
+        kind = run_git_bytes(["--no-pager", "--no-replace-objects", "cat-file", "-t", f"refs/tags/{tag}"], cwd=settings.root)
+        if kind.stdout.strip() != b"tag" or resolve_revision(settings.root, tag) != commit:
+            sys.exit(f"Stop before pushing. Expected annotated tag {tag} at {commit}.")
+        print(f"Verified annotated tag {tag} at {commit}")
 '''
 actions_inputs := quote(".github/workflows") + " " + quote(".github/actions/setup-just/action.yml")
 
@@ -116,7 +144,7 @@ bench-compare baseline="last" suite="release-signal" scope="release-signal": _en
 [group('benchmarks and performance')]
 bench-compile:
     @echo "Compiling benchmark harnesses without running them; this can take several minutes on Windows/MSVC."
-    {{ managed }} cargo bench --workspace --no-run --features bench
+    {{ managed }} cargo bench --workspace --no-run --features bench,count-allocations
 
 # Run the curated release-signal benchmark set and leave Criterion `new` output.
 [group('benchmarks and performance')]
@@ -163,7 +191,7 @@ build-release:
 # Check that Cargo.toml and Cargo.lock are synchronized.
 [group('validation')]
 cargo-lock-check:
-    {{ managed }} cargo metadata --locked --format-version 1 --no-deps > /dev/null
+    {{ managed }} cargo metadata --locked --format-version 1 > /dev/null
 
 # Changelog management through the pinned shared package.
 [group('release')]
@@ -229,7 +257,7 @@ ci-native: ci-python-docs ci-rust-builds ci-rust-tests ci-rust-integrations
 
 # Run portable repository checks once; the SARIF workflow owns the production scan.
 [group('workflows')]
-ci-portable: justfile-fmt-check json-check toml-check yaml-check citation-check github-actions-check check-docs shell-check fmt-check semgrep-test
+ci-portable: justfile-fmt-check json-check toml-check yaml-check citation-check github-actions-check check-docs shell-check fmt-check semgrep-validate semgrep-test
 
 # Check Python, notebook hygiene, packaged public docs and canonical figures.
 [group('workflows')]
@@ -293,22 +321,22 @@ coverage-report *args:
 # Run the large-scale 2D diagnostic fixture with progress output.
 [group('diagnostics')]
 debug-large-scale-2d n="36000" repair_every="1": _ensure-nextest
-    DELAUNAY_BULK_PROGRESS_EVERY=2000 DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS=1800 DELAUNAY_LARGE_DEBUG_N_2D={{ n }} DELAUNAY_LARGE_DEBUG_REPAIR_EVERY={{ repair_every }} {{ managed }} cargo nextest run --release --profile slow --features slow-tests --test large_scale_debug debug_large_scale_2d -- --exact --nocapture
+    DELAUNAY_BULK_PROGRESS_EVERY=2000 DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS=1800 DELAUNAY_LARGE_DEBUG_N_2D={{ quote(n) }} DELAUNAY_LARGE_DEBUG_REPAIR_EVERY={{ quote(repair_every) }} {{ managed }} cargo nextest run --release --profile slow --features slow-tests --test large_scale_debug debug_large_scale_2d -- --exact --nocapture
 
 # Run the large-scale 3D diagnostic fixture with progress output.
 [group('diagnostics')]
 debug-large-scale-3d n="7500" repair_every="1": _ensure-nextest
-    DELAUNAY_BULK_PROGRESS_EVERY=500 DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS=1800 DELAUNAY_LARGE_DEBUG_N_3D={{ n }} DELAUNAY_LARGE_DEBUG_REPAIR_EVERY={{ repair_every }} {{ managed }} cargo nextest run --release --profile slow --features slow-tests --test large_scale_debug debug_large_scale_3d -- --exact --nocapture
+    DELAUNAY_BULK_PROGRESS_EVERY=500 DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS=1800 DELAUNAY_LARGE_DEBUG_N_3D={{ quote(n) }} DELAUNAY_LARGE_DEBUG_REPAIR_EVERY={{ quote(repair_every) }} {{ managed }} cargo nextest run --release --profile slow --features slow-tests --test large_scale_debug debug_large_scale_3d -- --exact --nocapture
 
 # Run the large-scale 4D diagnostic fixture with progress output.
 [group('diagnostics')]
 debug-large-scale-4d n="800" repair_every="1": _ensure-nextest
-    DELAUNAY_BULK_PROGRESS_EVERY=100 DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS=1800 DELAUNAY_LARGE_DEBUG_N_4D={{ n }} DELAUNAY_LARGE_DEBUG_REPAIR_EVERY={{ repair_every }} {{ managed }} cargo nextest run --release --profile slow --features slow-tests --test large_scale_debug debug_large_scale_4d -- --exact --nocapture
+    DELAUNAY_BULK_PROGRESS_EVERY=100 DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS=1800 DELAUNAY_LARGE_DEBUG_N_4D={{ quote(n) }} DELAUNAY_LARGE_DEBUG_REPAIR_EVERY={{ quote(repair_every) }} {{ managed }} cargo nextest run --release --profile slow --features slow-tests --test large_scale_debug debug_large_scale_4d -- --exact --nocapture
 
 # Run the large-scale 5D diagnostic fixture with progress output.
 [group('diagnostics')]
 debug-large-scale-5d n="140" repair_every="1": _ensure-nextest
-    DELAUNAY_BULK_PROGRESS_EVERY=20 DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS=1800 DELAUNAY_LARGE_DEBUG_N_5D={{ n }} DELAUNAY_LARGE_DEBUG_REPAIR_EVERY={{ repair_every }} {{ managed }} cargo nextest run --release --profile slow --features slow-tests --test large_scale_debug debug_large_scale_5d -- --exact --nocapture
+    DELAUNAY_BULK_PROGRESS_EVERY=20 DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS=1800 DELAUNAY_LARGE_DEBUG_N_5D={{ quote(n) }} DELAUNAY_LARGE_DEBUG_REPAIR_EVERY={{ quote(repair_every) }} {{ managed }} cargo nextest run --release --profile slow --features slow-tests --test large_scale_debug debug_large_scale_5d -- --exact --nocapture
 
 # Preview a declared source change; pass --apply to reconcile its manifest and lock.
 [group('maintenance')]
@@ -633,8 +661,8 @@ profile toolchain="" code_ref="current": _ensure-jq _ensure-toolchain
     set -euo pipefail
 
     repo_root="$(pwd)"
-    requested_toolchain="{{ toolchain }}"
-    requested_ref="{{ code_ref }}"
+    requested_toolchain={{ quote(toolchain) }}
+    requested_ref={{ quote(code_ref) }}
     workdir="$repo_root"
     cleanup_worktree=0
 
@@ -710,12 +738,10 @@ profile toolchain="" code_ref="current": _ensure-jq _ensure-toolchain
         echo "- Benchmark harness: ci_performance_suite"
     } > "$run_dir/profile_metadata.md"
 
-    (
-        cd "$workdir"
-        CARGO_TARGET_DIR="$run_dir/target" \
-            {{ managed }} rustup run "$requested_toolchain" cargo bench --profile perf --bench ci_performance_suite \
-            2>&1 | tee "$run_dir/ci_performance_suite.log"
-    )
+    # Resolve the launcher here, then run Cargo in the selected revision.
+    CARGO_TARGET_DIR="$run_dir/target" \
+        {{ managed }} bash -c 'cd "$1" && exec rustup run "$2" cargo bench --profile perf --bench ci_performance_suite' \
+            profile "$workdir" "$requested_toolchain" 2>&1 | tee "$run_dir/ci_performance_suite.log"
 
 # Profile 3D construction with Samply in the development configuration.
 [group('benchmarks and performance')]
@@ -776,7 +802,7 @@ python-typecheck: _ensure-uv
 release-assets +args:
     just _release-controller release assets "$@"
 
-# Verify the staged benchmark archive or recover its original dispatch.
+# Verify staged benchmarks, recover a dispatch receipt, or resume a failed draft read.
 [group('release')]
 [positional-arguments]
 release-benchmarks tag *args:
@@ -857,6 +883,12 @@ release-publish tag *args:
 [positional-arguments]
 release-recover-event tag +args:
     just _release-controller release workflow recover-event "$@"
+
+# Check the exact crates.io version without uploading.
+[group('release')]
+[positional-arguments]
+release-registry tag +args:
+    just _release-controller release registry "$@"
 
 # Freeze the reviewed digest of the staged draft and verified benchmark run.
 [group('release')]
@@ -977,12 +1009,13 @@ review-uncommitted:
 
 # Run the opt-in companion binary with the CLI feature and perf profile.
 [group('build and setup')]
+[positional-arguments]
 run *args:
-    {{ managed }} cargo run --locked --profile perf --features cli --bin delaunay -- {{ args }}
+    {{ managed }} cargo run --locked --profile perf --features cli --bin delaunay -- "$@"
 
 # Run the complete non-mutating Rust validation surface.
 [group('validation')]
-rust-core-check: fmt-check clippy doc-check semgrep semgrep-test
+rust-core-check: fmt-check clippy doc-check semgrep-validate semgrep semgrep-test
     @echo "✅ Rust core checks complete!"
 
 # Run the network-dependent vulnerability and full-history secret gates.
@@ -1012,10 +1045,15 @@ semgrep-scan output="target/semgrep": _ensure-uv
         --include 'notebooks/*.ipynb' --include 'doctests/*.txt' \
         --exclude 'tests/semgrep/**' --rust-docs --output "$output"
 
-# Test the repository-owned Semgrep rules against their fixtures.
+# Test local and shared Semgrep rules against their fixtures.
 [group('validation')]
 semgrep-test: _ensure-uv
     {{ semgrep_stack_limit }} {{ rrt }} semgrep check-fixtures --rust-docs
+
+# Validate local and shared rules with the locked Semgrep scanner.
+[group('validation')]
+semgrep-validate: _ensure-uv
+    {{ semgrep_stack_limit }} {{ rrt }} semgrep validate
 
 # Install required tools and build the development profile.
 [group('build and setup')]
@@ -1058,7 +1096,7 @@ spell-check:
 spherical-readme-hero: _ensure-uv notebook-cli
     #!/usr/bin/env bash
     set -euo pipefail
-    DELAUNAY_SPHERICAL_HERO_FIGURE="docs/assets/readme/delaunay_spherical_readme.png" just notebook-execute notebooks/02_spherical_hero.ipynb target/docs/notebooks 1800
+    DELAUNAY_BINARY={{ quote(perf_delaunay_binary) }} DELAUNAY_SPHERICAL_HERO_FIGURE="docs/assets/readme/delaunay_spherical_readme.png" just notebook-execute notebooks/02_spherical_hero.ipynb target/docs/notebooks 1800
 
 # Create an annotated tag after revalidating the saved native and benchmark evidence.
 [group('release')]
@@ -1282,7 +1320,7 @@ update-uv *args:
 [positional-arguments]
 update-version tag *args: _ensure-gh
     {{ rrt }} release update "$@"
-    {{ managed }} cargo metadata --locked --format-version 1 --no-deps > /dev/null
+    {{ managed }} cargo metadata --locked --format-version 1 > /dev/null
 
 # Run explicitly configured validation commands through the managed toolchain.
 [group('validation')]
@@ -1323,7 +1361,7 @@ verify-expect-counts:
         shift 3
 
         local actual
-        actual="$( (rg -o "$pattern" "$@" || true) | wc -l | tr -d ' ')"
+        actual="$( (rg -o "$pattern" "$@" || [[ $? -eq 1 ]]) | wc -l | tr -d ' ')"
 
         if [[ "$actual" != "$expected" ]]; then
             echo "❌ $label: expected $expected, found $actual"

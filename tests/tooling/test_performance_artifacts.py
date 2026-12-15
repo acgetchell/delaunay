@@ -23,7 +23,6 @@ from performance_artifacts import (
     PerformanceRow,
     ReleasePair,
     SourceState,
-    TimingEstimate,
     ToolchainState,
     load_bundle,
     load_bundle_bytes,
@@ -100,8 +99,8 @@ def context(*, current: str = "v0.8.0", baseline: str = "v0.7.8") -> ArtifactCon
     )
 
 
-def estimate(value: float) -> TimingEstimate:
-    return TimingEstimate(median_ns=value, ci_lower_ns=value * 0.9, ci_upper_ns=value * 1.1, confidence_level=0.95)
+def estimate(value: float) -> Estimate:
+    return Estimate(value, ConfidenceInterval(value * 0.9, value * 1.1, 0.95))
 
 
 def bundle(*, current: str = "v0.8.0", baseline: str = "v0.7.8") -> PerformanceBundle:
@@ -162,8 +161,7 @@ def retain_measurements(original: PerformanceBundle, inventory: CriterionInvento
         for row in original.rows:
             timing = row.current if side == "current" else row.baseline
             if timing is not None:
-                interval = ConfidenceInterval(timing.ci_lower_ns, timing.ci_upper_ns, timing.confidence_level)
-                estimates.append((row.benchmark_id, Estimate(timing.median_ns, interval)))
+                estimates.append((row.benchmark_id, timing))
         evidence = Evidence(
             serialize_sample(Sample(tuple(estimates))),
             SAMPLE_SCHEMA,
@@ -241,6 +239,12 @@ def test_artifact_serialization_sorts_rows_deterministically() -> None:
     reordered = PerformanceBundle(context=original.context, rows=tuple(reversed(original.rows)))
 
     assert serialize_bundle(original) == serialize_bundle(reordered)
+
+
+@pytest.mark.parametrize("incomplete", [Estimate(1.0), Estimate(1.0, ConfidenceInterval(0.9, 1.1))])
+def test_performance_row_requires_confidence_level_and_bounds(incomplete: Estimate) -> None:
+    with pytest.raises(ValueError, match="complete confidence intervals"):
+        replace(bundle().rows[0], baseline=incomplete)
 
 
 def test_performance_row_rejects_coverage_presence_mismatch() -> None:
@@ -327,6 +331,7 @@ def test_smaller_suites_retain_complete_measurement_inventory(tmp_path: Path, su
         ("tool.rustc", json.dumps("rustc 1.97.0"), "rustc does not match report toolchain"),
         ("tool.rustc", None, "rustc does not match report toolchain"),
         ("tool.rustc", "not-json", "rustc must be a JSON-encoded compiler identity"),
+        ("delaunay.cargo-profile", "dev", "Cargo profile does not match report toolchain"),
         ("dependency.criterion", "0.6.0", "Criterion version does not match report toolchain"),
         ("dependency.criterion", None, "Criterion version does not match report toolchain"),
         ("delaunay.sample", "unrelated-sample", "sample name does not match artifact"),
@@ -371,7 +376,7 @@ def test_missing_retained_metadata_has_actionable_reader_errors(
 
 
 @pytest.mark.parametrize("side", ["baseline", "current"])
-@pytest.mark.parametrize("change", ["rename", "remove", "add"])
+@pytest.mark.parametrize("change", ["rename", "remove", "add", "swap"])
 def test_loader_binds_retained_inventory_targets_to_completed_targets(side: str, change: str) -> None:
     original = retained_bundle()
     original.require_promotable()
@@ -381,7 +386,12 @@ def test_loader_binds_retained_inventory_targets_to_completed_targets(side: str,
     inventory = parse_inventory(metadata["delaunay.inventory"].encode())
     suites = list(inventory.suites)
     excluded = inventory.excluded
-    if change == "rename":
+    message = "inventory targets do not match completed targets"
+    if change == "swap":
+        # Keep the same measurement IDs and target names, but exchange their owners.
+        suites[0], suites[1] = (suites[1][0], suites[0][1]), (suites[0][0], suites[1][1])
+        message = "belongs to"
+    elif change == "rename":
         suites[0] = ("unmeasured_target", suites[0][1])
     elif change == "remove":
         suites[1] = (suites[1][0], (*suites[1][1], *suites[0][1]))
@@ -394,7 +404,7 @@ def test_loader_binds_retained_inventory_targets_to_completed_targets(side: str,
     metadata["delaunay.inventory"] = json.dumps(json.loads(serialize_inventory(changed_inventory)))
     changed = replace(evidence, sources=(("measurement", replace(source, context=tuple(metadata.items()))),))
 
-    with pytest.raises(ValueError, match="inventory targets do not match completed targets"):
+    with pytest.raises(ValueError, match=message):
         load_bundle_bytes(*serialize_changed_measurement(original, side, changed), source="changed measurement target inventory")
 
 

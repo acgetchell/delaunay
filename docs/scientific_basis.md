@@ -118,8 +118,10 @@ and [point-location sources](../REFERENCES.md#point-location-in-triangulations).
 `ConvexHull::try_from_triangulation` extracts and certifies the triangulation's
 boundary facets. Brown is the provenance for the Delaunay–hull relationship;
 Quickhull is related background, not this crate's hull algorithm. The spherical
-prototype uses ambient convex-hull duality and empty-cap predicates on bounded
-inputs. See [hull sources](../REFERENCES.md#convex-hull-from-delaunay-triangulations),
+prototype uses [empty spherical caps](../REFERENCES.md#spherical-delaunay-facets).
+For each supporting facet, the sphere center must lie on the interior side
+of its hyperplane for the exterior cap to be the smaller cap. The crate
+checks that condition within its supported dimensions and numerical limits. See [hull sources](../REFERENCES.md#convex-hull-from-delaunay-triangulations),
 [lifting background](../REFERENCES.md#lifted-paraboloid-method), and the
 [spherical example](../examples/spherical_construction.rs).
 
@@ -154,12 +156,14 @@ answer a different question. See [predicate contracts](numerical_robustness_guid
 
 ### Realized-simplex overlap detection
 
-The affine Level 4 validator finds candidate pairs by sweeping axis-aligned
-bounding boxes, then applies exact rational barycentric intersection checks.
-Overlapping projections on every coordinate axis are necessary for simplex
-intersection, so the broad phase must retain every potentially intersecting pair.
-The narrow phase determines whether intersection exceeds the shared abstract
-face. Baraff and I-COLLIDE provide sweep-and-prune provenance; Ericson supplies
+In positive-dimensional Euclidean charts, the Level 4 validator sweeps
+axis-aligned bounding boxes. Intersecting simplices must overlap in projection
+on every coordinate axis. In periodic charts, the validator enumerates every
+simplex pair and considers translated images that could overlap. Both paths
+use exact rational barycentric checks to decide whether an intersection
+exceeds the shared abstract face.
+
+Baraff and I-COLLIDE describe sweep-and-prune. Ericson supplies
 related collision-detection background. See [overlap sources](../REFERENCES.md#realized-simplex-overlap-detection-level-4-validation)
 and the [realization contract](construction_and_validation.md#level-4-valid-realization).
 
@@ -176,7 +180,7 @@ and [SoS sources](../REFERENCES.md#simulation-of-simplicity-and-degeneracy-handl
 
 The [invariant model](invariants.md), exact arithmetic, property tests, regression
 tests, and public examples supply distinct forms of correctness evidence. The
-[property-testing summary](property_testing_summary.md) records tested invariants;
+[property test guide](../tests/README.md#property-tests) records tested invariants;
 the [validation gallery](construction_and_validation.md#notebook-generated-validation-gallery)
 illustrates failures and links executable evidence. Passing bounded fixtures does
 not prove unsupported dimensions or geometries correct.
@@ -186,6 +190,5 @@ math-kernel benchmarks, and Criterion release comparisons characterize cost.
 They do not replace correctness checks or establish portable runtime guarantees.
 Use the [benchmark guide](../benches/README.md) for workloads and provenance, and
 [performance tuning](dev/TUNING-PERFORMANCE.md) for the measurement workflow.
-The retained [performance report](performance.md) currently records legacy,
-provenance-limited measurements; preserve that qualification until new evidence
-is published through its owner.
+The [current comparison](performance_current.md) links to its retained inputs.
+The [legacy report](performance.md) has limited provenance.

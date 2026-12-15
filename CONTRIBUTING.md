@@ -225,6 +225,7 @@ document assumptions, invariants, and known limitations.
 | Releases and changelog generation | [docs/RELEASING.md][releasing], [CHANGELOG.md][changelog] |
 | Rust style, docs, and API expectations | [docs/dev/rust.md][dev-rust] |
 | Testing conventions and adversarial input guidance | [docs/dev/testing.md][dev-testing] |
+| Upstream integration with la-stack and research-repo-tools | [docs/dev/upstream_integration.md](docs/dev/upstream_integration.md) |
 
 ## Release Process
 

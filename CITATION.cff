@@ -34,7 +34,7 @@ abstract: >-
   vertex insertion and deletion, and the conversion of non-Delaunay
   triangulations into Delaunay triangulations via bounded flip/rebuilds.
   Auxiliary data may be stored directly in vertices and simplices with external
-  secondary maps provided for vertex- and simplex-keyed algorithm use, and the
-  entire data structure is serializable/deserializable. Written in safe Rust
-  with no unsafe code.
+  secondary maps provided for vertex- and simplex-keyed algorithm use.
+  Versioned snapshots support persistence with validation on load. Written in
+  safe Rust with no unsafe code.
 license: BSD-3-Clause

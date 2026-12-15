@@ -74,6 +74,8 @@ def validation_level_figure_name(case: ValidationCase) -> str:
 
 def validate_validation_figure_set(directory: Path) -> tuple[Path, ...]:
     """Validate an exact, complete six-PNG validation figure directory."""
+    if directory.is_symlink() or directory.is_junction():
+        raise ValueError(f"validation figure directory must not be linked: {directory}")
     expected_names = set(EXPECTED_VALIDATION_FIGURE_NAMES)
     actual_names = {path.name for path in directory.iterdir()}
     if actual_names != expected_names:
@@ -82,7 +84,7 @@ def validate_validation_figure_set(directory: Path) -> tuple[Path, ...]:
         raise ValueError(f"validation figure set is incomplete: missing={missing}, unexpected={unexpected}")
     for name in EXPECTED_VALIDATION_FIGURE_NAMES:
         path = directory / name
-        if not path.is_file():
+        if path.is_symlink() or not path.is_file():
             raise ValueError(f"validation figure is not a regular file: {path}")
         with path.open("rb") as file:
             signature = file.read(len(PNG_SIGNATURE))
@@ -208,13 +210,18 @@ def simplex_multiplicities(simplices: list[tuple[int, ...]]) -> dict[tuple[int, 
     return counts
 
 
-def triangle_is_collinear(points: list[Point2], simplex: tuple[int, ...], context: str) -> bool:
-    """Prove collinearity exactly over the finite represented coordinates."""
+def _signed_double_area(points: list[Point2], simplex: tuple[int, ...], context: str) -> Fraction:
+    """Compute twice the oriented area over the finite represented coordinates."""
     vertices = simplex_points(points, simplex, context)
     if not all(math.isfinite(coordinate) for point in vertices for coordinate in point):
         raise ValueError(f"{context} coordinates must be finite")
     a, b, c = [(Fraction(x), Fraction(y)) for x, y in vertices]
-    return (b[0] - a[0]) * (c[1] - a[1]) == (b[1] - a[1]) * (c[0] - a[0])
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+
+def triangle_is_collinear(points: list[Point2], simplex: tuple[int, ...], context: str) -> bool:
+    """Prove collinearity exactly over the finite represented coordinates."""
+    return _signed_double_area(points, simplex, context) == 0
 
 
 def point_distance(left: Point2, right: Point2) -> float:
@@ -224,7 +231,7 @@ def point_distance(left: Point2, right: Point2) -> float:
 
 def circle_tolerance(radius: float) -> float:
     """Return the scale-aware tolerance for rendered circumcircle witnesses."""
-    return VISUAL_CIRCLE_TOLERANCE * max(1.0, radius)
+    return VISUAL_CIRCLE_TOLERANCE * radius
 
 
 def validate_duplicate_simplex_witness(case_index: int, level: int, witness: VisualWitness) -> None:
@@ -263,8 +270,39 @@ def validate_degenerate_simplex_witness(case_index: int, level: int, witness: Vi
         simplices_context = f"cases[{case_index}].visual.simplices"
         simplex = simplex_by_index(witness.simplices, simplex_index, simplices_context)
         context = f"{simplices_context}[{simplex_index}]"
+        if len(set(simplex)) != 3 or len(set(simplex_points(witness.points, simplex, context))) != 3:
+            raise ValueError(f"{context} requires three distinct vertices")
         if not triangle_is_collinear(witness.points, simplex, context):
             raise ValueError(f"{context} vertices are not exactly collinear")
+
+
+def _inside_triangle_circle(vertices: list[Point2], point: Point2) -> bool:
+    """Use the oriented incircle determinant over the exact represented floats."""
+    px, py = map(Fraction, point)
+    (ax, ay), (bx, by), (cx, cy) = [(Fraction(x) - px, Fraction(y) - py) for x, y in vertices]
+    orientation = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    determinant = (ax * ax + ay * ay) * (bx * cy - by * cx) + (bx * bx + by * by) * (cx * ay - cy * ax) + (cx * cx + cy * cy) * (ax * by - ay * bx)
+    return orientation * determinant > 0
+
+
+def _validate_circle_triangles(case_index: int, witness: VisualWitness, center: Point2, radius: float, tolerance: float) -> None:
+    """Check the plotted circle and independently certify every strict violation."""
+    for simplex_index in sorted(witness.highlighted_simplices):
+        simplices_context = f"cases[{case_index}].visual.simplices"
+        simplex = simplex_by_index(witness.simplices, simplex_index, simplices_context)
+        context = f"{simplices_context}[{simplex_index}]"
+        if len(set(simplex)) != 3 or triangle_is_collinear(witness.points, simplex, context):
+            raise ValueError(f"{context} requires three distinct noncollinear vertices")
+        for vertex_index in simplex:
+            vertex = point_by_index(witness.points, vertex_index, context)
+            residual = abs(point_distance(vertex, center) - radius)
+            if residual > tolerance:
+                raise ValueError(f"cases[{case_index}] simplex vertex {vertex_index} has circumcircle residual {residual}, tolerance {tolerance}")
+        vertices = list(simplex_points(witness.points, simplex, context))
+        for index in sorted(witness.invalid_points):
+            point = point_by_index(witness.points, index, f"cases[{case_index}].visual.invalid_points")
+            if not _inside_triangle_circle(vertices, point):
+                raise ValueError(f"cases[{case_index}] invalid point {index} is not strictly inside the circumcircle of {context}")
 
 
 def validate_circumcircle_witness(case_index: int, level: int, witness: VisualWitness) -> None:
@@ -281,20 +319,34 @@ def validate_circumcircle_witness(case_index: int, level: int, witness: VisualWi
     center = circle.center
     radius = circle.radius
     tolerance = circle_tolerance(radius)
-    for simplex_index in sorted(witness.highlighted_simplices):
-        simplices_context = f"cases[{case_index}].visual.simplices"
-        simplex = simplex_by_index(witness.simplices, simplex_index, simplices_context)
-        for vertex_index in simplex:
-            vertex = point_by_index(witness.points, vertex_index, f"{simplices_context}[{simplex_index}]")
-            residual = abs(point_distance(vertex, center) - radius)
-            if residual > tolerance:
-                raise ValueError(f"cases[{case_index}] simplex vertex {vertex_index} has circumcircle residual {residual}, tolerance {tolerance}")
+    _validate_circle_triangles(case_index, witness, center, radius, tolerance)
     for point_index in sorted(witness.invalid_points):
         point = point_by_index(witness.points, point_index, f"cases[{case_index}].visual.invalid_points")
         distance = point_distance(point, center)
         if distance >= radius - tolerance:
             message = f"cases[{case_index}] invalid point {point_index} is not strictly inside the circumcircle: distance {distance}, radius {radius}"
             raise ValueError(message)
+
+
+def _is_shared_diagonal(witness: VisualWitness, left: int, right: int, context: str) -> bool:
+    """Require opposite sides of the same edge, independent of triangle winding."""
+    if left == right:
+        return False
+    edge = {left, right}
+    sides: dict[int, Fraction] = {}
+    for index, triangle in enumerate(witness.simplices):
+        if len(triangle) == 3 and edge < set(triangle):
+            (opposite,) = set(triangle) - edge
+            sides[index] = _signed_double_area(witness.points, (left, right, opposite), context)
+    if len(sides) != 2:
+        return False
+    first, second = sides
+    if sides[first] * sides[second] >= 0:
+        return False
+    return any(
+        i in witness.highlighted_simplices and not witness.invalid_points.isdisjoint(set(witness.simplices[j]) - edge)
+        for i, j in ((first, second), (second, first))
+    )
 
 
 def validate_case_visual_invariants(case: ValidationCase, case_index: int) -> None:
@@ -319,6 +371,10 @@ def validate_case_visual_invariants(case: ValidationCase, case_index: int) -> No
     validate_isolated_point_witness(case_index, level, witness)
     validate_degenerate_simplex_witness(case_index, level, witness)
     validate_circumcircle_witness(case_index, level, witness)
+    if level == 5:
+        for left, right in visual.highlighted_edges:
+            if not _is_shared_diagonal(witness, left, right, f"cases[{case_index}].visual.highlighted_edges"):
+                raise ValueError(f"cases[{case_index}] Level 5 highlighted edge must be the shared diagonal")
 
 
 def axes_limits(points: list[Point2], circle: tuple[Point2, float] | None) -> tuple[float, float, float, float]:
@@ -333,7 +389,7 @@ def axes_limits(points: list[Point2], circle: tuple[Point2, float] | None) -> tu
     max_x = max(xs) if xs else 1.0
     min_y = min(ys) if ys else -1.0
     max_y = max(ys) if ys else 1.0
-    span = max(max_x - min_x, max_y - min_y, 1.0)
+    span = max(max_x - min_x, max_y - min_y) or 1.0
     padding = 0.18 * span
     center_x = (min_x + max_x) / 2.0
     center_y = (min_y + max_y) / 2.0
@@ -353,6 +409,12 @@ def draw_visual(ax: Any, case: ValidationCase, *, show_point_labels: bool = Fals
     isolated_points = visual.isolated_points
     duplicate_simplices = list(visual.duplicate_simplices)
     circle = visual_circle(visual)
+    if circle is not None and not 1e-8 <= circle[1] <= 1e8:
+        # Keep the plotted circle and all of its witnesses in one display chart.
+        (cx, cy), radius = circle
+        labeled_points = [(label, ((x - cx) / radius, (y - cy) / radius)) for label, (x, y) in labeled_points]
+        points = [point for _, point in labeled_points]
+        circle = ((0.0, 0.0), 1.0)
 
     palette = ["#7dd3fc", "#fca5a5", "#86efac", "#fde68a", "#c4b5fd"]
     for simplex_index, simplex in enumerate(simplices):
@@ -496,87 +558,89 @@ def render_validation_hierarchy_figure(output_path: Path) -> None:
     """Render the five-level validation hierarchy overview PNG."""
     plotting = _plotting_backend()
     figure, axis = plotting.pyplot.subplots(figsize=(13.2, 8.8), facecolor="white", layout="constrained")
-    axis.set_axis_off()
-    axis.set_xlim(0.0, 1.0)
-    axis.set_ylim(0.0, 1.0)
+    try:
+        axis.set_axis_off()
+        axis.set_xlim(0.0, 1.0)
+        axis.set_ylim(0.0, 1.0)
 
-    box_width = 0.86
-    box_left = 0.07
-    box_top = 0.86
-    box_bottom = 0.055
-    box_gap = 0.018
-    box_inner_gap = 0.042
-    level_font_size = 11.8
-    name_font_size = 12.8
-    scope_font_size = 9.1
-    question_font_size = 8.7
-    scope_gap = 0.031
-    scope_step = 0.024
-    question_step_cap = 0.024
-    layer_weights = [len(layer.questions) + 2.0 for layer in VALIDATION_HIERARCHY_LAYERS]
-    usable_height = box_top - box_bottom - box_gap * (len(VALIDATION_HIERARCHY_LAYERS) - 1)
-    box_heights = [usable_height * weight / sum(layer_weights) for weight in layer_weights]
+        box_width = 0.86
+        box_left = 0.07
+        box_top = 0.86
+        box_bottom = 0.055
+        box_gap = 0.018
+        box_inner_gap = 0.042
+        level_font_size = 11.8
+        name_font_size = 12.8
+        scope_font_size = 9.1
+        question_font_size = 8.7
+        scope_gap = 0.031
+        scope_step = 0.024
+        question_step_cap = 0.024
+        layer_weights = [len(layer.questions) + 2.0 for layer in VALIDATION_HIERARCHY_LAYERS]
+        usable_height = box_top - box_bottom - box_gap * (len(VALIDATION_HIERARCHY_LAYERS) - 1)
+        box_heights = [usable_height * weight / sum(layer_weights) for weight in layer_weights]
 
-    current_top = box_top
-    for index, (layer, box_height) in enumerate(zip(VALIDATION_HIERARCHY_LAYERS, box_heights, strict=True)):
-        scope_lines = (f"Owner: {layer.proof_owner}", *layer.scope)
-        y = current_top - box_height
-        row_center = y + box_height / 2.0
-        rectangle = plotting.rectangle(
-            (box_left, y),
-            box_width,
-            box_height,
-            facecolor=layer.color,
-            edgecolor="#334155",
-            linewidth=1.2,
+        current_top = box_top
+        for index, (layer, box_height) in enumerate(zip(VALIDATION_HIERARCHY_LAYERS, box_heights, strict=True)):
+            scope_lines = (f"Owner: {layer.proof_owner}", *layer.scope)
+            y = current_top - box_height
+            row_center = y + box_height / 2.0
+            rectangle = plotting.rectangle(
+                (box_left, y),
+                box_width,
+                box_height,
+                facecolor=layer.color,
+                edgecolor="#334155",
+                linewidth=1.2,
+            )
+            axis.add_patch(rectangle)
+            scope_group_height = scope_gap + scope_step * max(len(scope_lines) - 1, 0)
+            label_y = row_center + scope_group_height / 2.0
+            axis.text(box_left + 0.035, label_y, f"Level {layer.level}", fontsize=level_font_size, weight="bold", color="#0f172a", wrap=False)
+            axis.text(box_left + 0.18, label_y, layer.name, fontsize=name_font_size, weight="bold", color="#0f172a", wrap=False)
+            for scope_index, scope in enumerate(scope_lines):
+                axis.text(
+                    box_left + 0.18,
+                    label_y - scope_gap - scope_step * scope_index,
+                    scope,
+                    fontsize=scope_font_size,
+                    color="#64748b",
+                    wrap=False,
+                )
+            question_step = min(question_step_cap, (box_height - box_inner_gap) / max(len(layer.questions) - 1, 1))
+            question_top = row_center + question_step * (len(layer.questions) - 1) / 2.0
+            for question_index, question in enumerate(layer.questions):
+                axis.text(
+                    box_left + 0.48,
+                    question_top - question_step * question_index,
+                    f"- {question}",
+                    fontsize=question_font_size,
+                    color="#475569",
+                    wrap=False,
+                )
+            if index < len(VALIDATION_HIERARCHY_LAYERS) - 1:
+                arrow_x = box_left + box_width / 2.0
+                axis.annotate(
+                    "",
+                    xy=(arrow_x, y - box_gap * 0.86),
+                    xytext=(arrow_x, y - box_gap * 0.14),
+                    arrowprops={"arrowstyle": "->", "linewidth": 1.1, "color": "#64748b"},
+                )
+            current_top = y - box_gap
+
+        axis.text(0.07, 0.965, "delaunay validation architecture", fontsize=16.5, weight="bold", color="#0f172a", wrap=False)
+        axis.text(
+            0.07,
+            0.928,
+            "Tds owns Levels 1-2; Triangulation adds Levels 3-4; DelaunayTriangulation adds Level 5.",
+            fontsize=11.5,
+            color="#475569",
+            wrap=False,
         )
-        axis.add_patch(rectangle)
-        scope_group_height = scope_gap + scope_step * max(len(scope_lines) - 1, 0)
-        label_y = row_center + scope_group_height / 2.0
-        axis.text(box_left + 0.035, label_y, f"Level {layer.level}", fontsize=level_font_size, weight="bold", color="#0f172a", wrap=False)
-        axis.text(box_left + 0.18, label_y, layer.name, fontsize=name_font_size, weight="bold", color="#0f172a", wrap=False)
-        for scope_index, scope in enumerate(scope_lines):
-            axis.text(
-                box_left + 0.18,
-                label_y - scope_gap - scope_step * scope_index,
-                scope,
-                fontsize=scope_font_size,
-                color="#64748b",
-                wrap=False,
-            )
-        question_step = min(question_step_cap, (box_height - box_inner_gap) / max(len(layer.questions) - 1, 1))
-        question_top = row_center + question_step * (len(layer.questions) - 1) / 2.0
-        for question_index, question in enumerate(layer.questions):
-            axis.text(
-                box_left + 0.48,
-                question_top - question_step * question_index,
-                f"- {question}",
-                fontsize=question_font_size,
-                color="#475569",
-                wrap=False,
-            )
-        if index < len(VALIDATION_HIERARCHY_LAYERS) - 1:
-            arrow_x = box_left + box_width / 2.0
-            axis.annotate(
-                "",
-                xy=(arrow_x, y - box_gap * 0.86),
-                xytext=(arrow_x, y - box_gap * 0.14),
-                arrowprops={"arrowstyle": "->", "linewidth": 1.1, "color": "#64748b"},
-            )
-        current_top = y - box_gap
-
-    axis.text(0.07, 0.965, "delaunay validation architecture", fontsize=16.5, weight="bold", color="#0f172a", wrap=False)
-    axis.text(
-        0.07,
-        0.928,
-        "Tds owns Levels 1-2; Triangulation adds Levels 3-4; DelaunayTriangulation adds Level 5.",
-        fontsize=11.5,
-        color="#475569",
-        wrap=False,
-    )
-    save_figure_png(figure, output_path, dpi=180)
-    plotting.pyplot.show()
-    plotting.pyplot.close(figure)
+        save_figure_png(figure, output_path, dpi=180)
+        plotting.pyplot.show()
+    finally:
+        plotting.pyplot.close(figure)
 
 
 def wrapped_question(question: str, width: int = 38) -> str:
@@ -850,31 +914,35 @@ def render_validation_layer_map(
     output_path: Path,
 ) -> None:
     """Render every implemented validation family owned by one layer."""
+    if not 1 <= case.level <= 4:
+        raise ValueError(f"layer maps require Levels 1-4, got {case.level}")
     layer = VALIDATION_HIERARCHY_LAYERS[case.level - 1]
     columns = 3
     rows = math.ceil(len(layer.questions) / columns)
     plotting = _plotting_backend()
     figure, axes = plotting.pyplot.subplots(rows, columns, figsize=(10.8, 2.8 * rows), facecolor="white", layout="constrained")
-    flat_axes = list(axes.flat) if hasattr(axes, "flat") else [axes]
-    for family_index, (axis, question) in enumerate(zip(flat_axes, layer.questions, strict=False)):
-        axis.set_facecolor(layer.color)
-        draw_validation_family_glyph(axis, layer.level, family_index)
-        axis.text(0.50, 0.06, wrapped_question(question), fontsize=9.2, color="#0f172a", ha="center", va="bottom")
-        for spine in axis.spines.values():
-            spine.set_visible(True)
-            spine.set_color("#cbd5e1")
-            spine.set_linewidth(1.0)
-    for axis in flat_axes[len(layer.questions) :]:
-        axis.set_visible(False)
-    figure.suptitle(
-        f"Level {layer.level} — {layer.name}\nOwner: {layer.proof_owner}",
-        fontsize=16,
-        weight="bold",
-        color="#0f172a",
-    )
-    save_figure_png(figure, output_path, dpi=220)
-    plotting.pyplot.show()
-    plotting.pyplot.close(figure)
+    try:
+        flat_axes = list(axes.flat) if hasattr(axes, "flat") else [axes]
+        for family_index, (axis, question) in enumerate(zip(flat_axes, layer.questions, strict=False)):
+            axis.set_facecolor(layer.color)
+            draw_validation_family_glyph(axis, layer.level, family_index)
+            axis.text(0.50, 0.06, wrapped_question(question), fontsize=9.2, color="#0f172a", ha="center", va="bottom")
+            for spine in axis.spines.values():
+                spine.set_visible(True)
+                spine.set_color("#cbd5e1")
+                spine.set_linewidth(1.0)
+        for axis in flat_axes[len(layer.questions) :]:
+            axis.set_visible(False)
+        figure.suptitle(
+            f"Level {layer.level} — {layer.name}\nOwner: {layer.proof_owner}",
+            fontsize=16,
+            weight="bold",
+            color="#0f172a",
+        )
+        save_figure_png(figure, output_path, dpi=220)
+        plotting.pyplot.show()
+    finally:
+        plotting.pyplot.close(figure)
 
 
 def render_validation_case_figure(
@@ -882,27 +950,31 @@ def render_validation_case_figure(
     output_path: Path,
 ) -> None:
     """Render a complete layer map, retaining the focused Level 5 witness."""
+    if not 1 <= case.level <= 5:
+        raise ValueError(f"case figures require Levels 1-5, got {case.level}")
     if case.level < 5:
         render_validation_layer_map(case, output_path)
         return
     layer = VALIDATION_HIERARCHY_LAYERS[4]
     plotting = _plotting_backend()
     figure, axis = plotting.pyplot.subplots(figsize=(4.8, 4.7), facecolor="white", layout="constrained")
-    draw_visual(axis, case, show_point_labels=False)
-    figure.suptitle(
-        f"Level {layer.level} — {layer.name}\nOwner: {layer.proof_owner}",
-        fontsize=12.5,
-        weight="bold",
-        color="#0f172a",
-    )
-    figure.supxlabel(
-        wrapped_question(layer.questions[2]),
-        fontsize=11.0,
-        color="#0f172a",
-    )
-    save_figure_png(figure, output_path, dpi=240)
-    plotting.pyplot.show()
-    plotting.pyplot.close(figure)
+    try:
+        draw_visual(axis, case, show_point_labels=False)
+        figure.suptitle(
+            f"Level {layer.level} — {layer.name}\nOwner: {layer.proof_owner}",
+            fontsize=12.5,
+            weight="bold",
+            color="#0f172a",
+        )
+        figure.supxlabel(
+            wrapped_question(layer.questions[2]),
+            fontsize=11.0,
+            color="#0f172a",
+        )
+        save_figure_png(figure, output_path, dpi=240)
+        plotting.pyplot.show()
+    finally:
+        plotting.pyplot.close(figure)
 
 
 def render_validation_figure_set(
@@ -911,13 +983,19 @@ def render_validation_figure_set(
     *,
     tracked_directory: Path | None = None,
 ) -> tuple[Path, ...]:
-    """Render, validate, and transactionally publish all validation PNG files."""
+    """Validate the complete set, then atomically replace each destination independently."""
     levels = tuple(case.level for case in cases)
     if levels != tuple(VALIDATION_FIGURE_SLUGS):
         raise ValueError(f"validation cases must contain ordered Levels 1-5, got {levels}")
     for case_index, case in enumerate(cases):
         validate_case_visual_invariants(case, case_index)
 
+    if tracked_directory is not None:
+        scratch = scratch_directory.resolve()
+        tracked = tracked_directory.resolve()
+        if scratch.is_relative_to(tracked) or tracked.is_relative_to(scratch):
+            msg = "validation figure destinations must be disjoint"
+            raise ValueError(msg)
     scratch_directory.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".validation-render-", dir=scratch_directory.parent) as temporary_name:
         staged_directory = Path(temporary_name)

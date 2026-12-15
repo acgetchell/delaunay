@@ -55,7 +55,7 @@
 // IMPORTS
 // =============================================================================
 
-use super::vertex::{Vertex, VertexValidationError};
+use super::vertex::VertexValidationError;
 use super::{
     tds::{EntityKind, SimplexKey, Tds, TdsConstructionError, VertexKey},
     traits::{DataDeserialize, DataSerialize},
@@ -172,6 +172,13 @@ pub enum SimplexValidationError {
         /// The observed number of offsets.
         found: usize,
     },
+    /// The claimed owner does not contain this simplex with the same ordered slots.
+    #[error("simplex {uuid} does not belong to the supplied TDS")]
+    OwnerMismatch {
+        /// Stable identity of the simplex being resolved.
+        uuid: Uuid,
+    },
+
     /// A vertex key referenced by the simplex was not found in the TDS.
     #[error("Vertex key {key:?} not found in TDS (indicates TDS corruption or inconsistency)")]
     VertexKeyNotFound {
@@ -1244,6 +1251,8 @@ impl<V, const D: usize> Simplex<V, D> {
     ///
     /// # Errors
     ///
+    /// Returns `SimplexValidationError::OwnerMismatch` if the supplied TDS does
+    /// not contain this simplex with the same vertex keys and periodic offsets.
     /// Returns `SimplexValidationError::VertexKeyNotFound` if a vertex key in the simplex
     /// does not exist in the TDS. This indicates TDS corruption or inconsistency.
     ///
@@ -1278,14 +1287,17 @@ impl<V, const D: usize> Simplex<V, D> {
         &self,
         tds: &Tds<U, V, D>,
     ) -> Result<SimplexVertexUuidBuffer, SimplexValidationError> {
-        self.vertices
-            .iter()
-            .map(|&vkey| {
-                tds.vertex(vkey)
-                    .map(Vertex::uuid)
-                    .ok_or(SimplexValidationError::VertexKeyNotFound { key: vkey })
+        self.vertex_uuid_iter(tds).collect()
+    }
+
+    fn belongs_to<U>(&self, tds: &Tds<U, V, D>) -> bool {
+        tds.simplex_key_from_uuid(&self.uuid)
+            .and_then(|key| tds.simplex(key))
+            .is_some_and(|simplex| {
+                simplex.uuid == self.uuid
+                    && simplex.vertices == self.vertices
+                    && simplex.periodic_vertex_offsets == self.periodic_vertex_offsets
             })
-            .collect()
     }
 
     /// Returns an iterator over vertex UUIDs without allocating a Vec.
@@ -1302,6 +1314,8 @@ impl<V, const D: usize> Simplex<V, D> {
     ///
     /// # Errors
     ///
+    /// The iterator yields `SimplexValidationError::OwnerMismatch` if the supplied TDS
+    /// does not contain this simplex with the same vertex keys and periodic offsets.
     /// The iterator yields `SimplexValidationError::VertexKeyNotFound` for any vertex key
     /// that does not exist in the TDS. This indicates TDS corruption or inconsistency.
     ///
@@ -1337,10 +1351,15 @@ impl<V, const D: usize> Simplex<V, D> {
         &'a self,
         tds: &'a Tds<U, V, D>,
     ) -> impl ExactSizeIterator<Item = Result<Uuid, SimplexValidationError>> + 'a {
+        let belongs = self.belongs_to(tds);
         self.vertices.iter().map(move |&vkey| {
-            tds.vertex(vkey)
-                .map(Vertex::uuid)
-                .ok_or(SimplexValidationError::VertexKeyNotFound { key: vkey })
+            let vertex = tds
+                .vertex(vkey)
+                .ok_or(SimplexValidationError::VertexKeyNotFound { key: vkey })?;
+            if !belongs {
+                return Err(SimplexValidationError::OwnerMismatch { uuid: self.uuid });
+            }
+            Ok(vertex.uuid())
         })
     }
 
@@ -1458,7 +1477,7 @@ impl<V, const D: usize> Simplex<V, D> {
         I: IntoIterator<Item = Self>,
     {
         let iter = simplices.into_iter();
-        let mut map = fast_hash_map_with_capacity(iter.size_hint().0);
+        let mut map = fast_hash_map_with_capacity(iter.size_hint().0.min(1024));
         for simplex in iter {
             let uuid = simplex.uuid();
             if map.insert(uuid, simplex).is_some() {
@@ -1764,6 +1783,9 @@ impl<V, const D: usize> Simplex<V, D> {
         &self,
         tds: &Tds<U, V, D>,
     ) -> Option<SimplexCoordinateSignature<D>> {
+        if !self.belongs_to(tds) {
+            return None;
+        }
         let offsets = self.periodic_vertex_offsets();
         if offsets.is_some_and(|offsets| offsets.len() != self.vertices.len()) {
             return None;
@@ -1920,12 +1942,8 @@ mod tests {
     use approx::assert_relative_eq;
     use proptest::prelude::*;
     use std::assert_matches;
+    use std::collections::{HashSet, hash_map::DefaultHasher};
     use std::iter::once;
-    use std::{
-        cmp,
-        collections::{HashSet, hash_map::DefaultHasher},
-        hash::Hasher,
-    };
 
     impl<V, const D: usize> Simplex<V, D> {
         /// Adds a vertex key in deliberately malformed topology fixtures.
@@ -2854,6 +2872,38 @@ mod tests {
     // Comprehensive tests for the vertex_uuids method covering different scenarios.
 
     #[test]
+    fn vertex_lookups_reject_foreign_slots() {
+        let triangle = |x| {
+            single_simplex_tds(&[
+                vertex![x, 0.0].unwrap(),
+                vertex![x + 1.0, 0.0].unwrap(),
+                vertex![x, 1.0].unwrap(),
+            ])
+        };
+        let a = triangle(0.0);
+        let b = triangle(3.0);
+        let same_points = triangle(0.0);
+        let (key, simplex) = a.simplices().next().unwrap();
+        let other = b.simplex(key).unwrap();
+        assert_eq!(simplex.vertices(), other.vertices());
+        assert!(matches!(
+            simplex.vertex_uuids(&b),
+            Err(SimplexValidationError::OwnerMismatch { .. })
+        ));
+        assert!(
+            simplex
+                .vertex_uuid_iter(&b)
+                .all(|result| matches!(result, Err(SimplexValidationError::OwnerMismatch { .. })))
+        );
+        assert!(!simplex.eq_by_vertices(&b, other, &b));
+        assert!(simplex.eq_by_vertices(&a, same_points.simplex(key).unwrap(), &same_points));
+        assert_eq!(
+            simplex.vertex_uuids(&a).unwrap(),
+            simplex.vertex_uuids(&a.clone()).unwrap()
+        );
+    }
+
+    #[test]
     fn test_vertex_uuids_success() {
         // Test the vertex_uuids method returns correct vertex UUIDs vector
         let vertex1 = vertex!([0.0, 0.0, 0.0]; data = 10).unwrap();
@@ -3088,6 +3138,8 @@ mod tests {
         let duplicate =
             Simplex::try_new_with_uuid(simplex.vertices().to_vec(), uuid, None).unwrap();
 
+        assert_matches!(Simplex::try_into_hashmap(std::iter::repeat_n(simplex.clone(), usize::MAX)),
+            Err(TdsConstructionError::DuplicateUuid { entity: EntityKind::Simplex, uuid: id }) if id == uuid);
         assert_matches!(
             Simplex::try_into_hashmap([simplex, duplicate]),
             Err(TdsConstructionError::DuplicateUuid {
@@ -3660,7 +3712,7 @@ mod tests {
         let dt = single_simplex_tds(&vertices);
         let (_, simplex_ref) = dt.simplices().next().unwrap();
         let mut invalid_uuid_simplex = simplex_ref.clone();
-        invalid_uuid_simplex.uuid = uuid::Uuid::nil();
+        invalid_uuid_simplex.uuid = Uuid::nil();
         assert!(
             matches!(
                 invalid_uuid_simplex.is_valid(),
@@ -4066,13 +4118,13 @@ mod tests {
         assert!(err.to_string().contains("missing field `uuid`"));
 
         // Duplicate uuid.
-        let uuid = uuid::Uuid::new_v4();
+        let uuid = Uuid::new_v4();
         let json = format!("{{\"uuid\":\"{uuid}\",\"uuid\":\"{uuid}\"}}");
         let err = serde_json::from_str::<Simplex<i32, 3>>(&json).unwrap_err();
         assert!(err.to_string().contains("duplicate field `uuid`"));
 
         // Duplicate data.
-        let uuid = uuid::Uuid::new_v4();
+        let uuid = Uuid::new_v4();
         let json = format!("{{\"uuid\":\"{uuid}\",\"data\":1,\"data\":2}}");
         let err = serde_json::from_str::<Simplex<i32, 3>>(&json).unwrap_err();
         assert!(err.to_string().contains("duplicate field `data`"));
@@ -4083,7 +4135,7 @@ mod tests {
         assert!(err.to_string().contains("invalid uuid"));
 
         // Unknown fields are ignored by the raw record parser, then rejected at the standalone boundary.
-        let uuid = uuid::Uuid::new_v4();
+        let uuid = Uuid::new_v4();
         let json = format!("{{\"uuid\":\"{uuid}\",\"data\":5,\"extra\":[1,2,3]}}");
         let err = serde_json::from_str::<Simplex<i32, 3>>(&json).unwrap_err();
         assert!(

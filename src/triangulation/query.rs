@@ -9,11 +9,11 @@ use crate::core::adjacency::{
 };
 use crate::core::algorithms::flips::{FlipError, RidgeHandle};
 #[cfg(feature = "diagnostics")]
-use crate::core::algorithms::locate::verify_conflict_region_completeness;
+use crate::core::algorithms::locate::find_conflict_region as traverse_conflicts;
 use crate::core::algorithms::locate::{
     ConflictError, LocateError, LocateResult, LocateStats,
-    extract_cavity_boundary as extract_cavity_boundary_from_tds,
-    find_conflict_region as find_conflict_region_in_tds, locate as locate_in_tds,
+    all_conflicts as find_conflict_region_in_tds,
+    extract_cavity_boundary as extract_cavity_boundary_from_tds, locate as locate_in_tds,
     locate_with_stats as locate_with_stats_in_tds,
 };
 use crate::core::collections::{
@@ -142,12 +142,14 @@ impl<'tri, U, V, const D: usize> CavityBoundary<'tri, U, V, D> {
 /// The view retains an immutable borrow of its topology owner and parsed simplex
 /// references. This prevents intervening mutation and avoids asking callers to
 /// pair a detached key buffer with a TDS manually. With diagnostics enabled, it
-/// also stores a copy of the query point.
+/// also stores the query point and starting simplex for a traversal check.
 #[must_use]
 pub struct ConflictRegion<'tri, K, U, V, const D: usize> {
     triangulation: &'tri Triangulation<K, U, V, D>,
     #[cfg(feature = "diagnostics")]
     point: Point<D>,
+    #[cfg(feature = "diagnostics")]
+    start_simplex: SimplexKey,
     simplices: Vec<ConflictSimplexView<'tri, V, D>>,
 }
 
@@ -155,6 +157,7 @@ impl<'tri, K, U, V, const D: usize> ConflictRegion<'tri, K, U, V, D> {
     fn try_new(
         triangulation: &'tri Triangulation<K, U, V, D>,
         point: Point<D>,
+        start_simplex: SimplexKey,
         simplex_keys: SimplexKeyBuffer,
     ) -> Result<Self, ConflictError> {
         let simplices = simplex_keys
@@ -168,11 +171,13 @@ impl<'tri, K, U, V, const D: usize> ConflictRegion<'tri, K, U, V, D> {
             })
             .collect::<Result<Vec<_>, _>>()?;
         #[cfg(not(feature = "diagnostics"))]
-        let _ = point;
+        let _ = (point, start_simplex);
         Ok(Self {
             triangulation,
             #[cfg(feature = "diagnostics")]
             point,
+            #[cfg(feature = "diagnostics")]
+            start_simplex,
             simplices,
         })
     }
@@ -218,25 +223,52 @@ impl<'tri, K, U, V, const D: usize> ConflictRegion<'tri, K, U, V, D> {
         Ok(CavityBoundary { facets })
     }
 
-    /// Brute-force checks how many conflicting simplices the region missed.
+    /// Counts conflicts missed by neighbor traversal from the original start simplex.
+    ///
+    /// The region itself contains every conflict. A positive count means that
+    /// the seeded search did not reach all of them, which can be legitimate for
+    /// generic triangulations with disconnected conflict components.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConflictError`] if a simplex or its predicate cannot be evaluated.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::geometry::Point;
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// # fn main() -> DelaunayResult<()> {
+    /// # let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let query = Point::try_from([0.2, 0.2])?;
+    /// let keys: Vec<_> = dt.simplices().map(|(key, _)| key).collect();
+    /// assert_eq!(keys.len(), 1);
+    /// let region = dt.find_conflict_region(&query, keys[0])?;
+    /// assert_eq!(region.len(), 1);
+    /// assert_eq!(region.number_of_missed_simplices()?, 0);
+    /// # Ok(())
+    /// # }
+    /// ```
     #[cfg(feature = "diagnostics")]
     #[cfg_attr(docsrs, doc(cfg(feature = "diagnostics")))]
-    #[must_use]
-    pub fn number_of_missed_simplices(&self) -> usize
+    pub fn number_of_missed_simplices(&self) -> Result<usize, ConflictError>
     where
         K: Kernel<D, Scalar = f64>,
     {
-        let simplex_keys: SimplexKeyBuffer = self
-            .simplices
-            .iter()
-            .map(ConflictSimplexView::key)
-            .collect();
-        verify_conflict_region_completeness(
+        let visited: FastHashSet<_> = traverse_conflicts(
             &self.triangulation.tds,
             &self.triangulation.kernel,
             &self.point,
-            &simplex_keys,
-        )
+            self.start_simplex,
+        )?
+        .into_iter()
+        .collect();
+        Ok(self
+            .simplices()
+            .filter(|simplex| !visited.contains(&simplex.key()))
+            .count())
     }
 }
 
@@ -444,7 +476,8 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     ///
     /// Periodic triangulations are averaged in their simplex-local lifted
     /// chart and then canonicalized back into the topology model's coordinate
-    /// domain. The result is suitable for a k=1 Pachner insertion.
+    /// domain. Rounding can move the candidate onto a facet. A k=1 Pachner
+    /// proposal checks strict containment before accepting it.
     ///
     /// # Errors
     ///
@@ -1955,7 +1988,9 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
         locate_with_stats_in_tds(&self.tds, &self.kernel, point, hint)
     }
 
-    /// Finds the conflict region for inserting `point` from a known start simplex.
+    /// Finds every conflict for `point`, checking that the start simplex is live.
+    ///
+    /// A full scan includes disconnected conflicts on non-Delaunay triangulations.
     ///
     /// The returned [`ConflictRegion`] retains this triangulation borrow and can
     /// parse its cavity boundary without a separate TDS argument.
@@ -1964,7 +1999,8 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     ///
     /// Returns [`ConflictError::UnsupportedTopology`] for non-Euclidean owners.
     /// Other [`ConflictError`] variants identify a stale start simplex,
-    /// inconsistent structural data, or an unclassifiable conflict boundary.
+    /// inconsistent structural data, or a failed predicate. Boundary extraction
+    /// can fail separately when calling [`ConflictRegion::boundary`].
     ///
     /// # Examples
     ///
@@ -2017,7 +2053,7 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
         }
         let simplex_keys =
             find_conflict_region_in_tds(&self.tds, &self.kernel, point, start_simplex)?;
-        ConflictRegion::try_new(self, *point, simplex_keys)
+        ConflictRegion::try_new(self, *point, start_simplex, simplex_keys)
     }
 
     /// Returns an iterator over all unique edges incident to a vertex.
@@ -2488,6 +2524,9 @@ mod tests {
             .unwrap();
         let edges: HashSet<_> = tri.edges().collect();
         assert_eq!(edges.len(), 18);
+        let pairs = crate::query::extract_edge_set(&tri).unwrap();
+        // Six distinct endpoint UUIDs give at most 15 unordered pairs.
+        assert!(pairs.len() <= 15 && pairs.len() < edges.len());
         assert_eq!(tri.number_of_vertices(), 6);
         assert_eq!(tri.number_of_simplices(), 12);
         let index = tri.build_edge_index().unwrap();
@@ -2586,6 +2625,37 @@ mod tests {
             tri.find_conflict_region(&Point::try_new([0.25, 0.5]).unwrap(), seam),
             Err(ConflictError::UnsupportedTopology { .. })
         ));
+    }
+
+    #[test]
+    fn generic_conflict_search_includes_disconnected_components() {
+        let vertices = [
+            vertex![0.0, 0.0].unwrap(),
+            vertex![1.0, 0.0].unwrap(),
+            vertex![0.0, 1.0].unwrap(),
+            vertex![-1.0, 0.0].unwrap(),
+            vertex![-0.5, -0.0625].unwrap(),
+        ];
+        let tds: Tds<(), (), 2> =
+            TdsBuilder::new(&vertices, &[vec![0, 1, 2], vec![0, 2, 3], vec![0, 3, 4]])
+                .build()
+                .unwrap();
+        let tri = TriangulationBuilder::new(tds, RobustKernel::new())
+            .canonicalizing()
+            .build()
+            .unwrap();
+        let keys: Vec<_> = tri.simplices().map(|(key, _)| key).collect();
+        let query = Point::try_new([0.25, 0.25]).unwrap();
+        // Powers in ABC, ACD, ADE are -3/8, +1/8, -39/64.
+        let region = tri.find_conflict_region(&query, keys[0]).unwrap();
+        let found: Vec<_> = region
+            .simplices
+            .iter()
+            .map(ConflictSimplexView::key)
+            .collect();
+        assert_eq!(found, [keys[0], keys[2]]);
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(region.number_of_missed_simplices().unwrap(), 1);
     }
 
     #[test]

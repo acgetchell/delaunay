@@ -282,13 +282,55 @@ impl<'hull, U, const D: usize> ConvexHullFacetView<'hull, U, D> {
 
     /// Tests whether this facet is visible from `point`.
     ///
-    /// A point coplanar with the facet is on the closed hull boundary and is not
-    /// classified as visible.
+    /// A point on the supporting hyperplane cannot see this facet, even
+    /// beyond the facet itself. For example, (2, 0) is collinear with the
+    /// edge from (0, 0) to (1, 0) but outside the triangle completed by (0, 1).
+    /// Use [`ConvexHull::is_point_outside`] to test the whole hull.
     ///
     /// # Errors
     ///
     /// Returns [`ConvexHullQueryError::FacetOrientation`] if exact predicate
     /// setup cannot represent the supplied coordinates.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{
+    ///     DelaunayTriangulationBuilder, DelaunayTriangulationConstructionError, vertex,
+    /// };
+    /// use delaunay::prelude::geometry::{CoordinateConversionError, Point};
+    /// use delaunay::prelude::query::{
+    ///     ConvexHull, ConvexHullConstructionError, ConvexHullQueryError,
+    /// };
+    ///
+    /// # #[derive(Debug, thiserror::Error)]
+    /// # enum ExampleError {
+    /// #     #[error(transparent)]
+    /// #     Construction(#[from] DelaunayTriangulationConstructionError),
+    /// #     #[error(transparent)]
+    /// #     HullConstruction(#[from] ConvexHullConstructionError),
+    /// #     #[error(transparent)]
+    /// #     HullQuery(#[from] ConvexHullQueryError),
+    /// #     #[error(transparent)]
+    /// #     Coordinate(#[from] CoordinateConversionError),
+    /// # }
+    /// # fn main() -> Result<(), ExampleError> {
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let triangulation = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let hull = ConvexHull::try_from_triangulation(triangulation.as_triangulation())?;
+    /// let point = Point::try_from([2.0, 0.0])?;
+    /// assert!(hull.is_point_outside(&point)?);
+    /// let mut supporting_edges = 0;
+    /// for facet in hull.facets() {
+    ///     if facet.vertices().all(|v| v.point().coords()[1] == 0.0) {
+    ///         assert!(!facet.is_visible_from_point(&point)?);
+    ///         supporting_edges += 1;
+    ///     }
+    /// }
+    /// assert_eq!(supporting_edges, 1);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn is_visible_from_point(&self, point: &Point<D>) -> Result<bool, ConvexHullQueryError> {
         let mut points: SmallBuffer<Point<D>, MAX_PRACTICAL_DIMENSION_SIZE> = self
             .facet
@@ -754,7 +796,7 @@ mod tests {
     use crate::triangulation::builder::TriangulationBuilder;
     use crate::vertex;
     use approx::assert_relative_eq;
-    use std::{assert_matches, sync::Barrier, thread};
+    use std::{assert_matches, sync::mpsc, thread};
 
     macro_rules! simplex_hull_test {
         ($name:ident, $dimension:literal) => {
@@ -906,16 +948,20 @@ mod tests {
         let dt = tetrahedron();
         let hull = ConvexHull::try_from_triangulation(dt.as_triangulation()).unwrap();
         drop(dt);
-        let start = Barrier::new(WORKERS);
 
         // Sharing immutable stack borrows requires neither Arc nor 'static.
         // The scope joins every worker and propagates panics automatically.
         thread::scope(|scope| {
+            // Dropping the senders on partial startup also releases every waiter.
+            let mut starts = Vec::new();
             for worker in 0..WORKERS {
                 let hull = &hull;
-                let start = &start;
+                let (start, ready) = mpsc::channel();
+                starts.push(start);
                 scope.spawn(move || {
-                    start.wait();
+                    if ready.recv().is_err() {
+                        return;
+                    }
                     let coordinate = 2.0 + safe_usize_to_scalar(worker).unwrap();
                     let point = Point::try_new([coordinate, 2.0, 2.0]).unwrap();
                     assert!(
@@ -923,6 +969,9 @@ mod tests {
                         "worker {worker} should classify its point as outside"
                     );
                 });
+            }
+            for start in starts {
+                start.send(()).unwrap();
             }
         });
     }

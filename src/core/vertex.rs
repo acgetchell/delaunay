@@ -38,6 +38,7 @@ use crate::geometry::{
     point::Point,
     traits::coordinate::{Coordinate, CoordinateConversionError, CoordinateValidationError},
 };
+use num_traits::cast;
 use serde::{
     Deserialize, Serialize,
     de::{self, IgnoredAny, MapAccess, Visitor},
@@ -355,11 +356,14 @@ where
     where
         S: serde::Serializer,
     {
-        let field_count = if self.data.is_some() { 3 } else { 2 };
+        let field_count = if self.data.is_some() { 4 } else { 2 };
         let mut state = serializer.serialize_struct("Vertex", field_count)?;
         state.serialize_field("point", &self.point)?;
         state.serialize_field("uuid", &self.uuid)?;
         if self.data.is_some() {
+            // Legacy null means absent. Mark present unit and Option::None
+            // payloads explicitly so they also survive self-describing codecs.
+            state.serialize_field("data_present", &true)?;
             state.serialize_field("data", &self.data)?;
         }
         state.end()
@@ -406,6 +410,7 @@ where
                 let mut point: Option<Point<D>> = None;
                 let mut uuid = None;
                 let mut data = None;
+                let mut present = None;
 
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
@@ -426,6 +431,12 @@ where
                                 "incident_simplex is a storage-local slotmap key and must not be deserialized; deserialize Tds so incident mappings can be reconstructed",
                             ));
                         }
+                        "data_present" => {
+                            if present.is_some() {
+                                return Err(de::Error::duplicate_field("data_present"));
+                            }
+                            present = Some(map.next_value::<bool>()?);
+                        }
                         "data" => {
                             if data.is_some() {
                                 return Err(de::Error::duplicate_field("data"));
@@ -442,7 +453,16 @@ where
                 let uuid: Uuid = uuid.ok_or_else(|| de::Error::missing_field("uuid"))?;
                 validate_uuid(&uuid)
                     .map_err(|e| de::Error::custom(format!("invalid uuid: {e}")))?;
-                let data = data.unwrap_or(None);
+                let data = match (present, data) {
+                    (Some(true), None) => return Err(de::Error::missing_field("data")),
+                    (Some(true), Some(None)) => Some(U::deserialize(
+                        de::value::UnitDeserializer::<V::Error>::new(),
+                    )?),
+                    (Some(false), Some(Some(_))) => {
+                        return Err(de::Error::custom("unexpected data for absent payload"));
+                    }
+                    (_, value) => value.flatten(),
+                };
 
                 Ok(Vertex {
                     point,
@@ -453,7 +473,7 @@ where
             }
         }
 
-        const FIELDS: &[&str] = &["point", "uuid", "data"];
+        const FIELDS: &[&str] = &["point", "uuid", "data_present", "data"];
         deserializer.deserialize_struct(
             "Vertex",
             FIELDS,
@@ -511,7 +531,7 @@ impl<U, const D: usize> Vertex<U, D> {
     #[inline]
     pub fn try_new<T>(coords: [T; D]) -> Result<Self, CoordinateConversionError>
     where
-        T: num_traits::cast::NumCast + Copy + fmt::Debug + PartialEq,
+        T: cast::NumCast + Copy + fmt::Debug + PartialEq,
     {
         Point::try_from(coords).map(|point| Self::from_validated_point(point, None))
     }
@@ -554,7 +574,7 @@ impl<U, const D: usize> Vertex<U, D> {
     #[inline]
     pub fn try_new_with_data<T>(coords: [T; D], data: U) -> Result<Self, CoordinateConversionError>
     where
-        T: num_traits::cast::NumCast + Copy + fmt::Debug + PartialEq,
+        T: cast::NumCast + Copy + fmt::Debug + PartialEq,
     {
         Point::try_from(coords).map(|point| Self::from_validated_point(point, Some(data)))
     }
@@ -603,7 +623,7 @@ impl<U, const D: usize> Vertex<U, D> {
         I: IntoIterator<Item = Self>,
     {
         let iter = vertices.into_iter();
-        let mut map = HashMap::with_capacity(iter.size_hint().0);
+        let mut map = HashMap::with_capacity(iter.size_hint().0.min(1024));
         for vertex in iter {
             let uuid = vertex.uuid();
             if map.insert(uuid, vertex).is_some() {
@@ -1009,6 +1029,28 @@ mod tests {
     }
 
     #[test]
+    fn null_payload_presence_round_trips() {
+        let unit = vertex![0.0, 0.0; data = ()].unwrap();
+        let restored: Vertex<(), 2> =
+            serde_json::from_value(serde_json::to_value(unit).unwrap()).unwrap();
+        assert_eq!(restored.data(), Some(&()));
+        let vertices = [
+            vertex![0.0, 0.0; data = None::<u32>].unwrap(),
+            vertex![1.0, 0.0; data = Some(17)].unwrap(),
+            Vertex::try_new([0.0, 1.0]).unwrap(),
+        ];
+        let tds = crate::core::tds::TdsBuilder::new(&vertices, &[vec![0, 1, 2]])
+            .build()
+            .unwrap();
+        let restored: crate::core::tds::Tds<Option<u32>, (), 2> =
+            serde_json::from_value(serde_json::to_value(&tds).unwrap()).unwrap();
+        for vertex in vertices {
+            let key = restored.vertex_key_from_uuid(&vertex.uuid()).unwrap();
+            assert_eq!(restored.vertex(key).unwrap().data(), vertex.data());
+        }
+    }
+
+    #[test]
     fn test_vertex_data_accessor() {
         let v_with: Vertex<i32, 2> = Vertex::<_, _>::try_new_with_data([1.0, 2.0], 42).unwrap();
         assert_eq!(v_with.data(), Some(&42));
@@ -1177,6 +1219,8 @@ mod tests {
             None,
         );
 
+        assert_matches!(Vertex::try_into_hashmap(std::iter::repeat_n(first, usize::MAX)),
+            Err(TdsConstructionError::DuplicateUuid { entity: EntityKind::Vertex, uuid: id }) if id == uuid);
         assert_matches!(
             Vertex::try_into_hashmap([first, second]),
             Err(TdsConstructionError::DuplicateUuid {
@@ -1190,7 +1234,7 @@ mod tests {
     fn test_try_new_with_uuid_rejects_nil_uuid() {
         let point = Point::try_new([1.0, 2.0, 3.0]).expect("finite point coordinates");
 
-        let result = Vertex::<(), 3>::try_new_with_uuid(point, uuid::Uuid::nil(), None);
+        let result = Vertex::<(), 3>::try_new_with_uuid(point, Uuid::nil(), None);
 
         assert_eq!(
             result.unwrap_err(),
@@ -1765,7 +1809,7 @@ mod tests {
         // Create a vertex with valid point but manually set nil UUID to test UUID validation
         let invalid_uuid_vertex: Vertex<(), 3> = Vertex {
             point: Point::try_new([1.0, 2.0, 3.0]).expect("finite point coordinates"),
-            uuid: uuid::Uuid::nil(),
+            uuid: Uuid::nil(),
             incident_simplex: None,
             data: None,
         };
@@ -1922,7 +1966,7 @@ mod tests {
         // Test deserialization with all fields including SimplexKey
         let point = Point::try_new([1.5, 2.5, 3.5]).expect("finite point coordinates");
         let uuid_str = "550e8400-e29b-41d4-a716-446655440000";
-        let uuid = uuid::Uuid::parse_str(uuid_str).unwrap();
+        let uuid = Uuid::parse_str(uuid_str).unwrap();
         let simplex_key = SimplexKey::from(KeyData::from_ffi(42u64));
 
         let vertex_with_all = Vertex {
@@ -2019,7 +2063,7 @@ mod tests {
         // Test validation error for nil UUID
         let vertex_with_nil_uuid = Vertex {
             point: Point::try_new([1.0, 2.0, 3.0]).expect("finite point coordinates"),
-            uuid: uuid::Uuid::nil(),
+            uuid: Uuid::nil(),
             incident_simplex: None,
             data: None::<()>,
         };

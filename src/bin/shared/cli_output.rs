@@ -50,7 +50,10 @@ impl ArtifactPath {
         Ok(())
     }
 
-    fn json_destination_permissions(&self) -> Result<Option<fs::Permissions>, ArtifactOutputError> {
+    /// Inspect the destination before starting other irreversible output.
+    pub(crate) fn json_destination_permissions(
+        &self,
+    ) -> Result<Option<fs::Permissions>, ArtifactOutputError> {
         match fs::symlink_metadata(self.as_path()) {
             Ok(metadata) if metadata.is_file() => Ok(Some(metadata.permissions())),
             Ok(_) => Err(ArtifactOutputError::UnsupportedDestination {

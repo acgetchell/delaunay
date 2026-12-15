@@ -41,7 +41,7 @@
 
 use thiserror::Error;
 
-use crate::core::collections::{MAX_PRACTICAL_DIMENSION_SIZE, SmallBuffer};
+use crate::core::collections::{MAX_PRACTICAL_DIMENSION_SIZE, SmallBuffer, collect_bounded};
 use crate::geometry::periodic::ToroidalDomain;
 use crate::geometry::point::{Point, ValidatedCoordinates};
 use crate::geometry::predicates::Orientation;
@@ -66,6 +66,27 @@ pub type SimplexRealizationBuffer<T> = SmallBuffer<T, MAX_PRACTICAL_DIMENSION_SI
 pub struct LabeledSimplexRealization<L, const D: usize> {
     labels: SimplexRealizationBuffer<L>,
     coordinates: SimplexRealizationBuffer<[f64; D]>,
+}
+
+/// Report the first repeated occurrence of this label in the remaining rows.
+fn check_unique_label<L: Eq>(
+    labels: &[L],
+    first_index: usize,
+) -> Result<(), LabeledSimplexRealizationError> {
+    if let Some(offset) = labels[first_index + 1..]
+        .iter()
+        .position(|other| &labels[first_index] == other)
+    {
+        return Err(LabeledSimplexRealizationError::DuplicateLabel {
+            first_index,
+            duplicate_index: first_index + offset + 1,
+        });
+    }
+    Ok(())
+}
+
+fn validate_labels<L: Eq>(labels: &[L]) -> Result<(), LabeledSimplexRealizationError> {
+    (0..labels.len()).try_for_each(|i| check_unique_label(labels, i))
 }
 
 impl<L, const D: usize> LabeledSimplexRealization<L, D> {
@@ -112,38 +133,24 @@ impl<L, const D: usize> LabeledSimplexRealization<L, D> {
     where
         L: Eq,
     {
-        let labels: SimplexRealizationBuffer<L> = labels.into_iter().collect();
-        let coordinates: SimplexRealizationBuffer<[f64; D]> = coordinates.into_iter().collect();
-
-        if labels.len() != coordinates.len() {
+        let expected = D.saturating_add(1);
+        let (labels, label_count) = collect_bounded(labels, expected);
+        let (coordinates, coordinate_count) = collect_bounded(coordinates, expected);
+        if label_count != coordinate_count {
             return Err(
                 LabeledSimplexRealizationError::LabelCoordinateLengthMismatch {
-                    label_count: labels.len(),
-                    coordinate_count: coordinates.len(),
+                    label_count,
+                    coordinate_count,
                 },
             );
         }
-
-        let expected = D + 1;
-        if labels.len() != expected {
+        if label_count != expected {
             return Err(LabeledSimplexRealizationError::InvalidArity {
                 expected,
-                actual: labels.len(),
+                actual: label_count,
             });
         }
-
-        for (first_index, first_label) in labels.iter().enumerate() {
-            if let Some(duplicate_offset) = labels[first_index + 1..]
-                .iter()
-                .position(|label| label == first_label)
-            {
-                return Err(LabeledSimplexRealizationError::DuplicateLabel {
-                    first_index,
-                    duplicate_index: first_index + duplicate_offset + 1,
-                });
-            }
-        }
-
+        validate_labels(&labels)?;
         validate_coordinate_rows(&coordinates)?;
 
         Ok(Self {
@@ -338,6 +345,14 @@ pub struct SimplexIntersectionWitness<L> {
 #[derive(Clone, Debug, Error, PartialEq)]
 #[non_exhaustive]
 pub enum SimplexIntersectionFailure<L> {
+    /// Label equality changed after construction of one of the operands.
+    #[error("invalid labels in simplex operand {operand}: {source}")]
+    InvalidLabels {
+        /// Zero-based index of the invalid operand.
+        operand: usize,
+        /// Duplicate label positions.
+        source: LabeledSimplexRealizationError,
+    },
     /// Exact intersection certification requires a matrix larger than the backend supports.
     #[error(
         "exact simplex-intersection validation does not support dimension {dimension} (maximum {max})"
@@ -527,7 +542,17 @@ pub fn periodic_simplex_span<L, const D: usize>(
             },
         );
         let span = max_coord - min_coord;
-        if span >= period {
+        // On rounded equality use the FastTwoSum residual, with the larger
+        // magnitude first. The residual is the exact span minus its rounded value.
+        let spans_period = match span.total_cmp(&period) {
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Equal if max_coord.abs() >= min_coord.abs() => {
+                max_coord - span >= min_coord
+            }
+            std::cmp::Ordering::Equal => -min_coord - span >= -max_coord,
+        };
+        if spans_period {
             return Some(PeriodicSimplexSpan { axis, span, period });
         }
     }
@@ -547,6 +572,8 @@ pub fn periodic_simplex_span<L, const D: usize>(
 ///
 /// # Errors
 ///
+/// Label equality must stay stable during the call. Returns
+/// [`SimplexIntersectionFailure::InvalidLabels`] for duplicates introduced since construction.
 /// Returns [`SimplexIntersectionFailure::UnsupportedDimension`] above dimension 8.
 /// Backend and work-limit failures remain explicit through
 /// [`SimplexIntersectionFailure::SolverFailed`] and
@@ -588,14 +615,9 @@ pub fn validate_simplex_intersection<L, const D: usize>(
 where
     L: Clone + Eq,
 {
-    // Barycentric, active-set and LP solves need orders D, D+1 and D+2.
-    if D > 8 {
-        return Err(SimplexIntersectionFailure::UnsupportedDimension {
-            dimension: D,
-            max: 8,
-        });
-    }
-    let shared_labels = shared_labels(first, second);
+    let face = SharedFace::try_new(first, second)?;
+    // Only the general solver and its witnesses need owned labels.
+    let shared_labels = || face.labels(first);
     let basis_orientation = realization_orientation(first);
     if basis_orientation == Some(Orientation::DEGENERATE) {
         return Err(SimplexIntersectionFailure::SingularBarycentricBasis);
@@ -606,7 +628,7 @@ where
         return intersection_result(intersection_via_linear_program(
             first,
             second,
-            &shared_labels,
+            &shared_labels(),
             true,
         ));
     }
@@ -615,10 +637,10 @@ where
         return intersection_result(intersection_via_legacy_active_sets(
             first,
             second,
-            &shared_labels,
+            &shared_labels(),
         ));
     }
-    if shared_face_fast_confinement(first, second, &shared_labels) {
+    if shared_face_fast_confinement(first, second, face) {
         return Ok(());
     }
     if let Some(orientation) = basis_orientation
@@ -626,7 +648,7 @@ where
             || second_orientation.is_some_and(|orientation| {
                 simplex_is_strictly_outside_a_facet(second, first, orientation)
             })
-            || intersection_is_confined_by_orientation(first, second, &shared_labels, orientation))
+            || intersection_is_confined_by_orientation(first, second, face, orientation))
     {
         return Ok(());
     }
@@ -634,7 +656,7 @@ where
     intersection_result(intersection_via_linear_program(
         first,
         second,
-        &shared_labels,
+        &shared_labels(),
         false,
     ))
 }
@@ -711,41 +733,19 @@ fn simplex_is_strictly_outside_a_facet<L, const D: usize>(
 fn intersection_is_confined_by_orientation<L, const D: usize>(
     basis: &LabeledSimplexRealization<L, D>,
     other: &LabeledSimplexRealization<L, D>,
-    shared_labels: &[L],
+    face: SharedFace,
     basis_orientation: Orientation,
-) -> bool
-where
-    L: Eq,
-{
-    for shared_label in shared_labels {
-        let Some(basis_index) = basis
-            .labels()
-            .iter()
-            .position(|candidate| candidate == shared_label)
-        else {
-            return false;
-        };
-        let Some(other_index) = other
-            .labels()
-            .iter()
-            .position(|candidate| candidate == shared_label)
-        else {
-            return false;
-        };
-        if !coordinates_are_identical(
-            &basis.coordinates()[basis_index],
-            &other.coordinates()[other_index],
-        ) {
-            return false;
-        }
+) -> bool {
+    if !face.coincident {
+        return false;
     }
 
     let basis_points: SimplexRealizationBuffer<_> = (0..basis.coordinates().len())
         .filter_map(|index| basis.point_at(index))
         .collect();
 
-    for (basis_index, basis_label) in basis.labels().iter().enumerate() {
-        if shared_labels.contains(basis_label) {
+    for basis_index in 0..basis.labels().len() {
+        if face.in_first(basis_index) {
             continue;
         }
         for other_index in 0..other.coordinates().len() {
@@ -765,20 +765,85 @@ where
     true
 }
 
-/// Collects labels common to two simplex realizations so witnesses can distinguish shared faces.
-fn shared_labels<L, const D: usize>(
-    first: &LabeledSimplexRealization<L, D>,
-    second: &LabeledSimplexRealization<L, D>,
-) -> SimplexRealizationBuffer<L>
-where
-    L: Clone + Eq,
-{
-    first
-        .labels()
-        .iter()
-        .filter(|label| second.labels().contains(label))
-        .cloned()
-        .collect()
+/// Shared vertex membership for one intersection query. Each mask is in its
+/// own simplex's row order. Matching labels can have different coordinates.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SharedFace {
+    first: u16,
+    second: u16,
+    pub(super) coincident: bool,
+}
+
+impl SharedFace {
+    /// Recheck both operands because interior mutability can change equality
+    /// between queries. Never cache a match across calls.
+    fn try_new<L: Eq, const D: usize>(
+        first: &LabeledSimplexRealization<L, D>,
+        second: &LabeledSimplexRealization<L, D>,
+    ) -> Result<Self, SimplexIntersectionFailure<L>> {
+        // The LP uses order D + 2 through D = 8, so each mask needs at most nine bits.
+        if D > 8 {
+            return Err(SimplexIntersectionFailure::UnsupportedDimension {
+                dimension: D,
+                max: 8,
+            });
+        }
+        let mut face = Self {
+            first: 0,
+            second: 0,
+            coincident: true,
+        };
+        for (i, label) in first.labels().iter().enumerate() {
+            check_unique_label(first.labels(), i).map_err(|source| {
+                SimplexIntersectionFailure::InvalidLabels { operand: 0, source }
+            })?;
+            if let Some(j) = second.labels().iter().position(|other| label == other) {
+                face.first |= 1 << i;
+                face.second |= 1 << j;
+                face.coincident &=
+                    coordinates_are_identical(&first.coordinates()[i], &second.coordinates()[j]);
+            }
+        }
+        validate_labels(second.labels())
+            .map_err(|source| SimplexIntersectionFailure::InvalidLabels { operand: 1, source })?;
+        Ok(face)
+    }
+
+    pub(super) const fn in_first(self, i: usize) -> bool {
+        self.first & (1 << i) != 0
+    }
+
+    pub(super) const fn in_second(self, i: usize) -> bool {
+        self.second & (1 << i) != 0
+    }
+
+    pub(super) const fn len(self) -> usize {
+        self.first.count_ones() as usize
+    }
+
+    pub(super) const fn single_vertex(self) -> Option<(usize, usize)> {
+        if self.len() == 1 {
+            Some((
+                self.first.trailing_zeros() as usize,
+                self.second.trailing_zeros() as usize,
+            ))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn labels<L: Clone, const D: usize>(
+        self,
+        first: &LabeledSimplexRealization<L, D>,
+    ) -> SimplexRealizationBuffer<L> {
+        first
+            .labels()
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| self.in_first(i))
+            .map(|(_, label)| label.clone())
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -848,6 +913,41 @@ mod tests {
     }
 
     #[test]
+    fn intersection_rechecks_mutable_labels_on_both_operands() {
+        use std::cell::Cell;
+        let first = LabeledSimplexRealization::try_new(
+            [0, 1, 2].map(Cell::new),
+            [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+        )
+        .unwrap();
+        let second = LabeledSimplexRealization::try_new(
+            [0, 3, 4].map(Cell::new),
+            [[0.0, 0.0], [0.5, 0.0], [0.0, 0.5]],
+        )
+        .unwrap();
+        first.labels()[1].set(0);
+        first.labels()[2].set(0);
+        for (index, (a, b)) in [(&first, &second), (&second, &first)]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(matches!(validate_simplex_intersection(a,b),
+                Err(SimplexIntersectionFailure::InvalidLabels { operand, .. }) if operand == index));
+        }
+    }
+
+    #[test]
+    fn labeled_simplex_bounds_streamed_input() {
+        let rows = std::iter::from_fn(|| Some([0.0; 2]));
+        let labels = (0..).inspect(|i| assert!(*i < 4));
+        assert!(matches!(
+            LabeledSimplexRealization::try_new(labels, rows),
+            Err(LabeledSimplexRealizationError::InvalidArity { .. }
+                | LabeledSimplexRealizationError::LabelCoordinateLengthMismatch { .. })
+        ));
+    }
+
+    #[test]
     fn labeled_simplex_realization_rejects_duplicate_labels() {
         let err = LabeledSimplexRealization::<_, 2>::try_new(
             vec![0, 1, 0],
@@ -873,6 +973,29 @@ mod tests {
         .unwrap();
 
         assert_eq!(coordinate_range_for_axis(&simplex, 2), None);
+    }
+
+    #[test]
+    fn shared_face_tracks_reordered_and_mutable_labels() {
+        use std::cell::Cell;
+
+        let first = LabeledSimplexRealization::try_new(
+            [0, 1, 2].map(Cell::new),
+            [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+        )
+        .unwrap();
+        let second = LabeledSimplexRealization::try_new(
+            [3, 4, 1].map(Cell::new),
+            [[2.0, 0.0], [1.0, -1.0], [1.0, 0.0]],
+        )
+        .unwrap();
+        let face = SharedFace::try_new(&first, &second).unwrap();
+        assert_eq!(face.single_vertex(), Some((1, 2)));
+        assert!(face.coincident);
+        assert_eq!(validate_simplex_intersection(&first, &second), Ok(()));
+        second.labels()[2].set(5);
+        assert_eq!(SharedFace::try_new(&first, &second).unwrap().len(), 0);
+        assert!(validate_simplex_intersection(&first, &second).is_err());
     }
 
     #[test]
@@ -906,7 +1029,7 @@ mod tests {
         assert!(!intersection_is_confined_by_orientation(
             &first,
             &second,
-            &[0],
+            SharedFace::try_new(&first, &second).unwrap(),
             orientation,
         ));
     }
@@ -1057,6 +1180,22 @@ mod tests {
                 max: 8
             })
         );
+    }
+
+    #[test]
+    fn periodic_span_compares_exact_difference_at_rounded_equality() {
+        let delta = 2.0_f64.powi(-55);
+        for (min, spans) in [(delta, false), (0.0, true), (-delta, true)] {
+            let simplex = LabeledSimplexRealization::try_new(
+                [0, 1, 2],
+                [[min, 0.0], [1.0, 0.0], [min, 0.25]],
+            )
+            .unwrap();
+            assert_eq!(
+                periodic_simplex_span(&simplex, &ToroidalDomain::unit()).is_some(),
+                spans
+            );
+        }
     }
 
     #[test]

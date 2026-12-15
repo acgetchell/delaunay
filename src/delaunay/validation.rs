@@ -167,6 +167,7 @@ pub(crate) struct DelaunayLevelFiveCertificate<const D: usize> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DelaunayLevelFiveEvidence {
     EuclideanEmptyCircumsphere,
+    PeriodicEmptyCircumsphere,
     FlipPredicates,
 }
 
@@ -193,9 +194,14 @@ impl<const D: usize> DelaunayLevelFiveCertificate<D> {
                 DelaunayLevelFiveEvidence::EuclideanEmptyCircumsphere => {
                     triangulation.global_topology.is_euclidean()
                 }
-                DelaunayLevelFiveEvidence::FlipPredicates => {
-                    !triangulation.global_topology.is_euclidean()
-                }
+                DelaunayLevelFiveEvidence::PeriodicEmptyCircumsphere => matches!(
+                    triangulation.global_topology,
+                    GlobalTopology::Toroidal { .. }
+                ),
+                DelaunayLevelFiveEvidence::FlipPredicates => matches!(
+                    triangulation.global_topology,
+                    GlobalTopology::Spherical | GlobalTopology::Hyperbolic
+                ),
             }
     }
 }
@@ -217,6 +223,25 @@ where
                 source: Box::new(DelaunayVerificationError::from(source)),
             }
         })?;
+    } else if matches!(
+        triangulation.global_topology(),
+        GlobalTopology::Toroidal { .. }
+    ) {
+        // Lifting to f64 can round away strict violations, even with an exact kernel.
+        let report = triangulation
+            .delaunay_violation_report(None)
+            .map_err(
+                |source| DelaunayTriangulationValidationError::VerificationFailed {
+                    source: Box::new(DelaunayVerificationError::from(source)),
+                },
+            )?;
+        if let Some(detail) = report.violation_details.into_iter().next() {
+            return Err(DelaunayTriangulationValidationError::VerificationFailed {
+                source: Box::new(DelaunayVerificationError::from(
+                    DelaunayValidationError::from(detail),
+                )),
+            });
+        }
     } else {
         verify_tds_via_flip_predicates_assuming_connected(
             &triangulation.tds,
@@ -232,6 +257,11 @@ where
 
     let evidence = if triangulation.global_topology().is_euclidean() {
         DelaunayLevelFiveEvidence::EuclideanEmptyCircumsphere
+    } else if matches!(
+        triangulation.global_topology(),
+        GlobalTopology::Toroidal { .. }
+    ) {
+        DelaunayLevelFiveEvidence::PeriodicEmptyCircumsphere
     } else {
         DelaunayLevelFiveEvidence::FlipPredicates
     };
@@ -644,8 +674,8 @@ where
     /// **Performance**: Complete Euclidean point-set triangulations first use
     /// O(simplices) robust flip predicates. Because that check also enforces a
     /// stronger flip normal form, a negative result falls back to the exact
-    /// O(simplices × vertices) empty-circumsphere check. Non-Euclidean
-    /// triangulations use the topology-aware flip verifier.
+    /// O(simplices × vertices) empty-circumsphere check. Toroidal checks
+    /// use exact lifted coordinates and periodic candidate images.
     ///
     /// For cumulative validation across the whole hierarchy, use [`validate`](Self::validate).
     ///
@@ -661,7 +691,6 @@ where
     ///
     /// ```rust
     /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
-    /// use delaunay::prelude::query::*;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices_4d = [
@@ -693,11 +722,7 @@ where
             });
         }
 
-        self.verify_via_flip_predicates().map_err(|source| {
-            DelaunayTriangulationValidationError::VerificationFailed {
-                source: Box::new(DelaunayVerificationError::from(source)),
-            }
-        })
+        certify_level_five_for_refinement(&self.tri).map(|_| ())
     }
 
     /// Returns the first actionable Level 5 Delaunay diagnostic, if any.
@@ -736,9 +761,7 @@ where
     /// Explicit, reconstructed, or otherwise unproven connectivity delegates
     /// directly to the global scan; a failed or inconclusive local certificate
     /// also falls back so invalid reports retain every violating simplex and the
-    /// same typed details. Non-Euclidean topologies use the topology-aware flip
-    /// verifier and report the first violation it finds, avoiding an ordinary
-    /// Euclidean circumsphere scan in periodic charts.
+    /// same typed details. Toroidal reports use exact periodic lifts.
     ///
     /// # Errors
     ///
@@ -766,7 +789,10 @@ where
     /// # }
     /// ```
     pub fn delaunay_report(&self) -> Result<(), TriangulationValidationReport> {
-        if self.global_topology().is_euclidean() {
+        if matches!(
+            self.global_topology(),
+            GlobalTopology::Euclidean | GlobalTopology::Toroidal { .. }
+        ) {
             return match self.delaunay_violation_report(None) {
                 Ok(report) if report.is_valid() => Ok(()),
                 Ok(report) => Err(TriangulationValidationReport {
@@ -806,7 +832,9 @@ where
                 }],
             })
     }
+}
 
+impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// Builds a detailed Delaunay empty-circumsphere violation report.
     ///
     /// This is the high-level owner-bound counterpart to the TDS-level
@@ -895,7 +923,9 @@ where
         self.tri
             .debug_print_first_delaunay_violation(simplices_subset);
     }
+}
 
+impl<K: Kernel<D, Scalar = f64>, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// Verify the local Delaunay flip normal form in O(simplices).
     ///
     /// This tests k=2 facets, k=3 ridges, and their inverse configurations.
@@ -915,7 +945,6 @@ where
     ///
     /// ```
     /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
-    /// use delaunay::prelude::query::*;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
@@ -956,7 +985,6 @@ where
     ///
     /// ```rust
     /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
-    /// use delaunay::prelude::query::*;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices_4d = [
@@ -996,7 +1024,6 @@ where
     ///
     /// ```rust
     /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
-    /// use delaunay::prelude::query::*;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
@@ -1102,9 +1129,6 @@ where
         global_topology: GlobalTopology<D>,
         construction_provenance: TopologyConstructionProvenance,
     ) -> Result<(Self, TopologyCertificationEvidence), DelaunayTdsRestorationError<K, U, V, D>>
-    where
-        U: Clone,
-        V: Clone,
     {
         let (triangulation, topology_evidence) = TriangulationBuilder::new(tds, kernel)
             .topology_guarantee(topology_guarantee)
@@ -1141,6 +1165,40 @@ mod tests {
     use slotmap::KeyData;
     use std::{array::from_fn, assert_matches, error::Error};
     use uuid::Uuid;
+
+    #[test]
+    fn periodic_certification_preserves_sub_ulp_displacements() {
+        // A common chart translation by two periods rounds 2 + delta to 2.
+        // Exact power in the lower triangle is delta² - delta/2.
+        for delta in [0.0, 2.0_f64.powi(-54)] {
+            let (mut tds, _) =
+                Tds::periodic_grid_t2_with_displacement_for_test(Some((1, [delta, 0.25])));
+            let keys: Vec<_> = tds.simplex_keys().collect();
+            for key in keys {
+                let simplex = tds.simplex_mut(key).unwrap();
+                for offset in simplex.periodic_vertex_offsets.as_mut().unwrap() {
+                    offset[0] += 2;
+                }
+            }
+            let topology = GlobalTopology::try_toroidal(
+                [1.0; 2],
+                ToroidalConstructionMode::PeriodicImagePoint,
+            )
+            .unwrap();
+            let tri = TriangulationBuilder::new(tds, RobustKernel::new())
+                .global_topology(topology)
+                .build()
+                .unwrap();
+            assert_eq!(
+                tri.delaunay_violation_report(None).unwrap().is_valid(),
+                delta == 0.0
+            );
+            assert_eq!(
+                certify_level_five_for_refinement(&tri).is_ok(),
+                delta == 0.0
+            );
+        }
+    }
 
     #[test]
     fn periodic_traversal_reports_use_lifted_grid_geometry() {
@@ -1344,23 +1402,16 @@ mod tests {
         AdaptiveKernel<f64>: ExactPredicates<D>,
     {
         let bounds = CoordinateRange::try_new(-10.0, 10.0).unwrap();
-        for offset in 0..32 {
-            let points = generate_random_points_in_range_seeded::<D>(
-                D + 8,
-                bounds,
-                base_seed.wrapping_add(offset),
-            )
-            .unwrap();
-            let vertices: Vec<_> = points
-                .iter()
-                .map(|point| test_vertex(*point.coords()))
-                .collect();
-            if let Ok(triangulation) = DelaunayTriangulationBuilder::new(&vertices).build() {
-                return triangulation;
-            }
-        }
-
-        panic!("failed to build seeded randomized {D}D Delaunay test fixture");
+        let points = generate_random_points_in_range_seeded::<D>(D + 8, bounds, base_seed).unwrap();
+        let vertices: Vec<_> = points
+            .iter()
+            .map(|point| test_vertex(*point.coords()))
+            .collect();
+        DelaunayTriangulationBuilder::new(&vertices)
+            .build()
+            .unwrap_or_else(|err| {
+                panic!("failed to build {D}D fixture for seed {base_seed:#x}: {err:?}")
+            })
     }
 
     fn shared_facet_flip_adversary<const D: usize>() -> Triangulation<AdaptiveKernel<f64>, (), (), D>
@@ -1411,20 +1462,24 @@ mod tests {
         AdaptiveKernel<f64>: ExactPredicates<D>,
     {
         let triangulation = shared_facet_flip_adversary::<D>();
-        assert!(
-            triangulation
-                .delaunay_violation_report(None)
-                .is_ok_and(|report| !report.is_valid())
-        );
-
-        let optimized = triangulation.delaunay_violation_report(None).unwrap();
-        let brute_force = tds_delaunay_violation_report(
-            triangulation.tds(),
-            &triangulation.global_topology(),
-            None,
-        )
-        .unwrap();
-        assert_eq!(optimized, brute_force);
+        // The origin simplex's sphere contains the high apex. The other
+        // center has equal negative coordinates, placing the origin inside.
+        let report = triangulation.delaunay_violation_report(None).unwrap();
+        assert!(!report.is_valid());
+        assert_eq!(report.violating_simplices.len(), 2);
+        assert_eq!(report.violation_details.len(), 2);
+        let tds = triangulation.tds();
+        for (key, simplex) in tds.simplices() {
+            let opposite = tds
+                .vertices()
+                .find(|(v, _)| !simplex.vertices().contains(v))
+                .unwrap()
+                .0;
+            assert!(report.violating_simplices.contains(&key));
+            assert!(report.violation_details.iter().any(
+                |detail| detail.simplex_key == key && detail.offending_vertex == Some(opposite)
+            ));
+        }
     }
 
     macro_rules! generate_full_report_agreement_tests {

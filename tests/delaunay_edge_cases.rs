@@ -791,7 +791,7 @@ fn test_collinear_points_2d() {
 /// Constructs a 3D triangulation from a small random ball-distributed point set using
 /// `AdaptiveKernel` (the default; exact+SoS predicates) and verifies the
 /// Delaunay property. This exercises:
-/// - `det_errbound()` fast filter in orientation/insphere predicates
+/// - Adaptive orientation signs and the separate in-sphere interval filter
 /// - Unified kernel predicates in flip repair
 /// - `RationalMatrix::solve` circumcenter fallback for near-singular simplices
 ///

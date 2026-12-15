@@ -129,7 +129,12 @@ fn assert_locate_and_conflict_traversal<const D: usize>(
     assert!(boundary.facets().all(|facet| facet.vertices().len() == D));
 
     #[cfg(feature = "diagnostics")]
-    assert_eq!(conflict_simplices.number_of_missed_simplices(), 0);
+    assert_eq!(
+        conflict_simplices
+            .number_of_missed_simplices()
+            .expect("complete predicate scan"),
+        0
+    );
 }
 
 // =========================================================================

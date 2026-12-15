@@ -30,8 +30,8 @@ on:
       - "Cargo.lock"
       - "uv.lock"
 
-  # Do not repeat the PR comparison on merge. Exact tagged release evidence
-  # is measured separately by the explicitly dispatched Release Benchmarks job.
+  # The release maintainer measures the candidate locally. The dispatched
+  # Release Benchmarks job verifies the staged archive against that evidence.
 
 # Security: Define minimal required permissions
 permissions:

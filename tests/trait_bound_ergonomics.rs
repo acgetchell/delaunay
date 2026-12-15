@@ -59,6 +59,23 @@ type QualityMetricsFn =
 
 fn accepts_generic_try_set(_: GenericTrySetTopologyFn) {}
 
+#[test]
+fn kernel_independent_build_and_queries() {
+    let vertices = [
+        delaunay::vertex![0.0, 0.0; data = 1.0].unwrap(),
+        delaunay::vertex![1.0, 0.0; data = 2.0].unwrap(),
+        delaunay::vertex![0.0, 1.0; data = 3.0].unwrap(),
+    ];
+    let tds = Triangulation::<NotAKernel, f64, OpaquePayload, 2>::build_initial_simplex(&vertices)
+        .unwrap();
+    assert_eq!(tds.number_of_vertices(), 3);
+    let _ = NotAKernelTriangulation::duplicate_detection_metrics();
+    let _ = NotAKernelDelaunay::try_set_topology_guarantee;
+    let _ = NotAKernelDelaunay::delaunay_violation_report;
+    #[cfg(feature = "diagnostics")]
+    let _ = NotAKernelDelaunay::debug_print_first_delaunay_violation;
+}
+
 fn storage_methods_compile(tri: &mut NotAKernelTriangulation) {
     let _ = tri.set_vertex_data(VertexKey::default(), Some(Payload));
     let _ = tri.set_simplex_data(SimplexKey::default(), Some(Payload));
@@ -199,6 +216,7 @@ fn check_clone_only_promotion<const D: usize>() {
     )
     .unwrap();
     let original_order = tds.simplex_vertices(simplex_key).unwrap().to_vec();
+    let original_owner = tds.topology_owner_id();
     clones.set(0);
 
     let canonical = TriangulationBuilder::new(tds, FastKernel::new())
@@ -211,12 +229,9 @@ fn check_clone_only_promotion<const D: usize>() {
         canonical.simplex_vertices(simplex_key).unwrap(),
         original_order
     );
-    assert!(
-        clones.get() > 0,
-        "canonicalization retains a recovery snapshot"
-    );
+    assert_eq!(clones.get(), 0, "canonicalization must not clone payloads");
     let tds = canonical.into_tds();
-    let owner = tds.topology_owner_id();
+    assert_eq!(tds.topology_owner_id(), original_owner);
     let generation = tds.generation();
     clones.set(0);
 
@@ -227,7 +242,7 @@ fn check_clone_only_promotion<const D: usize>() {
     strict.validate_realization().unwrap();
     assert_eq!(clones.get(), 0, "strict promotion must not clone payloads");
     let tds = strict.into_tds();
-    assert_eq!(tds.topology_owner_id(), owner);
+    assert_eq!(tds.topology_owner_id(), original_owner);
     assert_eq!(tds.generation(), generation);
     assert_eq!(tds.number_of_vertices(), vertices.len());
     for (_, vertex) in tds.vertices() {
@@ -370,6 +385,21 @@ fn quality_metrics_do_not_require_kernel_or_payload_bounds() {
     let contract: QualityMetricsFn = quality_metrics_compile;
 
     black_box(contract);
+}
+
+#[test]
+fn triangulation_promotion_accepts_non_clone_payloads() {
+    fn promote<const D: usize>(tds: Tds<Payload, OpaquePayload, D>, canonicalize: bool) {
+        let builder = TriangulationBuilder::new(tds, FastKernel::new());
+        let builder = if canonicalize {
+            builder.canonicalizing()
+        } else {
+            builder
+        };
+        let _ = builder.build();
+    }
+
+    black_box((promote::<2>, promote::<3>, promote::<4>, promote::<5>));
 }
 
 #[test]

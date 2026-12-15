@@ -12,8 +12,13 @@ use delaunay::{
             DelaunayTriangulationBuilder, DelaunayTriangulationConstructionError,
             ExplicitConstructionError, Vertex, vertex,
         },
-        geometry::Point,
-        validation::DelaunayTriangulationValidationError,
+        geometry::{CoordinateValidationError, InvalidCoordinateValue, Point},
+        tds::{TdsConstructionError, TdsError},
+        validation::{
+            DelaunayTriangulationValidationError, DelaunayValidationError,
+            DelaunayVerificationError, InvariantError, TriangulationRealizationValidationError,
+            TriangulationValidationError,
+        },
     },
 };
 use serde::Serialize;
@@ -83,6 +88,13 @@ impl fmt::Display for ValidationDemoExpectedFailure {
 #[derive(Clone, Debug, thiserror::Error, PartialEq)]
 #[non_exhaustive]
 pub enum ValidationDemoError {
+    /// The invalid-point case failed for a different reason.
+    #[error("unexpected point validation diagnostic: {source}")]
+    Coordinate {
+        /// Unexpected coordinate failure.
+        #[source]
+        source: CoordinateValidationError,
+    },
     /// Raw explicit connectivity failed before the intended validation boundary.
     #[error("validation demo case {case} failed while parsing explicit connectivity: {source}")]
     ExplicitInput {
@@ -101,7 +113,7 @@ pub enum ValidationDemoError {
         #[source]
         source: DelaunayTriangulationConstructionError,
     },
-    /// The valid baseline failed cumulative Delaunay validation.
+    /// Unexpected validation failure in the baseline or a refinement case.
     #[error("validation demo case {case} failed cumulative Delaunay validation: {source}")]
     Validation {
         /// Demo case being generated.
@@ -263,7 +275,14 @@ fn level_1_case() -> Result<ValidationDemoCase, CliError> {
             }
             .into());
         }
-        Err(error) => error.to_string(),
+        Err(
+            error @ CoordinateValidationError::InvalidCoordinate {
+                coordinate_index: 0,
+                coordinate_value: InvalidCoordinateValue::Nan,
+                dimension: 2,
+            },
+        ) => error.to_string(),
+        Err(source) => return Err(ValidationDemoError::Coordinate { source }.into()),
     };
     let mut visual = demo_visual([[0.0, 0.0]], Vec::new());
     visual.invalid_points.push(0);
@@ -326,7 +345,7 @@ fn level_3_case() -> Result<ValidationDemoCase, CliError> {
         layer: "Topology",
         title: "Unreferenced vertex",
         status: "failed_as_expected",
-        public_check: "Triangulation::is_valid_topology",
+        public_check: "DelaunayTriangulationBuilder::try_from_vertices_and_simplices(...).build",
         public_reference: "tests/triangulation_builder.rs::test_explicit_unreferenced_vertices_rejected",
         input_summary: "One valid triangle plus vertex D unused by any simplex",
         explanation: "The topology layer rejects isolated vertices because every vertex must belong to the triangulated space.",
@@ -353,7 +372,7 @@ fn level_4_case() -> Result<ValidationDemoCase, CliError> {
         layer: "Valid realization",
         title: "Degenerate realized simplex",
         status: "failed_as_expected",
-        public_check: "Triangulation::validate_realization",
+        public_check: "DelaunayTriangulationBuilder::try_from_vertices_and_simplices(...).build",
         public_reference: "tests/triangulation_builder.rs::test_explicit_error_variant_geometric_nondegeneracy",
         input_summary: "One triangle whose three vertices are collinear",
         explanation: "The Euclidean coordinate realization is invalid because the abstract 2-simplex collapses to zero area.",
@@ -410,7 +429,58 @@ fn strict_delaunay_certification_failure<const N: usize>(
             expected: ValidationDemoExpectedFailure::StrictDelaunayCertification,
         }
         .into()),
-        Err(error) => Ok(stable_diagnostic(&error.to_string())),
+        Err(error)
+            if matches!(error.reason(),
+                DelaunayTriangulationValidationError::VerificationFailed { source }
+                    if matches!(source.as_ref(), DelaunayVerificationError::EmptyCircumsphere { source }
+                        if matches!(source.as_ref(), DelaunayValidationError::DelaunayViolation { .. }))
+            ) =>
+        {
+            Ok(stable_diagnostic(&error.to_string()))
+        }
+        Err(error) => Err(ValidationDemoError::Validation {
+            case: CASE,
+            source: error.into_reason(),
+        }
+        .into()),
+    }
+}
+
+/// Match the scientific cause before marking a demonstration as successful.
+fn expected_explicit_failure(
+    case: ValidationDemoCaseId,
+    error: &DelaunayTriangulationConstructionError,
+) -> bool {
+    let DelaunayTriangulationConstructionError::ExplicitConstruction { source } = error else {
+        return false;
+    };
+    match (case, source) {
+        (
+            ValidationDemoCaseId::Level2DuplicateSimplex,
+            ExplicitConstructionError::TdsAssembly { source },
+        ) => matches!(
+            source.as_ref(),
+            TdsConstructionError::ValidationError {
+                source: TdsError::DuplicateExplicitSimplices { .. }
+            }
+        ),
+        (
+            ValidationDemoCaseId::Level3IsolatedVertex,
+            ExplicitConstructionError::TopologyValidation { source },
+        ) => matches!(
+            source.as_ref(),
+            InvariantError::Triangulation {
+                source: TriangulationValidationError::IsolatedVertex { .. }
+            }
+        ),
+        (
+            ValidationDemoCaseId::Level4InvalidEuclideanRealization,
+            ExplicitConstructionError::GeometricNondegeneracy { source },
+        ) => matches!(
+            source.as_ref(),
+            TriangulationRealizationValidationError::DegenerateSimplex { dimension: 2, .. }
+        ),
+        _ => false,
     }
 }
 
@@ -431,7 +501,10 @@ fn explicit_builder_failure<const N: usize>(
             expected: ValidationDemoExpectedFailure::ExplicitDelaunayConstruction,
         }
         .into()),
-        Err(error) => Ok(stable_diagnostic(&error.to_string())),
+        Err(error) if expected_explicit_failure(case, &error) => {
+            Ok(stable_diagnostic(&error.to_string()))
+        }
+        Err(source) => Err(ValidationDemoError::Construction { case, source }.into()),
     }
 }
 
@@ -518,9 +591,20 @@ fn demo_visual<const N: usize>(
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error;
+    use std::{assert_matches, error::Error};
 
     use super::*;
+
+    #[test]
+    fn duplicate_simplex_cannot_demonstrate_an_isolated_vertex() {
+        let result = explicit_builder_failure(
+            ValidationDemoCaseId::Level3IsolatedVertex,
+            [[0., 0.], [1., 0.], [0., 1.]],
+            &[vec![0, 1, 2], vec![0, 2, 1]],
+        );
+        assert_matches!(result, Err(CliError::ValidationDemo { source })
+            if matches!(source.as_ref(), ValidationDemoError::Construction { .. }));
+    }
 
     #[test]
     fn cli_error_preserves_validation_demo_source_chain() {

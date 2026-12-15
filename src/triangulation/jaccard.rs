@@ -240,11 +240,12 @@ const fn canonical_edge(u: u128, v: u128) -> (u128, u128) {
     if u <= v { (u, v) } else { (v, u) }
 }
 
-/// Extract canonical edge set from a triangulation.
+/// Extract the set of unordered endpoint UUID pairs.
 ///
-/// This function creates a set of all edges in the triangulation, represented as
-/// pairs of vertex UUIDs in canonical (sorted) order. This is useful for comparing
-/// triangulation topology across algorithms or construction paths.
+/// This compares endpoint connectivity. Periodic edges with the same endpoints
+/// and different lattice displacements collapse to one pair. To compare the
+/// lifted edge classes, use `edges()` and include the displacement, reversing
+/// its sign whenever you reverse endpoint order to sort by UUID.
 ///
 /// # Arguments
 ///

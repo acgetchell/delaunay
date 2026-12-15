@@ -22,7 +22,7 @@ use delaunay::prelude::construction::{
 use delaunay::prelude::geometry::*;
 use delaunay::prelude::insertion::InsertionOutcome;
 use delaunay::prelude::tds::{Tds, TdsError};
-use delaunay::try_vertices_from_points;
+use delaunay::vertices_from_points;
 use full_dimensional_vertices::full_dimensional_vertices;
 use proptest::prelude::*;
 use std::collections::HashSet;
@@ -54,7 +54,7 @@ macro_rules! gen_orientation_construction_and_tamper_props {
                         prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
                         $min_vertices..=$max_vertices
                     ).prop_map(|points| {
-                        try_vertices_from_points(&points).expect("finite point coordinates")
+                        vertices_from_points(&points)
                     })
                 ) {
                     let dt = DelaunayTriangulation::builder(&vertices)
@@ -84,7 +84,7 @@ macro_rules! gen_orientation_construction_and_tamper_props {
                         prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
                         $min_vertices..=$max_vertices
                     ).prop_map(|points| {
-                        try_vertices_from_points(&points).expect("finite point coordinates")
+                        vertices_from_points(&points)
                     })
                 ) {
                     prop_assume!(unique_vertex_count(&vertices) > $dim + 1);

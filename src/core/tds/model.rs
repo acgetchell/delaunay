@@ -71,7 +71,7 @@
 //! |---|---|---|
 //! | **Delaunay Property** | incremental insertion (`core::algorithms::insertion`) | Empty circumsphere test via `insphere()` (best-effort) |
 //! | **Facet Sharing** | `Tds::is_valid()` / `Tds::validate()` | Each facet shared by ≤ 2 simplices |
-//! | **No Duplicate Simplices** | `Tds::is_valid()` / `Tds::validate()` | No simplices with identical vertex sets |
+//! | **No Duplicate Simplices** | `Tds::is_valid()` / `Tds::validate()` | Distinct vertex sets modulo common periodic translation |
 //! | **Neighbor Consistency** | `Tds::is_valid()` / `Tds::validate()` | Mutual neighbor relationships |
 //! | **Coherent Orientation** | `Tds::is_valid()` / `Tds::validate()` | Adjacent simplices induce opposite facet orientations |
 //! | **Simplex Vertex Keys** | `Tds::is_valid()` / `Tds::validate()` | Simplices reference only valid vertex keys |
@@ -97,7 +97,7 @@
 //!
 //! 1. **Level 1: Element Validity** - [`Simplex::is_valid()`], [`Vertex::is_valid()`]
 //!    - Basic data integrity (coordinates, UUIDs, initialization)
-//!    - Simplex-local vertex keys resolve to distinct coordinates in cumulative [`Tds::validate()`]
+//!    - Cumulative [`Tds::validate()`] checks coordinate uniqueness for distinct simplex vertices.
 //! 2. **Level 2: Combinatorial Consistency** - [`Tds::is_valid()`] ← **This module**
 //!    - UUID ↔ Key mapping consistency
 //!    - Simplices reference only valid vertex keys (no stale/missing vertex keys)
@@ -342,6 +342,7 @@ use crate::core::collections::{
 };
 use crate::core::tds::errors::{NeighborValidationError, TdsError, TriangulationConstructionState};
 use crate::core::tds::incidence::VertexIncidenceIndex;
+use crate::core::tds::rollback::TdsRollbackJournal;
 use crate::core::tds::{SimplexKey, VertexKey};
 use crate::core::{
     facet::facet_key_from_vertices,
@@ -591,8 +592,7 @@ pub struct Tds<U, V, const D: usize> {
     ///
     /// The journal contains only records touched by the transaction. It is
     /// runtime-only and is never cloned or serialized.
-    pub(in crate::core::tds) rollback_journals:
-        Vec<crate::core::tds::rollback::TdsRollbackJournal<U, V, D>>,
+    pub(in crate::core::tds) rollback_journals: Vec<TdsRollbackJournal<U, V, D>>,
 }
 
 impl<U, V, const D: usize> Clone for Tds<U, V, D>
@@ -610,28 +610,6 @@ where
             construction_state: self.construction_state.clone(),
             generation: Arc::new(AtomicU64::new(self.generation.load(Ordering::Relaxed))),
             identity: Arc::new(Uuid::new_v4()),
-            rollback_journals: Vec::new(),
-        }
-    }
-}
-
-impl<U, V, const D: usize> Tds<U, V, D>
-where
-    U: Clone,
-    V: Clone,
-{
-    /// Clones storage for an internal transactional snapshot while preserving
-    /// the runtime identity promised to cache and handle provenance checks.
-    pub(crate) fn clone_for_rollback(&self) -> Self {
-        Self {
-            vertices: self.vertices.clone(),
-            simplices: self.simplices.clone(),
-            uuid_to_vertex_key: self.uuid_to_vertex_key.clone(),
-            uuid_to_simplex_key: self.uuid_to_simplex_key.clone(),
-            vertex_to_simplices: self.vertex_to_simplices.clone(),
-            construction_state: self.construction_state.clone(),
-            generation: Arc::new(AtomicU64::new(self.generation.load(Ordering::Relaxed))),
-            identity: Arc::clone(&self.identity),
             rollback_journals: Vec::new(),
         }
     }
@@ -1186,7 +1164,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     ///     Point::try_from([0.0, 0.0, 1.0])?,
     /// ];
     ///
-    /// let vertices = delaunay::try_vertices_from_points(&points)?;
+    /// let vertices = delaunay::vertices_from_points(&points);
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// assert_eq!(dt.number_of_vertices(), 4);
     /// # Ok(())
@@ -1287,7 +1265,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     ///     Point::try_from([1.0, 0.0])?,
     ///     Point::try_from([0.5, 1.0])?,
     /// ];
-    /// let vertices_2d = delaunay::try_vertices_from_points(&points_2d)?;
+    /// let vertices_2d = delaunay::vertices_from_points(&points_2d);
     /// let dt_2d = DelaunayTriangulationBuilder::new(&vertices_2d).build()?;
     /// assert_eq!(dt_2d.dim(), 2);
     ///
@@ -1299,7 +1277,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     ///     Point::try_from([0.0, 0.0, 1.0, 0.0])?,
     ///     Point::try_from([0.0, 0.0, 0.0, 1.0])?,
     /// ];
-    /// let vertices_4d = delaunay::try_vertices_from_points(&points_4d)?;
+    /// let vertices_4d = delaunay::vertices_from_points(&points_4d);
     /// let dt_4d = DelaunayTriangulationBuilder::new(&vertices_4d).build()?;
     /// assert_eq!(dt_4d.dim(), 4);
     /// # Ok(())
@@ -1366,7 +1344,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     ///     Point::try_from([0.0, 0.0, 1.0])?,
     /// ];
     ///
-    /// let vertices = delaunay::try_vertices_from_points(&points)?;
+    /// let vertices = delaunay::vertices_from_points(&points);
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// assert_eq!(dt.number_of_simplices(), 1); // Simplices are automatically created via triangulation
     /// # Ok(())
@@ -1398,7 +1376,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     ///     Point::try_from([0.0, 0.0, 1.0])?,
     /// ];
     ///
-    /// let vertices = delaunay::try_vertices_from_points(&points)?;
+    /// let vertices = delaunay::vertices_from_points(&points);
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// assert_eq!(dt.number_of_simplices(), 1); // One tetrahedron for 4 points in 3D
     /// # Ok(())
@@ -1517,7 +1495,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// topology mutation or replace exclusive access to the owner. Readers must
     /// obtain their owner borrow through the same synchronization as its storage.
     #[inline]
-    pub(super) fn bump_generation(&self) {
+    pub(crate) fn bump_generation(&self) {
         // Relaxed is fine for an invalidation counter
         self.generation.fetch_add(1, Ordering::Relaxed);
     }
@@ -2351,6 +2329,16 @@ mod test_support {
     use std::sync::atomic::{AtomicU64, Ordering};
     use uuid::Uuid;
 
+    impl<U: Clone, V: Clone, const D: usize> Tds<U, V, D> {
+        /// Capture an independent before-image with the same owner identity.
+        pub(crate) fn clone_for_rollback(&self) -> Self {
+            Self {
+                identity: Arc::clone(&self.identity),
+                ..self.clone()
+            }
+        }
+    }
+
     impl Tds<(), (), 2> {
         /// Minimal two-triangle quotient of T^2, for combinatorial queries below
         /// the strict-span Level 4 realization contract.
@@ -2566,11 +2554,9 @@ mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::simplex::Simplex;
     use crate::core::tds::{PeriodicQuotientFacetKeyDerivationFailure, TdsRollbackTransaction};
     use crate::vertex;
     use std::assert_matches;
-    use std::sync::Arc;
 
     fn insert_test_vertex<const D: usize>(tds: &mut Tds<(), (), D>, coordinate: f64) -> VertexKey {
         let vertex = vertex!([coordinate; D]).unwrap();

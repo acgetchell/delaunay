@@ -4,11 +4,6 @@ This document covers the crate's diagnostic surfaces: structured validation
 reports, construction and repair telemetry, opt-in debug helpers, and runtime
 debug switches.
 
-Keep this separate from [`property_testing_summary.md`](property_testing_summary.md).
-Property testing explains which randomized invariants the repository checks;
-diagnostics explains what evidence to collect when a construction, validation,
-repair, or test failure needs investigation.
-
 ## Diagnostic Surfaces
 
 The crate exposes two kinds of diagnostics.
@@ -188,9 +183,10 @@ Install a `tracing` subscriber in tests or applications to see output. In tests,
 
 `ConflictRegion::number_of_missed_simplices` is a deliberately expensive
 brute-force check available with the `diagnostics` feature. It compares an
-owner-bound conflict region discovered by local traversal against a full scan
-of the same triangulation. The insertion path can invoke the same internal
-check when both are true:
+owner-bound conflict region against a full scan of the same triangulation.
+It returns `Result<usize, ConflictError>` so a failed lookup or predicate
+cannot appear as a complete scan. Insertion can check its local traversal
+with the same helper when both conditions hold.
 
 - the crate was compiled with `diagnostics`
 - `DELAUNAY_DEBUG_CONFLICT_VERIFY=1` is set
@@ -216,11 +212,7 @@ should use `validate()`, `validation_report()`, and typed errors.
 
 ## Property-Test Failures
 
-When a property test fails, start with the reproduction seed and minimized input
-from `proptest`. If the failure is geometric or topological, rerun the narrowed
-test with `-- --nocapture`; then enable the `diagnostics` feature or one of the
-debug environment variables above only when the ordinary typed error/report is
-not enough.
-
-See [`property_testing_summary.md`](property_testing_summary.md) for the property
-test map and reproduction workflow.
+[Reproduce the failing property](../tests/README.md#running-and-reproducing-properties)
+with its seed and minimized input. Inspect the typed error or validation report
+first. Enable the `diagnostics` feature or the debug switches above if you need
+more detail about the failing operation.

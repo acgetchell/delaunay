@@ -73,6 +73,7 @@ use std::cmp::Ordering;
 use std::env::var_os;
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use uuid::Uuid;
 
 /// Reason for hull extension failure.
 ///
@@ -192,7 +193,7 @@ pub enum TdsValidationFailure {
     #[error("periodic facet key failed for simplex {simplex_uuid}, facet {facet_index}: {source}")]
     PeriodicFacetKey {
         /// Stable identity of the source simplex.
-        simplex_uuid: uuid::Uuid,
+        simplex_uuid: Uuid,
         /// Facet slot on that simplex.
         facet_index: usize,
         /// Structured derivation failure.
@@ -203,7 +204,7 @@ pub enum TdsValidationFailure {
     #[error("invalid vertex {vertex_id}: {source}")]
     InvalidVertex {
         /// UUID of the invalid vertex.
-        vertex_id: uuid::Uuid,
+        vertex_id: Uuid,
         /// Underlying vertex validation error.
         #[source]
         source: VertexValidationError,
@@ -213,7 +214,7 @@ pub enum TdsValidationFailure {
     #[error("invalid simplex {simplex_id}: {source}")]
     InvalidSimplex {
         /// UUID of the invalid simplex.
-        simplex_id: uuid::Uuid,
+        simplex_id: Uuid,
         /// Underlying simplex validation error.
         #[source]
         source: SimplexValidationError,
@@ -238,11 +239,11 @@ pub enum TdsValidationFailure {
         /// Key of the first simplex.
         simplex1_key: SimplexKey,
         /// UUID of the first simplex.
-        simplex1_uuid: uuid::Uuid,
+        simplex1_uuid: Uuid,
         /// Key of the second simplex.
         simplex2_key: SimplexKey,
         /// UUID of the second simplex.
-        simplex2_uuid: uuid::Uuid,
+        simplex2_uuid: Uuid,
         /// Facet index in the first simplex.
         simplex1_facet_index: usize,
         /// Facet index in the second simplex.
@@ -261,7 +262,7 @@ pub enum TdsValidationFailure {
     #[error("duplicate simplices detected: {message}")]
     DuplicateSimplices {
         /// UUID pairs ordered as existing simplex, then duplicate or rejected candidate.
-        simplex_pairs: Vec<[uuid::Uuid; 2]>,
+        simplex_pairs: Vec<[Uuid; 2]>,
         /// Supplemental diagnostic detail, not a machine-readable contract.
         message: String,
     },
@@ -299,7 +300,7 @@ pub enum TdsValidationFailure {
         /// Maximum allowed number of incident simplices for a PL-manifold facet.
         max_incident_count: usize,
         /// UUID of the candidate or offending simplex.
-        candidate_simplex_uuid: uuid::Uuid,
+        candidate_simplex_uuid: Uuid,
         /// Facet index on the candidate or offending simplex.
         candidate_facet_index: usize,
     },
@@ -337,9 +338,9 @@ pub enum TdsValidationFailure {
     #[error("simplices {simplex1} and {simplex2} are not neighbors")]
     NotNeighbors {
         /// First simplex UUID.
-        simplex1: uuid::Uuid,
+        simplex1: Uuid,
         /// Second simplex UUID.
-        simplex2: uuid::Uuid,
+        simplex2: Uuid,
     },
 
     /// Entity mapping became inconsistent.
@@ -355,7 +356,7 @@ pub enum TdsValidationFailure {
     #[error("failed to retrieve vertex keys for simplex {simplex_id}: {message}")]
     VertexKeyRetrievalFailed {
         /// Simplex UUID.
-        simplex_id: uuid::Uuid,
+        simplex_id: Uuid,
         /// Retrieval failure detail.
         message: String,
     },
@@ -367,6 +368,17 @@ pub enum TdsValidationFailure {
         simplex_key: SimplexKey,
         /// Lookup context.
         context: String,
+    },
+
+    /// A referenced vertex was missing from a particular simplex.
+    #[error("vertex {vertex_key:?} missing from simplex {simplex_key:?} during {context}")]
+    MissingSimplexVertex {
+        /// Missing vertex.
+        vertex_key: VertexKey,
+        /// Referencing simplex.
+        simplex_key: SimplexKey,
+        /// Operation requiring the vertex.
+        context: &'static str,
     },
 
     /// A vertex key was missing from storage.
@@ -450,9 +462,9 @@ pub enum TdsValidationFailure {
     )]
     ContradictoryOrientationConstraints {
         /// UUID of the first simplex in the contradictory constraint.
-        simplex1_uuid: uuid::Uuid,
+        simplex1_uuid: Uuid,
         /// UUID of the second simplex in the contradictory constraint.
-        simplex2_uuid: uuid::Uuid,
+        simplex2_uuid: Uuid,
     },
 
     /// Internal TDS consistency failed.
@@ -484,11 +496,11 @@ pub enum TdsValidationFailure {
     )]
     DuplicateCoordinatesInSimplex {
         /// UUID of the simplex containing duplicates.
-        simplex_id: uuid::Uuid,
+        simplex_id: Uuid,
         /// Keys of the two distinct vertices with identical coordinates.
         vertex_keys: [VertexKey; 2],
         /// UUIDs corresponding to the two vertex keys, in the same order.
-        vertex_uuids: [uuid::Uuid; 2],
+        vertex_uuids: [Uuid; 2],
         /// Shared coordinate tuple, preserved without display-string parsing.
         coordinates: CoordinateValues,
     },
@@ -608,6 +620,15 @@ impl From<TdsError> for TdsValidationFailure {
                 simplex_key,
                 context,
             },
+            TdsError::MissingSimplexVertex {
+                vertex_key,
+                simplex_key,
+                context,
+            } => Self::MissingSimplexVertex {
+                vertex_key,
+                simplex_key,
+                context,
+            },
             TdsError::VertexNotFound {
                 vertex_key,
                 context,
@@ -704,7 +725,7 @@ pub enum TdsConstructionFailure {
         /// Entity kind.
         entity: EntityKind,
         /// Duplicated UUID.
-        uuid: uuid::Uuid,
+        uuid: Uuid,
     },
 }
 
@@ -873,7 +894,7 @@ pub enum InitialSimplexConstructionError {
         /// Duplicated entity kind.
         entity: EntityKind,
         /// Duplicated UUID.
-        uuid: uuid::Uuid,
+        uuid: Uuid,
     },
 
     /// Bootstrap simplex creation failed validation.
@@ -1507,7 +1528,7 @@ pub enum CavityFillingError {
     #[error("inserted vertex with UUID {uuid} not found in rebuilt TDS")]
     RebuiltVertexMissing {
         /// UUID that should have been present after rebuilding.
-        uuid: uuid::Uuid,
+        uuid: Uuid,
     },
 
     /// The conflict region was empty and no fallback simplex was available.
@@ -1590,7 +1611,7 @@ pub enum CavityFillingError {
         /// Simplex whose quality score was non-finite.
         simplex_key: SimplexKey,
         /// Stable identity of the simplex.
-        simplex_uuid: uuid::Uuid,
+        simplex_uuid: Uuid,
         /// Non-finite quality value represented as a typed diagnostic payload.
         quality: CoordinateConversionValue,
     },
@@ -1977,7 +1998,7 @@ pub enum InsertionError {
         /// The type of entity.
         entity: EntityKind,
         /// The UUID that was duplicated.
-        uuid: uuid::Uuid,
+        uuid: Uuid,
     },
 
     /// Topology validation or repair failed.
@@ -4154,9 +4175,10 @@ fn missing_boundary_vertex(
     simplex_key: SimplexKey,
     context: &'static str,
 ) -> InsertionError {
-    hull_extension_tds_error(TdsError::VertexNotFound {
+    hull_extension_tds_error(TdsError::MissingSimplexVertex {
         vertex_key,
-        context: format!("{context} {simplex_key:?}"),
+        simplex_key,
+        context,
     })
 }
 
@@ -5007,15 +5029,9 @@ mod tests {
         DelaunayRepairVerificationContext, FlipError, RepairQueueOrder,
     };
     use crate::core::algorithms::locate::InternalInconsistencySite;
-    use crate::core::collections::SimplexKeyBuffer;
-    use crate::core::tds::GeometricError;
     use crate::core::test_support::{single_simplex_tds, tds_from_specs};
     use crate::core::vertex::Vertex;
     use crate::geometry::kernel::{AdaptiveKernel, FastKernel};
-    use crate::geometry::traits::coordinate::{
-        CoordinateConversionError, CoordinateConversionValue, CoordinateValidationError,
-        InvalidCoordinateValue,
-    };
     use crate::topology::characteristics::euler::TopologyClassification;
     use crate::topology::traits::topological_space::TopologyKind;
     use crate::triangulation::validation::TopologyGuarantee;
@@ -6100,8 +6116,8 @@ mod tests {
     fn tds_validation_failure_preserves_orientation_orderings() {
         let simplex1_key = SimplexKey::from(KeyData::from_ffi(1));
         let simplex2_key = SimplexKey::from(KeyData::from_ffi(2));
-        let simplex1_uuid = uuid::Uuid::from_u128(1);
-        let simplex2_uuid = uuid::Uuid::from_u128(2);
+        let simplex1_uuid = Uuid::from_u128(1);
+        let simplex2_uuid = Uuid::from_u128(2);
         let first = VertexKey::from(KeyData::from_ffi(3));
         let second = VertexKey::from(KeyData::from_ffi(4));
         let source = TdsError::OrientationViolation {
@@ -6140,8 +6156,8 @@ mod tests {
                 expected: 3,
             },
             TdsError::ContradictoryOrientationConstraints {
-                simplex1_uuid: uuid::Uuid::from_u128(1),
-                simplex2_uuid: uuid::Uuid::from_u128(2),
+                simplex1_uuid: Uuid::from_u128(1),
+                simplex2_uuid: Uuid::from_u128(2),
             },
         ];
         assert_eq!(
@@ -6175,8 +6191,8 @@ mod tests {
 
     #[test]
     fn tds_validation_failure_preserves_duplicate_evidence() {
-        let simplex_id = uuid::Uuid::from_u128(1);
-        let duplicate_id = uuid::Uuid::from_u128(2);
+        let simplex_id = Uuid::from_u128(1);
+        let duplicate_id = Uuid::from_u128(2);
         let duplicate = TdsValidationFailure::from(TdsError::DuplicateSimplices {
             simplex_pairs: vec![[simplex_id, duplicate_id]],
             message: "periodic identity collision".to_string(),
@@ -6188,7 +6204,7 @@ mod tests {
         );
 
         let vertex_keys = [1, 2].map(|key| VertexKey::from(KeyData::from_ffi(key)));
-        let vertex_uuids = [3, 4].map(uuid::Uuid::from_u128);
+        let vertex_uuids = [3, 4].map(Uuid::from_u128);
         let coordinates = CoordinateValues::from([0.0, 1.0]);
         let source = TdsError::DuplicateCoordinatesInSimplex {
             simplex_id,
@@ -6241,7 +6257,7 @@ mod tests {
             existing_incident_count: 2,
             attempted_incident_count: 3,
             max_incident_count: 2,
-            candidate_simplex_uuid: uuid::Uuid::nil(),
+            candidate_simplex_uuid: Uuid::nil(),
             candidate_facet_index: 1,
         };
         let facet_message = facet_failure.to_string();
@@ -6498,9 +6514,9 @@ mod tests {
             InsertionError::TopologyValidation {
                 source: TdsError::OrientationViolation {
                     simplex1_key: SimplexKey::from(KeyData::from_ffi(1)),
-                    simplex1_uuid: uuid::Uuid::nil(),
+                    simplex1_uuid: Uuid::nil(),
                     simplex2_key: SimplexKey::from(KeyData::from_ffi(2)),
-                    simplex2_uuid: uuid::Uuid::nil(),
+                    simplex2_uuid: Uuid::nil(),
                     simplex1_facet_index: 0,
                     simplex2_facet_index: 1,
                     facet_vertices: vec![],
@@ -6518,7 +6534,7 @@ mod tests {
                     existing_incident_count: 2,
                     attempted_incident_count: 3,
                     max_incident_count: 2,
-                    candidate_simplex_uuid: uuid::Uuid::nil(),
+                    candidate_simplex_uuid: Uuid::nil(),
                     candidate_facet_index: 1,
                 }
             }
@@ -6532,7 +6548,7 @@ mod tests {
                 context: InsertionTopologyValidationContext::PostInsertion,
                 source: TriangulationValidationError::IsolatedVertex {
                     vertex_key: VertexKey::from(KeyData::from_ffi(1)),
-                    vertex_uuid: uuid::Uuid::nil(),
+                    vertex_uuid: Uuid::nil(),
                 },
             }
             .is_retryable()
@@ -6773,7 +6789,7 @@ mod tests {
         assert!(
             !InsertionError::DuplicateUuid {
                 entity: EntityKind::Vertex,
-                uuid: uuid::Uuid::new_v4(),
+                uuid: Uuid::new_v4(),
             }
             .is_retryable()
         );
@@ -6884,13 +6900,12 @@ mod tests {
         assert_matches!(
             missing_boundary_vertex(vertex_key, simplex_key, "visible boundary facet"),
             InsertionError::HullExtension {
-                reason: HullExtensionReason::Tds { source: TdsError::VertexNotFound {
+                reason: HullExtensionReason::Tds { source: TdsError::MissingSimplexVertex {
                     vertex_key: found_vertex_key,
-                    context,
+                    simplex_key: found_simplex_key,
+                    context: "visible boundary facet",
                 } },
-            } if found_vertex_key == vertex_key
-                && context.starts_with("visible boundary facet")
-                && context.contains(&format!("{simplex_key:?}"))
+            } if found_vertex_key == vertex_key && found_simplex_key == simplex_key
         );
 
         assert_matches!(

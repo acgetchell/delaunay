@@ -43,7 +43,6 @@ pub struct TriangulationRollbackTransaction<'tri, K, U, V, const D: usize> {
     topology_guarantee_snapshot: TopologyGuarantee,
     global_topology_snapshot: GlobalTopology<D>,
     validation_policy_snapshot: ValidationPolicy,
-    finished: bool,
 }
 
 impl<'tri, K, U, V, const D: usize> TriangulationRollbackTransaction<'tri, K, U, V, D> {
@@ -59,7 +58,6 @@ impl<'tri, K, U, V, const D: usize> TriangulationRollbackTransaction<'tri, K, U,
             topology_guarantee_snapshot,
             global_topology_snapshot,
             validation_policy_snapshot,
-            finished: false,
         }
     }
 
@@ -82,20 +80,18 @@ impl<'tri, K, U, V, const D: usize> TriangulationRollbackTransaction<'tri, K, U,
     /// Commits the mutation, preventing the drop guard from restoring the snapshot.
     pub(crate) fn commit(mut self) {
         self.inner.commit_in_place();
-        self.finished = true;
     }
 
     /// Restores the snapshot and closes the transaction.
     pub(crate) fn rollback(mut self) {
         self.restore();
         self.inner.commit_in_place();
-        self.finished = true;
     }
 }
 
 impl<K, U, V, const D: usize> Drop for TriangulationRollbackTransaction<'_, K, U, V, D> {
     fn drop(&mut self) {
-        if !self.finished {
+        if !self.inner.is_finished() {
             self.restore();
             self.inner.commit_in_place();
         }

@@ -26,8 +26,9 @@ concurrency:
 
 jobs:
   runtime:
+    # RRT authenticates prior failed reads on recovery attempts of this dispatch.
     if: >-
-      github.repository == 'acgetchell/delaunay' && github.run_attempt == '1' &&
+      github.repository == 'acgetchell/delaunay' &&
       github.actor == 'acgetchell' && github.triggering_actor == 'acgetchell'
     runs-on: ubuntu-24.04
     permissions:
@@ -95,7 +96,7 @@ jobs:
   fetch:
     needs: runtime
     runs-on: ubuntu-24.04
-    timeout-minutes: &draft-job-minutes 210
+    timeout-minutes: 210
     permissions: &draft-access
       actions: read
       contents: write
@@ -147,10 +148,10 @@ jobs:
                 (.repository_id|tostring) != env.GITHUB_REPOSITORY_ID or .head_repository_id != .repository_id)
                 then error("Producer artifact belongs to a different run")
               else true end' >/dev/null
-      - &setup-receiver-uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      # Keep uses scalars independent so the shared Actions updater can edit every pin.
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         timeout-minutes: 5
-        with:
+        with: &receiver-uv
           version: ${{ env.RUNTIME_UV }}
           enable-cache: false
           cache-python: false
@@ -183,8 +184,8 @@ jobs:
           "$RUNNER_TEMP/release-tools/bin/python" -I -B -m research_repo_tools release runtime verify \
             --policy "$bundle/runtime.json" --sha256 "$RUNTIME_DIGEST" --environment "$RUNNER_TEMP/release-tools"
           echo "$RUNNER_TEMP/release-tools/bin" >> "$GITHUB_PATH"
-      - &receive-draft
-        name: Retrieve exact independently selected draft assets
+      - name: Retrieve exact independently selected draft assets
+        id: retrieve
         # Four assets can each use three 10-minute reads. Allow time for identity checks and backoff.
         timeout-minutes: 150
         env:
@@ -193,6 +194,11 @@ jobs:
         run: >-
           python -I -m research_repo_tools release workflow receive-benchmark
           --repository 'acgetchell/delaunay' --directory "$RUNNER_TEMP/incoming-candidate"
+
+      - name: Confirm exhausted GitHub read retries
+        if: failure() && steps.retrieve.outcome == 'failure' && steps.retrieve.outputs.transient_read == 'true'
+        timeout-minutes: 1
+        run: echo 'Retrieval stopped after transient GitHub reads exhausted their retries.'
 
       - name: Upload inert candidate input
         id: upload
@@ -221,7 +227,9 @@ jobs:
           persist-credentials: false
 
       - *authenticate-runtime
-      - *setup-receiver-uv
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        timeout-minutes: 5
+        with: *receiver-uv
       - *download-runtime
       - *install-runtime
       - name: Require this retrieval attempt
@@ -284,12 +292,26 @@ jobs:
   confirm-draft:
     needs: [runtime, verify]
     runs-on: ubuntu-24.04
-    timeout-minutes: *draft-job-minutes
+    # Include runtime setup in addition to the draft, inventory and tag read budgets.
+    timeout-minutes: 160
     permissions: *draft-access
     env: *original-runtime
     steps:
       - *authenticate-runtime
-      - *setup-receiver-uv
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        timeout-minutes: 5
+        with: *receiver-uv
       - *download-runtime
       - *install-runtime
-      - *receive-draft
+      - name: Confirm live draft inventory
+        id: confirm
+        timeout-minutes: 120
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: ${{ runner.temp }}
+        run: python -I -m research_repo_tools release workflow confirm-benchmark --repository 'acgetchell/delaunay'
+
+      - name: Confirm exhausted GitHub read retries
+        if: failure() && steps.confirm.outcome == 'failure' && steps.confirm.outputs.transient_read == 'true'
+        timeout-minutes: 1
+        run: echo 'Confirmation stopped after transient GitHub reads exhausted their retries.'

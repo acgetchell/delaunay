@@ -18,14 +18,14 @@ use std::time::Instant;
 use delaunay::prelude::algorithms::LocateError;
 use delaunay::prelude::construction::{
     ConstructionOptions, DedupPolicy, DelaunayTriangulation, DelaunayTriangulationBuilder,
-    DelaunayTriangulationConstructionError, RetryPolicy, try_vertices_from_points,
+    DelaunayTriangulationConstructionError, RetryPolicy, vertices_from_points,
 };
 use delaunay::prelude::generators::{
     RandomPointGenerationError, generate_random_points_in_range_seeded,
 };
 use delaunay::prelude::geometry::{
-    AdaptiveKernel, CoordinateConversionError, CoordinateRange, CoordinateRangeError,
-    CoordinateValidationError, ExactPredicates, QualityError, normalized_volume, radius_ratio,
+    AdaptiveKernel, CoordinateRange, CoordinateRangeError, CoordinateValidationError,
+    ExactPredicates, QualityError, normalized_volume, radius_ratio,
 };
 use delaunay::prelude::query::{
     ConvexHull, ConvexHullConstructionError, ConvexHullQueryError, Point, QueryError,
@@ -60,8 +60,6 @@ enum WorkflowExampleError {
     },
     #[error("retry attempt count must be non-zero")]
     ZeroRetryAttempts,
-    #[error(transparent)]
-    CoordinateConversion(#[from] CoordinateConversionError),
     #[error(transparent)]
     CoordinateValidation(#[from] CoordinateValidationError),
     #[error(transparent)]
@@ -109,7 +107,7 @@ where
     AdaptiveKernel<f64>: ExactPredicates<D>,
 {
     let points = generate_random_points_in_range_seeded::<D>(point_count, bounds, seed)?;
-    let vertices = try_vertices_from_points(&points)?;
+    let vertices = vertices_from_points(&points);
     let options = ConstructionOptions::default()
         .with_dedup_policy(DedupPolicy::Exact)
         .with_retry_policy(RetryPolicy::Shuffled {

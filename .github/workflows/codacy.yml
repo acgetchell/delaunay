@@ -67,11 +67,13 @@ jobs:
         run: uv sync --locked --managed-python --only-group tooling
 
       - name: Set Codacy paths
+        env:
+          CODACY_TOOL: ${{ matrix.tool }}
         run: |
           set -euo pipefail
           {
             echo "CODACY_WORKDIR=$RUNNER_TEMP/codacy-src"
-            echo "CODACY_SARIF=$RUNNER_TEMP/results-${{ matrix.tool }}.sarif"
+            echo "CODACY_SARIF=$RUNNER_TEMP/results-$CODACY_TOOL.sarif"
           } >> "$GITHUB_ENV"
 
       - name: Prepare workspace copy without .git

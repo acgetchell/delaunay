@@ -752,14 +752,10 @@ mod tests {
     use crate::geometry::kernel::FastKernel;
     use crate::geometry::util::{CircumcenterFailureReason, DegenerateGeometry, DegenerateMeasure};
     use crate::topology::traits::topological_space::{GlobalTopology, ToroidalConstructionMode};
-    use crate::triangulation::Triangulation;
     use crate::vertex;
     use approx::assert_relative_eq;
-    use std::{array, assert_matches, iter::once};
-
-    // sqrt(3) constant computed at compile time
-    // const SQRT_3: f64 = 1.732_050_807_568_877_3;
     use slotmap::KeyData;
+    use std::{assert_matches, iter::once};
 
     /// Extracts an f64 scalar payload from a typed diagnostic value for assertions.
     fn scalar_payload(value: &CoordinateConversionValue) -> f64 {
@@ -1061,21 +1057,10 @@ mod tests {
             DelaunayTriangulation::builder(&vertices).build().unwrap();
         let simplex_key = dt.simplices().next().unwrap().0;
 
-        // Test radius_ratio
-        let ratio_result = radius_ratio(dt.as_triangulation(), simplex_key);
-        if let Ok(ratio) = ratio_result {
-            assert!(ratio > 10.0);
-        } else {
-            assert_matches!(ratio_result, Err(QualityError::DegenerateSimplex { .. }));
-        }
-
-        // Test normalized_volume
-        let vol_result = normalized_volume(dt.as_triangulation(), simplex_key);
-        if let Ok(norm_vol) = vol_result {
-            assert!(norm_vol < 0.01);
-        } else {
-            assert_matches!(vol_result, Err(QualityError::DegenerateSimplex { .. }));
-        }
+        let ratio = radius_ratio(dt.as_triangulation(), simplex_key).unwrap();
+        let norm_vol = normalized_volume(dt.as_triangulation(), simplex_key).unwrap();
+        assert!(ratio > 10.0);
+        assert!(norm_vol > 0.0 && norm_vol < 0.01);
     }
 
     // =============================================================================

@@ -62,7 +62,7 @@ impl EuclideanDelaunayReportDomain {
 ///
 /// Uses efficient incremental cavity-based insertion algorithm:
 /// - ✅ Point location (facet walking) - [`locate`]
-/// - ✅ Conflict region computation (local BFS) - [`Self::find_conflict_region`]
+/// - ✅ Conflict region computation (full scan) - [`Self::find_conflict_region`]
 /// - ✅ Owner-bound cavity extraction - [`ConflictRegion::boundary`](crate::query::ConflictRegion::boundary)
 /// - ✅ Local neighbor wiring after cavity replacement
 /// - ✅ Hull extension for outside points

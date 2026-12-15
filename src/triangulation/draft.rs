@@ -20,6 +20,10 @@ use crate::triangulation::validation::{
     ValidationPolicy,
 };
 
+/// Keep the caller's kernel alive until the enclosing insertion has rolled back.
+type TransactionFailure<K, U, V, const D: usize> =
+    RefinementError<(Tds<U, V, D>, K), TriangulationBuilderError>;
+
 /// Crate-internal unpublished Levels 3–4 candidate for a [Triangulation].
 ///
 /// This type is implementation state shared by [`TriangulationBuilder`] and
@@ -81,10 +85,8 @@ impl<K, U, V, const D: usize> TriangulationDraft<K, U, V, D> {
 impl<K, U, V, const D: usize> TriangulationDraft<K, U, V, D>
 where
     K: Kernel<D, Scalar = f64>,
-    U: Clone,
-    V: Clone,
 {
-    /// Publishes already-normalized TDS storage without a canonicalizing clone.
+    /// Publishes already-normalized TDS storage without opening a rollback journal.
     pub(crate) fn finish_strict(
         self,
     ) -> Result<Triangulation<K, U, V, D>, TriangulationBuildFailure<U, V, D>> {
@@ -93,51 +95,18 @@ where
 
     /// Canonicalizes inside a caller-owned TDS rollback journal.
     ///
-    /// Failure returns the mutated TDS so the caller can restore its journal.
-    /// This avoids the detached full-TDS before-image required by the ordinary
-    /// canonicalizing builder boundary.
+    /// Failure returns both storage and kernel so a caller-provided destructor
+    /// cannot interrupt recovery of the outer journal.
     pub(crate) fn finish_canonicalizing_in_transaction(
         mut self,
-    ) -> Result<Triangulation<K, U, V, D>, TriangulationBuildFailure<U, V, D>> {
-        let validation_policy = self.selected_validation_policy.unwrap_or_else(|| {
-            self.triangulation
-                .topology_guarantee
-                .default_validation_policy()
-        });
-
-        if let Err(source) = self
-            .triangulation
-            .try_set_validation_policy(validation_policy)
-        {
-            return Err(RefinementError::new(
-                self.triangulation.into_tds(),
-                TriangulationBuilderError::ValidationConfiguration { source },
-            ));
+    ) -> Result<Triangulation<K, U, V, D>, TransactionFailure<K, U, V, D>> {
+        match self.certify(TriangulationBuildMode::Canonicalizing, Rollback::Caller) {
+            Ok(_) => Ok(self.triangulation.into_verified()),
+            Err(source) => {
+                let storage = self.triangulation.storage;
+                Err(RefinementError::new((storage.tds, storage.kernel), source))
+            }
         }
-
-        let publication = (|| {
-            self.triangulation
-                .normalize_and_promote_positive_orientation()
-                .map_err(
-                    |source| TriangulationBuilderError::OrientationNormalization {
-                        source: Box::new(source),
-                    },
-                )?;
-            self.triangulation
-                .validate_geometric_nondegeneracy()
-                .map_err(|source| TriangulationBuilderError::GeometricNondegeneracy {
-                    source: Box::new(source),
-                })?;
-            self.triangulation
-                .certify_levels_three_four()
-                .map_err(map_certification_error)?;
-            Ok(())
-        })();
-
-        if let Err(source) = publication {
-            return Err(RefinementError::new(self.triangulation.into_tds(), source));
-        }
-        Ok(self.triangulation.into_verified())
     }
 
     /// Consumes the candidate and publishes it only after Levels 1–4 validation.
@@ -161,37 +130,37 @@ where
         mut self,
         build_mode: TriangulationBuildMode,
     ) -> TriangulationBuildWithTopologyEvidence<K, U, V, D> {
+        match self.certify(build_mode, Rollback::Draft) {
+            Ok(evidence) => Ok((self.triangulation.into_verified(), evidence)),
+            Err(source) => Err(RefinementError::new(self.triangulation.into_tds(), source)),
+        }
+    }
+
+    /// Validate in place so each caller can recover the state it owns.
+    fn certify(
+        &mut self,
+        build_mode: TriangulationBuildMode,
+        rollback: Rollback,
+    ) -> Result<TopologyCertificationEvidence, TriangulationBuilderError> {
         let validation_policy = self.selected_validation_policy.unwrap_or_else(|| {
             self.triangulation
                 .topology_guarantee
                 .default_validation_policy()
         });
 
-        if let Err(source) = self
-            .triangulation
+        self.triangulation
             .try_set_validation_policy(validation_policy)
-        {
-            return Err(RefinementError::new(
-                self.triangulation.into_tds(),
-                TriangulationBuilderError::ValidationConfiguration { source },
-            ));
-        }
+            .map_err(|source| TriangulationBuilderError::ValidationConfiguration { source })?;
 
         if build_mode == TriangulationBuildMode::Strict {
-            let topology_evidence = match self
+            return self
                 .triangulation
                 .certify_levels_three_four()
-                .map_err(map_certification_error)
-            {
-                Ok(evidence) => evidence,
-                Err(source) => {
-                    return Err(RefinementError::new(self.triangulation.into_tds(), source));
-                }
-            };
-            return Ok((self.triangulation.into_verified(), topology_evidence));
+                .map_err(map_certification_error);
         }
 
-        let original_tds = self.triangulation.tds.clone_for_rollback();
+        let savepoint = matches!(rollback, Rollback::Draft)
+            .then(|| self.triangulation.tds.begin_rollback_savepoint());
         let publication: Result<TopologyCertificationEvidence, TriangulationBuilderError> =
             (|| {
                 self.triangulation
@@ -213,11 +182,21 @@ where
                 Ok(topology_evidence)
             })();
 
-        let topology_evidence =
-            publication.map_err(|source| RefinementError::new(original_tds, source))?;
-
-        Ok((self.triangulation.into_verified(), topology_evidence))
+        if let Some(savepoint) = savepoint {
+            if publication.is_ok() {
+                self.triangulation.tds.commit_savepoint(savepoint);
+            } else {
+                self.triangulation.tds.rollback_savepoint(savepoint);
+            }
+        }
+        publication
     }
+}
+
+#[derive(Clone, Copy)]
+enum Rollback {
+    Caller,
+    Draft,
 }
 
 fn map_certification_error(source: TriangulationCertificationError) -> TriangulationBuilderError {
@@ -312,12 +291,14 @@ mod tests {
     #[test]
     fn geometrically_degenerate_connectivity_cannot_publish() {
         let vertices = [
-            vertex![0.0, 0.0].unwrap(),
-            vertex![1.0, 0.0].unwrap(),
-            vertex![2.0, 0.0].unwrap(),
+            vertex![0.0, 0.0; data = Box::new(7)].unwrap(),
+            vertex![1.0, 0.0; data = Box::new(7)].unwrap(),
+            vertex![2.0, 0.0; data = Box::new(7)].unwrap(),
         ];
         let simplices = [vec![0, 1, 2]];
         let tds = TdsBuilder::new(&vertices, &simplices).build().unwrap();
+        let (key, vertex) = tds.vertices().next().unwrap();
+        let address = std::ptr::from_ref(vertex.data().unwrap().as_ref());
         let draft = TriangulationDraft::with_topology_context(
             tds,
             AdaptiveKernel::new(),
@@ -325,11 +306,14 @@ mod tests {
             GlobalTopology::DEFAULT,
         );
 
-        assert!(
-            draft
-                .finish(TriangulationBuildMode::Canonicalizing)
-                .is_err()
-        );
+        let restored = draft
+            .finish(TriangulationBuildMode::Canonicalizing)
+            .expect_err("a collinear simplex cannot publish")
+            .into_owner();
+        assert!(std::ptr::eq(
+            address,
+            restored.vertex(key).unwrap().data().unwrap().as_ref()
+        ));
     }
 
     #[test]
@@ -361,7 +345,7 @@ mod tests {
                 if matches!(source.as_ref(), TriangulationRealizationValidationError::DegenerateSimplex { dimension: 2, .. })
         );
 
-        let mut recovered = failure.into_owner();
+        let (mut recovered, _kernel) = failure.into_owner();
         recovered.rollback_savepoint(savepoint);
         assert_eq!(recovered.topology_owner_id(), expected_owner);
         assert_eq!(recovered.generation(), expected_generation);
@@ -408,7 +392,7 @@ mod tests {
                 } if *key == simplex_key && *uuid == simplex_uuid)
         );
 
-        let mut recovered = failure.into_owner();
+        let (mut recovered, _kernel) = failure.into_owner();
         assert_ne!(recovered.generation(), expected_generation);
         assert_ne!(serde_json::to_value(&recovered).unwrap(), expected_snapshot);
         recovered.rollback_savepoint(savepoint);

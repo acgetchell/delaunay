@@ -303,12 +303,11 @@ notebooks = [
 
 [tool.uv]
 required-version = "==0.13.13"
-# RRT's published Semgrep compatibility set, including Python 3.15 Windows wheels.
+# RRT's published compatibility set. Semgrep pins pywin32 on Windows.
 no-build-package = [ "semgrep" ]
 override-dependencies = [
     "jsonschema==4.26.0",
     "mcp==1.30.0",
-    "pywin32==312; sys_platform == 'win32'",
     "tomli==2.5.0",
     "wcmatch==11.2",
 ]
@@ -331,6 +330,7 @@ date-source = "citation"
 inherit-python = true
 inherit-python-tools = true
 inherit-rust = true
+inherit-rust-msrv = true
 
 [tool.research-repo-tools.toolchain.binaries]
 dprint = "0.66.2"
@@ -398,6 +398,12 @@ OpenGrep = [ "delaunay." ]
 config = "semgrep.yaml"
 fixtures = "tests/semgrep"
 namespace = "delaunay."
+# The pull_request_target rule stays local for the reviewed Dependabot caller.
+shared-rules = [
+    "rrt.github-actions.checkout-persist-credentials-false",
+    "rrt.github-actions.github-script-no-expression-interpolation",
+    "rrt.github-actions.uv-sync-locked-in-workflows",
+]
 inline-suppressions = true
 jobs = 1
 target-timeout = 120

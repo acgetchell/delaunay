@@ -703,7 +703,7 @@ mod tests {
     };
 
     use approx::assert_relative_eq;
-    use la_stack::{NonFiniteLocation, NonFiniteOrigin, VectorOperand};
+    use la_stack::{NonFiniteLocation, NonFiniteOrigin, Operand};
 
     use super::*;
 
@@ -934,7 +934,7 @@ mod tests {
             Err(SphericalPointError::AngleComputationFailed { source })
                 if matches!(*source, LaError::NonFinite {
                     location: NonFiniteLocation::VectorOperandEntry {
-                        operand: VectorOperand::Right,
+                        operand: Operand::Right,
                         index: 1,
                         ..
                     },

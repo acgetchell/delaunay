@@ -3,24 +3,42 @@
 import json
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
 import pytest
 from research_repo_tools import process
 
+if TYPE_CHECKING:
+    from io import BytesIO
 import notebook_utils
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_find_repo_root_walks_from_nested_directory(tmp_path: Path) -> None:
+def test_numeric_defaults_are_checked_only_when_selected(monkeypatch: pytest.MonkeyPatch) -> None:
+    key = "DELAUNAY_TEST_DEFAULT"
+    monkeypatch.delenv(key, raising=False)
+    with pytest.raises(ValueError, match="positive"):
+        notebook_utils.positive_int_env(key, 0)
+    for value in (-1.0, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="finite"):
+            notebook_utils.nonnegative_float_env(key, value)
+    monkeypatch.setenv(key, "2")
+    assert notebook_utils.positive_int_env(key, 0) == 2
+    assert notebook_utils.nonnegative_float_env(key, -1.0) == 2.0
+
+
+def test_find_repo_root_walks_from_nested_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = tmp_path / "repo"
     nested = root / "notebooks" / "scratch"
     nested.mkdir(parents=True)
     (root / "Cargo.toml").touch()
     (root / "pyproject.toml").touch()
 
-    assert notebook_utils.find_repo_root(nested) == root
+    assert notebook_utils.find_repo_root(nested) == root.resolve()
+    monkeypatch.chdir(nested)
+    assert notebook_utils.find_repo_root(Path()) == root.resolve()
 
 
 @pytest.mark.parametrize("raw_value", ["0", "-1", "not-an-integer"])
@@ -94,6 +112,50 @@ def test_tracked_figure_path_accepts_only_exact_repo_relative_target(tmp_path: P
     monkeypatch.setenv("NOTEBOOK_FIGURE", "docs/assets/readme/other.png")
     with pytest.raises(ValueError, match="repo-relative path"):
         notebook_utils.tracked_figure_path_from_env("NOTEBOOK_FIGURE", tmp_path, tmp_path / "target/hero.png", expected_relative)
+
+
+@pytest.mark.parametrize("parent", [False, True])
+@pytest.mark.parametrize("relative_link", [False, True])
+def test_tracked_output_rejects_symlinks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parent: bool, relative_link: bool) -> None:
+    relative = Path("figures/hero.png")
+    destination = tmp_path / "unrelated"
+    destination.mkdir()
+    unrelated_file = destination / "hero.png"
+    unrelated_file.write_bytes(b"unrelated")
+    target = tmp_path / relative
+    link = target.parent if parent else target
+    expected = destination if parent else unrelated_file
+    if not parent:
+        target.parent.mkdir()
+    try:
+        link.symlink_to(os.path.relpath(expected, link.parent) if relative_link else expected, target_is_directory=parent)
+    except OSError as error:
+        pytest.skip(f"Cannot create symlinks on this filesystem: {error}")
+    original = link.readlink()
+    monkeypatch.setenv("NOTEBOOK_FIGURE", relative.as_posix())
+    with pytest.raises(ValueError, match="symlink"):
+        notebook_utils.tracked_figure_path_from_env("NOTEBOOK_FIGURE", tmp_path, tmp_path / "scratch.png", relative)
+    assert unrelated_file.read_bytes() == b"unrelated"
+    assert link.is_symlink()
+    assert link.readlink() == original
+    assert link.samefile(expected)
+
+
+def test_hero_publication_preserves_last_png_on_render_failure(tmp_path: Path) -> None:
+    output = tmp_path / "hero.png"
+    output.write_bytes(b"last good hero")
+
+    def interrupted(buffer: BytesIO) -> None:
+        buffer.write(b"partial")
+        msg = "encoding interrupted"
+        raise OSError(msg)
+
+    with pytest.raises(OSError, match="encoding interrupted"):
+        notebook_utils.publish_hero_png(output, interrupted)
+    assert output.read_bytes() == b"last good hero"
+    png = b"\x89PNG\r\n\x1a\nfixture"
+    notebook_utils.publish_hero_png(output, lambda buffer: buffer.writelines([png]))
+    assert output.read_bytes() == png
 
 
 def test_delaunay_command_prefix_uses_configured_relative_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1,6 +1,8 @@
 """Consumer policy integrations with the published research-repo-tools APIs."""
 
+import errno
 import json
+import os
 import subprocess
 import sys
 import tomllib
@@ -65,8 +67,26 @@ def test_profile_capture_retains_consumer_labels_and_native_declarations(monkeyp
 
 @pytest.mark.parametrize(
     "manifest",
-    [None, "[package\n", "[package]\nname = 'delaunay'\n", "[package]\nversion = 123\n", "[package]\nversion = ''\n"],
-    ids=["missing", "malformed", "missing-version", "invalid-version-type", "empty-version"],
+    [
+        None,
+        "[package\n",
+        "[package]\nname = 'delaunay'\n",
+        "[package]\nversion = 123\n",
+        "[package]\nversion = ''\n",
+        "[package]\nversion = '0.8.3'\n",
+        "[package]\nname = 'delaunay'\nversion = 123\n",
+        "[package]\nname = 'delaunay'\nversion = ''\n",
+    ],
+    ids=[
+        "missing",
+        "malformed",
+        "missing-version",
+        "unnamed-invalid-version",
+        "unnamed-empty-version",
+        "missing-name",
+        "invalid-version-type",
+        "empty-version",
+    ],
 )
 def test_profile_metadata_cli_rejects_invalid_manifest_before_capture(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], manifest: str | None
@@ -91,7 +111,7 @@ def test_profile_metadata_cli_rejects_invalid_manifest_before_capture(
     assert "delaunay-profile-metadata:" in captured.err
     expected_path = repr(str(manifest_path)) if manifest is None else str(manifest_path)
     assert expected_path in captured.err
-    assert "No such file" in captured.err if manifest is None else "package.version" in captured.err
+    assert os.strerror(errno.ENOENT) in captured.err if manifest is None else "package.version" in captured.err
     assert "Traceback" not in captured.err
 
 
@@ -100,7 +120,7 @@ def test_profile_metadata_cli_reports_failure_and_cleans_temporary_configuration
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], stage: str
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "Cargo.toml").write_text('[package]\nversion = "0.8.3"\n', encoding="utf-8")
+    (tmp_path / "Cargo.toml").write_text('[package]\nname = "delaunay"\nversion = "0.8.3"\n', encoding="utf-8")
     (tmp_path / "tooling").mkdir()
     (tmp_path / "tooling/profiling-inputs.toml").write_bytes((ROOT / "tooling/profiling-inputs.toml").read_bytes())
     output = tmp_path / "profiling-results/environment.json"

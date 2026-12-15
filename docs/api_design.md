@@ -77,10 +77,10 @@ Each proof transition has one public fluent builder. `TriangulationBuilder`
 defaults to non-mutating Levels 3–4 certification; `.canonicalizing()` selects
 transactional orientation normalization before that proof. Strict success preserves owner identity, generation, simplex
 ordering, and avoids a rollback snapshot. Canonicalizing success may normalize
-simplex orientation and advance the structural generation, so canonicalizing mode keeps a
-storage-linear snapshot and restores the exact input TDS on failure. Both modes
-share the same final Levels 3–4 certification implementation and return the
-unchanged input TDS on failure.
+simplex orientation and advance the structural generation. A rollback journal
+records the original structure of touched simplices. Both modes use the same
+final Levels 3–4 certification, preserve payloads without cloning them, and
+return the unchanged input TDS on failure.
 
 `DelaunayRefinementBuilder` likewise defaults to strict Level 5 certification.
 `.repair_by_flips()` changes its type state and enables `.max_flips(...)` and

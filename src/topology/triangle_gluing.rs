@@ -344,13 +344,33 @@ impl TriangleGluing {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::topology::triangle_gluing::{Edit, TriangleGluing, TriangleGluingError};
-    /// # fn apply_and_reverse(gluing: &mut TriangleGluing, edit: Edit)
-    /// # -> Result<(), TriangleGluingError> {
+    /// use delaunay::prelude::topology::triangle_gluing::{
+    ///     Cells, Edit, Edge, EdgeId, EdgeUse, Triangle, TriangleGluing, TriangleGluingError,
+    ///     TriangleId, VertexId,
+    /// };
+    /// # fn main() -> Result<(), TriangleGluingError> {
+    /// let vertices = [VertexId(0), VertexId(1), VertexId(2)];
+    /// let [a, b, c] = vertices;
+    /// let edges = [
+    ///     Edge { id: EdgeId(0), endpoints: [a, b] },
+    ///     Edge { id: EdgeId(1), endpoints: [b, c] },
+    ///     Edge { id: EdgeId(2), endpoints: [c, a] },
+    /// ];
+    /// let insert = Cells {
+    ///     vertices: vertices.to_vec(),
+    ///     edges: edges.to_vec(),
+    ///     triangles: vec![Triangle {
+    ///         id: TriangleId(0),
+    ///         sides: edges.map(|edge| EdgeUse { edge: edge.id, reversed: false }),
+    ///     }],
+    /// };
+    /// let mut gluing = TriangleGluing::try_new(Cells::default())?;
     /// let original = gluing.clone();
+    /// let edit = Edit { remove: Cells::default(), insert };
     /// let reverse = gluing.try_apply(edit)?;
+    /// assert_eq!(gluing.components().len(), 1);
     /// gluing.try_apply(reverse)?;
-    /// assert_eq!(*gluing, original);
+    /// assert_eq!(gluing, original);
     /// # Ok(())
     /// # }
     /// ```

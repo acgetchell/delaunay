@@ -1,12 +1,11 @@
 # Documentation
 
-This directory contains current (non-historical) documentation for the `delaunay` crate.
-
-Historical design notes, investigations, and completed optimization roadmaps live under
-`docs/archive/`.
+These guides describe the current `delaunay` crate. Follow
+[GitHub issues](https://github.com/acgetchell/delaunay/issues) for planned work and release tracking.
 
 ## Start here
 
+- [Migrating from earlier versions](MIGRATING.md) covers import changes, dependency upgrades and validation behavior.
 - [`scientific_basis.md`](scientific_basis.md): API selection, scientific scope, assumptions, and method/source map.
 - [`archive/ARTIFACT.md`](archive/ARTIFACT.md): v0.8.0 reviewer reproduction paths, claim map, evidence, and limits.
 - [`../examples/README.md`](../examples/README.md): public-workflow coverage across runnable Rust examples and notebooks.
@@ -27,16 +26,17 @@ Historical design notes, investigations, and completed optimization roadmaps liv
 - [`invariants.md`](invariants.md): theoretical background and rationale for the topological and geometric invariants.
 - [`numerical_robustness_guide.md`](numerical_robustness_guide.md): robustness strategies, kernels, and retry/repair behavior.
 - [`orientation_spec.md`](orientation_spec.md): coherent combinatorial and geometric orientation specification.
-- [`insertion_rollback_performance.md`](insertion_rollback_performance.md): construction and rejected-insertion measurements across the journal transition.
 - [`performance_current.md`](performance_current.md): most recently promoted release benchmark comparison and provenance.
+- [Retained performance runs](performance-runs/README.md) list the complete benchmark evidence.
 - [`performance.md`](performance.md): legacy v0.8.0 benchmark report with limited provenance.
-- [`property_testing_summary.md`](property_testing_summary.md): property-based testing with proptest (where tests live, how to run).
+- The [property test guide](../tests/README.md#property-tests) lists randomized invariants and explains how to reproduce a failure.
 - [`../benches/README.md`](../benches/README.md): benchmark suites, perf-profile workflow, release summaries, and canary sizes.
 - [`RELEASING.md`](RELEASING.md): release workflow (changelog + benchmarks + publish).
+- [Upstream integration](dev/upstream_integration.md) explains which changes belong in la-stack, RRT or Delaunay.
 - [`dev/TUNING-PERFORMANCE.md`](dev/TUNING-PERFORMANCE.md): benchmark-before/after workflow for performance changes.
-- [`roadmap.md`](roadmap.md): current follow-up work and deferred features.
 
 ## Templates and archive
 
-- `archive/`: historical documentation only, including completed investigations and retired task snapshots.
-- `templates/`: tooling templates (e.g., changelog templates).
+- [Archive](archive/) preserves completed investigations and retired task snapshots.
+- [Performance archive](archive/performance/) includes insertion rollback measurements and historical kernel comparisons.
+- [Templates](templates/README.md) describe changelog generation and formatting.

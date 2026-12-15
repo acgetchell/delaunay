@@ -13,7 +13,7 @@ use delaunay::prelude::construction::{
     ConstructionOptions, DelaunayTriangulation, InsertionOrderStrategy, TopologyGuarantee,
 };
 use delaunay::prelude::geometry::*;
-use delaunay::try_vertices_from_points;
+use delaunay::vertices_from_points;
 use std::collections::HashSet;
 
 #[cfg(feature = "diagnostics")]
@@ -46,7 +46,7 @@ fn test_vertex_preservation_with_duplicates_3d() {
         // Duplicate coordinate
         Point::try_new([0.0, 0.0, 0.0]).expect("finite point coordinates"),
     ];
-    let vertices = try_vertices_from_points(&points).expect("finite point coordinates");
+    let vertices = vertices_from_points(&points);
 
     let input_coords: HashSet<_> = vertices.iter().map(|v| *v.point()).collect();
     diag_debug!(
@@ -109,7 +109,7 @@ fn test_vertex_preservation_without_duplicates_3d() {
         Point::try_new([0.0, 0.0, 1.0]).expect("finite point coordinates"),
         Point::try_new([0.5, 0.5, 0.5]).expect("finite point coordinates"),
     ];
-    let vertices = try_vertices_from_points(&points).expect("finite point coordinates");
+    let vertices = vertices_from_points(&points);
 
     let dt = DelaunayTriangulation::builder(&vertices)
         .topology_guarantee(TopologyGuarantee::PLManifold)
@@ -166,7 +166,7 @@ fn test_vertex_preservation_many_duplicates_3d() {
         points.push(base_point);
     }
 
-    let vertices = try_vertices_from_points(&points).expect("finite point coordinates");
+    let vertices = vertices_from_points(&points);
 
     let unique_coords: HashSet<_> = vertices.iter().map(|v| *v.point()).collect();
     let unique_coords_len = unique_coords.len();

@@ -14,18 +14,21 @@ Agents must run appropriate checks after modifying code.
 - [Justfile Usage](#justfile-usage)
 - [Formatting](#formatting)
 - [Linting](#linting)
+  - [Semgrep](#semgrep)
 - [Documentation Validation](#documentation-validation)
 - [Full CI Validation](#full-ci-validation)
+- [Test Selection](#test-selection)
+- [Slow Correctness Tests](#slow-correctness-tests)
 - [Benchmark Profiles](#benchmark-profiles)
 - [Examples](#examples)
 - [Spell Checking](#spell-checking)
 - [Notebook Validation](#notebook-validation)
+- [Paper Build](#paper-build)
 - [Markdown Checks](#markdown-checks)
 - [TOML Checks](#toml-checks)
 - [YAML Checks](#yaml-checks)
 - [Shell Script Validation](#shell-script-validation)
 - [JSON Validation](#json-validation)
-- [Paper Build](#paper-build)
 - [CITATION.cff Validation](#citationcff-validation)
 - [GitHub Actions Validation](#github-actions-validation)
 - [Dependency and Secret Scanning](#dependency-and-secret-scanning)
@@ -270,7 +273,8 @@ The Cargo override advances requirements and lockfiles for the root and isolated
 run `deps update-python --all-projects --adopt-supplier tooling` from the isolated
 locked tooling group. The updater discovers compatible published RRT releases,
 advances the source declaration and exact requirements with their existing extras,
-and inherits the supplier's Rust channel. With no eligible release it keeps
+and synchronizes the Rust toolchain and root Cargo MSRV with the supplier's channel.
+With no eligible release it keeps
 the current supplier and continues dependency maintenance. The same run updates dev pins,
 preserves included tooling constraints and intentional ranges, refreshes the entire
 `uv.lock`, and explicitly syncs dev with managed Rust available, including when
@@ -280,10 +284,9 @@ preserves included tooling constraints and intentional ranges, refreshes the ent
 locks. Python updates preserve configured source/constraint policy, reject retained
 package downgrades, and restore selected Python projects on failure. Use the
 [shared Python adopter][rrt-dependency-updates] for supplier selection and recovery.
-Review the independently pinned release launchers and Dependabot workflow commit
-against the new release. When the Rust channel advances, reconcile the Cargo and
-Clippy MSRV declarations and active MSRV documentation. The same
-guide covers attested promotion of a temporary exact Git pin back to PyPI.
+That guide also covers attested promotion of a temporary exact Git pin back to
+PyPI. Complete the [upstream integration checks](upstream_integration.md#dependency-upgrades)
+for the release launchers, workflow revisions and MSRVs.
 `deps update-tools` is the separate
 legacy interface for user-installed tools; this repository uses managed TOML pins.
 
@@ -368,6 +371,34 @@ configurations. This intentionally includes the all-targets, all-features
 surface uploaded by the PR Clippy SARIF workflow, so `just ci` fails locally on
 the same warning classes that would become GitHub code-scanning annotations.
 
+### Semgrep
+
+`just semgrep-validate` uses the verified scanner to validate local and selected
+shared rules. It runs in `just check` and portable CI and can contact the Semgrep
+registry for rule linting. `just semgrep` scans explicit repository rule scopes, including Rust, Python,
+workflow YAML, documentation, and notebooks. Shared enumeration
+keeps tracked Python and Rust tests visible to both local validation and the
+hosted SARIF workflow. The paired reports require complete selected-input
+coverage and matching active findings. Deliberate violations
+under `tests/semgrep/` remain excluded from repository scans and are exercised
+only by `just semgrep-test`. Workflow and composite-action references retain
+independent full-SHA and readable-comment checks. The scan and fixture recipes enable
+`--rust-docs`, using the installed shared extractor and aggregate report checks.
+Rust source and usage-documentation fences add numerical-safety checks;
+production-only policies retain their native scopes. Design/policy fragments
+and archives retain native/prose coverage, with the added extraction exclusions
+declared in `tool.research-repo-tools.semgrep.rustdoc-exclude`. Fixtures retain mixed native,
+prose and extracted-code assertions. See the
+[archived Rustdoc scan evidence](../archive/tooling_adoption.md#aggregate-rustdoc-adoption-boundary).
+
+A failed scan retains the previous valid report pair and writes
+`<output>.attempt.json` with `published: false`; those retained reports describe
+the previous attempt. The hosted SARIF workflow uploads only a pair newly
+published by its current attempt, then fails on any nonzero scan status. A valid
+scan with findings publishes current reports and remains a failure. The workflow
+uses the shared `require_current_reports` digest/inventory check before upload.
+The pinned package provides representation scopes and failure retention.
+
 ---
 
 ## Documentation Validation
@@ -408,123 +439,29 @@ current-version changelog heading whose date matches `CITATION.cff`.
 
 ## Full CI Validation
 
-Run full CI after iterative review and fixes, as part of the PR push gate and
-release validation:
+Run `just ci` for the [PR push gate](#local-coderabbit-review) and release
+validation. Use `just --jobs 1 ci` to run the same graph serially.
 
-```bash
-just ci
-```
+1. Prepare the locked environment, run `just check` and lint Python fixtures.
+2. On macOS, [verify canonical figures](#notebook-validation). Ordinary
+   notebook checks are lint-only.
+3. Build [packaged public Rustdoc](#documentation-validation) with default
+   and all features.
+4. Run `just test-python` alongside a sequential lane of `just test-rust`,
+   `just bench-compile` and `just examples`.
 
-Setup, policy checks, canonical figure generation and packaged public docs
-finish before the complete Python suite overlaps the remaining Rust work.
-All operations sharing the checkout's Cargo outputs stay in one sequential
-lane. Use `just --jobs 1 ci` for the same complete graph without overlap.
-Hosted CI uses independent workspaces for its four native stages; see
-[`ci_validation.md`](ci_validation.md) for their owners and cache boundaries.
-
-This runs:
-
-- formatting checks
-- justfile formatting checks
-- GitHub Actions checks
-- Markdown checks
-- release-version reference synchronization
-- `Cargo.toml`/`Cargo.lock` synchronization
-- JSON/TOML/YAML/CFF checks
-- Python formatting, full-policy lint, and type checks across tracked and new sources
-- direct Python Semgrep fixture lint
-- notebook hygiene and native notebook code checks
-- canonical validation-figure currentness on macOS
-- shell script formatting and lint checks
-- Rust core lint, documentation, and Semgrep checks
-- packaged public Rustdoc with default and all features
-- benchmark harness compile checks
-- Rust lib unit tests
-- Rust doctests
-- Rust release integration tests
-- Python tests
-- example builds
+See [CI validation](ci_validation.md#validator-ownership) for the hosted
+equivalents, required checks and cache boundaries.
 
 ---
 
-## Benchmark Profiles
+## Test Selection
 
-For performance-sensitive code changes, follow
-[`TUNING-PERFORMANCE.md`](TUNING-PERFORMANCE.md): benchmark before editing, add a benchmark
-when none covers the hot path, benchmark after editing, and preserve
-scientific invariants throughout. Benchmark output is only evidence when the
-measured workflow maintains its triangulation, predicate, topology, and
-diagnostic invariants.
-
-`just ci` is the comprehensive error-catching validation path used by GitHub
-Actions. It composes environment setup, `just check`, `just python-fixture-lint`,
-the canonical figure check, and `just doc-package-check`, then overlaps
-`just test-python` with a sequential `just test-rust`, `just bench-compile`,
-and `just examples` lane. `rust-core-check` covers
-formatting, all-targets Clippy, rustdoc, and Semgrep; `unused-deps` checks direct
-Cargo dependency hygiene; `test-rust` composes unit, integration, CLI, doctest,
-and feature-only buckets; `notebook-check` validates notebooks without executing them.
-Routine notebook checks are lint-only. On macOS, `just ci` also executes only
-the validation notebook through `validation-doc-figures-check`, regenerating
-under `target/` and failing when tracked canonical figures are stale. Execute
-other notebooks deliberately with `just notebook-execute` or use a named
-artifact-refresh recipe. There is no aggregate recipe that executes every
-notebook.
-
-`just semgrep` scans explicit repository rule scopes, including Rust, Python,
-workflow YAML, documentation, and notebooks. Shared enumeration
-keeps tracked Python and Rust tests visible to both local validation and the
-hosted SARIF workflow. The paired reports require complete selected-input
-coverage and matching active findings. Deliberate violations
-under `tests/semgrep/` remain excluded from repository scans and are exercised
-only by `just semgrep-test`. Workflow and composite-action references retain
-independent full-SHA and readable-comment checks. Both Semgrep recipes enable
-`--rust-docs`, using the installed shared extractor and aggregate report checks.
-Rust source and usage-documentation fences add numerical-safety checks;
-production-only policies retain their native scopes. Design/policy fragments
-and archives retain native/prose coverage, with the added extraction exclusions
-declared in `tool.research-repo-tools.semgrep.rustdoc-exclude`. Fixtures retain mixed native,
-prose and extracted-code assertions. See the
-[scope and consumer evidence](tooling_adoption.md#aggregate-rustdoc-adoption-boundary).
-
-A failed scan retains the previous valid report pair and writes
-`<output>.attempt.json` with `published: false`; those retained reports describe
-the previous attempt. The hosted SARIF workflow uploads only a pair newly
-published by its current attempt, then fails on any nonzero scan status. A valid
-scan with findings publishes current reports and remains a failure. The workflow
-uses the shared `require_current_reports` digest/inventory check before upload.
-The pinned package provides representation scopes and failure retention.
-
-`just test` is tests-only. `test-integration-compile` is an explicit no-run
-smoke recipe for cases where a compile-only check is the desired validator; do
-not run it before `test-integration` unless you intentionally want a separate
-compile-only pass. `test-unit` runs lib unit
-tests in both debug and release profiles so debug assertions and default
-overflow checks remain covered. The nextest `debug` profile preserves the
-default 10-second watchdog, with 60-second overrides for the two periodic
-builder cases whose debug exact-geometry cost is platform-sensitive and the
-optimized 5D intersection agreement checks, which can reach that boundary on
-hosted runners. The bounded randomized 6D intersection agreement check and
-randomized 5D full-report agreement check have the same focused override across
-platforms. The translated 5D and complete 6D exact
-SoS expansion checks, including the D=6 adaptive-kernel checks that repeat the
-complete expansion, also have a focused 60-second override because their
-irreducible cold-path work can cross the default boundary on hosted runners.
-`test-integration` runs a focused release-profile nextest bucket. Selected 4D
-property families retain that default coverage with a cross-platform 60-second
-override because their release runtimes can reach the 10-second boundary on
-hosted Linux and Windows runners. Coverage retains its five-minute instrumented
-budget for these properties. The 5D local-neighbor repair guardrail has a focused
-platform-neutral 60-second override. The cospherical 3D `OnSuspicion` sequence property has
-a focused cross-platform 60-second override for the same hosted-runner boundary.
-The isolated downstream checkpoint fixture has a focused 120-second override
-because it compiles a standalone crate in a separate target directory to prove
-that Cargo feature unification does not supply `serde_json/float_roundtrip`.
-The deterministic 5D SoS in-sphere property has a cross-platform 60-second
-override because its two complete exact expansions per generated case can also
-cross that boundary on hosted runners. Unaffected tests keep the normal budget.
-`test-cli` owns the feature-gated binary unit and CLI integration tests, and
-`test-rust` composes every Rust test class once.
+Use the [validation matrix](#validation-command-selection) for focused commands.
+`just test-integration-compile` is a compile-only check. Skip it when running
+`just test-integration`, which already builds the release targets.
+The [testing guidelines](testing.md#test-commands) explain the routine buckets,
+nextest profiles and timeout exceptions.
 
 `test-features` composes `test-unit-features`, `test-doc-features`, and
 `test-allocation`. The unit and doctest lanes use
@@ -539,219 +476,7 @@ the public `allocation_api` integration target with `count-allocations`.
 The hosted `ci-rust-tests` stage reaches all three feature lanes once through
 `test-features`; local `just ci` reaches them through `test-rust`.
 
-The LLVM-instrumented coverage profile retains its 300-second default watchdog.
-The exact 20-point 4D exterior-insertion regression has a 900-second override
-after reaching that watchdog in the parallel Linux coverage suite; its complete
-input and per-prefix realization and empty-sphere assertions remain enabled.
-The compact `T^3` builder case that validates topology and Delaunay has a
-1,800-second override; the reversed-input and orientation-reversing-map cases
-retain their 1,200-second overrides for periodic-image construction.
-
-```bash
-just ci
-just test
-just rust-core-check
-just test-rust
-just notebook-check
-just bench-compile
-```
-
-Performance workflows use the following command surface. Commands that perform
-measurements use the `perf` profile; `performance-doc` and
-`performance-readme` only consume retained evidence:
-
-```bash
-just bench
-just bench-ci
-just bench-latest
-just bench-preflight
-just bench-latest-vs-last
-just bench-compare [baseline] [suite] [scope]
-just bench-save-baseline v0.7.8
-just performance-local
-just performance-github-assets
-just performance-release
-just performance-doc
-just performance-readme
-just bench-perf-summary
-just bench-pachner-stress
-cargo bench --profile perf --bench ci_performance_suite
-```
-
-The `perf` profile inherits from release and restores ThinLTO with one codegen
-unit. Use it for measured benchmark output; `just ci` does not need it to catch
-compile, lint, test, documentation, example, or benchmark-harness build errors.
-Use `just bench-smoke` for the public API fixture preflight without statistical
-sampling; it produces no performance data.
-
-The explicit slow suite (`just bench all`), `just bench-compile`, and the
-benchmark compile step inside `just ci` enable
-`--features bench`; `just bench all` additionally enables `count-allocations` so feature-gated benchmark fixtures and benchmark-only
-dependencies are compiled.
-
-Use `just pachner-stress [attempts] [validate_every] [mode]` for the manual 3D+4D
-direct Pachner diagnostic run through the opt-in `pachner-stress` binary. This
-aggregate recipe accepts only those three parameters and fixes the 3D and 4D
-workloads at 9,000 and 1,000 vertices, respectively. To change a vertex count,
-use the dimension-specific `just pachner-stress-3d [attempts] [vertices]
-[validate_every] [output_dir] [mode]` or `just pachner-stress-4d [attempts]
-[vertices] [validate_every] [output_dir] [mode]` recipe; their `vertices`
-parameters default to 9,000 and 1,000, respectively. All three recipes default
-to 100 workload steps with progress every 10 steps, write progress CSV plus
-summary JSON under `target/pachner_stress/`, and keep parseable stdout
-stage/report/progress lines so long workloads can be diagnosed without making
-the workflow part of routine CI. These direct stress recipes currently validate
-topology scope only (Levels 1-3); the large Level 4 realization overlap scan is
-deferred to the dedicated realization-validation work. The `pachner-stress`
-binary supports `round-trip` and `random-walk` modes; `round-trip` is the
-default. The existing `--attempts` flag counts forward/inverse pairs in
-`round-trip` mode and candidate/proposal cycles in `random-walk` mode. Schema
-version 2 reports configured/completed steps separately from actual proposal
-attempts and accepted mutations, and computes interim acceptance over completed
-proposals. Use
-`just bench-pachner-stress` when Criterion timing statistics for stable 4D move
-and inverse fixtures are needed.
-
-Some repair benchmarks need feature-gated fixtures that deliberately construct
-invalid-but-structurally-coherent topology. Run those harnesses with
-`--features bench`; the `bench` feature exists only for benchmark fixtures and
-benchmark-only dependencies, and must not expose normal construction escape
-hatches:
-
-```bash
-cargo bench --profile perf --features bench --bench pl_manifold_repair -- --noplot
-```
-
-Use `just perf-large-scale-smoke [max_secs]` for a coarse local wall-clock guard
-over the release-mode large-scale debug harness. The recipe owns its distinct
-2D-5D workloads of 32,000, 9,000, 1,000, and 160 vertices, respectively, and
-selects construction-only validation (Levels 1-3 plus Level 5). It caps each test
-runtime at 180 seconds for 4D and 60 seconds for the other dimensions by
-default. An explicit `max_secs` applies to every dimension. The guard reports
-all failing dimensions before exiting. Use its wall times to catch obvious
-local drift before pushing Rust or benchmark changes. Use the Criterion
-measurements below for baseline comparisons.
-
-Use `just bench-latest` from the release PR branch after measured inputs change,
-then `just bench-perf-summary` to regenerate `benches/PERFORMANCE_RESULTS.md`.
-The summary recipe only renders retained, validated measurements, including
-their source, host, completion time, construction metadata and simplex counts.
-It fails on missing or incompatible evidence without starting benchmarks.
-Repeated rendering of the same evidence produces the same report.
-
-`just bench`, `just bench-ci`, and `just bench-latest` select the same public API
-plan covering `ci_performance_suite`, `circumsphere_containment`, and `locate`.
-The local release acquisition uses these targets. Internal predicate-path, realization-component,
-repair, allocation, and large-scale diagnostics are opt-in through a selected
-benchmark target or `just bench all`. The profiling workflow is manual-only,
-with one timing or allocation run per dispatch. Normal correctness tests remain
-independent of this benchmark selection.
-
-Use `just bench-latest` when you need the curated release-signal Criterion
-suite for local saved-baseline comparisons. The recipe executes the immutable
-target/section/group plan in `tooling/python/benchmark_utils.py`, leaving
-`target/criterion/new` data suitable for `just bench-compare`. The release acquisition and strict summary generation consume that same plan. The manual
-`topology_guarantee_construction` suite remains
-available through `just bench-save-baseline <tag> topology` and
-`cargo bench --locked --profile perf --bench topology_guarantee_construction`. Save the previous release
-signal as `last` with `just bench-save-baseline last` from the baseline
-checkout, or save an explicit baseline name with the same recipe. Use
-`just performance-local` when you want the tool to manage isolated
-baseline/current source exports.
-
-Saved baseline names must start with an ASCII letter or digit and contain only
-ASCII letters, digits, dots, underscores, or hyphens. Names must be distinct
-without regard to case across the saved samples; `new`, `base`, `change`, and
-`report` are reserved. Conflicting existing names are rejected before discovery
-or sampling with a rename diagnostic, leaving the previous output unchanged.
-
-`just bench-preflight [bench_timeout]` executes fixture setup and one operation
-for every case in every curated target using Criterion `--test`, without
-sampling, saved baselines, or measurement sidecars. Its default and maximum
-per-target ceiling is 600 seconds including compilation. `bench-latest` and
-other callers of the release plan complete all preflights before sampling the
-first target. Fatal benchmark errors always print to stderr without requiring
-`bench-logging` or an enabled tracing subscriber.
-
-`just release-stage` attaches the signed crate, original benchmark archive, policy and acceptance to the captured draft.
-`just release-benchmarks TAG` dispatches hosted verification of those exact assets. After a lost response, recover the original run with
-`--recover-run RUN_ID`. [Release steps and recovery](../RELEASING.md#28-stage-the-crate-and-benchmark-assets)
-
-Manual `just bench-latest` runs use a 30-minute timeout for each target unless
-an override is supplied. Fresh runs use a private output tree and publish to
-`target/criterion` after validation, preserving named baselines. Discovery and scientific
-preflight precede sampling, and saved baselines are checked against the fresh
-raw files before evidence is retained. Paired `performance-release` discovery
-has a 30-minute ceiling per target; each phase gate and native timing command
-has a six-hour ceiling. Both gates complete before either phase is timed.
-The hosted verifier uses only retained measurements. A local acquisition timeout
-invalidates that phase; use the original checkpoint recovery procedure rather
-than treating partial Criterion output as release evidence.
-
-```bash
-# In the baseline checkout, usually the previous release:
-just bench-save-baseline last
-
-# In the current checkout:
-just bench-latest-vs-last
-just bench-compare last
-```
-
-If you saved the baseline with an explicit release tag instead, pass that tag
-to the report step, for example `just bench-compare v0.7.8`.
-
-Use lower-level `uv run --locked benchmark-utils bench-compare --scope all-benches` only
-when you explicitly want an exploratory report over every Criterion result
-already present under `target/criterion/`.
-
-Use `just performance-local [release-signal|topology]` for paired acquisition
-with read-only source exports. The default release-signal plan overlays the current
-harness onto both library revisions; the topology plan preserves each native
-harness. The release-signal schema-6 schedule declares one sequential trial
-and retains complete-run/v5 evidence; topology remains schema 4. Both retain
-original source provenance, independent discovery/gates/counts and exact raw samples.
-Outputs include `target/bench-reports/performance.run.json`, its
-`.evidence.json` envelope and a Markdown report. Incompatible identities retain
-absolute/one-sided results and suppress ratios.
-
-For release documentation, run `just performance-prepare` before
-`just performance-release`. Preparation captures independent release/ref
-assertions. The release acquisition freezes its digest and publication receipt in the original external owner before strict report promotion.
-Keep exclusive access to that directory through the release. Restore any `RRT_RELEASE_ACQUISITION` override when starting a new shell.
-`performance-resume` resumes the original checkpoint. `performance-capture`
-and `performance-promote` retry retention/rendering without collecting timings.
-`just performance-readme --preview` previews the separately published README
-selection. `just performance-readme` updates the README and selected CSV. `just performance-doc`
-rerenders the retained current complete run without timing. Explicit new scratch
-pairs can be promoted with `--payload PATH --manifest PATH`. Commands use the
-consumer declarations under `tooling/`. The paired workflows do not fetch tags
-or change Git state by default.
-
-The release-signal declaration matches the v0.8.3+ native inventory. Prepare
-regular releases after advancing the package version beyond the latest
-published release.
-
-New report history lives under `docs/performance-runs/` with current report
-`docs/performance_current.md`. Existing `docs/performance.md`, prior archives
-and old evidence remain byte-identical. Historical Delaunay asset inspection
-still uses `just performance-github-assets [CURRENT BASELINE]`, retaining
-original host/session metadata and suppressing ratios for separate hosted runs.
-The published archive is bound to the captured release ID and tag commit. Scientific single-run
-summaries, construction diagnostics and saved-baseline checks retain their
-adapter for historical evidence that predates the shared benchmark-series contract.
-
-Before pushing Rust or benchmark changes, run the performance smoke guard
-alongside the PR push gate:
-
-```bash
-just perf-large-scale-smoke
-```
-
-For performance-sensitive changes and PR-ready work, also run:
-
-```bash
-just performance-local
-```
+---
 
 ## Slow Correctness Tests
 
@@ -772,17 +497,119 @@ run. When adding or removing a gate, compare nextest discovery with and without
 `--features slow-tests` so the slow-only case is demonstrably owned by this
 lane.
 
-`just performance-local` measures the current checkout and the latest published stable
-release freshly on this machine, retaining evidence under `target/bench-reports/`.
-The CI performance job uses the same command and retains the same JSON pair. It
-fails on execution or invalid evidence, and reports descriptive timing changes without
-an arbitrary regression threshold. It suppresses ratios for differing harnesses,
-measurement plans, toolchains, confidence levels, or host identities.
+---
 
-The text-baseline, cached-ref, artifact-polling and threshold commands are retired.
-For a chosen saved Criterion baseline, use `just bench-save-baseline <name>` and
-`just bench-compare <name>`; review workload identity before interpreting those
-lower-level diagnostic comparisons.
+## Benchmark Profiles
+
+Follow the [tuning workflow](TUNING-PERFORMANCE.md) for before/after evidence
+and [select a benchmark](../../benches/README.md#selection-guide) by workload.
+Use the `perf` profile for measurements. It inherits from release and restores
+ThinLTO with one codegen unit. Keep scientific checks intact in every run.
+
+| Goal | Command |
+|------|---------|
+| Compile harnesses without sampling | `just bench-compile` |
+| Check public API fixtures once | `just bench-smoke` (alias for `just bench-preflight`) |
+| Measure the curated public API plan | `just bench`, `just bench-ci` or `just bench-latest` |
+| Run the full diagnostic suite | `just bench all` |
+| Measure one target | `cargo bench --profile perf --bench <name>` |
+| Compare this checkout with the latest stable release | `just performance-local` or `just performance-local topology` |
+| Render the retained single-run summary | `just bench-perf-summary` |
+| Inspect published archives | `just performance-github-assets [CURRENT BASELINE]` |
+
+`just bench-compile`, its `just ci` step and `just bench all` enable `bench` and
+`count-allocations` so the allocation harness always links its measurement code.
+
+Use the [Pachner stress recipes](../../benches/README.md#pachner-stress) for
+direct diagnostics or stable Criterion fixtures. The aggregate command takes
+`[attempts] [validate_every] [mode]`. The `-3d` and `-4d` recipes accept
+`[attempts] [vertices] [validate_every] [output_dir] [mode]`.
+
+Some repair benchmarks need feature-gated fixtures that deliberately construct
+invalid-but-structurally-coherent topology. Run those harnesses with
+`--features bench`; the `bench` feature exists only for benchmark fixtures and
+benchmark-only dependencies, and must not expose normal construction escape
+hatches:
+
+```bash
+cargo bench --profile perf --features bench --bench pl_manifold_repair -- --noplot
+```
+
+Before pushing Rust or benchmark changes, run `just perf-large-scale-smoke`
+alongside the [push gate](#local-coderabbit-review). See the
+[workloads and time limits](../../benches/README.md#profiles-and-local-guards).
+For performance-sensitive changes and PR-ready work, also run `just performance-local`.
+
+### Single runs and saved baselines
+
+Use `just bench-latest` after measured inputs change. It runs
+`ci_performance_suite`, `circumsphere_containment` and `locate`.
+`just bench-perf-summary` only renders retained, validated measurements into
+`benches/PERFORMANCE_RESULTS.md`. Missing or incompatible evidence fails the
+render. For the manual topology suite, use `just bench-save-baseline <tag> topology`.
+
+`just bench-preflight [bench_timeout]` executes fixture setup and one operation
+for every case in every curated target using Criterion `--test`, without
+sampling, saved baselines, or measurement sidecars. Its default and maximum
+per-target ceiling is 600 seconds including compilation. `bench-latest` and
+other callers of the release plan complete all preflights before sampling the
+first target. Fatal benchmark errors always print to stderr without requiring
+`bench-logging` or an enabled tracing subscriber.
+
+Manual `just bench-latest` runs allow 30 minutes per target by default.
+After discovery, preflight and sampling, the runner checks saved baselines
+against the fresh raw files before publishing from a private tree to
+`target/criterion`. Preserve that directory between the two revisions.
+
+```bash
+# At the baseline revision
+just bench-save-baseline last
+
+# At the current revision, measure and compare with last
+just bench-latest-vs-last
+
+# Render the comparison again without measuring
+just bench-compare last
+```
+
+Saved baseline names must start with an ASCII letter or digit and contain only
+ASCII letters, digits, dots, underscores, or hyphens. Names must be distinct
+without regard to case across the saved samples; `new`, `base`, `change`, and
+`report` are reserved. Conflicting existing names are rejected before discovery
+or sampling with a rename diagnostic, leaving the previous output unchanged.
+
+If you saved the baseline with an explicit release tag instead, pass that tag
+to the report step, for example `just bench-compare v0.7.8`.
+
+Use lower-level `uv run --locked benchmark-utils bench-compare --scope all-benches` only
+when you explicitly want an exploratory report over every Criterion result
+already present under `target/criterion/`.
+
+### Paired comparisons and release reports
+
+`just performance-local` measures read-only exports of the current tree and
+the latest published stable release. The CI performance job uses the same
+command and retains the JSON pair under `target/bench-reports/`. It fails on
+execution errors or invalid evidence. Timing changes are descriptive.
+The [measurement plans](../../benches/README.md#how-the-workflow-fits-together)
+explain harness selection, and the [artifact inventory](../../benches/README.md#release-comparison-artifacts)
+covers comparability, promotion and README publication.
+
+For release measurements, follow the [release procedure](../RELEASING.md#19-prepare-the-benchmark-comparison).
+Discovery allows 30 minutes per target. Each correctness gate and native timing
+command has a six-hour ceiling. Both gates must finish before either phase is
+timed. A timeout invalidates the affected phase. Recover from the original
+checkpoint using the [recovery guide](../RECOVERING_RELEASES.md#110-acquire-release-benchmarks).
+Hosted verification uses only the retained measurements.
+
+New report history lives under `docs/performance-runs/` with current report
+`docs/performance_current.md`. Existing `docs/performance.md`, prior archives
+and old evidence remain byte-identical. Historical Delaunay asset inspection
+still uses `just performance-github-assets [CURRENT BASELINE]`, retaining
+original host/session metadata and suppressing ratios for separate hosted runs.
+The published archive is bound to the captured release ID and tag commit. Scientific single-run
+summaries, construction diagnostics and saved-baseline checks retain their
+adapter for historical evidence that predates the shared benchmark-series contract.
 
 ---
 
@@ -1016,11 +843,29 @@ omit the flag to apply them deliberately. This stage stays separate from
 `just update`. The publishing authentication action and privileged Dependabot
 workflow retain their dedicated review and are excluded from automatic updates.
 The updater and offline pin check cover `.github/workflows` and the setup-just
-composite. Use `just update-actions` for `setup-uv` and CodeQL version updates.
-Advance all three CodeQL targets together with their `[[consistency.releases]]`
-tag and full commit. The shared offline `actions check` verifies each subpath
-against that release and requires consistent `setup-uv` pins across both locations. Dependabot's routine version
-updates exclude those four identities.
+composite. Dependabot's routine version updates exclude `setup-uv` and the three CodeQL subpaths.
+
+For a coordinated update, set `UV_TAG` and `CODEQL_TAG` to the proposed action tags
+and `UV_SHA` and `CODEQL_SHA` to their full commits. Preview the exact pair.
+
+```bash
+just update-actions --dry-run \
+  --candidate "astral-sh/setup-uv@$UV_TAG=$UV_SHA" \
+  --candidate "github/codeql-action@$CODEQL_TAG=$CODEQL_SHA"
+```
+
+Review every changed location and the CodeQL release record. Copy the printed plan ID into `PLAN_ID` and apply in the same checkout.
+
+```bash
+just update-actions --apply-plan "$PLAN_ID" \
+  --candidate "astral-sh/setup-uv@$UV_TAG=$UV_SHA" \
+  --candidate "github/codeql-action@$CODEQL_TAG=$CODEQL_SHA"
+just action-pin-check
+```
+
+RRT updates all three CodeQL targets and their reviewed tag and commit together.
+The `setup-uv` selector stays at `latest` for future updates. If a tag, policy or scanned
+file changes between preview and application, review a fresh plan.
 
 `.github/settings/actions-selected.json` owns the explicit action identities and
 ref constraints. Both owner-exemption flags are false. Each approved CodeQL
@@ -1133,52 +978,10 @@ JSON/SARIF reports from `target/security/` for seven days, including on findings
 
 ## CI Expectations
 
-CI enforces:
-
-- GitHub Actions checks
-- Markdown, JSON, TOML, YAML, CFF, and spell checks
-- release-version reference synchronization
-- `Cargo.toml`/`Cargo.lock` synchronization
-- Python formatting, full-policy lint, type checks, and tests
-- direct Python Semgrep fixture lint
-- notebook hygiene and native notebook code checks
-- shell script formatting and lint checks
-- core Rust formatting, Clippy, rustdoc, and Semgrep checks
-- Rust unit, doctest, and integration tests
-- benchmark harness compilation
-- examples
-
-Local `just ci` remains the comprehensive contract. Hosted CI runs
-`just ci-portable` once on Linux, then prepares managed compilation caches on
-Linux, macOS and Windows. Each platform runs independent `ci-python-docs`,
-`ci-rust-builds`, `ci-rust-integrations` and `ci-rust-tests` jobs. Together they
-retain native Rust and Python checks, packaged public Rustdoc, notebook lint,
-all correctness and feature test buckets, examples and benchmark compilation.
-macOS also runs the canonical figure comparison in `ci-python-docs`.
-Portable configuration, Markdown,
-spelling, shell/Rust formatting and Semgrep fixtures run once. The separately
-required repository-rule SARIF workflow owns the production Semgrep scan.
-Clippy remains native on all hosts; its Linux SARIF job retains report production.
-The exact ownership and timing inventory is in
-[`ci_validation.md`](ci_validation.md). Consumer tests require the remote union
-to equal the complete local validator set. Build check names remain stable as
-aggregate gates requiring portable, preparation and every native stage to
-succeed, including after a failed, skipped or cancelled prerequisite. Release
-evidence requires the actual native job/step/runner identities independently.
-
-The native targets are `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, and
-`x86_64-pc-windows-msvc`, respectively. CI checks the compiler host against the
-matrix before running recipes; installing a target alone does not prove that
-Cargo built or tested it. Intel macOS is not a separate native CI cell.
-
-The composite `.github/actions/setup-just` installs uv from the consumer TOML
-pin, installs the locked PyPI package, provisions native libraries, synchronizes
-managed tools, and exports verified paths. Tool caches are keyed by host and
-consumer declarations, and fresh installations verify every executable. Native
-stages own separate consumer compilation caches keyed by stage, platform,
-toolchain, locks and source commit. Preparation saves only managed-tool
-compilation; clean release-package jobs disable both caches. Installed tool
-directories and Cargo shims are not cache payloads.
+[Hosted CI](ci_validation.md#validator-ownership) covers the same validators as
+[local CI](#full-ci-validation) across portable, native and reporting jobs.
+Use the [exact-commit release rules](ci_validation.md#exact-commit-release-boundary)
+when checking signed evidence.
 
 `.codacy.yml` owns Codacy engine and path policy. Keep Codacy feedback aligned
 with repository validators rather than establishing an independent style or
@@ -1239,6 +1042,8 @@ Use `just publish-check` for the local dry run that permits uncommitted edits.
 `just release-dependency-builds` prepares Python source-build receipts and fetches both Cargo graphs. `just release-dependencies` verifies them.
 From the clean merge commit, `just release-evidence` binds the original acquisition and exact generated outputs to the signed main-push selection.
 `just release-status` locates the external handoff and its retained records.
+`just tag` rechecks that acceptance in the managed Cargo environment and verifies the annotated ref against the reviewed commit.
+For an explicit acceptance path, follow [tag recovery](../RECOVERING_RELEASES.md#23-create-and-verify-the-annotated-tag).
 
 The tag push prepares the draft. `just release-stage` attaches the signed crate, canonical benchmark archive, policy and acceptance.
 `just release-benchmarks TAG` verifies that transfer on the original hosted dispatch. `just release-inspect TAG` compares the live draft

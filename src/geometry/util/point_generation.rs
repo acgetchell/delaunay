@@ -6,15 +6,16 @@
 #![forbid(unsafe_code)]
 
 use core::array;
+use std::cmp::Ordering;
 use std::{any::type_name, collections::TryReserveError, env, num::NonZeroUsize};
 
-use rand::{RngExt, SeedableRng, rngs::StdRng};
+use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
 
 use super::conversions::safe_usize_to_scalar;
 use crate::geometry::coordinate_range::{
     CoordinateRange, CoordinateRangeError, InvalidCoordinateValue,
 };
-use crate::geometry::matrix::{LaError, LaVector};
+use crate::geometry::matrix::{BigRational, Interval, LaError, LaVector, RationalVector};
 use crate::geometry::point::Point;
 use crate::geometry::traits::coordinate::{CoordinateConversionError, CoordinateValidationError};
 
@@ -379,7 +380,7 @@ impl SamplerRange {
 }
 
 /// Samples a finite ordered range with finite width and enforces its exclusive upper bound.
-fn sample_half_open(min: f64, max: f64, rng: &mut (impl rand::Rng + ?Sized)) -> f64 {
+fn sample_half_open(min: f64, max: f64, rng: &mut (impl Rng + ?Sized)) -> f64 {
     // Rounding can make `random_range` return `max`. Keep the closest allowed value.
     let sample = rng.random_range(min..max);
     if sample >= max {
@@ -395,10 +396,52 @@ fn sample_point_in_range<R, const D: usize>(
     rng: &mut R,
 ) -> Result<Point<D>, RandomPointGenerationError>
 where
-    R: rand::Rng + ?Sized,
+    R: Rng + ?Sized,
 {
     let coords = [0.0; D].map(|_| sample_half_open(range.min(), range.max(), rng));
     point_from_generated_coords(coords)
+}
+
+/// Compare distance to a nonnegative radius using the original finite coordinates.
+/// Bound subtraction as well as squaring. A rounded difference alone can already
+/// put a point on the wrong side of the boundary.
+fn compare_distance<const D: usize>(
+    left: &[f64; D],
+    right: &[f64; D],
+    radius: f64,
+    purpose: SamplingDistance,
+) -> Result<Ordering, LaError> {
+    let squared = left
+        .iter()
+        .zip(right)
+        .try_fold(Interval::ZERO, |sum, (&a, &b)| {
+            sum.try_add(&Interval::try_from_subtraction(a, b)?.try_square()?)
+        });
+    let threshold = Interval::point(radius)?.try_square();
+    if let (Ok(distance), Ok(limit)) = (squared, threshold) {
+        if distance.upper() < limit.lower() {
+            return Ok(Ordering::Less);
+        }
+        if distance.lower() > limit.upper() {
+            return Ok(Ordering::Greater);
+        }
+    } else if matches!(purpose, SamplingDistance::PoissonSpacing) {
+        // Squares can overflow while the length still fits. Retain the
+        // sampler's typed error for an unrepresentable difference or norm.
+        LaVector::<D>::try_new(array::from_fn(|i| left[i] - right[i]))?.norm()?;
+    }
+
+    let exact = |value| BigRational::from_float(value).expect("validated finite sampler input");
+    let delta = RationalVector::<D>::try_from_fn(|i| exact(left[i]) - exact(right[i]))?;
+    let radius = exact(radius);
+    Ok(delta.dot(&delta).cmp(&(&radius * &radius)))
+}
+
+/// Ball rejection only needs an ordering. Poisson spacing also promises a representable norm.
+#[derive(Clone, Copy)]
+enum SamplingDistance {
+    BallMembership,
+    PoissonSpacing,
 }
 
 /// Preserves the public Poisson spacing guarantee by accepting a candidate only when its
@@ -408,12 +451,15 @@ fn is_poisson_candidate_spaced<const D: usize>(
     points: &[Point<D>],
     min_distance: f64,
 ) -> Result<bool, RandomPointGenerationError> {
-    let candidate_coords = *candidate.coords();
     for existing_point in points {
-        let existing_coords = *existing_point.coords();
-        let diff_coords: [f64; D] = array::from_fn(|i| candidate_coords[i] - existing_coords[i]);
-        let distance = LaVector::try_new(diff_coords)?.norm()?;
-        if distance < min_distance {
+        if compare_distance(
+            candidate.coords(),
+            existing_point.coords(),
+            min_distance,
+            SamplingDistance::PoissonSpacing,
+        )?
+        .is_lt()
+        {
             return Ok(false);
         }
     }
@@ -444,7 +490,7 @@ fn generate_random_points_in_range_with_rng<R, const D: usize>(
     rng: &mut R,
 ) -> Result<Vec<Point<D>>, RandomPointGenerationError>
 where
-    R: rand::Rng + ?Sized,
+    R: Rng + ?Sized,
 {
     let range = SamplerRange::try_new(range)?;
 
@@ -862,7 +908,7 @@ fn generate_random_points_in_ball_with_rng<R, const D: usize>(
     rng: &mut R,
 ) -> Result<Vec<Point<D>>, RandomPointGenerationError>
 where
-    R: rand::Rng + ?Sized,
+    R: Rng + ?Sized,
 {
     generate_random_points_in_ball_with_rng_and_budget(
         n_points,
@@ -880,7 +926,7 @@ fn generate_random_points_in_ball_with_rng_and_budget<R, const D: usize>(
     max_attempts: usize,
 ) -> Result<Vec<Point<D>>, RandomPointGenerationError>
 where
-    R: rand::Rng + ?Sized,
+    R: Rng + ?Sized,
 {
     let radius = PositiveScalar::try_new(radius)
         .map_err(|reason| RandomPointGenerationError::InvalidBallRadius { reason })?;
@@ -900,10 +946,7 @@ where
     while points.len() < n_points && attempts < max_attempts {
         attempts += 1;
         let coords = [0.0; D].map(|_| rng.random_range(bounds.min()..bounds.max()));
-        // Compare in units of radius so neither large squares overflow nor tiny
-        // squares underflow and admit points outside the ball.
-        let scaled = LaVector::try_new(coords.map(|coordinate| coordinate / radius))?;
-        if scaled.norm_squared()? <= 1.0 {
+        if compare_distance(&coords, &[0.0; D], radius, SamplingDistance::BallMembership)?.is_le() {
             points.push(point_from_generated_coords(coords)?);
         }
     }
@@ -1380,10 +1423,7 @@ mod tests {
     use approx::assert_relative_eq;
 
     use super::*;
-    use crate::geometry::coordinate_range::{
-        CoordinateRangeBound, CoordinateRangeError, CoordinateRangeOrdering, InvalidCoordinateValue,
-    };
-    use crate::geometry::traits::coordinate::CoordinateConversionError;
+    use crate::geometry::coordinate_range::{CoordinateRangeBound, CoordinateRangeOrdering};
 
     /// Builds non-zero test literals so grid-generation tests exercise the typed boundary.
     const fn nonzero(value: usize) -> NonZeroUsize {
@@ -1457,6 +1497,69 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sampler_boundaries_distinguish_rounded_ties_from_equality() {
+        let origin = Point::try_new([0.0, 0.0]).unwrap();
+        let candidate = Point::try_new([1.0, 0.0]).unwrap();
+        let nearby = Point::try_new([2.0_f64.powi(-55), 0.0]).unwrap();
+        assert!(!is_poisson_candidate_spaced(&candidate, &[nearby], 1.0).unwrap());
+        assert!(is_poisson_candidate_spaced(&candidate, &[origin], 1.0).unwrap());
+        for radius in [2.0_f64.powi(-600), 1.0, 2.0_f64.powi(600)] {
+            let outside = [-radius, radius * 2.0_f64.powi(-28)];
+            assert_eq!(
+                compare_distance(
+                    &outside,
+                    origin.coords(),
+                    radius,
+                    SamplingDistance::BallMembership
+                )
+                .unwrap(),
+                Ordering::Greater
+            );
+            assert_eq!(
+                compare_distance(
+                    &[-radius, 0.0],
+                    origin.coords(),
+                    radius,
+                    SamplingDistance::BallMembership
+                )
+                .unwrap(),
+                Ordering::Equal
+            );
+        }
+    }
+
+    #[test]
+    fn extreme_ball_rejects_unrepresentable_corner_and_keeps_next_draw() {
+        struct CornerThenCenter(usize);
+        impl rand::TryRng for CornerThenCenter {
+            type Error = std::convert::Infallible;
+            fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+                self.0 += 1;
+                Ok(if self.0 <= 5 { 0 } else { 1 << 63 })
+            }
+            fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+                Ok(u32::try_from(self.try_next_u64()? >> 32).unwrap())
+            }
+            fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+                for chunk in dst.chunks_mut(8) {
+                    chunk.copy_from_slice(&self.try_next_u64()?.to_le_bytes()[..chunk.len()]);
+                }
+                Ok(())
+            }
+        }
+        let mut rng = CornerThenCenter(0);
+        let points = generate_random_points_in_ball_with_rng_and_budget::<_, 5>(
+            1,
+            f64::MAX / 2.0,
+            &mut rng,
+            2,
+        )
+        .unwrap();
+        assert_eq!(rng.0, 10);
+        assert_eq!(points[0].coords(), &[0.0; 5]);
+    }
+
     /// Scaling the independently checked ball constraint avoids overflowing the oracle.
     fn assert_extreme_scale_sampling<const D: usize>() {
         for radius in [1.0e-200, 1.0, 1.0e200] {
@@ -1501,7 +1604,7 @@ mod tests {
                 assert!((0.0..1.0).contains(&coordinate));
             }
             for other in &points[..index] {
-                // Use hypot independently of the sampler's LaVector norm.
+                // Check ordinary spacings independently of interval arithmetic.
                 let distance = point
                     .coords()
                     .iter()
@@ -2902,18 +3005,22 @@ mod tests {
 
     #[test]
     fn test_generate_grid_points_overflow_detection_edge_cases() {
-        // Test cases that would cause potential memory issues in grid point calculation
-        // Generate small grid to test the function works
-        let points = generate_grid_points::<2>(nonzero(10), 0.1, [0.0, 0.0]).unwrap();
-        assert_ne!(points.as_slice(), []);
-
-        // Test very fine spacing which would generate lots of points
-        let result = generate_grid_points::<2>(nonzero(1000), 0.0001, [0.0, 0.0]);
-        // Should either succeed or fail gracefully
-        if let Ok(points) = result {
-            assert_ne!(points.as_slice(), []);
+        for (n, spacing) in [(10, 0.1), (1000, 0.0001)] {
+            let result = generate_grid_points::<2>(nonzero(n), spacing, [0.0, 0.0]);
+            let required = n * n * size_of::<Point<2>>();
+            let cap = max_grid_bytes_safety_cap();
+            if required > cap {
+                assert_matches!(result, Err(RandomPointGenerationError::GridAllocationTooLarge {
+                    required_bytes, cap_bytes,
+                }) if required_bytes == required && cap_bytes == cap);
+            } else {
+                let points = result.unwrap();
+                assert_eq!(points.len(), n * n);
+                let last = grid_index_as_scalar(n - 1).unwrap() * spacing;
+                assert_eq!(points.first().unwrap().coords(), &[0.0; 2]);
+                assert_eq!(points.last().unwrap().coords(), &[last; 2]);
+            }
         }
-        // Expected to fail with large point counts
     }
 
     poisson_edge_case_tests!(2, 3, 4, 5);

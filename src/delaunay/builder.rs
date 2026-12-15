@@ -131,7 +131,7 @@ use num_traits::{ToPrimitive, cast};
 use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 use thiserror::Error;
 
-use std::{iter, marker::PhantomData, num::NonZeroUsize, time::Instant};
+use std::{iter, marker::PhantomData, time::Instant};
 
 const TWO_POW_52_I64: i64 = 4_503_599_627_370_496; // 2^52
 const TWO_POW_52_F64: f64 = 4_503_599_627_370_496.0; // 2^52
@@ -149,6 +149,25 @@ type PeriodicCandidate<const D: usize> = (
     Vec<OrientedPeriodicFacet>,
     bool,
 );
+
+/// Choose the finite cover's first and recovery passes independently of quotient policy.
+fn periodic_cover_options<const D: usize>(
+    options: ConstructionOptions,
+) -> (ConstructionOptions, ConstructionOptions) {
+    let cover = options
+        .with_initial_simplex_strategy(InitialSimplexStrategy::Balanced)
+        .with_insertion_validation_policy(ValidationPolicy::ExplicitOnly)
+        .with_degenerate_realization_retries()
+        .with_final_delaunay_enforcement();
+    if D == 3 {
+        (
+            cover.with_insertion_order(InsertionOrderStrategy::Input),
+            cover.with_insertion_order(InsertionOrderStrategy::Hilbert),
+        )
+    } else {
+        (cover, cover)
+    }
+}
 
 /// Returns the induced orientation side of a periodic facet.
 ///
@@ -831,16 +850,14 @@ pub enum ExplicitConstructionError {
     IncompatibleTopology,
     /// Unsupported [`ConstructionOptions`] were set on an explicit-simplex builder.
     ///
-    /// Most [`ConstructionOptions`] (insertion order, deduplication, retry
-    /// policy) apply only to the Delaunay point-insertion path and are not
-    /// meaningful for explicit simplex construction. Use
-    /// [`DelaunayTriangulationBuilder::build_triangulation`] to import valid
-    /// Levels 1–4 explicit connectivity without proving the Level 5 Delaunay
-    /// property.
+    /// Both terminal families require the default point-insertion options.
+    /// Use [`DelaunayTriangulationBuilder::build_triangulation`] to preserve
+    /// explicit Levels 1–4 connectivity, or [`DelaunayTriangulationBuilder::build`]
+    /// to additionally require Level 5 Delaunay validity.
     ///
     /// [`ConstructionOptions`]: crate::construction::ConstructionOptions
     #[error(
-        "Explicit connectivity supports only default point-insertion options with a build_triangulation* terminal"
+        "Explicit connectivity requires default point-insertion options. Remove custom insertion, deduplication and retry settings."
     )]
     UnsupportedConstructionOptions,
     /// Neighbor assignment failed while assembling explicit connectivity.
@@ -1026,7 +1043,15 @@ enum BuilderTopology<const D: usize> {
     /// Ordinary Euclidean batch construction.
     Euclidean,
     /// Construct a toroidal quotient through periodic image points.
-    PeriodicImagePoint(ToroidalDomain<D>),
+    PeriodicImagePoint(ToroidalDomain<D>, PeriodicInput),
+}
+
+/// Only initial construction may perturb the canonical representatives.
+/// Rebuilding still jitters translated scaffold images to break ties.
+#[derive(Clone, Copy)]
+enum PeriodicInput {
+    Original,
+    Published,
 }
 
 // =============================================================================
@@ -1236,6 +1261,11 @@ impl<'v, U, V, const D: usize> DelaunayTriangulationBuilder<'v, U, D, V> {
     /// resolve covering-space degeneracies; stable vertex UUIDs and payloads are
     /// preserved.
     ///
+    /// The finite cover always uses a balanced initial simplex. For `T^3`, it
+    /// inserts the central images first in input order and retries in Hilbert
+    /// order if final Delaunay repair or validation fails. These choices
+    /// override the corresponding [construction options](Self::construction_options).
+    ///
     /// # Arguments
     ///
     /// * `domain` — Period length `[L_0, …, L_{D-1}]` for each dimension.
@@ -1276,7 +1306,10 @@ impl<'v, U, V, const D: usize> DelaunayTriangulationBuilder<'v, U, D, V> {
     /// Returns [`ToroidalDomainError`] when any period is non-finite, zero, or
     /// negative.
     pub fn try_toroidal(mut self, domain: [f64; D]) -> Result<Self, ToroidalDomainError> {
-        self.topology = BuilderTopology::PeriodicImagePoint(ToroidalDomain::try_new(domain)?);
+        self.topology = BuilderTopology::PeriodicImagePoint(
+            ToroidalDomain::try_new(domain)?,
+            PeriodicInput::Original,
+        );
         Ok(self)
     }
 
@@ -1284,7 +1317,7 @@ impl<'v, U, V, const D: usize> DelaunayTriangulationBuilder<'v, U, D, V> {
     ///
     /// This infallible setter is for callers that already hold a
     /// [`ToroidalDomain`]. Use [`Self::try_toroidal`] at raw numeric boundaries
-    /// when the periods still need validation.
+    /// when the periods still need validation. The same [cover policies](Self::try_toroidal) apply.
     ///
     /// # Examples
     ///
@@ -1316,7 +1349,13 @@ impl<'v, U, V, const D: usize> DelaunayTriangulationBuilder<'v, U, D, V> {
     /// # }
     /// ```
     pub const fn toroidal(mut self, domain: ToroidalDomain<D>) -> Self {
-        self.topology = BuilderTopology::PeriodicImagePoint(domain);
+        self.topology = BuilderTopology::PeriodicImagePoint(domain, PeriodicInput::Original);
+        self
+    }
+
+    /// Reuse the validated coordinates already stored by a periodic quotient.
+    pub(crate) const fn rebuild_toroidal(mut self, domain: ToroidalDomain<D>) -> Self {
+        self.topology = BuilderTopology::PeriodicImagePoint(domain, PeriodicInput::Published);
         self
     }
 
@@ -1443,6 +1482,8 @@ impl<'v, U, V, const D: usize> DelaunayTriangulationBuilder<'v, U, D, V> {
     /// `build_triangulation*` terminals automatically remove Level 5
     /// enforcement. Explicit-simplex builders reject point-insertion options
     /// that would otherwise be silently ignored.
+    /// [Periodic image construction](Self::try_toroidal) fixes the cover's
+    /// initial simplex strategy and, for `T^3`, its insertion order.
     ///
     /// Global audit cadence is configured separately with
     /// [`validation_policy`](Self::validation_policy). Because the two setters
@@ -1886,17 +1927,18 @@ where
             return Self::apply_validation_policy(triangulation, validation_policy);
         }
 
-        if let BuilderTopology::PeriodicImagePoint(domain) = self.topology {
+        if let BuilderTopology::PeriodicImagePoint(domain, input) = self.topology {
             let mut builder = self;
             builder.construction_options = construction_options;
             return builder.build_periodic_triangulation_with_kernel(
                 kernel,
                 domain,
+                input,
                 validation_policy,
             );
         }
 
-        Self::reject_euclidean_non_euclidean_topology(self.global_topology_or_default())?;
+        Self::require_euclidean_topology(self.global_topology_or_default())?;
         let execution_options =
             construction_options.with_insertion_validation_policy(validation_policy);
         DelaunayTriangulation::build_triangulation_with_kernel_options(
@@ -2089,12 +2131,13 @@ where
 
         match self.topology {
             BuilderTopology::Euclidean => {
-                Self::reject_euclidean_non_euclidean_topology(self.global_topology_or_default())?;
+                Self::require_euclidean_topology(self.global_topology_or_default())?;
             }
-            BuilderTopology::PeriodicImagePoint(domain) => {
+            BuilderTopology::PeriodicImagePoint(domain, input) => {
                 let triangulation = self.build_periodic_triangulation_with_kernel(
                     kernel,
                     domain,
+                    input,
                     validation_policy,
                 )?;
                 let dt = DelaunayRefinementBuilder::new(triangulation)
@@ -2204,7 +2247,7 @@ where
         }
 
         let result = if self.explicit_simplices.is_some()
-            || matches!(&self.topology, BuilderTopology::PeriodicImagePoint(_))
+            || matches!(&self.topology, BuilderTopology::PeriodicImagePoint(..))
         {
             self.build_with_kernel(kernel)
                 .map(Self::with_minimal_success_statistics)
@@ -2215,7 +2258,7 @@ where
             let topology_guarantee = self.topology_guarantee;
             let construction_options = self.execution_options(validation_policy);
 
-            Self::reject_euclidean_non_euclidean_topology(global_topology)
+            Self::require_euclidean_topology(global_topology)
                 .map_err(Self::with_default_error_statistics)
                 .and_then(|()| {
                     DelaunayTriangulation::build_with_kernel_options_and_statistics(
@@ -2293,7 +2336,7 @@ where
             }
         };
         let result = if self.explicit_simplices.is_some()
-            || matches!(&self.topology, BuilderTopology::PeriodicImagePoint(_))
+            || matches!(&self.topology, BuilderTopology::PeriodicImagePoint(..))
         {
             self.build_triangulation_with_kernel(kernel)
                 .map(Self::with_minimal_triangulation_success_statistics)
@@ -2307,7 +2350,7 @@ where
                 .without_final_delaunay_enforcement()
                 .with_insertion_validation_policy(validation_policy);
 
-            Self::reject_euclidean_non_euclidean_topology(global_topology)
+            Self::require_euclidean_topology(global_topology)
                 .map_err(Self::with_default_error_statistics)
                 .and_then(|()| {
                     DelaunayTriangulation::build_triangulation_with_kernel_options_and_statistics(
@@ -2411,6 +2454,7 @@ where
         self,
         kernel: &K,
         domain: ToroidalDomain<D>,
+        input: PeriodicInput,
         validation_policy: ValidationPolicy,
     ) -> Result<Triangulation<K, U, V, D>, DelaunayTriangulationConstructionError>
     where
@@ -2436,6 +2480,7 @@ where
         let mut triangulation = Self::build_periodic(
             kernel,
             &canonical,
+            input,
             &topology_model,
             self.topology_guarantee,
             self.construction_options,
@@ -2629,7 +2674,7 @@ where
     /// The plain Euclidean builder path does not create quotient-space neighbor
     /// links, so accepting closed metadata here would make boundary queries and
     /// Euler validation describe topology that was never assembled.
-    const fn reject_euclidean_non_euclidean_topology(
+    const fn require_euclidean_topology(
         global_topology: GlobalTopology<D>,
     ) -> Result<(), DelaunayTriangulationConstructionError> {
         if global_topology.is_euclidean() {
@@ -2724,6 +2769,7 @@ where
     fn build_periodic<K, M>(
         kernel: &K,
         canonical_vertices: &[Vertex<U, D>],
+        input: PeriodicInput,
         topology_model: &M,
         topology_guarantee: TopologyGuarantee,
         construction_options: ConstructionOptions,
@@ -2809,6 +2855,9 @@ where
             .enumerate()
             .map(|(canon_idx, v)| {
                 let orig_coords = v.point().coords();
+                if matches!(input, PeriodicInput::Published) {
+                    return *orig_coords;
+                }
                 let mut coords = [0_f64; D];
                 for i in 0..D {
                     let domain_i = domain_periods[i];
@@ -2893,25 +2942,7 @@ where
                 }
             }
         }
-        let expanded_construction_options = if D == 3 {
-            construction_options.with_insertion_order(InsertionOrderStrategy::Input)
-        } else {
-            construction_options
-        };
-        let expanded_base_options = expanded_construction_options
-            .with_initial_simplex_strategy(InitialSimplexStrategy::Balanced)
-            .with_insertion_validation_policy(ValidationPolicy::ExplicitOnly)
-            .with_degenerate_realization_retries()
-            .with_final_delaunay_enforcement();
-        let expanded_options = match construction_options.retry_policy() {
-            RetryPolicy::Disabled => expanded_base_options,
-            RetryPolicy::Shuffled { base_seed, .. }
-            | RetryPolicy::DebugOnlyShuffled { base_seed, .. } => expanded_base_options
-                .with_retry_policy(RetryPolicy::Shuffled {
-                    attempts: NonZeroUsize::new(24).expect("literal is non-zero"),
-                    base_seed,
-                }),
-        };
+        let (expanded_options, retry_options) = periodic_cover_options::<D>(construction_options);
         let image_kernel = kernel.clone();
         let relaxed_full_dt = (|| {
             let mut full_triangulation = DelaunayTriangulationBuilder::new(&expanded)
@@ -2961,11 +2992,6 @@ where
                 // violations in the finite 3D cover. Retry with spatial
                 // ordering, still enforcing Delaunay repair and certification.
                 // Canonical-vertex coverage is checked below on either path.
-                let retry_options = if D == 3 {
-                    expanded_options.with_insertion_order(InsertionOrderStrategy::default())
-                } else {
-                    expanded_options
-                };
                 DelaunayTriangulation::build_triangulation_with_kernel_options(
                     &image_kernel,
                     &expanded,
@@ -3102,24 +3128,10 @@ where
         }
         candidates.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
 
-        let (search_attempts, search_seed) = match construction_options.retry_policy() {
-            RetryPolicy::Disabled => (1, 0xD1CE_0B5E_2100_0001_u64),
-            RetryPolicy::Shuffled {
-                attempts,
-                base_seed,
-            }
-            | RetryPolicy::DebugOnlyShuffled {
-                attempts,
-                base_seed,
-            } => (
-                attempts
-                    .get()
-                    .saturating_add(1)
-                    .saturating_mul(512)
-                    .clamp(512, 4096),
-                base_seed.unwrap_or(0xD1CE_0B5E_2100_0001_u64),
-            ),
-        };
+        let (search_attempts, search_seed) = quotient_search_budget(
+            construction_options.retry_policy(),
+            cfg!(any(test, debug_assertions)),
+        );
 
         let mut best_selected: Vec<bool> = Vec::new();
         let mut best_boundary_count = usize::MAX;
@@ -3672,26 +3684,38 @@ where
 // TESTS
 // =============================================================================
 
+fn quotient_search_budget(policy: RetryPolicy, debug: bool) -> (usize, u64) {
+    const DEFAULT_SEED: u64 = 0xD1CE_0B5E_2100_0001;
+    match policy {
+        RetryPolicy::Disabled => (1, DEFAULT_SEED),
+        RetryPolicy::DebugOnlyShuffled { .. } if !debug => (1, DEFAULT_SEED),
+        RetryPolicy::Shuffled {
+            attempts,
+            base_seed,
+        }
+        | RetryPolicy::DebugOnlyShuffled {
+            attempts,
+            base_seed,
+        } => (
+            attempts.get().saturating_add(1),
+            base_seed.unwrap_or(DEFAULT_SEED),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::construction::{DelaunayConstructionFailure, InsertionOrderStrategy};
     use crate::core::algorithms::insertion::{TdsConstructionFailure, TdsValidationFailure};
-    use crate::core::simplex::SimplexValidationError;
-    use crate::core::tds::TdsConstructionError;
     use crate::geometry::kernel::RobustKernel;
     use crate::topology::traits::GlobalTopologyModelError;
-    use crate::topology::traits::global_topology_model::{
-        EuclideanModel, GlobalTopologyModel, ToroidalModel,
-    };
-    use crate::topology::traits::topological_space::{
-        GlobalTopology, TopologyKind, ToroidalConstructionMode, ToroidalDomain, ToroidalDomainError,
-    };
+    use crate::topology::traits::global_topology_model::{EuclideanModel, ToroidalModel};
     use crate::triangulation::construction::PeriodicQuotientFacetKeyDerivationFailure;
     use crate::vertex;
     use approx::assert_relative_eq;
     use slotmap::Key;
     use std::assert_matches;
+    use std::num::NonZeroUsize;
 
     fn toroidal_model<const D: usize>(
         domain: [f64; D],
@@ -3722,6 +3746,28 @@ mod tests {
             vertex!([0.5, 0.1]).unwrap(),
             vertex!([0.3, 0.5]).unwrap(),
         ]
+    }
+
+    #[test]
+    fn quotient_search_honors_retry_policy() {
+        let attempts = NonZeroUsize::MIN;
+        let base_seed = Some(7);
+        let debug = RetryPolicy::DebugOnlyShuffled {
+            attempts,
+            base_seed,
+        };
+        assert_eq!(quotient_search_budget(debug, false).0, 1);
+        assert_eq!(quotient_search_budget(debug, true), (2, 7));
+        assert_eq!(
+            quotient_search_budget(
+                RetryPolicy::Shuffled {
+                    attempts,
+                    base_seed
+                },
+                false
+            ),
+            (2, 7)
+        );
     }
 
     fn deterministic_periodic_options() -> ConstructionOptions {
@@ -4161,6 +4207,33 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(dt.topology_guarantee(), TopologyGuarantee::Pseudomanifold);
+    }
+
+    #[test]
+    fn periodic_cover_owns_the_initial_simplex_and_t3_order() {
+        let requested = ConstructionOptions::default()
+            .with_initial_simplex_strategy(InitialSimplexStrategy::First)
+            .with_insertion_order(InsertionOrderStrategy::Hilbert);
+        let (first, retry) = periodic_cover_options::<3>(requested);
+        assert_eq!(
+            first.initial_simplex_strategy(),
+            InitialSimplexStrategy::Balanced
+        );
+        assert_eq!(first.insertion_order(), InsertionOrderStrategy::Input);
+        assert_eq!(
+            retry.initial_simplex_strategy(),
+            InitialSimplexStrategy::Balanced
+        );
+        assert_eq!(retry.insertion_order(), InsertionOrderStrategy::Hilbert);
+        let (first, retry) = periodic_cover_options::<2>(
+            requested.with_insertion_order(InsertionOrderStrategy::Input),
+        );
+        assert_eq!(first, retry);
+        assert_eq!(
+            first.initial_simplex_strategy(),
+            InitialSimplexStrategy::Balanced
+        );
+        assert_eq!(first.insertion_order(), InsertionOrderStrategy::Input);
     }
 
     #[test]
@@ -4815,6 +4888,7 @@ mod tests {
         let result = DelaunayTriangulationBuilder::<(), 2>::build_periodic::<_, _>(
             &kernel,
             &canonical_vertices,
+            PeriodicInput::Original,
             &MissingPeriodicDomainModel,
             TopologyGuarantee::default(),
             ConstructionOptions::default(),

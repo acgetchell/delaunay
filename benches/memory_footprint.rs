@@ -24,7 +24,9 @@ pub mod bench_utils;
 #[path = "common/profiling_fixtures.rs"]
 mod profiling_fixtures;
 #[cfg(feature = "count-allocations")]
-use profiling_fixtures::{DEFAULT_SEED, PointDistribution, gen_points, is_dev_mode};
+use profiling_fixtures::{
+    DEFAULT_SEED, PointDistribution, construction_options, gen_points, is_dev_mode,
+};
 use profiling_fixtures::{
     bench_time, construct_triangulation, criterion_config, generated_points_in_range, scale_cases,
     seed_for_case, validated_fixture, vertices_from_points, wide_bounds,
@@ -298,6 +300,7 @@ fn bench_memory_usage<const D: usize>(
                 black_box(validated_fixture::<D>(count, DEFAULT_SEED));
             });
             b.iter_custom(|iters| {
+                let options = construction_options(DEFAULT_SEED);
                 let mut total_time = Duration::new(0, 0);
 
                 for _ in 0..iters {
@@ -308,6 +311,7 @@ fn bench_memory_usage<const D: usize>(
 
                     let alloc_info = measure(|| {
                         let dt = DelaunayTriangulationBuilder::new(&vertices)
+                            .construction_options(options)
                             .build()
                             .or_abort();
                         black_box(dt);

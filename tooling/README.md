@@ -1,75 +1,50 @@
 # Tooling configuration
 
-Declare reusable workflows here using the published `research-repo-tools==0.3.7`
-contracts. `python/` holds the retained Delaunay-specific scientific modules and
-measurement and publication policy; consumer policy checks live in `tests/tooling/`.
-Shared infrastructure is called directly through the package's CLI or public
-Python APIs.
+Find the configuration for a `just` recipe here. See
+[upstream integration](../docs/dev/upstream_integration.md) for the roles of
+research-repo-tools (RRT) and Delaunay, [Python tooling](python/README.md) for command examples,
+and the [command guide](../docs/dev/commands.md#justfile-usage) for setup
+and maintenance.
 
-Optional shared operations are available through `just files`, `just templates`,
-`just validate`, and `just performance`, each taking the public
-CLI's arguments and explicit configuration. `just coverage-report` summarizes
-retained Cobertura data. Notebook inspection and reset previews, managed-store
-cleanup previews, binary-only repair, Python pin checks, and selected Actions
-update previews have focused recipes listed by bare `just`.
+## Examples
 
-Active manuscript tooling lives in
-[acgetchell/Papers](https://github.com/acgetchell/Papers/tree/main/delaunay-validation).
-Delaunay retains its root Python environment and lockfile for software tooling and notebooks.
+[`examples.toml`](examples.toml) sets the required features, timeouts and
+expected output for `just examples`. Cargo metadata supplies the inventory.
+Each locked release build has a 1,800-second deadline and each example has
+600 seconds on every supported platform. Output streams during execution.
+Expected stdout markers catch skipped workflows, including the diagnostics stub.
+New examples need entries only for feature requirements or output assertions.
 
-The retained Python ownership is explicit:
+## Notebook and analysis settings
 
-| Modules | Local responsibility |
-|-----|-----|
-| `benchmark_models`, `benchmark_utils` | Workload eligibility, construction metrics, circumsphere rankings and per-case sampling policy |
-| `performance_artifacts` | Historical Delaunay asset schema, complete timing intervals and hosted-session policy |
-| `notebook_utils`, `notebook_validation` | Delaunay CLI inputs, environment bounds and mesh/validation witness models |
-| `notebook_validation_rendering`, `notebook_visualization` | Scientific figure construction and geometry checks |
-| `profiling_metadata` | Dynamic CI mode/filter labels over shared capture and publication |
-| `benchmark_history` | Read published benchmark evidence, including Delaunay’s historical asset format |
+[`pyproject.toml`](../pyproject.toml) configures the notebook ID pattern,
+launch and reset behavior, Markdown line limits, SARIF driver and namespace,
+Semgrep scan budgets and Python tool pins. See the
+[notebook guide](../docs/dev/notebooks.md) for cell IDs and artifact handling.
 
-Generic setup, subprocesses, file discovery, Criterion parsing/pairing, host
-probes, notebook infrastructure, paper/PDF maintenance, SARIF and publication
-mechanics belong to the shared package. Shared discovery, measurement provenance,
-raw-sample completeness and saved-copy verification enforce the local sampling
-declarations. The adoption inventory below records the deletion and validation evidence.
+## Measurement and publication
 
-`examples.toml` replaces the example runner script. Run it with `just examples`:
-the shared validator discovers examples from live Cargo metadata, groups release
-builds by their required features, and runs every discovered example. The
-diagnostics example requires its named feature. Cargo uses the lockfile. Each build has a 1,800-second
-deadline; each example has a 600-second deadline on every supported platform.
-Commands stream their output while running. Expected
-stdout markers guard against skipped workflows, including the diagnostics stub.
+| File | Configuration |
+|---|---|
+| [`profiling-inputs.toml`](profiling-inputs.toml) | Source, harness and version probes for profiling metadata |
+| [`measurement-release-signal.toml`](measurement-release-signal.toml) | Paired release measurements with one current harness |
+| [`measurement-topology.toml`](measurement-topology.toml) | Topology measurements with each revision's native harness |
+| [`performance-release.toml`](performance-release.toml) | Release comparison preparation and acquisition |
+| [`performance-report.toml`](performance-report.toml) | Current report, archive paths and initialization checks |
+| [`performance-publication.toml`](performance-publication.toml) | README rows, timing statistic, comparison ratios and CSV output |
 
-The timeout values live in TOML; the former `EXAMPLE_TIMEOUT` environment
-override and optional coreutils dependency are retired. A consumer test compares
-the output assertions with Cargo metadata. New ordinary examples are discovered
-automatically; add declarations for new feature requirements or output assertions.
+Profiling and measurement use `research-repo-tools performance cargo-fingerprint`
+to record build inputs without exposing raw values. See
+[benchmark evidence](../docs/dev/upstream_integration.md#benchmark-evidence)
+for single-checkout runs and historical archives.
 
-Notebook configuration remains in `pyproject.toml` under
-`tool.research-repo-tools.notebooks`. `just notebook-check` invokes shared
-lint/advice directly and enforces the declared lowercase kebab-case ID pattern.
-There is no local notebook-check CLI or orchestration module.
+## Release configuration
 
-Raw Markdown line limits, SARIF driver/namespace
-selection, Semgrep scan budgets, Python pin inheritance, and notebook launch/reset
-policy also live in `pyproject.toml`. `profiling-inputs.toml` declares the source,
-harness and version probes captured with profiling metadata; it executes no benchmarks.
+| File | Configuration |
+|---|---|
+| [`release-evidence.toml`](release-evidence.toml) | Trusted main jobs, steps, native runners and Cargo archive guarantee |
+| [`release-assets.toml`](release-assets.toml) | Draft identity and stable title matching its tag |
+| [`draft-receipt.toml`](draft-receipt.toml) | Original tag-push preparation journal used to authenticate retrieval |
+| [`release-workflow.toml`](release-workflow.toml) | Benchmark archive, staged verification and registry dispatch workflows |
 
-The [adoption inventory](../docs/dev/tooling_adoption.md) records retired helpers,
-consumer validation and platform evidence.
-
-Paired acquisition and publication declarations are `measurement-release-signal.toml`,
-`measurement-topology.toml`, `performance-release.toml`, `performance-report.toml`
-and `performance-publication.toml`. The Just recipes call installed commands
-using these declarations. See the [performance ownership boundary](../docs/dev/tooling_adoption.md#declarative-independent-performance-adoption)
-for the single-checkout and historical-asset adapters that remain.
-
-`release-evidence.toml` declares the exact trusted-main jobs, steps, native
-runner labels and Cargo archive guarantee. `release-assets.toml` requires the
-stable draft title to equal its tag. The installed verifier owns archive bounds,
-identity, immutable retrieval and frozen revalidation. `draft-receipt.toml`
-binds retrieval to the original tag-push preparation journal.
-`release-workflow.toml` identifies the benchmark archive and workflows for staged verification and registry dispatch.
-The RRT controller journals staging and dispatch and authenticates the original receipts when resuming. [Release steps](../docs/RELEASING.md)
+See [release steps](../docs/RELEASING.md) and [recovery](../docs/RECOVERING_RELEASES.md).

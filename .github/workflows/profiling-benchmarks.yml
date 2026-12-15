@@ -109,6 +109,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p profiling-results
+          CRITERION_HOME="$(mktemp -d "$PWD/profiling-results/criterion.XXXXXX")"
+          export CRITERION_HOME
           cargo_args=(bench --locked --profile perf --bench construction_scaling)
           if [[ "$INPUT_SUITE" != "timing" && "$INPUT_SUITE" != "allocations" ]]; then
             cargo_args=(bench --locked --profile perf --bench "$INPUT_SUITE")
@@ -126,6 +128,28 @@ jobs:
           fi
           cargo "${cargo_args[@]}" -- "${criterion_args[@]}" 2>&1 | tee profiling-results/profiling_output.log
 
+          # Criterion exits successfully even when the filter matches no cases.
+          measured=false
+          while IFS= read -r -d '' sample; do
+            id="$(jq -er '.full_id' "${sample%/*}/benchmark.json")"
+            case "$INPUT_SUITE:$id" in
+              allocations:memory_profiling/*)
+                [[ "$BENCH_FILTER_VALUE" == memory_profiling || "$id" == "$BENCH_FILTER_VALUE" ]] || continue ;;
+              timing:construction/*|traversal:queries/*|memory_footprint:memory/*) ;;
+              validation_components:validation/*|validation_components:validation_components_*/*) ;;
+              circumsphere_queries:query_latency/*|hull_queries:algorithmic_bottlenecks/*) ;;
+              *) continue ;;
+            esac
+            if jq -e '(.times | length) > 0 and (.iters | length) == (.times | length)' "$sample" >/dev/null; then
+              measured=true
+              break
+            fi
+          done < <(find "$CRITERION_HOME" -path '*/new/sample.json' -print0)
+          if [[ "$measured" != true ]]; then
+            echo "No new Criterion samples for $INPUT_SUITE ($BENCH_FILTER_VALUE)." >&2
+            exit 1
+          fi
+
       - name: Summarize diagnostic run
         run: |
           {
@@ -141,7 +165,5 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: profiling-results-${{ github.run_number }}
-          path: |
-            profiling-results/
-            target/criterion/
+          path: profiling-results/
           retention-days: 30

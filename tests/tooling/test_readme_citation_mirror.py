@@ -3,6 +3,8 @@
 import re
 from pathlib import Path
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[2]
 README = ROOT / "README.md"
 CITATION = ROOT / "CITATION.cff"
@@ -28,15 +30,10 @@ def read_readme_introduction_first_paragraph() -> str:
 
 
 def read_citation_abstract() -> str:
-    """Read the folded block scalar used for CITATION.cff abstract text."""
-    citation_text = CITATION.read_text(encoding="utf-8")
-    match = re.search(
-        r"^abstract: >-\n(?P<body>(?:  .+\n)+)",
-        citation_text,
-        flags=re.MULTILINE,
-    )
-    assert match is not None, "CITATION.cff must contain an abstract block scalar"
-    return normalize_prose("\n".join(line.strip() for line in match.group("body").splitlines()))
+    """Compare the full scalar, including any additional paragraphs."""
+    abstract = yaml.safe_load(CITATION.read_text(encoding="utf-8"))["abstract"]
+    assert isinstance(abstract, str)
+    return normalize_prose(abstract)
 
 
 def test_citation_abstract_mirrors_readme_introduction_first_paragraph() -> None:

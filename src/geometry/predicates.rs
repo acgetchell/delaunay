@@ -7,19 +7,20 @@
 
 #![forbid(unsafe_code)]
 
-use core::hint::cold_path;
+use core::{array::from_fn, hint::cold_path, iter::once};
 
 use crate::core::simplex::SimplexValidationError;
 use crate::geometry::matrix::{
     BigRational, DeterminantSign, Interval, IntervalDeterminantSign, IntervalMatrix, LaError,
-    LaVector, Matrix, RationalMatrix, StackMatrixDispatchError, matrix_fast_filter, matrix_set,
+    LaVector, Matrix, RationalMatrix, StackMatrixDispatchError, matrix_set,
 };
 use crate::geometry::point::Point;
 use crate::geometry::traits::coordinate::{
     CoordinateConversionError, DEFAULT_TOLERANCE_F64, DegenerateSimplexReason,
     InvalidCoordinateValue,
 };
-use crate::geometry::util::{CircumcenterError, circumcenter, circumradius_with_center};
+use crate::geometry::util::{CircumcenterError, solve_circumsphere};
+use std::fmt;
 
 /// Convert an exact determinant sign (from `det_sign_exact`) to an [`Orientation`].
 #[inline]
@@ -141,7 +142,7 @@ fn fill_relative_insphere_interval_matrix<const D: usize, const N: usize>(
     for (row, point) in simplex_points
         .iter()
         .skip(1)
-        .chain(core::iter::once(test_point))
+        .chain(once(test_point))
         .enumerate()
     {
         let mut lifted = Interval::ZERO;
@@ -199,7 +200,7 @@ fn fill_exact_relative_insphere_matrix<const D: usize, const N: usize>(
     for (row, point) in simplex_points
         .iter()
         .skip(1)
-        .chain(core::iter::once(test_point))
+        .chain(once(test_point))
         .enumerate()
     {
         let mut lifted = zero.clone();
@@ -294,33 +295,17 @@ pub(crate) fn relative_insphere_determinant_sign<const D: usize>(
 
 /// Compute orientation from a pre-populated orientation matrix.
 ///
-/// Uses [`la_stack::Matrix::det_sign_exact`] for provably correct results when
-/// the matrix entries are finite (even if the f64 determinant overflows).
-/// `la-stack` matrices are finite by construction, so an inconclusive or
-/// overflowed fast filter always proceeds to an exact sign.
+/// [`la_stack::Matrix::det_sign_exact`] owns both the floating-point filter and
+/// the exact fallback, including cases outside the finite determinant range.
 ///
 /// `k` must equal the number of rows/columns actually used in `matrix`.
 #[inline]
-pub(crate) fn try_orientation_from_matrix<const N: usize>(
+fn try_orientation_from_matrix<const N: usize>(
     matrix: &Matrix<N>,
     k: usize,
 ) -> Result<Orientation, StackMatrixDispatchError> {
     validate_active_matrix_dimension::<N>(k)?;
 
-    // Stage 1: the backend certifies direct determinants for matrix size N ≤ 4.
-    if let Some(estimate) = matrix_fast_filter(matrix)? {
-        let det = estimate.determinant();
-        let errbound = estimate.absolute_error_bound();
-        if det > errbound {
-            return Ok(Orientation::POSITIVE);
-        }
-        if det < -errbound {
-            return Ok(Orientation::NEGATIVE);
-        }
-    }
-
-    // Stage 2: exact sign via Bareiss for ambiguous f64 results or N ≥ 5.
-    cold_path();
     Ok(sign_to_orientation(matrix.det_sign_exact()))
 }
 
@@ -345,8 +330,8 @@ pub enum InSphere {
     INSIDE,
 }
 
-impl std::fmt::Display for InSphere {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for InSphere {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::OUTSIDE => write!(f, "OUTSIDE"),
             Self::BOUNDARY => write!(f, "BOUNDARY"),
@@ -375,8 +360,8 @@ pub enum Orientation {
     POSITIVE,
 }
 
-impl std::fmt::Display for Orientation {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for Orientation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NEGATIVE => write!(f, "NEGATIVE"),
             Self::DEGENERATE => write!(f, "DEGENERATE"),
@@ -396,7 +381,7 @@ impl std::fmt::Display for Orientation {
 /// This predicate uses adaptive-precision arithmetic to return a provably correct
 /// sign. For D ≤ 3, a fast f64 filter resolves the sign without allocating in
 /// well-conditioned cases. For nearly-degenerate configurations (and always for
-/// D = 4–6), the Bareiss algorithm runs in exact integer arithmetic in `la-stack`.
+/// D = 4–6), `la-stack` evaluates the sign with exact integer arithmetic.
 /// Dimensions above D = 6 are unsupported.
 ///
 /// # Arguments
@@ -463,7 +448,7 @@ pub fn simplex_orientation<const D: usize>(
 
     let k = D + 1;
 
-    try_with_la_stack_matrix!(k, |matrix| {
+    la_stack::try_with_stack_matrix!(k, |mut matrix| -> _ {
         // Populate rows with the coordinates of the points of the simplex.
         for (i, p) in simplex_points.iter().enumerate() {
             for (j, &v) in p.coords().iter().enumerate() {
@@ -496,8 +481,8 @@ pub fn simplex_orientation<const D: usize>(
 /// # Algorithm
 ///
 /// The algorithm follows these steps:
-/// 1. Calculate the circumcenter of the simplex using [`circumcenter`]
-/// 2. Calculate the circumradius using [`circumradius_with_center`]
+/// 1. Solve for the center relative to the first vertex.
+/// 2. Measure the radius before rounding the absolute center.
 /// 3. Compute the Euclidean distance from the test point to the circumcenter
 /// 4. Compare the distance with the circumradius to determine containment
 ///
@@ -526,7 +511,7 @@ pub fn simplex_orientation<const D: usize>(
 ///
 /// Returns an error if the circumcenter or circumradius calculation fails, or
 /// if the point-to-center distance is not representable as a finite `f64`.
-/// See [`circumcenter`] for details.
+/// See [`circumcenter`](crate::geometry::util::circumcenter) for details.
 ///
 /// # Example
 ///
@@ -550,21 +535,22 @@ pub fn insphere_distance<const D: usize>(
     simplex_points: &[Point<D>],
     test_point: Point<D>,
 ) -> Result<InSphere, CircumcenterError> {
-    let circumcenter = circumcenter(simplex_points)?;
-    let circumradius = circumradius_with_center(simplex_points, &circumcenter)?;
+    let sphere = solve_circumsphere(simplex_points)?;
+    let offset = sphere.offset?;
+    let circumradius = offset.norm()?;
 
-    // Do not require the squared point-to-center distance to be representable.
-    let point_coords = test_point.coords();
-    let circumcenter_coords = circumcenter.coords();
-
-    let mut diff_coords = [0.0; D];
-    for (dst, (p, c)) in diff_coords
-        .iter_mut()
-        .zip(point_coords.iter().zip(circumcenter_coords.iter()))
-    {
-        *dst = *p - *c;
-    }
-    let radius = LaVector::try_new(diff_coords)?.norm()?;
+    // The translated chart preserves low bits near a large origin. If a
+    // subtraction overflows across opposite extremes, use the absolute chart.
+    let origin = simplex_points[0].coords();
+    let diff_coords = from_fn(|i| {
+        let relative = test_point.coords()[i] - origin[i];
+        if relative.is_finite() {
+            relative - offset.as_array()[i]
+        } else {
+            test_point.coords()[i] - sphere.center.coords()[i]
+        }
+    });
+    let radius = LaVector::<D>::try_new(diff_coords)?.norm()?;
 
     // Scale tolerance with geometric magnitude to avoid absolute-epsilon
     // misclassification for large circumradii in near-degenerate simplices.
@@ -876,7 +862,7 @@ mod tests {
     /// lifting and interval arithmetic. Bareiss is shared, coefficient assembly is not.
     fn augmented_insphere_sign<const D: usize>(simplex: &[Point<D>], query: &Point<D>) -> i32 {
         let sign = la_stack::try_with_rational_matrix!(D + 2, |mut matrix| -> Result<_, LaError> {
-            for (row, point) in simplex.iter().chain(core::iter::once(query)).enumerate() {
+            for (row, point) in simplex.iter().chain(once(query)).enumerate() {
                 let mut squared_norm = BigRational::from_float(0.0_f64).unwrap();
                 for (column, &coordinate) in point.coords().iter().enumerate() {
                     let exact = BigRational::from_float(coordinate).unwrap();
@@ -959,10 +945,7 @@ mod tests {
             .0
             .iter()
             .map(|coordinates| {
-                Point::<D>::try_new(core::array::from_fn(|axis| {
-                    f64::from(coordinates[axis]) * scale
-                }))
-                .unwrap()
+                Point::<D>::try_new(from_fn(|axis| f64::from(coordinates[axis]) * scale)).unwrap()
             })
             .collect();
         let simplex = &points[..=D];
@@ -1024,10 +1007,8 @@ mod tests {
                     })
                     .unwrap();
                 for query_index in 0..128 {
-                    let point = Point::try_new(std::array::from_fn(|_| {
-                        scale * rng.random_range(-4.0..4.0)
-                    }))
-                    .unwrap();
+                    let point =
+                        Point::try_new(from_fn(|_| scale * rng.random_range(-4.0..4.0))).unwrap();
                     // Evaluate every query, including those the broad phase
                     // would exclude. Production predicate failures fail the test.
                     let result = robust_insphere(&simplex, &point).unwrap();
@@ -1264,9 +1245,9 @@ mod tests {
                 if swapped {
                     simplex.swap(0, 1);
                 }
-                let points: Vec<_> = simplex.iter().chain(core::iter::once(&query)).collect();
-                let absolute = Matrix::<N>::try_from_rows(std::array::from_fn(|row| {
-                    std::array::from_fn(|column| match column {
+                let points: Vec<_> = simplex.iter().chain(once(&query)).collect();
+                let absolute = Matrix::<N>::try_from_rows(from_fn(|row| {
+                    from_fn(|column| match column {
                         column if column < D => points[row].coords()[column],
                         column if column == D => points[row].coords().iter().map(|x| x * x).sum(),
                         _ => 1.0,
@@ -2691,9 +2672,7 @@ mod tests {
 
     #[test]
     fn test_orientation_from_matrix_extreme_magnitude_fallback() {
-        // Entries near f64::MAX cause det_direct() to overflow to infinity,
-        // bypassing the fast filter.  Stage 2 (exact Bareiss) resolves the
-        // correct sign because all individual entries are finite.
+        // The determinant exceeds the finite f64 range, but its sign is exact.
         let k = 3;
         let big = f64::MAX / 2.0;
         with_la_stack_matrix!(k, |m| {

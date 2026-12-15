@@ -135,6 +135,7 @@ use crate::topology::traits::topological_space::{GlobalTopology, TopologyKind};
 #[cfg(debug_assertions)]
 use std::env;
 use thiserror::Error;
+use uuid::Uuid;
 
 // =============================================================================
 // Manifold validation errors
@@ -208,7 +209,7 @@ pub enum ManifoldError {
         /// Simplex containing the open facet.
         simplex_key: SimplexKey,
         /// UUID of the simplex containing the open facet.
-        simplex_uuid: uuid::Uuid,
+        simplex_uuid: Uuid,
         /// Facet index in the simplex.
         facet_index: usize,
     },
@@ -225,7 +226,7 @@ pub enum ManifoldError {
         /// Simplex containing the periodic self-identification.
         simplex_key: SimplexKey,
         /// UUID of the simplex containing the periodic self-identification.
-        simplex_uuid: uuid::Uuid,
+        simplex_uuid: Uuid,
         /// Facet index in the simplex.
         facet_index: usize,
     },
@@ -2278,7 +2279,7 @@ mod tests {
     use crate::vertex;
     use std::{assert_matches, iter};
 
-    use crate::core::facet::{FacetError, FacetHandle, FacetView};
+    use crate::core::facet::{FacetError, FacetView};
     use crate::core::simplex::Simplex;
     use crate::geometry::kernel::FastKernel;
     use crate::topology::traits::topological_space::ToroidalConstructionMode;

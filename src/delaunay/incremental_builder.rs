@@ -366,7 +366,8 @@ where
         {
             Ok(triangulation) => triangulation,
             Err(failure) => {
-                let (mut tds, source) = failure.into_parts();
+                // The kernel may unwind on drop. Restore the full workspace first.
+                let ((mut tds, _kernel), source) = failure.into_parts();
                 tds.rollback_savepoint(savepoint);
                 self.tds = TdsDraft::from_rolled_back_storage(tds);
                 self.restore_auxiliary_after_failed_insertion(
@@ -391,7 +392,8 @@ where
             }
             Err(failure) => {
                 let (triangulation, source) = failure.into_parts();
-                let mut tds = triangulation.into_tds();
+                // Keep the rejected owner's kernel alive across rollback.
+                let mut tds = triangulation.tds;
                 tds.rollback_savepoint(savepoint);
                 self.tds = TdsDraft::from_rolled_back_storage(tds);
                 self.restore_auxiliary_after_failed_insertion(
@@ -810,6 +812,35 @@ where
     ///   or [`DelaunayCertification`](DelaunayIncrementalBuilderError::DelaunayCertification)
     ///   when the first maximal simplex cannot be published through Levels
     ///   1–5.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{
+    ///     DelaunayResult, DelaunayIncrementalBuilder, DelaunayIncrementalBuilderError,
+    /// };
+    /// use delaunay::prelude::insertion::{InsertionError, InsertionOutcome};
+    ///
+    /// # fn main() -> DelaunayResult<()> {
+    /// let mut dt: DelaunayIncrementalBuilder<_, (), (), 3> =
+    ///     DelaunayIncrementalBuilder::new();
+    ///
+    /// let vertex = delaunay::vertex![0.0, 0.0, 0.0]?;
+    /// let (outcome, stats) = dt.insert_with_statistics(vertex)?;
+    ///
+    /// assert!(stats.success());
+    /// std::assert_matches!(outcome, InsertionOutcome::Inserted { .. });
+    ///
+    /// let duplicate_vertex = delaunay::vertex![0.0, 0.0, 0.0]?;
+    /// let duplicate = dt.insert_with_statistics(duplicate_vertex);
+    /// std::assert_matches!(
+    ///     duplicate,
+    ///     Err(DelaunayIncrementalBuilderError::Insertion { source })
+    ///         if matches!(source.as_ref(), InsertionError::DuplicateCoordinates { .. })
+    /// );
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn insert_with_statistics(
         &mut self,
         vertex: Vertex<U, D>,
@@ -836,6 +867,33 @@ where
     ///   or [`DelaunayCertification`](DelaunayIncrementalBuilderError::DelaunayCertification)
     ///   when the first maximal simplex cannot be published through Levels
     ///   1–5.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayIncrementalBuilder};
+    /// use delaunay::prelude::insertion::InsertionOutcome;
+    ///
+    /// # fn main() -> DelaunayResult<()> {
+    /// let mut dt: DelaunayIncrementalBuilder<_, (), (), 3> =
+    ///     DelaunayIncrementalBuilder::new();
+    ///
+    /// let (outcome, stats) = dt
+    ///     .insert_best_effort_with_statistics(delaunay::vertex![0.0, 0.0, 0.0]?)?;
+    ///
+    /// assert!(stats.success());
+    /// std::assert_matches!(outcome, InsertionOutcome::Inserted { .. });
+    ///
+    /// let vertices_before_duplicate = dt.number_of_vertices();
+    /// let (duplicate_outcome, duplicate_stats) = dt
+    ///     .insert_best_effort_with_statistics(delaunay::vertex![0.0, 0.0, 0.0]?)?;
+    ///
+    /// std::assert_matches!(duplicate_outcome, InsertionOutcome::Skipped { .. });
+    /// assert!(duplicate_stats.skipped_duplicate());
+    /// assert_eq!(dt.number_of_vertices(), vertices_before_duplicate);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn insert_best_effort_with_statistics(
         &mut self,
         vertex: Vertex<U, D>,
@@ -991,6 +1049,7 @@ mod tests {
         clones: Cell<usize>,
         panic_at_clone: Cell<usize>,
         panic_at_predicate: Cell<bool>,
+        panic_on_drop: Cell<bool>,
     }
 
     #[derive(Debug)]
@@ -1006,6 +1065,15 @@ mod tests {
                 "injected kernel clone panic"
             );
             Self(Rc::clone(&self.0))
+        }
+    }
+
+    impl Drop for UnwindingKernel {
+        fn drop(&mut self) {
+            assert!(
+                !self.0.panic_on_drop.replace(false),
+                "injected kernel drop panic"
+            );
         }
     }
 
@@ -1584,8 +1652,39 @@ mod tests {
 
     #[test]
     fn failed_publication_restores_spatial_index_before_valid_retry() {
-        let mut builder: DelaunayIncrementalBuilder<_, (), (), 2> =
-            DelaunayIncrementalBuilder::new();
+        assert_failed_publication_restores_workspace(
+            DelaunayIncrementalBuilder::new(),
+            |builder| {
+                assert!(
+                    builder
+                        .insert_vertex(vertex![1.0e10, 0.0].unwrap())
+                        .is_err()
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn rejected_kernel_drop_unwinds_after_restoring_bootstrap() {
+        let control = Rc::new(PanicControl::default());
+        let builder = DelaunayIncrementalBuilder::with_kernel(UnwindingKernel(Rc::clone(&control)));
+        assert_failed_publication_restores_workspace(builder, |builder| {
+            control.panic_on_drop.set(true);
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                builder.insert_vertex(vertex![1.0e10, 0.0].unwrap())
+            }));
+            let payload = result.expect_err("the rejected kernel must be dropped");
+            assert_eq!(
+                payload.downcast_ref::<&str>(),
+                Some(&"injected kernel drop panic")
+            );
+        });
+    }
+
+    fn assert_failed_publication_restores_workspace<K: ExactPredicates<2> + std::fmt::Debug>(
+        mut builder: DelaunayIncrementalBuilder<K, (), (), 2>,
+        reject: impl FnOnce(&mut DelaunayIncrementalBuilder<K, (), (), 2>),
+    ) {
         builder.insert_vertex(vertex![0.0, 0.0].unwrap()).unwrap();
         builder.insert_vertex(vertex![1.0, 0.0].unwrap()).unwrap();
         let DelaunayIncrementalBuilderState::Bootstrap(before) = &builder.state else {
@@ -1599,11 +1698,7 @@ mod tests {
         assert!(before.spatial_index.as_ref().unwrap().is_usable());
 
         // This collinear point disables grid keying before publication rejects it.
-        assert!(
-            builder
-                .insert_vertex(vertex![1.0e10, 0.0].unwrap())
-                .is_err()
-        );
+        reject(&mut builder);
         let DelaunayIncrementalBuilderState::Bootstrap(restored) = &builder.state else {
             panic!("failed publication must restore bootstrap state");
         };

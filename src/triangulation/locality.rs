@@ -168,7 +168,6 @@ mod tests {
     use super::*;
     use crate::core::tds::TdsBuilder;
     use crate::geometry::kernel::FastKernel;
-    use crate::geometry::point::Point;
     use crate::triangulation::Triangulation;
     use crate::vertex;
     use slotmap::KeyData;

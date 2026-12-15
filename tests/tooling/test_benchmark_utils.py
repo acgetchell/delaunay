@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from contextlib import chdir
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -28,13 +29,13 @@ from unittest.mock import Mock, patch
 
 import pytest
 from research_repo_tools.complete_runs import serialize_policy
-from research_repo_tools.criterion import SAMPLE_SCHEMA, Sample, read_estimate, serialize_sample
+from research_repo_tools.criterion import SAMPLE_SCHEMA, ConfidenceInterval, Estimate, Sample, read_estimate, serialize_sample
 from research_repo_tools.criterion_inventory import CriterionInventory, serialize_inventory
 from research_repo_tools.evidence import Evidence, Provenance, parse_evidence, serialize_evidence
 from research_repo_tools.host_metadata import HostMetadata, serialize_host
+from research_repo_tools.measurement import MeasurementConfig
 from research_repo_tools.process import run_command as run_safe_command
 from research_repo_tools.release_discovery import PublishedRelease
-from research_repo_tools.worktrees import TreeSnapshot
 
 import benchmark_utils
 import performance_artifacts
@@ -46,7 +47,6 @@ from benchmark_utils import (
     _CI_PERFORMANCE_SUITE_MANIFEST_IDS_FILE,
     _CI_PERFORMANCE_SUITE_METRICS_FILE,
     BENCHMARK_BUILD_FLAVOR,
-    DEV_MODE_BENCH_ARGS,
     CiPerformanceMetric,
     CiPerformanceResult,
     CriterionReportSettings,
@@ -70,8 +70,6 @@ from benchmark_utils import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-    from contextlib import AbstractContextManager
     from unittest.mock import MagicMock
 
 
@@ -82,12 +80,8 @@ CI_MANIFEST_STDOUT = (
 )
 PUBLIC_API_TITLE = "### Public API Performance Contract (`ci_performance_suite`)"
 CIRCUMSPHERE_TITLE = "### Circumsphere Predicate Performance"
-TDS_TITLE = "## Triangulation Data Structure Performance"
 PERFORMANCE_UPDATES_TITLE = "## Performance Data Updates"
 UTF8 = "utf-8"
-DUPLICATE_BASELINE_KEY_SECTIONS = (
-    "=== 10 Points (2D) ===\nBenchmark ID: duplicate/key\nTime: [1, 2, 3] µs\n=== 20 Points (2D) ===\nBenchmark ID: duplicate/key\nTime: [1, 2, 3] µs\n"
-)
 
 
 def completed_process(
@@ -201,34 +195,16 @@ def retained_performance_bundle(*, current: str = "v0.8.0", baseline: str = "v0.
                 benchmark="validate_3d/750",
                 coverage_status="comparable",
                 coverage_note="",
-                baseline=performance_artifacts.TimingEstimate(2_000_000.0, 1_800_000.0, 2_200_000.0, 0.95),
-                current=performance_artifacts.TimingEstimate(1_000_000.0, 900_000.0, 1_100_000.0, 0.95),
+                baseline=Estimate(2_000_000.0, ConfidenceInterval(1_800_000.0, 2_200_000.0, 0.95)),
+                current=Estimate(1_000_000.0, ConfidenceInterval(900_000.0, 1_100_000.0, 0.95)),
             ),
         ),
     )
 
 
 def write_estimate(target_dir: Path, path_parts: tuple[str, ...], mean_ns: float, *, confidence_level: float | None = 0.95) -> None:
-    """Write a minimal Criterion estimates.json fixture."""
-    estimates_dir = target_dir / "criterion" / Path(*path_parts) / "base"
-    estimates_dir.mkdir(parents=True)
-    estimates = {
-        "mean": {
-            "point_estimate": mean_ns,
-            "confidence_interval": {
-                "confidence_level": confidence_level,
-                "lower_bound": mean_ns * 0.9,
-                "upper_bound": mean_ns * 1.1,
-            },
-        },
-    }
-    (estimates_dir / "estimates.json").write_text(json.dumps(estimates), encoding="utf-8")
-    (estimates_dir / "sample.json").write_text('{"iters": [1, 2], "times": [1000, 2000]}', encoding="utf-8")
-    full_id = "/".join(path_parts)
-    (estimates_dir / "benchmark.json").write_text(
-        json.dumps({"full_id": full_id, "group_id": path_parts[0]}),
-        encoding="utf-8",
-    )
+    """Write a base sample with a mean estimate and an optional confidence level."""
+    write_named_estimate(target_dir, path_parts, "base", mean_ns, stat="mean", group_id=path_parts[0], confidence_level=confidence_level)
 
 
 def write_named_estimate(  # noqa: PLR0913
@@ -240,7 +216,7 @@ def write_named_estimate(  # noqa: PLR0913
     *,
     full_id: str | None = None,
     group_id: str | None = None,
-    confidence_level: float = 0.95,
+    confidence_level: float | None = 0.95,
 ) -> None:
     """Write a minimal named Criterion sample estimates.json fixture."""
     estimates_dir = target_dir / "criterion" / Path(*path_parts) / sample
@@ -272,7 +248,7 @@ def write_complete_release_signal_coverage(project_root: Path) -> None:
             write_estimate(project_root / "target", (group, "fixture"), 1_000.0)
 
 
-def write_complete_summary_measurement(project_root: Path, *, cargo_profile: str = "perf", sample_name: str = "new") -> Path:
+def write_complete_summary_measurement(project_root: Path, *, cargo_profile: str = "perf", sample_name: str = "new", swap_storage: bool = False) -> Path:
     """Retain complete raw summary fixtures through the real evidence serializers."""
     ci_cases = (
         ("tds_new_2d/tds_new/10", 10),
@@ -295,7 +271,7 @@ def write_complete_summary_measurement(project_root: Path, *, cargo_profile: str
         for method in ("insphere", "insphere_distance", "insphere_lifted")
     )
     cases.extend(
-        ("circumsphere_containment", f"edge_cases_{dimension}d_{position}_{method}", f"edge_cases_{dimension}d_{position}/{method}", 100)
+        ("circumsphere_containment", f"edge_cases_{dimension}d_{position}_{method}", f"edge_cases_{dimension}d/{position}_{method}", 100)
         for dimension in range(2, 6)
         for position in ("boundary_point", "far_point")
         for method in ("insphere", "distance", "lifted")
@@ -303,11 +279,15 @@ def write_complete_summary_measurement(project_root: Path, *, cargo_profile: str
     cases.extend(
         (("locate", "locate/no_hint/3d/case", "locate/no_hint/3d/case", 10),),
     )
+    if swap_storage:
+        exchanged = {"2d_insphere": "2d_insphere_lifted", "2d_insphere_lifted": "2d_insphere"}
+        cases = [(target, exchanged.get(directory, directory), full_id, count) for target, directory, full_id, count in cases]
     criterion = project_root / "target" / "criterion"
     for _target, directory, full_id, count in cases:
-        write_named_estimate(project_root / "target", tuple(directory.split("/")), sample_name, 1_000.0, full_id=full_id)
+        timing = 2_000.0 if swap_storage and full_id == "2d/insphere_lifted" else 1_000.0
+        write_named_estimate(project_root / "target", tuple(directory.split("/")), sample_name, timing, full_id=full_id)
         sample_dir = criterion / directory / sample_name
-        (sample_dir / "sample.json").write_text(json.dumps({"iters": [1] * count, "times": [1_000] * count}), encoding=UTF8)
+        (sample_dir / "sample.json").write_text(json.dumps({"iters": [1] * count, "times": [timing] * count}), encoding=UTF8)
         estimates = json.loads((sample_dir / "estimates.json").read_bytes())
         estimates["mean"] = estimates["median"]
         (sample_dir / "estimates.json").write_text(json.dumps(estimates), encoding=UTF8)
@@ -322,6 +302,7 @@ def write_complete_summary_measurement(project_root: Path, *, cargo_profile: str
     policy_payload = serialize_policy(policy)
     (criterion / benchmark_utils.MEASUREMENT_INVENTORY_FILE).write_bytes(inventory_payload)
     (criterion / benchmark_utils.MEASUREMENT_POLICY_FILE).write_bytes(policy_payload)
+    benchmark_utils._write_ci_performance_metrics(project_root, CI_MANIFEST_STDOUT, criterion_dir=criterion)
     sample = Sample(tuple((full_id, read_estimate(criterion / directory / sample_name / "estimates.json")) for _target, directory, full_id, _count in cases))
     provenance = Provenance(
         "a" * 40,
@@ -329,6 +310,7 @@ def write_complete_summary_measurement(project_root: Path, *, cargo_profile: str
         "c" * 64,
         (
             ("delaunay.cargo-profile", cargo_profile),
+            ("delaunay.construction-metrics", benchmark_utils._construction_metrics_json(criterion, inventory)),
             ("delaunay.inventory", json.dumps(json.loads(inventory_payload))),
             ("delaunay.sampling-policy", policy_payload.decode()),
             ("delaunay.scientific-preflight", "passed"),
@@ -345,9 +327,18 @@ def write_complete_summary_measurement(project_root: Path, *, cargo_profile: str
     return criterion
 
 
-def write_versioned_release_asset_metadata(root: Path, *, tag: str, commit: str) -> dict[str, object]:
+def measure_summary_fixture(root: Path, *, cargo_profile: str, bench_timeout: int) -> dict[str, str]:
+    """Only publish evidence once the summary invokes the selected plan."""
+    assert bench_timeout > 0
+    write_complete_summary_measurement(root, cargo_profile=cargo_profile)
+    return {measurement.target: "" for measurement in benchmark_utils.RELEASE_SIGNAL_MEASUREMENT_PLAN}
+
+
+def write_versioned_release_asset_metadata(
+    root: Path, *, tag: str, commit: str, point_ns: float = 1_000_000.0, hashes: tuple[str, str, str, str] = ("c", "d", "e", "f")
+) -> dict[str, object]:
     """Write and return complete release-asset metadata for loader tests."""
-    write_named_estimate(root, ("validation", "validate_3d", "750"), "new", 1_000_000.0)
+    write_named_estimate(root, ("validation", "validate_3d", "750"), "new", point_ns)
     metadata: dict[str, object] = {
         "schema_version": benchmark_utils.RELEASE_ASSET_METADATA_SCHEMA_VERSION,
         "source": {
@@ -365,10 +356,10 @@ def write_versioned_release_asset_metadata(root: Path, *, tag: str, commit: str)
             "rustc": "rustc 1.98.0",
             "criterion_version": "0.7.0",
             "cargo_profile": "perf",
-            "cargo_lock_sha256": "c" * 64,
-            "harness_sha256": "d" * 64,
-            "configuration_sha256": "e" * 64,
-            "measurement_plan_sha256": "f" * 64,
+            "cargo_lock_sha256": hashes[0] * 64,
+            "harness_sha256": hashes[1] * 64,
+            "configuration_sha256": hashes[2] * 64,
+            "measurement_plan_sha256": hashes[3] * 64,
             "limitation": "",
         },
         "measurement_host": {
@@ -387,42 +378,69 @@ def write_versioned_release_asset_metadata(root: Path, *, tag: str, commit: str)
     return metadata
 
 
-def delaunay_report(version: str, baseline: str) -> str:
-    """Return a minimal Delaunay benchmark performance report."""
-    return (
-        "# Benchmark Performance\n\n"
-        f"**delaunay** v{version} · `abc1234` (release/test) · 2026-07-07 12:00:00 UTC\n"
-        "**Statistic**: median\n"
-        "**Suite**: release-signal\n"
-        "**Scope**: release-signal\n\n"
-        "## Benchmark Results\n\n"
-        f"Comparison against baseline **{baseline}**:\n\n"
-        "Negative change = faster. Speedup > 1.00x = improvement.\n\n"
-        "### validation\n\n"
-        "| Benchmark | Baseline | Latest | Change | Speedup |\n"
-        "|-----------|---------:|-------:|-------:|--------:|\n"
-        "| validate_3d/750 | 2.0 ms | 1.0 ms | -50.0% | 2.00x |\n"
-    )
+@pytest.mark.parametrize("suite", ["ci", "release-signal"])
+def test_manual_validation_groups_require_all_benches(tmp_path: Path, suite: str) -> None:
+    for name in ("validation/validate_3d/100", "validation/3D/100v/validate_topology", "validation_components_2d_seed_1/validate"):
+        for sample in ("new", "last"):
+            write_named_estimate(tmp_path, tuple(name.split("/")), sample, 1_000.0)
+    criterion = tmp_path / "criterion"
+    for collect in (collect_criterion_comparisons, collect_performance_rows):
+        assert len(collect(criterion, "last", suite=suite)) == 1
+        assert len(collect(criterion, "last", suite=suite, scope="all-benches")) == 3
+        with pytest.raises(ValueError, match="current Criterion sample"):
+            collect(criterion, "NeW")
+    note = " ".join(benchmark_utils.ReleasePair("v0.8.2", "v0.8.1").benchmark_contract_blockers)
+    rows = collect_performance_rows(criterion, "last", comparison_note=note)
+    assert rows[0].current is not None
+    assert rows[0].baseline is not None
+    assert rows[0].coverage_status == "not-comparable"
 
 
-def write_ci_performance_manifest(target_dir: Path, benchmark_ids: list[str]) -> None:
-    """Write the ci_performance_suite runtime manifest sidecar."""
-    criterion_dir = target_dir / "criterion"
-    criterion_dir.mkdir(parents=True, exist_ok=True)
-    (criterion_dir / _CI_PERFORMANCE_SUITE_MANIFEST_IDS_FILE).write_text(
-        "\n".join(benchmark_ids) + "\n",
-        encoding="utf-8",
-    )
+def test_cargo_package_tag_and_summary_use_inherited_version_in_mixed_checkout(tmp_path: Path) -> None:
+    (tmp_path / "Cargo.toml").write_text('[package]\nname = "delaunay"\nversion.workspace = true\n[workspace.package]\nversion = "0.8.6"\n', encoding=UTF8)
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "support"\nversion = "2.0.0"\n', encoding=UTF8)
+    assert benchmark_utils._current_package_tag(tmp_path) == "v0.8.6"
+    assert PerformanceSummaryGenerator(tmp_path).current_version == "0.8.6"
 
 
-def write_ci_performance_metrics(target_dir: Path, metrics: dict[str, dict[str, int]]) -> None:
-    """Write the ci_performance_suite metrics sidecar."""
-    criterion_dir = target_dir / "criterion"
-    criterion_dir.mkdir(parents=True, exist_ok=True)
-    (criterion_dir / _CI_PERFORMANCE_SUITE_METRICS_FILE).write_text(
-        json.dumps(metrics),
-        encoding="utf-8",
-    )
+def test_cargo_package_tag_requires_package_identity(tmp_path: Path) -> None:
+    (tmp_path / "Cargo.toml").write_text('[package]\nversion = "0.8.6"\n', encoding=UTF8)
+    with pytest.raises(ValueError, match="name"):
+        benchmark_utils._current_package_tag(tmp_path)
+
+
+def test_report_identifies_imported_directory_without_assuming_profile(tmp_path: Path) -> None:
+    (tmp_path / "Cargo.toml").write_text('[package]\nname = "delaunay"\nversion = "0.8.5"\n', encoding=UTF8)
+    for sample in ("new", "last"):
+        write_named_estimate(tmp_path / "other", ("validation", "fixture"), sample, 1_000.0)
+    output = tmp_path / "comparison.md"
+    request = benchmark_utils.CriterionReportRequest("last", output, criterion_dir=Path("other/criterion"))
+    assert benchmark_utils.write_criterion_comparison_report(tmp_path, request)
+    content = output.read_text(encoding=UTF8)
+    assert "Raw Criterion data**: `other/criterion/`" in content
+    assert "Cargo profile**: unverified" in content
+
+
+@pytest.mark.parametrize("retained", [True, False])
+def test_comparisons_use_estimates_captured_with_the_benchmark_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, retained: bool) -> None:
+    """A replacement after inventory cannot supply a different case's timing."""
+    for sample, timing in (("new", 1_000.0), ("last", 2_000.0)):
+        write_named_estimate(tmp_path, ("validation", "fixture"), sample, timing)
+    criterion = tmp_path / "criterion"
+    in_scope = benchmark_utils._benchmark_in_compare_scope
+
+    def replace_current(benchmark_id: str, suite: str, scope: str) -> bool:
+        (criterion / "validation/fixture/new/estimates.json").write_bytes((criterion / "validation/fixture/last/estimates.json").read_bytes())
+        return in_scope(benchmark_id, suite, scope)
+
+    monkeypatch.setattr(benchmark_utils, "_benchmark_in_compare_scope", replace_current)
+    if retained:
+        row = collect_performance_rows(criterion, "last")[0]
+        assert row.current is not None
+        assert row.current.point == 1_000.0
+    else:
+        comparison = collect_criterion_comparisons(criterion, "last")[0]
+        assert comparison.speedup == 2.0
 
 
 def test_collect_criterion_comparisons_filters_release_signal_scope(tmp_path: Path) -> None:
@@ -484,7 +502,7 @@ def test_collect_performance_rows_marks_confidence_level_mismatch_unverified(tmp
 def test_release_signal_excludes_manual_topology_benchmark() -> None:
     """Release comparisons should not run the explicitly selected topology suite."""
     assert "topology_guarantee_construction" not in benchmark_utils.RELEASE_SIGNAL_BENCH_TARGETS
-    assert "topology_guarantee_construction" not in benchmark_utils.RELEASE_SIGNAL_GROUP_PREFIXES
+    assert not benchmark_utils._benchmark_in_compare_scope("topology_guarantee_construction/3d/100", "release-signal", "release-signal")
     assert benchmark_utils.BENCH_TARGET_SUITES["topology"] == ("topology_guarantee_construction",)
     assert benchmark_utils.BENCH_COMPARE_GROUP_PREFIXES_BY_SUITE["topology"] == ("topology_guarantee_construction",)
 
@@ -493,8 +511,8 @@ def test_release_signal_owns_public_api_workloads_without_internal_diagnostics()
     """CI and release sampling must share one public API measurement plan."""
     assert benchmark_utils.RELEASE_SIGNAL_BENCH_TARGETS == ("ci_performance_suite", "circumsphere_containment", "locate")
     assert tuple(measurement.target for measurement in benchmark_utils.RELEASE_SIGNAL_MEASUREMENT_PLAN) == benchmark_utils.RELEASE_SIGNAL_BENCH_TARGETS
-    assert "predicates" not in benchmark_utils.RELEASE_SIGNAL_GROUP_PREFIXES
-    assert "realization_" not in benchmark_utils.RELEASE_SIGNAL_GROUP_PREFIXES
+    for benchmark_id in ("predicates/hot/insphere/3d", "realization_validation/case"):
+        assert not benchmark_utils._benchmark_in_compare_scope(benchmark_id, "release-signal", "release-signal")
 
 
 def test_release_measurement_plan_matches_workflow_and_just_recipe() -> None:
@@ -561,7 +579,7 @@ def test_release_preflight_runs_every_target_without_writing_evidence(mock_live:
     assert list(tmp_path.iterdir()) == []
 
 
-@patch("benchmark_utils.run_cargo_command")
+@patch("benchmark_utils.run_cargo_live")
 def test_preflight_cannot_be_saved_as_baseline(mock_cargo: MagicMock, tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="preflight cannot save"):
         benchmark_utils.run_release_signal_measurement_plan(tmp_path, preflight_only=True, save_baseline="last")
@@ -591,6 +609,40 @@ def test_benchmark_abort_prints_underlying_error_without_subscriber(tmp_path: Pa
     assert result.returncode == 1
     assert result.stdout == ""
     assert result.stderr == "benchmark failed: fixture contract failed\n"
+
+
+@pytest.mark.parametrize(("suite", "scope"), [("typo", "all-benches"), ("ci", "typo")])
+def test_invalid_scope_rejected_before_comparison(tmp_path: Path, suite: str, scope: str) -> None:
+    for collect in (collect_criterion_comparisons, collect_performance_rows):
+        with pytest.raises(ValueError, match="unsupported benchmark"):
+            collect(tmp_path, "last", suite=suite, scope=scope)
+
+
+@pytest.mark.parametrize("sample", ["new", "last"])
+def test_partial_estimates_cannot_disappear_from_a_report(tmp_path: Path, sample: str) -> None:
+    for name in ("new", "last"):
+        write_named_estimate(tmp_path, ("validation", "good"), name, 1_000.0)
+    write_named_estimate(tmp_path, ("validation", "partial"), sample, 1_000.0)
+    criterion = tmp_path / "criterion"
+    (criterion / "validation" / "partial" / sample / "estimates.json").unlink()
+    output = tmp_path / "existing.md"
+    output.write_bytes(b"original")
+    request = benchmark_utils.CriterionReportRequest("last", output, criterion_dir=criterion)
+    with pytest.raises(FileNotFoundError, match=r"estimates\.json"):
+        benchmark_utils.write_criterion_comparison_report(tmp_path, request)
+    assert output.read_bytes() == b"original"
+
+
+def test_archive_digests_use_case_sensitive_relative_components(tmp_path: Path) -> None:
+    """Windows and POSIX must authenticate the same archive in the same order."""
+    for name in ("beta", "Zeta"):
+        folder = tmp_path / name / "new"
+        folder.mkdir(parents=True)
+        (folder / "sample.json").write_bytes(name.encode())
+
+    expected = hashlib.sha256(b"Zeta/new/sample.json\0Zeta\0beta/new/sample.json\0beta\0").hexdigest()
+    assert benchmark_utils._directory_digest(tmp_path) == expected
+    assert benchmark_utils._criterion_sample_digest(tmp_path, "new") == expected
 
 
 def test_release_measurement_plan_digest_binds_per_target_sampling(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -628,13 +680,48 @@ def test_measurement_child_routes_cargo_and_scientific_diagnostics_to_private_ou
     )
     execute_command(args, tmp_path)
     assert run.call_args.kwargs["env"]["CRITERION_HOME"] == str(criterion)
-    assert run.call_args.args[0][-2:] == ["--", "--save-baseline=last"]
+    assert run.call_args.args[0] == ["bench", "--profile", "perf", "--bench", "ci_performance_suite", "--", "--save-baseline=last"]
     assert json.loads((criterion / benchmark_utils.MEASUREMENT_OUTPUT_FILE).read_bytes()) == {"ci_performance_suite": CI_MANIFEST_STDOUT}
     assert benchmark_utils._load_ci_performance_metrics(criterion)
     assert benchmark_utils._load_ci_performance_manifest_ids(criterion) == {"boundary_facets/boundary_facets_3d/50"}
-    assert benchmark_utils._load_ci_performance_run_metadata(criterion)["sampling_mode"] == "full"
+    assert json.loads(benchmark_utils._ci_performance_run_metadata_path(criterion).read_bytes())["sampling_mode"] == "full"
     assert not (tmp_path / "target/criterion").exists()
     assert not (caller / "target").exists()
+
+
+@pytest.mark.parametrize(
+    ("extra", "reason"),
+    [(["ci_performance_suite"], "duplicate sampling"), (["--save-baseline", "../other"], "normalized repository-relative path")],
+)
+def test_child_rejects_invalid_sampling_before_cargo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], extra: list[str], reason: str
+) -> None:
+    (tmp_path / "Cargo.toml").touch()
+    monkeypatch.chdir(tmp_path)
+    existing = tmp_path / "existing"
+    existing.write_bytes(b"preserved")
+    run = Mock()
+    monkeypatch.setattr(benchmark_utils, "run_cargo_command", run)
+    monkeypatch.setattr(sys, "argv", ["benchmark-utils", "sample-suite", "--criterion-dir", str(tmp_path), "--targets", "ci_performance_suite", *extra])
+    with pytest.raises(SystemExit) as failure:
+        benchmark_utils.main()
+    assert failure.value.code == 1
+    assert reason in capsys.readouterr().err
+    run.assert_not_called()
+    assert existing.read_bytes() == b"preserved"
+
+
+def test_child_rejects_conflicting_native_counts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    criterion = tmp_path / "criterion"
+    args = create_argument_parser().parse_args(["sample-suite", "--criterion-dir", str(criterion), "--targets", "ci_performance_suite"])
+    run = Mock(return_value=completed_process(CI_MANIFEST_STDOUT + CI_MANIFEST_STDOUT.replace("simplices=17", "simplices=18")))
+    monkeypatch.setattr(benchmark_utils, "run_cargo_command", run)
+    with pytest.raises(ValueError, match="Conflicting construction metrics"):
+        execute_command(args, tmp_path)
+    assert not (criterion / benchmark_utils.MEASUREMENT_OUTPUT_FILE).exists()
+    run.return_value = completed_process(CI_MANIFEST_STDOUT * 2)
+    execute_command(args, tmp_path)
+    assert benchmark_utils._load_ci_performance_metrics(criterion)["tds_new_2d/tds_new/10"].simplices == 17
 
 
 @pytest.mark.parametrize(
@@ -740,8 +827,54 @@ def test_bench_compare_cli_rejects_invalid_point_estimates(tmp_path: Path, capsy
     assert "Traceback" not in captured.err
 
 
+def test_sample_suite_failure_has_one_diagnostic_and_no_traceback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "Cargo.toml").touch()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        sys, "argv", ["benchmark-utils", "sample-suite", "--criterion-dir", str(tmp_path / "target/private"), "--targets", "ci_performance_suite"]
+    )
+    monkeypatch.setattr(benchmark_utils, "run_cargo_command", Mock(return_value=completed_process("", returncode=1, stderr="child diagnostic\n")))
+    with pytest.raises(SystemExit) as error:
+        benchmark_utils.main()
+    assert error.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.err.count("child diagnostic") == 1
+    assert "Traceback" not in captured.err
+
+
+def test_saved_sample_cannot_be_shadowed_by_a_link(tmp_path: Path) -> None:
+    write_named_estimate(tmp_path, ("validation",), "last", 10.0)
+    criterion = tmp_path / "criterion"
+    saved = criterion / "validation/last"
+    original = (saved / "estimates.json").read_bytes()
+    try:
+        (saved.parent / "new").symlink_to(saved, target_is_directory=True)
+    except OSError as error:
+        pytest.skip(f"Directory symlinks unavailable: {error}")
+    with pytest.raises(ValueError, match="must not be a link"):
+        benchmark_utils._saved_baseline_names(criterion, None)
+    assert (saved / "estimates.json").read_bytes() == original
+
+
+def test_explicit_project_root_requires_a_manifest_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "Cargo.toml").mkdir()
+    monkeypatch.setattr(sys, "argv", ["benchmark-utils", "bench-compare", "last", "--project-root", str(tmp_path)])
+    with pytest.raises(SystemExit) as error:
+        benchmark_utils.main()
+    assert error.value.code == 2
+    assert "--project-root must contain Cargo.toml" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("name", ["base", "BASE", "change", "report", "../unsafe"])
+def test_local_comparisons_reject_invalid_saved_names(tmp_path: Path, name: str) -> None:
+    with pytest.raises(ValueError, match=r"saved sample|path|name|component"):
+        benchmark_utils.collect_criterion_comparisons(tmp_path, name)
+    with pytest.raises(ValueError, match=r"saved sample|path|name|component"):
+        collect_performance_rows(tmp_path, name)
+
+
 def test_bench_compare_rejects_fresh_sample_as_its_own_baseline(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    (tmp_path / "Cargo.toml").write_text('[package]\nversion = "0.8.5"\n', encoding=UTF8)
+    (tmp_path / "Cargo.toml").write_text('[package]\nname = "delaunay"\nversion = "0.8.5"\n', encoding=UTF8)
     write_named_estimate(tmp_path, ("validation", "validate_3d", "750"), "new", 1_000_000.0)
     output = tmp_path / "report.md"
     existing_report = b"previous report\n"
@@ -797,12 +930,12 @@ def test_bench_compare_cli_reports_file_failure_without_replacing_report(
 
 def test_render_criterion_comparison_report_includes_release_workflow_footer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The Markdown report should advertise the la-stack-compatible command surface."""
-    (tmp_path / "Cargo.toml").write_text('[package]\nversion = "0.8.0"\n', encoding=UTF8)
+    (tmp_path / "Cargo.toml").write_text('[package]\nname = "delaunay"\nversion = "0.8.0"\n', encoding=UTF8)
     monkeypatch.setattr(benchmark_utils, "_get_git_info", lambda _root: ("abc1234", "main"))
     monkeypatch.setattr(
         benchmark_utils,
         "_benchmark_report_environment_lines",
-        lambda _root: [
+        lambda _root, _criterion: [
             "## Environment",
             "",
             "- **Cargo profile**: `perf`",
@@ -848,7 +981,7 @@ def test_render_criterion_comparison_report_includes_release_workflow_footer(tmp
 
 def test_bench_compare_cli_reports_no_baseline(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """Missing saved Criterion baselines should fail with an actionable hint."""
-    (tmp_path / "Cargo.toml").write_text('[package]\nversion = "0.8.0"\n', encoding=UTF8)
+    (tmp_path / "Cargo.toml").write_text('[package]\nname = "delaunay"\nversion = "0.8.0"\n', encoding=UTF8)
     write_named_estimate(tmp_path, ("validation", "validate_3d", "750"), "new", 1_000_000.0)
     output = tmp_path / "target" / "bench-reports" / "performance.md"
 
@@ -874,6 +1007,13 @@ def test_normalize_release_tag_rejects_saved_baseline_names() -> None:
         normalize_release_tag("last")
 
 
+def test_historical_report_rejects_same_normalized_tag_before_download(tmp_path: Path) -> None:
+    config = ReleaseReportConfig(tmp_path, "0.8.0", "v0.8.0")
+    with patch("benchmark_utils._download_release_baseline") as download, pytest.raises(ValueError, match="must differ"):
+        benchmark_utils.generate_historical_asset_report(output=tmp_path / "report.md", config=config)
+    download.assert_not_called()
+
+
 def test_explicit_performance_request_normalizes_tags_without_discovery(tmp_path: Path) -> None:
     options = PerformanceRequestOptions(
         current_tag="0.8.0", baseline_tag="0.7.8", published_latest=False, infer_release=False, current_vs_latest=False, repo_root=tmp_path
@@ -887,7 +1027,7 @@ def test_explicit_performance_request_normalizes_tags_without_discovery(tmp_path
 
 @pytest.mark.parametrize("infer_release", [False, True])
 def test_performance_request_distinguishes_version_and_publication_order(tmp_path: Path, *, infer_release: bool) -> None:
-    (tmp_path / "Cargo.toml").write_text('[package]\nversion = "0.8.0"\n', encoding=UTF8)
+    (tmp_path / "Cargo.toml").write_text('[package]\nname = "delaunay"\nversion = "0.8.0"\n', encoding=UTF8)
     releases = (
         PublishedRelease("v0.7.9", datetime(2026, 2, 1, tzinfo=UTC)),
         PublishedRelease("v0.7.8", datetime(2026, 3, 1, tzinfo=UTC)),
@@ -907,7 +1047,7 @@ def test_resolve_performance_request_current_vs_latest_uses_package_version_and_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """performance-local should compare the package version against latest published stable release."""
-    (tmp_path / "Cargo.toml").write_text('[package]\nversion = "0.8.0"\n', encoding=UTF8)
+    (tmp_path / "Cargo.toml").write_text('[package]\nname = "delaunay"\nversion = "0.8.0"\n', encoding=UTF8)
 
     monkeypatch.setattr(
         benchmark_utils,
@@ -936,7 +1076,7 @@ def test_performance_local_accepts_same_version_scratch_comparison(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Commits identify scratch measurements even when both retain the same package version."""
-    (tmp_path / "Cargo.toml").write_text('[package]\nversion = "0.8.0"\n', encoding=UTF8)
+    (tmp_path / "Cargo.toml").write_text('[package]\nname = "delaunay"\nversion = "0.8.0"\n', encoding=UTF8)
     monkeypatch.setattr(
         benchmark_utils,
         "published_releases",
@@ -974,7 +1114,7 @@ def test_historical_asset_cli_publishes_once_under_legacy_encoding(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, encoding: str, *, explicit_pair: bool
 ) -> None:
     """Both supported tag routes publish unchanged scientific bytes before escaped status."""
-    (tmp_path / "Cargo.toml").write_text('[package]\nversion = "0.8.0"\n', encoding=UTF8)
+    (tmp_path / "Cargo.toml").write_text('[package]\nname = "delaunay"\nversion = "0.8.0"\n', encoding=UTF8)
     bundle = retained_performance_bundle()
     payload, provenance = performance_artifacts.serialize_bundle(bundle)
     archive = tmp_path / "legacy.tar.gz"
@@ -1007,7 +1147,10 @@ def test_historical_asset_cli_publishes_once_under_legacy_encoding(
     out.flush()
     err.flush()
     assert result.value.code == 0, stderr.getvalue().decode(encoding)
-    build.assert_called_once_with(config=ReleaseReportConfig(tmp_path, "v0.8.0", "v0.7.8"), current_download=downloaded)
+    build.assert_called_once()
+    assert build.call_args.kwargs["config"] == ReleaseReportConfig(tmp_path, "v0.8.0", "v0.7.8")
+    assert build.call_args.kwargs["current_download"] == downloaded
+    assert not build.call_args.kwargs["current_extract"].exists()
     publish.assert_called_once()
     assert output.with_suffix(".comparison.json").read_bytes() == payload
     assert output.with_suffix(".evidence.json").read_bytes() == provenance
@@ -1045,6 +1188,15 @@ def test_renderer_suppresses_ratios_for_incompatible_measurement_hosts(tmp_path:
     assert "Ratios are suppressed" in report
     assert "2.00x" not in report
     assert "measurement hosts differ" in report
+    with pytest.raises(ValueError, match="not promotable"):
+        benchmark_utils.render_performance_bundle(
+            unverified,
+            evidence_paths=performance_artifacts.ArtifactPaths(
+                payload=tmp_path / "performance.comparison.json",
+                provenance=tmp_path / "performance.evidence.json",
+            ),
+            evidence_state="promoted",
+        )
 
 
 def test_renderer_hashes_exact_retained_bytes_including_json_whitespace(tmp_path: Path) -> None:
@@ -1073,44 +1225,8 @@ def test_prepare_github_release_assets_copies_current_and_baseline_samples(
 
     def write_asset(tag: str, point_ns: float) -> None:
         root = tmp_path / f"{tag}-asset-root"
-        write_named_estimate(root, ("validation", "validate_3d", "750"), "new", point_ns)
         commit = ("a" if tag == "v0.8.0" else "b") * 40
-        metadata = {
-            "schema_version": benchmark_utils.RELEASE_ASSET_METADATA_SCHEMA_VERSION,
-            "source": {
-                "version": tag,
-                "commit": commit,
-                "ref": tag,
-                "revision_timestamp": "2026-08-01T00:00:00Z",
-                "git_clean": True,
-                "source_state_sha256": hashlib.sha256(f"commit {commit}\n".encode()).hexdigest(),
-                "limitation": "",
-            },
-            "measurement_commands": [list(command) for command in benchmark_utils.RELEASE_ASSET_MEASUREMENT_COMMANDS],
-            "completed_targets": list(benchmark_utils.RELEASE_SIGNAL_BENCH_TARGETS),
-            "toolchain": {
-                "rustc": "rustc 1.98.0",
-                "criterion_version": "0.7.0",
-                "cargo_profile": "perf",
-                "cargo_lock_sha256": "e" * 64,
-                "harness_sha256": "f" * 64,
-                "configuration_sha256": "a" * 64,
-                "measurement_plan_sha256": "b" * 64,
-                "limitation": "",
-            },
-            "measurement_host": {
-                "status": "recorded",
-                "cpu": "GitHub test CPU",
-                "operating_system": "Linux",
-                "architecture": "x86_64",
-                "reason": "",
-            },
-            "criterion": {
-                "content_sha256": benchmark_utils._directory_digest(root / "criterion"),
-                "sample_name": "new",
-            },
-        }
-        (root / "metadata.json").write_text(json.dumps(metadata), encoding=UTF8)
+        write_versioned_release_asset_metadata(root, tag=tag, commit=commit, point_ns=point_ns, hashes=("e", "f", "a", "b"))
         archive = tmp_path / f"delaunay-{tag}-criterion-baseline.tar.gz"
         with tarfile.open(archive, "w:gz") as tar:
             tar.add(root / "criterion", arcname="criterion")
@@ -1143,6 +1259,10 @@ def test_prepare_github_release_assets_copies_current_and_baseline_samples(
 
     target_worktree = tmp_path / "worktree"
     scratch = tmp_path / "scratch"
+    current = archives["v0.8.0"]
+    scratch.mkdir()
+    extracted = scratch / "extracted"
+    benchmark_utils._safe_extract_tar(current.archive, extracted)
     current_evidence, baseline_evidence = benchmark_utils._prepare_github_release_assets(
         config=ReleaseReportConfig(
             repo_root=tmp_path,
@@ -1150,7 +1270,8 @@ def test_prepare_github_release_assets_copies_current_and_baseline_samples(
             baseline_tag="v0.7.8",
         ),
         target_worktree=target_worktree,
-        tmp_dir=scratch,
+        current_download=current,
+        current_extract=extracted,
     )
 
     comparisons = collect_criterion_comparisons(target_worktree / "target" / "criterion", "v0.7.8")
@@ -1166,6 +1287,41 @@ def test_prepare_github_release_assets_copies_current_and_baseline_samples(
     assert current_evidence.acquisition_commands[0] == archives["v0.8.0"].command
     assert "--pattern" in current_evidence.acquisition_commands[0]
     assert "--dir" in current_evidence.acquisition_commands[0]
+
+    check_historical_reader(tmp_path, monkeypatch, current.archive, archives["v0.7.8"].archive)
+
+
+def check_historical_reader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, current: Path, baseline: Path) -> None:
+    """Each archive is extracted once and the scratch data is always released."""
+    host = HostMetadata("Publication OS", "test", "Publication CPU", 4, 8, 4096, ())
+    monkeypatch.setattr(benchmark_utils, "capture_host", lambda _root: host)
+    reader = Mock(wraps=benchmark_utils._safe_extract_tar)
+    monkeypatch.setattr(benchmark_utils, "_safe_extract_tar", reader)
+    output = tmp_path / "history.md"
+    config = ReleaseReportConfig(tmp_path, "v0.8.0", "v0.7.8")
+    benchmark_utils.generate_historical_asset_report(output=output, config=config)
+    assert [call.args[0] for call in reader.call_args_list] == [current, baseline]
+    assert all(not call.args[1].exists() for call in reader.call_args_list)
+    previous = output.read_bytes()
+    reader.reset_mock()
+    reader.side_effect = [None, OSError("unpack failed")]
+    with pytest.raises(OSError, match="unpack failed"):
+        benchmark_utils.generate_historical_asset_report(output=output, config=config)
+    assert all(not call.args[1].parent.exists() for call in reader.call_args_list)
+    assert output.read_bytes() == previous
+
+
+@pytest.mark.parametrize("metadata", ['{"tag": "v1.0.0", "tag": "v1.0.1"}', '{"schema_version": 1e999}'])
+def test_release_asset_rejects_ambiguous_or_nonfinite_json(tmp_path: Path, metadata: str) -> None:
+    (tmp_path / "metadata.json").write_text(metadata, encoding=UTF8)
+    with pytest.raises(ValueError, match="lacks valid versioned metadata"):
+        benchmark_utils._load_release_asset_evidence(
+            requested_tag="v1.0.1",
+            expected_commit="a" * 40,
+            extracted_root=tmp_path,
+            archive=tmp_path / "archive.tar.gz",
+            acquisition_command=("gh", "release", "download"),
+        )
 
 
 def test_release_asset_evidence_loads_legacy_archive_as_limited_noncomparable_evidence(tmp_path: Path) -> None:
@@ -1211,6 +1367,22 @@ def test_release_asset_evidence_loads_legacy_archive_as_limited_noncomparable_ev
     assert evidence.artifact.content_sha256 == benchmark_utils._directory_digest(extracted / "criterion")
 
 
+def check_rejected_metadata(extracted: Path, metadata: dict[str, object], commit: str, message: str) -> None:
+    """Run the real loader against a single corrupted metadata field."""
+    (extracted / "metadata.json").write_text(json.dumps(metadata), encoding=UTF8)
+    archive = extracted.parent / "versioned.tar.gz"
+    archive.write_bytes(b"versioned archive placeholder")
+
+    with pytest.raises(ValueError, match=message):
+        benchmark_utils._load_release_asset_evidence(
+            requested_tag="v0.8.0",
+            expected_commit=commit,
+            extracted_root=extracted,
+            archive=archive,
+            acquisition_command=("gh", "release", "download", "v0.8.0"),
+        )
+
+
 @pytest.mark.parametrize(
     ("field", "value", "message"),
     [
@@ -1231,37 +1403,22 @@ def test_versioned_release_asset_binds_clean_source_to_requested_tag(
     source = metadata["source"]
     assert isinstance(source, dict)
     source[field] = value
-    (extracted / "metadata.json").write_text(json.dumps(metadata), encoding=UTF8)
-    archive = tmp_path / "versioned.tar.gz"
-    archive.write_bytes(b"versioned archive placeholder")
-
-    with pytest.raises(ValueError, match=message):
-        benchmark_utils._load_release_asset_evidence(
-            requested_tag="v0.8.0",
-            expected_commit=commit,
-            extracted_root=extracted,
-            archive=archive,
-            acquisition_command=("gh", "release", "download", "v0.8.0"),
-        )
+    check_rejected_metadata(extracted, metadata, commit, message)
 
 
-def test_versioned_release_asset_rejects_changed_measurement_commands(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("measurement_commands", [["cargo", "bench", "--profile", "perf"]], "measurement commands do not match"),
+        ("schema_version", 2.0, "unsupported release benchmark metadata schema"),
+    ],
+)
+def test_versioned_release_asset_rejects_invalid_metadata(tmp_path: Path, field: str, value: object, message: str) -> None:
     extracted = tmp_path / "versioned"
     commit = "a" * 40
     metadata = write_versioned_release_asset_metadata(extracted, tag="v0.8.0", commit=commit)
-    metadata["measurement_commands"] = [["cargo", "bench", "--profile", "perf"]]
-    (extracted / "metadata.json").write_text(json.dumps(metadata), encoding=UTF8)
-    archive = tmp_path / "versioned.tar.gz"
-    archive.write_bytes(b"versioned archive placeholder")
-
-    with pytest.raises(ValueError, match="measurement commands do not match"):
-        benchmark_utils._load_release_asset_evidence(
-            requested_tag="v0.8.0",
-            expected_commit=commit,
-            extracted_root=extracted,
-            archive=archive,
-            acquisition_command=("gh", "release", "download", "v0.8.0"),
-        )
+    metadata[field] = value
+    check_rejected_metadata(extracted, metadata, commit, message)
 
 
 def test_versioned_release_asset_rejects_placeholder_recorded_host(tmp_path: Path) -> None:
@@ -1271,61 +1428,70 @@ def test_versioned_release_asset_rejects_placeholder_recorded_host(tmp_path: Pat
     host = metadata["measurement_host"]
     assert isinstance(host, dict)
     host["cpu"] = "unknown"
-    (extracted / "metadata.json").write_text(json.dumps(metadata), encoding=UTF8)
-    archive = tmp_path / "versioned.tar.gz"
-    archive.write_bytes(b"versioned archive placeholder")
-
-    with pytest.raises(ValueError, match="placeholder"):
-        benchmark_utils._load_release_asset_evidence(
-            requested_tag="v0.8.0",
-            expected_commit=commit,
-            extracted_root=extracted,
-            archive=archive,
-            acquisition_command=("gh", "release", "download", "v0.8.0"),
-        )
+    check_rejected_metadata(extracted, metadata, commit, "placeholder")
 
 
-@pytest.mark.parametrize("diff", [b"line\r\nnext\n", b"non-UTF-8: \xff\r\n"])
-def test_source_state_binds_exact_shared_snapshot_bytes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, diff: bytes) -> None:
-    """Archive source identity preserves the exact binary snapshot patch."""
-    commit = "a" * 40
-    snapshot = TreeSnapshot(commit, diff, ())
-    monkeypatch.setattr(benchmark_utils, "capture_snapshot", lambda _root: snapshot)
-    monkeypatch.setattr(benchmark_utils, "run_git_command", lambda *_args, **_kwargs: completed_process("2026-08-01T00:00:00Z"))
-    source = benchmark_utils._source_state(tmp_path, version="v0.8.2", ref="HEAD")
-    assert source.commit == commit
-    assert source.source_state_sha256 == hashlib.sha256(b"commit " + commit.encode("ascii") + b"\n" + diff).hexdigest()
-    assert source.git_clean is False
+def measurement_identity(root: Path) -> Provenance:
+    """Run the live RRT file inventory with a fixed revision and no tool probes."""
+    config = MeasurementConfig(command=("sample-suite",), sources=benchmark_utils.MEASUREMENT_SOURCE_PATTERNS, harness=("benches/**/*.rs",))
+    with patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40):
+        return benchmark_utils.capture_provenance(root, config, "v0.8.2", mode="independent-release")
 
 
-def test_untracked_workload_bytes_and_modes_affect_source_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """New scientific inputs cannot be measured under a falsely clean source identity."""
-    monkeypatch.setattr(benchmark_utils, "run_git_command", lambda *_args, **_kwargs: completed_process("2026-08-01T00:00:00Z"))
-    states = []
-    for payload, mode in ((b"first workload", 0o644), (b"second workload", 0o644), (b"first workload", 0o755)):
-        snapshot = TreeSnapshot("a" * 40, b"", (("benches/new.rs", payload, mode),))
-        monkeypatch.setattr(benchmark_utils, "capture_snapshot", lambda _root, captured=snapshot: captured)
-        states.append(benchmark_utils._source_state(tmp_path, version="v0.8.2", ref="HEAD"))
-    assert all(state.git_clean is False for state in states)
-    assert len({state.source_state_sha256 for state in states}) == 3
+def measurement_tree(root: Path) -> Path:
+    for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "benches/base.rs", "src/lib.rs"):
+        path = root / name
+        path.parent.mkdir(exist_ok=True)
+        path.touch()
+    return root / "src/lib.rs"
+
+
+@pytest.mark.parametrize("content", [b"line\r\nnext\n", b"non-UTF-8: \xff\r\n"])
+def test_measurement_binds_exact_source_bytes(tmp_path: Path, content: bytes) -> None:
+    source = measurement_tree(tmp_path)
+    source.write_bytes(content)
+    before = measurement_identity(tmp_path)
+    source.write_bytes(content.replace(b"\r\n", b"\n"))
+    after = measurement_identity(tmp_path)
+    assert before.source_sha256 != after.source_sha256
+    assert before.harness_sha256 == after.harness_sha256
+
+
+def test_untracked_workload_bytes_and_modes_affect_measurement(tmp_path: Path) -> None:
+    measurement_tree(tmp_path)
+    workload = tmp_path / "benches/new.rs"
+    before = measurement_identity(tmp_path)
+    workload.write_bytes(b"first workload")
+    first = measurement_identity(tmp_path)
+    workload.write_bytes(b"second workload")
+    second = measurement_identity(tmp_path)
+    assert len({before.harness_sha256, first.harness_sha256, second.harness_sha256}) == 3
+    # Windows supports the read-only bit. POSIX also records executable bits.
+    try:
+        workload.chmod(0o444 if os.name == "nt" else 0o755)
+        changed_mode = measurement_identity(tmp_path)
+        assert changed_mode.harness_sha256 == second.harness_sha256
+        assert dict(changed_mode.context)["harness-modes"] != dict(second.context)["harness-modes"]
+    finally:
+        workload.chmod(0o644)
+
+
+def test_tag_resolution_delegates_stable_tags_and_qualifies_historical_refs(tmp_path: Path) -> None:
+    with patch("benchmark_utils.resolve_revision", return_value="a" * 40) as resolve, patch("benchmark_utils.run_git_command") as git:
+        git.return_value = completed_process("b" * 40)
+        assert benchmark_utils._expected_tag_commit(tmp_path, "1.2.3") == "a" * 40
+        for tag in ("v1.2.3-rc.1", "v1.2.3+build.1"):
+            assert benchmark_utils._expected_tag_commit(tmp_path, tag) == "b" * 40
+            assert git.call_args.args[0][-1] == f"refs/tags/{tag}^{{commit}}"
+            assert "--no-replace-objects" in git.call_args.args[0]
+        resolve.assert_called_once_with(tmp_path, "v1.2.3")
 
 
 @pytest.mark.parametrize("output", ["", "HEAD", "a" * 39, "a" * 40 + "\n" + "b" * 40])
 def test_worktree_revision_rejects_empty_or_malformed_git_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, output: str) -> None:
     monkeypatch.setattr(benchmark_utils, "run_git_command", lambda *_args, **_kwargs: completed_process(output))
     with pytest.raises(ValueError, match="full commit ID"):
-        benchmark_utils._resolve_worktree_revision(tmp_path, "HEAD")
-
-
-@pytest.fixture
-def sample_estimates_data() -> dict[str, object]:
-    """Fixture for common estimates.json test data."""
-    return {
-        "mean": {
-            "point_estimate": 110000.0,  # 110 microseconds in nanoseconds
-            "confidence_interval": {"lower_bound": 100000.0, "upper_bound": 120000.0},
-        },
-    }
+        benchmark_utils._expected_tag_commit(tmp_path, "v1.2.3-rc.1")
 
 
 class TestDelaunayBenchmarkPolicy:
@@ -1341,6 +1507,14 @@ class TestDelaunayBenchmarkPolicy:
             "tds_new_2d/tds_new_adversarial/10",
             "tds_new_2d/tds_new_adversarial/25",
         }
+
+    @pytest.mark.parametrize("conflict", ["benchmark_id=other", "vertices=12", "simplices=99"])
+    def test_construction_metric_repeated_fields(self, conflict: str) -> None:
+        line = "api_benchmark_metric benchmark_id=mesh vertices=10 simplices=17"
+        repeated = f"{line} benchmark_id=mesh vertices=10 simplices=17"
+        assert _parse_ci_performance_metrics(f"{line}\n{repeated}") == {"mesh": {"vertices": 10, "simplices": 17}}
+        with pytest.raises(ValueError, match="Conflicting construction metrics"):
+            _parse_ci_performance_metrics(f"{line} {conflict}")
 
     def test_ci_performance_metrics_parse_construction_counts(self) -> None:
         """Test parsing generated construction cell counts from benchmark stdout."""
@@ -1464,7 +1638,7 @@ malformed api_benchmark_metric benchmark_id=ignored vertices=x simplices=y
 class TestProjectRootHandling:
     """Test cases for find_project_root functionality."""
 
-    def test_find_project_root_success(self, temp_chdir: Callable[[os.PathLike[str] | str], AbstractContextManager[None]]) -> None:
+    def test_find_project_root_success(self) -> None:
         """Test finding project root when Cargo.toml exists."""
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
@@ -1477,18 +1651,15 @@ class TestProjectRootHandling:
             sub_dir = temp_path / "subdir"
             sub_dir.mkdir()
 
-            with temp_chdir(sub_dir):
+            with chdir(sub_dir):
                 result = find_project_root()
                 # Resolve both paths to handle symlinks (macOS /var -> /private/var)
                 assert result.resolve() == temp_path.resolve()
 
-    def test_find_project_root_not_found(self, temp_chdir: Callable[[os.PathLike[str] | str], AbstractContextManager[None]]) -> None:
+    def test_find_project_root_not_found(self) -> None:
         """Test finding project root when Cargo.toml doesn't exist."""
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
-
-            with temp_chdir(temp_path), pytest.raises(ProjectRootNotFoundError, match=r"Could not locate Cargo\.toml"):
-                find_project_root()
+        with patch.object(Path, "is_file", return_value=False), pytest.raises(ProjectRootNotFoundError, match=r"Could not locate Cargo\.toml"):
+            find_project_root()
 
 
 class TestTimeoutHandling:
@@ -1691,14 +1862,14 @@ class TestPerformanceSummaryGenerator:
     @patch("benchmark_utils.run_git_command")
     def test_get_current_version_fallback(self, mock_git_command: MagicMock) -> None:
         """Test fallback version detection when describe fails."""
-        # First call (describe) fails, second call (tag -l) succeeds
-        mock_result = completed_process("v0.1.0\nv0.2.0")
 
-        # The second call is made within the exception handler
         def side_effect(args: list[str], _cwd: Path | None = None, **_kwargs: object) -> subprocess.CompletedProcess[str]:
             if "describe" in args:
                 raise subprocess.CalledProcessError(1, "git describe", "describe failed")
-            return mock_result
+            if "log" in args:
+                return completed_process("2026-08-01")
+            assert args == ["tag", "-l", "--sort=-version:refname"]
+            return completed_process("v0.2.0\nv0.1.0")
 
         mock_git_command.side_effect = side_effect
 
@@ -1707,7 +1878,7 @@ class TestPerformanceSummaryGenerator:
             generator = PerformanceSummaryGenerator(project_root)
 
             version = generator._get_current_version()
-            assert version == "0.1.0"
+            assert version == "0.2.0"
 
     @patch("benchmark_utils.run_git_command")
     def test_get_current_version_no_tags(self, mock_git_command: MagicMock) -> None:
@@ -1754,7 +1925,7 @@ class TestPerformanceSummaryGenerator:
             assert date == "2024-01-15"
             mock_now.strftime.assert_called_with("%Y-%m-%d")
 
-    @patch("benchmark_utils.get_git_commit_hash")
+    @patch("benchmark_utils.resolve_revision")
     @patch("benchmark_utils.run_git_command")
     @patch("benchmark_utils.datetime")
     def test_generate_markdown_content(self, mock_datetime: MagicMock, mock_run_git: MagicMock, mock_git_commit: MagicMock) -> None:
@@ -1789,10 +1960,8 @@ class TestPerformanceSummaryGenerator:
             assert PERFORMANCE_UPDATES_TITLE in content
 
             # Retained evidence identifies the measured bytes, even after HEAD changes.
-            generator.circumsphere_results_dir.mkdir(parents=True)
-            (generator.circumsphere_results_dir / "delaunay-evidence.json").touch()
-            measured = Provenance("a" * 40, "b" * 64, "c" * 64, (("delaunay.cargo-profile", "perf"),))
-            retained = Evidence(b"{}", SAMPLE_SCHEMA, (("measurement", measured),))
+            criterion = write_complete_summary_measurement(project_root)
+            retained = benchmark_utils._load_fresh_measurement(criterion)
             with patch("benchmark_utils._load_fresh_measurement", return_value=retained) as load_measurement:
                 content = generator._generate_markdown_content()
             load_measurement.assert_called_once_with(generator.circumsphere_results_dir)
@@ -1883,6 +2052,7 @@ class TestPerformanceSummaryGenerator:
 
             assert PERFORMANCE_UPDATES_TITLE in content
             assert "just performance-local" in content
+            assert "both revisions with the current release-signal harness" in content
             assert "just bench-perf-summary" in content
             assert "PerformanceSummaryGenerator" in content
 
@@ -1971,16 +2141,124 @@ class TestPerformanceSummaryGenerator:
             assert "Generated performance summary" in captured.out
         assert list(tmp_path.glob(".summary.md.*.tmp")) == []
 
+    def test_retained_summary_uses_criterion_ids_even_when_storage_is_exchanged(self, tmp_path: Path) -> None:
+        write_complete_summary_measurement(tmp_path, swap_storage=True)
+        evidence = PerformanceSummaryGenerator(tmp_path)._collect_summary_evidence(require_measurement_evidence=True)
+        assert not evidence.validation_errors()
+        case = next(case for case in evidence.circumsphere.test_cases if case.test_name == "Basic 2D")
+        assert case.methods["insphere"].time_ns == 1_000.0
+        assert case.methods["insphere_lifted"].time_ns == 2_000.0
+
+    @pytest.mark.parametrize("release", [None, "vnot-a-version", "0.8.3"])
+    def test_summary_rejects_invalid_measurement_release(self, tmp_path: Path, release: str | None) -> None:
+        criterion = write_complete_summary_measurement(tmp_path)
+        sample = criterion / "delaunay-sample.json"
+        manifest = criterion / "delaunay-evidence.json"
+        evidence = parse_evidence(sample.read_bytes(), manifest.read_bytes())
+        source = evidence.sources[0][1]
+        context = dict(source.context)
+        if release is None:
+            del context["release"]
+        else:
+            context["release"] = release
+        invalid = replace(source, context=tuple(context.items()))
+        _, metadata = serialize_evidence(replace(evidence, sources=(("measurement", invalid),)))
+        manifest.write_bytes(metadata)
+        output = tmp_path / "summary.md"
+        output.write_bytes(b"previous")
+        generator = PerformanceSummaryGenerator(tmp_path)
+        assert not generator.generate_summary(output_path=output, strict=True)
+        assert output.read_bytes() == b"previous"
+        assert generator._collect_summary_evidence().retained is None
+
+    def test_missing_construction_counts_preserve_prior_summary(self, tmp_path: Path) -> None:
+        criterion = write_complete_summary_measurement(tmp_path)
+        sample = criterion / "delaunay-sample.json"
+        manifest = criterion / "delaunay-evidence.json"
+        evidence = parse_evidence(sample.read_bytes(), manifest.read_bytes())
+        source = evidence.sources[0][1]
+        incomplete = replace(source, context=tuple(item for item in source.context if item[0] != "delaunay.construction-metrics"))
+        payload, metadata = serialize_evidence(replace(evidence, sources=(("measurement", incomplete),)))
+        sample.write_bytes(payload)
+        manifest.write_bytes(metadata)
+        output = tmp_path / "summary.md"
+        output.write_bytes(b"previous")
+        assert not PerformanceSummaryGenerator(tmp_path).generate_summary(output_path=output, strict=True)
+        assert output.read_bytes() == b"previous"
+
+    @pytest.mark.parametrize("missing", ["source_sha256", "harness_sha256"])
+    def test_summary_requires_both_measurement_fingerprints(self, tmp_path: Path, missing: str) -> None:
+        criterion = write_complete_summary_measurement(tmp_path)
+        sample = criterion / "delaunay-sample.json"
+        manifest = criterion / "delaunay-evidence.json"
+        evidence = parse_evidence(sample.read_bytes(), manifest.read_bytes())
+        measurement = evidence.sources[0][1]
+        incomplete = replace(measurement, source_sha256=None) if missing == "source_sha256" else replace(measurement, harness_sha256=None)
+        payload, metadata = serialize_evidence(replace(evidence, sources=(("measurement", incomplete),)))
+        sample.write_bytes(payload)
+        manifest.write_bytes(metadata)
+        output = tmp_path / "report.md"
+        output.write_bytes(b"prior report")
+        generator = PerformanceSummaryGenerator(tmp_path)
+        assert not generator.generate_summary(output_path=output, strict=True)
+        assert output.read_bytes() == b"prior report"
+        assert generator.generate_summary(output_path=output)
+        text = output.read_text(encoding=UTF8)
+        assert "Measurement provenance**: unavailable" in text
+        assert "Measured source SHA-256" not in text
+        assert "Scientific preflight**: passed" not in text
+
+    def test_exploratory_summary_does_not_reuse_a_previous_measurement_label(self, tmp_path: Path) -> None:
+        criterion = write_complete_summary_measurement(tmp_path)
+        (tmp_path / "Cargo.toml").write_text('[package]\nname = "delaunay"\nversion = "9.9.9"\n', encoding=UTF8)
+        generator = PerformanceSummaryGenerator(tmp_path)
+        generator.current_date = "2026-11-01"
+        output = tmp_path / "report.md"
+        assert generator.generate_summary(output_path=output)
+        assert "Version 0.8.3 Results (2026-10-25)" in output.read_text(encoding=UTF8)
+        (criterion / "delaunay-evidence.json").unlink()
+        assert generator.generate_summary(output_path=output)
+        report = output.read_text(encoding=UTF8)
+        assert "Package Version**: 9.9.9" in report
+        assert "Version 9.9.9 Results (2026-11-01)" in report
+
+    def test_strict_summary_rejects_redistributed_inventory(self, tmp_path: Path) -> None:
+        """Moving a measurement between targets preserves every flattened ID."""
+        criterion = write_complete_summary_measurement(tmp_path)
+        inventory_path = criterion / benchmark_utils.MEASUREMENT_INVENTORY_FILE
+        original = benchmark_utils.parse_inventory(inventory_path.read_bytes())
+        ci, sphere, locate = original.suites
+        altered = CriterionInventory((ci, (sphere[0], sphere[1][:-1]), (locate[0], sphere[1][-1:] + locate[1])))
+        assert original.expected == altered.expected
+        inventory_path.write_bytes(serialize_inventory(altered))
+        manifest = criterion / "delaunay-evidence.json"
+        evidence = parse_evidence((criterion / "delaunay-sample.json").read_bytes(), manifest.read_bytes())
+        source = evidence.sources[0][1]
+        context = dict(source.context)
+        context["delaunay.inventory"] = json.dumps(json.loads(inventory_path.read_bytes()))
+        altered_source = replace(source, context=tuple(context.items()))
+        _, metadata = serialize_evidence(replace(evidence, sources=(("measurement", altered_source),)))
+        manifest.write_bytes(metadata)
+        with pytest.raises(ValueError, match="belongs to circumsphere_containment"):
+            PerformanceSummaryGenerator(tmp_path)._collect_summary_evidence(require_measurement_evidence=True)
+
+    def test_manifest_repeated_ids_must_agree(self) -> None:
+        parse = benchmark_utils._parse_ci_performance_manifest_ids
+        line = "api_benchmark benchmark_ids=validation/measured"
+        assert parse(f"{line} benchmark_ids=validation/measured") == {"validation/measured"}
+        with pytest.raises(ValueError, match="conflicting benchmark_ids"):
+            parse(f"{line} benchmark_ids=validation/omitted")
+
     def test_strict_summary_is_repeatable_without_sampling_or_relabeling(self, tmp_path: Path) -> None:
         """Re-rendering uses the measured date, version, source and host, not today's environment."""
         write_complete_summary_measurement(tmp_path)
-        (tmp_path / "Cargo.toml").write_text('[package]\nversion = "9.9.9"\n', encoding=UTF8)
+        (tmp_path / "Cargo.toml").write_text('[package]\nname = "delaunay"\nversion = "9.9.9"\n', encoding=UTF8)
         generator = PerformanceSummaryGenerator(tmp_path)
         output = tmp_path / "summary.md"
         with (
             patch("benchmark_utils.run_release_signal_measurement_plan") as run_plan,
             patch("benchmark_utils.capture_host") as capture_render_host,
-            patch("benchmark_utils.get_git_commit_hash") as render_commit,
+            patch("benchmark_utils.resolve_revision") as render_commit,
             patch("benchmark_utils.datetime", wraps=datetime) as clock,
         ):
             clock.now.side_effect = AssertionError("strict rendering must not use wall-clock time")
@@ -1999,12 +2277,15 @@ class TestPerformanceSummaryGenerator:
         assert "9.9.9" not in content
 
     @pytest.mark.parametrize("mutation", ["changed-means", "removed-new"])
-    def test_strict_summary_uses_retained_named_sample(self, tmp_path: Path, mutation: str) -> None:
+    @pytest.mark.parametrize("sample_name", ["last", "validation"])
+    def test_strict_summary_uses_retained_named_sample(self, tmp_path: Path, mutation: str, sample_name: str) -> None:
         """Unbound new observations cannot change rows or coverage attributed to a saved run."""
-        criterion = write_complete_summary_measurement(tmp_path, sample_name="last")
-        named_directories = [path.parent for path in criterion.glob("**/last/estimates.json")]
+        criterion = write_complete_summary_measurement(tmp_path, sample_name=sample_name)
+        named_directories = [path.parent for path in criterion.glob(f"**/{sample_name}/estimates.json")]
         for directory in named_directories:
             shutil.copytree(directory, directory.with_name("new"))
+            if sample_name == "validation":
+                shutil.copytree(directory, directory.with_name("last"))
         generator = PerformanceSummaryGenerator(tmp_path)
         output = tmp_path / "summary.md"
         assert generator.generate_summary(output_path=output, strict=True)
@@ -2022,9 +2303,37 @@ class TestPerformanceSummaryGenerator:
                 estimates["mean"]["confidence_interval"]["upper_bound"] = 2_200_000.0
                 estimates_path.write_text(json.dumps(estimates), encoding=UTF8)
 
-        assert benchmark_utils._load_fresh_measurement(criterion)
+        evidence, means = benchmark_utils._load_fresh_measurement(criterion)
+        assert evidence.payload
+        assert means.statistic == "mean"
+        assert means.estimates
         assert generator.generate_summary(output_path=output, strict=True)
         assert output.read_bytes() == original
+        assert b"10v/17s" in original
+        assert generator.generate_summary(output_path=output)
+        assert output.read_bytes() == original
+        selected = named_directories[0] / "sample.json"
+        selected.write_bytes(selected.read_bytes() + b" ")
+        assert not generator.generate_summary(output_path=output, strict=True)
+        assert output.read_bytes() == original
+
+    @pytest.mark.parametrize("damage", ["short-manifest", "missing-metrics", "wrong-count", "wrong-input"])
+    def test_strict_summary_rejects_conflicting_sidecars(self, tmp_path: Path, damage: str) -> None:
+        criterion = write_complete_summary_measurement(tmp_path)
+        output = tmp_path / "summary.md"
+        output.write_bytes(b"prior report")
+        if damage == "short-manifest":
+            benchmark_utils._ci_performance_manifest_ids_path(criterion).write_text("validation/fixture\n", encoding=UTF8)
+        elif damage == "missing-metrics":
+            benchmark_utils._ci_performance_metrics_path(criterion).unlink()
+        else:
+            counts = {"vertices": 11, "simplices": 17} if damage == "wrong-input" else {"vertices": 10, "simplices": 19}
+            benchmark_utils._ci_performance_metrics_path(criterion).write_text(json.dumps({"tds_new_2d/tds_new/10": counts}), encoding=UTF8)
+            if damage == "wrong-input":
+                with pytest.raises(ValueError, match="input vertex counts"):
+                    benchmark_utils._load_fresh_measurement(criterion)
+        assert not PerformanceSummaryGenerator(tmp_path).generate_summary(output_path=output, strict=True)
+        assert output.read_bytes() == b"prior report"
 
     @pytest.mark.parametrize("encoding", ["ascii", "cp1252"])
     @pytest.mark.parametrize("filename", ["summary.md", "summary-Ω.md"])
@@ -2074,7 +2383,7 @@ class TestPerformanceSummaryGenerator:
     def test_strict_summary_rejects_a_superseded_plan_without_resampling(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         """Valid raw evidence for another plan cannot silently certify this release contract."""
         criterion = write_complete_summary_measurement(tmp_path)
-        evidence = benchmark_utils._load_fresh_measurement(criterion)
+        evidence, _ = benchmark_utils._load_fresh_measurement(criterion)
         measurement = evidence.sources[0][1]
         context = dict(measurement.context)
         inventory = benchmark_utils.parse_inventory(context["delaunay.inventory"].encode())
@@ -2087,7 +2396,7 @@ class TestPerformanceSummaryGenerator:
         payload, manifest = serialize_evidence(evidence)
         (criterion / "delaunay-sample.json").write_bytes(payload)
         (criterion / "delaunay-evidence.json").write_bytes(manifest)
-        assert benchmark_utils._load_fresh_measurement(criterion) == evidence
+        assert benchmark_utils._load_fresh_measurement(criterion)[0] == evidence
         output = tmp_path / "summary.md"
         output.write_bytes(b"previous report\n")
         with patch("benchmark_utils.run_release_signal_measurement_plan") as run_plan:
@@ -2099,12 +2408,10 @@ class TestPerformanceSummaryGenerator:
     @patch("benchmark_utils.run_release_signal_measurement_plan")
     def test_generate_summary_with_benchmarks(self, mock_run_plan: MagicMock) -> None:
         """Test generating summary with fresh benchmark run."""
-        mock_run_plan.return_value = {measurement.target: "" for measurement in benchmark_utils.RELEASE_SIGNAL_MEASUREMENT_PLAN}
-
         with tempfile.TemporaryDirectory() as temp_dir:
             project_root = Path(temp_dir)
             generator = PerformanceSummaryGenerator(project_root)
-            write_complete_summary_measurement(project_root)
+            mock_run_plan.side_effect = measure_summary_fixture
 
             output_file = Path(temp_dir) / "test_summary.md"
 
@@ -2116,18 +2423,16 @@ class TestPerformanceSummaryGenerator:
                 cargo_profile=BENCHMARK_BUILD_FLAVOR,
                 bench_timeout=1800,
             )
-            assert output_file.exists()
+            assert "Package Version**: 0.8.3" in output_file.read_text(encoding=UTF8)
 
     @patch("benchmark_utils.run_release_signal_measurement_plan")
     def test_generate_summary_passes_cargo_profile_to_benchmarks(self, mock_run_plan: MagicMock) -> None:
         """Test generating a summary with fresh benchmarks under a specific Cargo profile."""
-        mock_run_plan.return_value = {measurement.target: "" for measurement in benchmark_utils.RELEASE_SIGNAL_MEASUREMENT_PLAN}
-
         with tempfile.TemporaryDirectory() as temp_dir:
             project_root = Path(temp_dir)
             generator = PerformanceSummaryGenerator(project_root)
             requested_profile = "release"
-            write_complete_summary_measurement(project_root, cargo_profile=requested_profile)
+            mock_run_plan.side_effect = measure_summary_fixture
 
             output_file = Path(temp_dir) / "test_summary.md"
 
@@ -2139,7 +2444,7 @@ class TestPerformanceSummaryGenerator:
                 cargo_profile=requested_profile,
                 bench_timeout=1800,
             )
-            assert output_file.exists()
+            assert f"Measured Cargo profile**: {requested_profile}" in output_file.read_text(encoding=UTF8)
 
     @pytest.mark.parametrize("strict", [False, True])
     def test_generate_summary_fresh_benchmark_failure_preserves_previous_report(
@@ -2230,6 +2535,7 @@ class TestPerformanceSummaryGenerator:
         if existing_output:
             output.write_bytes(prior)
         generator = PerformanceSummaryGenerator(tmp_path)
+        assert benchmark_utils.MISSING_MEASUREMENT in generator._collect_summary_evidence().validation_errors()
         with patch("benchmark_utils.run_release_signal_measurement_plan", return_value={}) as run_plan:
             success = generator.generate_summary(output_path=output, strict=mode == "strict", run_benchmarks=mode == "fresh")
 
@@ -2547,7 +2853,7 @@ class TestPerformanceSummaryGenerator:
 
             with (
                 patch("benchmark_utils.run_git_command") as mock_git,
-                patch("benchmark_utils.get_git_commit_hash") as mock_commit,
+                patch("benchmark_utils.resolve_revision") as mock_commit,
             ):
                 mock_git.side_effect = RuntimeError("Git not available")
                 mock_commit.side_effect = RuntimeError("Git not available")
@@ -2600,15 +2906,3 @@ class TestPerformanceSummaryGenerator:
                 assert "Test3" in content  # 3D test case
                 assert "Test9" in content  # 9D test case
                 assert "Test10" in content  # 10D test case
-
-    def test_dev_mode_args_consistency(self) -> None:
-        """Test that DEV_MODE_BENCH_ARGS is used consistently."""
-        # Verify the constant exists and has expected structure
-        assert isinstance(DEV_MODE_BENCH_ARGS, list)
-        assert "--sample-size" in DEV_MODE_BENCH_ARGS
-        assert "--measurement-time" in DEV_MODE_BENCH_ARGS
-        assert "--warm-up-time" in DEV_MODE_BENCH_ARGS
-
-        # The specific values may change, but the structure should be consistent
-        # with pairs of argument name and value
-        assert len(DEV_MODE_BENCH_ARGS) >= 6  # At least 3 arg-value pairs

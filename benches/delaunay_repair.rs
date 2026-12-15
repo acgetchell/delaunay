@@ -38,10 +38,9 @@ use delaunay::prelude::delaunayize::{DelaunayRefinementBuilder, DelaunayizeOutco
 use delaunay::prelude::generators::generate_random_points_in_range_seeded;
 use delaunay::prelude::geometry::{AdaptiveKernel, CoordinateRange, ExactPredicates, Point};
 use delaunay::prelude::triangulation::Triangulation;
-use delaunay::try_vertices_from_points;
+use delaunay::vertices_from_points;
 use std::hint::black_box;
 use std::num::NonZeroUsize;
-use std::process;
 use std::time::Duration;
 
 /// Shared benchmark setup error helpers.
@@ -103,7 +102,7 @@ struct RepairSource<const D: usize> {
 
 /// Construct a finite point or abort benchmark setup.
 fn finite_point<const D: usize>(coords: [f64; D]) -> Point<D> {
-    Point::try_new(coords).unwrap_or_else(|_| process::abort())
+    Point::try_new(coords).or_abort()
 }
 
 /// Coordinate range used for raw generated points.
@@ -133,7 +132,7 @@ fn generate_vertices<const D: usize>(requested_vertices: usize, seed: u64) -> Ve
         generate_random_points_in_range_seeded::<D>(generated_count, point_bounds(), seed)
             .or_abort(),
     );
-    try_vertices_from_points(&points).or_abort()
+    vertices_from_points(&points)
 }
 
 /// Introduce a fixed violation without relying on incidental construction defects.

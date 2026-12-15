@@ -1748,6 +1748,12 @@ fn validate_simplex_pair_intersection<const D: usize>(
 ) -> Result<(), TriangulationRealizationValidationError> {
     match validate_simplex_intersection(&first.realization, &second.realization) {
         Ok(()) => Ok(()),
+        Err(SimplexIntersectionFailure::InvalidLabels { operand, source }) => {
+            Err(labeled_simplex_error_to_realized_simplex_error(
+                source,
+                if operand == 0 { first } else { second },
+            ))
+        }
         Err(SimplexIntersectionFailure::UnsupportedDimension { dimension, max }) => Err(
             TriangulationRealizationValidationError::UnsupportedIntersectionDimension {
                 dimension,

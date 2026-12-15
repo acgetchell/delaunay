@@ -320,7 +320,7 @@ pub(crate) struct DelaunayInsertionState {
     pub last_inserted_simplex: Option<SimplexKey>,
     /// Policy controlling automatic Delaunay repair (flip-based).
     pub delaunay_repair_policy: DelaunayRepairPolicy,
-    /// Policy controlling automatic global Delaunay validation (Level 4).
+    /// Policy controlling automatic global Delaunay validation (Level 5).
     pub delaunay_check_policy: DelaunayCheckPolicy,
     /// Count of successful insertions (used to schedule repairs/checks).
     pub delaunay_repair_insertion_count: usize,
@@ -381,7 +381,7 @@ pub enum InsertionOutcome {
     Inserted {
         /// Key of the inserted vertex.
         vertex_key: VertexKey,
-        /// Optional simplex key that can be used as a hint for subsequent insertions.
+        /// Optional incident simplex at publication. Later mutations can invalidate the key.
         hint: Option<SimplexKey>,
     },
     /// The vertex was intentionally not inserted.

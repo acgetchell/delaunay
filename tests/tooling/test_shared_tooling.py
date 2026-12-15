@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 import yaml
+from research_repo_tools import config, semgrep
 from research_repo_tools.cli import main
 from research_repo_tools.dependency_policy import load_policy
 from research_repo_tools.just_inspect import dry_run
@@ -54,8 +55,14 @@ def test_published_pin_configuration_and_inventory() -> None:
     package = next(item for item in lock["package"] if item["name"] == "research-repo-tools")
     assert package["version"] == supplier
     assert package["source"] == {"registry": "https://pypi.org/simple"}
-    assert MANIFEST["tool"]["research-repo-tools"]["toolchain"]["inherit-rust"] is True
-    assert tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"] == shared_rust_channel()
+    toolchain = MANIFEST["tool"]["research-repo-tools"]["toolchain"]
+    assert toolchain["inherit-rust"] is True
+    assert toolchain["inherit-rust-msrv"] is True
+    channel = shared_rust_channel()
+    assert tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"] == channel
+    for manifest in ("Cargo.toml", FIXTURE_MANIFEST):
+        assert tomllib.loads((ROOT / manifest).read_text(encoding="utf-8"))["package"]["rust-version"] == channel
+    assert tomllib.loads((ROOT / "clippy.toml").read_text(encoding="utf-8"))["msrv"] == channel
     reusable = (ROOT / ".github/workflows/dependabot-auto-merge.yml").read_text(encoding="utf-8")
     assert re.search(r"dependabot-approve\.yml@[0-9a-f]{40} # v" + re.escape(supplier) + r"$", reusable, re.MULTILINE)
     assert MANIFEST["tool"]["uv"]["required-version"].startswith("==")
@@ -163,6 +170,37 @@ def test_release_preparation_fetches_the_declared_cargo_graphs(recording_recipes
         [*selected, "research-repo-tools", "release", "dependency-builds"],
     ]
     assert "research-repo-tools release cargo-fetch" in dry_run(ROOT, "release-fetch-dependencies").stderr
+
+
+def test_interrupted_release_reuses_the_checkpoint_and_report_inputs(recording_recipes: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only resume may restart the acquisition. Capture and promotion reuse its outputs."""
+    managed = ["run", "--locked", "--no-sync", "--group", "dev", "research-repo-tools", "toolchain", "run", "--"]
+    performance = [*managed, "research-repo-tools", "performance"]
+    config_args = ["tooling/performance-release.toml", "--release-intent"]
+    acquire = [*performance, "release", *config_args, "--checkpoint", "target/bench-reports/release-checkpoint", "--progress-cadence", "300"]
+    probe = ["run", "--locked", "--no-sync", "--no-python-downloads", "research-repo-tools", "--version"]
+    monkeypatch.setenv("FAIL_STEP", "2")
+    interrupted, calls = invoke_recipe(recording_recipes, "performance-release")
+    assert interrupted.returncode == 23
+    assert calls == [probe, acquire]
+    monkeypatch.delenv("FAIL_STEP")
+    for recipe in ("performance-resume", "performance-capture", "performance-promote"):
+        result, calls = invoke_recipe(recording_recipes, recipe)
+        assert result.returncode == 0, result.stderr
+    assert [call for call in calls if call != probe] == [
+        acquire,
+        [*acquire, "--resume"],
+        [*performance, "capture", *config_args],
+        [
+            *performance,
+            "promote",
+            "tooling/performance-report.toml",
+            "--payload",
+            "target/bench-reports/performance.run.json",
+            "--manifest",
+            "target/bench-reports/performance.evidence.json",
+        ],
+    ]
 
 
 @pytest.mark.parametrize("stale", [False, True])
@@ -356,6 +394,11 @@ def test_real_release_configuration_is_valid() -> None:
 
 def test_branch_review_of_verified_payload_keeps_its_report_in_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Run the public recipe on a disposable review tree and model only the provider."""
+    # Git selectors inherited from hooks can redirect even init, add and
+    # restore outside this fixture. The nested recipe inherits this isolation.
+    for name in tuple(os.environ):
+        if name.upper().startswith("GIT_"):
+            monkeypatch.delenv(name)
     checkout, binaries = tmp_path / "review", tmp_path / "tools"
     checkout.mkdir()
     binaries.mkdir()
@@ -414,6 +457,30 @@ def test_branch_review_of_verified_payload_keeps_its_report_in_scope(tmp_path: P
             assert "skipped 1 file" in result.stderr + result.stdout
 
 
+def test_release_cache_guard_includes_every_publication_workflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Match the same setup step in release workflows and allow it in ordinary CI."""
+    directory = tmp_path / ".github/workflows"
+    directory.mkdir(parents=True)
+    releases = {"release-benchmarks.yml", "prepare-release.yml", "verify-release.yml", "publish-crates.yml"}
+    step = "      - uses: astral-sh/setup-uv@v10\n"
+    for name in releases | {"ci.yml"}:
+        (directory / name).write_text(
+            f"jobs:\n  build:\n    steps:\n{step}        with:\n          enable-cache: false\n{step}",
+            encoding="utf-8",
+        )
+    monkeypatch.setenv("SEMGREP_SETTINGS_FILE", str(tmp_path / "semgrep-settings.yml"))
+    result = run_safe_command(
+        "semgrep",
+        ["scan", "--config", str(ROOT / "semgrep.yaml"), "--json", "--metrics=off", "--disable-version-check", "--no-git-ignore", "."],
+        cwd=tmp_path,
+    )
+    scan = json.loads(result.stdout)
+    assert {Path(path).name for path in scan["paths"]["scanned"]} >= releases | {"ci.yml"}
+    findings = scan["results"]
+    guarded = [(Path(item["path"]).name, item["start"]["line"]) for item in findings if item["check_id"].endswith("release-setup-uv-cache-disabled")]
+    assert sorted(guarded) == sorted((name, 7) for name in releases)
+
+
 def test_active_document_rules_exclude_migrated_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The same stale prose blocks active docs and remains valid in release history."""
     active = tmp_path / "docs/history_probe.md"
@@ -451,46 +518,65 @@ def test_active_document_rules_exclude_migrated_history(tmp_path: Path, monkeypa
     assert {Path(finding["path"]).resolve() for finding in findings} == {active.resolve()}
 
 
-@pytest.mark.parametrize(
-    "source_path",
-    [
-        "src/triangulation/numeric_conversions.rs",
-        "src/core/tds/hash_collections.rs",
-        "src/core/tds/snapshot.rs",
-        ".github/workflows/action_policy.yml",
-        ".github/actions/policy/action.yml",
-    ],
+POLICY_FIXTURES = (
+    "src/triangulation/numeric_conversions.rs",
+    "src/core/tds/hash_collections.rs",
+    "src/core/tds/snapshot.rs",
+    ".github/workflows/action_policy.yml",
+    ".github/actions/policy/action.yml",
 )
-def test_policy_rules_cover_production_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_path: str) -> None:
-    """Unmodified production path filters must enforce the annotated fixture cases."""
-    target = tmp_path / source_path
-    target.parent.mkdir(parents=True)
-    shutil.copyfile(ROOT / "tests/semgrep" / source_path, target)
-    source = target.read_text(encoding="utf-8")
-    expected = Counter(re.findall(r"(?:#|//) ruleid: ([\w.-]+)", source))
-    assert expected
-    monkeypatch.setenv("SEMGREP_SETTINGS_FILE", str(tmp_path / "semgrep-settings.yml"))
+
+
+@pytest.fixture(scope="module")
+def production_findings(tmp_path_factory: pytest.TempPathFactory) -> tuple[tuple[Path, str], ...]:
+    """Run one native scan while retaining an independent result for every file."""
+    tmp_path = tmp_path_factory.mktemp("production-policy")
+    targets = [tmp_path / path for path in POLICY_FIXTURES]
+    for target in targets:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / "tests/semgrep" / target.relative_to(tmp_path), target)
+    rules = semgrep.configured_rules(config.load(root=ROOT))
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"rules": list(rules.values())}), encoding="utf-8")
     result = run_safe_command(
         "semgrep",
         [
             "scan",
             "--config",
-            str(ROOT / "semgrep.yaml"),
+            str(policy),
             "--json",
             "--error",
             "--metrics=off",
             "--disable-version-check",
             "--no-git-ignore",
             "--no-rewrite-rule-ids",
-            str(target),
+            *map(str, targets),
         ],
         cwd=tmp_path,
+        env=os.environ | {"SEMGREP_SETTINGS_FILE": str(tmp_path / "semgrep-settings.yml")},
         check=False,
     )
     assert result.returncode == 1, result.stderr
-    findings = json.loads(result.stdout)["results"]
-    assert Counter(finding["check_id"] for finding in findings) == expected
-    assert {Path(finding["path"]).resolve() for finding in findings} == {target.resolve()}
+    report = json.loads(result.stdout)
+    assert not report["errors"]
+    matches: list[tuple[Path, str]] = []
+    for row in report["results"]:
+        path, rule = row["path"], row["check_id"]
+        assert isinstance(path, str)
+        assert isinstance(rule, str)
+        matches.append(((tmp_path / path).resolve().relative_to(tmp_path.resolve()), rule))
+    findings = tuple(matches)
+    assert {path for path, _ in findings} == set(map(Path, POLICY_FIXTURES))
+    return findings
+
+
+@pytest.mark.parametrize("source_path", POLICY_FIXTURES)
+def test_policy_rules_cover_production_paths(production_findings: tuple[tuple[Path, str], ...], source_path: str) -> None:
+    """Check the exact rule multiset for this path against the annotated oracle."""
+    source = (ROOT / "tests/semgrep" / source_path).read_text(encoding="utf-8")
+    expected = Counter(re.findall(r"(?:#|//) ruleid: ([\w.-]+)", source))
+    assert expected
+    assert Counter(rule for path, rule in production_findings if path == Path(source_path)) == expected
 
 
 def test_archive_notes_are_available_from_installed_cli(capsys: pytest.CaptureFixture[str]) -> None:

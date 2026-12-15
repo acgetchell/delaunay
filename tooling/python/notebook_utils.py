@@ -1,13 +1,53 @@
 """Typed boundary helpers shared by the repository's tutorial notebooks."""
 
+import json
 import math
 import os
 import shutil
+from io import BytesIO
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+from research_repo_tools.files import replace_many
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+
+def read_notebook_json(path: Path) -> object:
+    """Reject ambiguous fields at every depth without imposing release-bundle size limits."""
+
+    def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate JSON field {key!r} in {path}")
+            result[key] = value
+        return result
+
+    def reject_constant(value: str) -> object:
+        raise ValueError(f"JSON artifact contains non-finite value {value}")
+
+    with path.open(encoding="utf-8") as handle:
+        return json.load(handle, object_pairs_hook=unique_fields, parse_constant=reject_constant)
+
+
+def finite_number(value: object, context: str) -> float:
+    """Convert a JSON number and retain the field path on overflow."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise TypeError(f"{context} must be a finite JSON number, got {value!r}")
+    try:
+        number = float(value)
+    except OverflowError as error:
+        raise ValueError(f"{context} exceeds the finite float range") from error
+    if not math.isfinite(number):
+        raise ValueError(f"{context} must be finite, got {number!r}")
+    return number
 
 
 def find_repo_root(start: Path) -> Path:
     """Return the nearest parent containing the repository marker files."""
+    start = start.resolve()
     for candidate in (start, *start.parents):
         if (candidate / "Cargo.toml").is_file() and (candidate / "pyproject.toml").is_file():
             return candidate
@@ -18,10 +58,8 @@ def find_repo_root(start: Path) -> Path:
 def positive_int_env(name: str, default: int) -> int:
     """Parse a positive integer environment override."""
     raw_value = os.environ.get(name)
-    if raw_value is None:
-        return default
     try:
-        value = int(raw_value)
+        value = default if raw_value is None else int(raw_value)
     except ValueError as error:
         raise ValueError(f"{name} must be a positive integer, got {raw_value!r}") from error
     if value <= 0:
@@ -52,10 +90,8 @@ def uint64_env(name: str, default: int) -> int:
 def nonnegative_float_env(name: str, default: float) -> float:
     """Parse a finite non-negative floating-point environment override."""
     raw_value = os.environ.get(name)
-    if raw_value is None:
-        return default
     try:
-        value = float(raw_value)
+        value = default if raw_value is None else float(raw_value)
     except ValueError as error:
         raise ValueError(f"{name} must be a finite non-negative float, got {raw_value!r}") from error
     if not math.isfinite(value) or value < 0.0:
@@ -96,17 +132,6 @@ def bool_env(name: str, *, default: bool) -> bool:
     raise ValueError(f"{name} must be a boolean value, got {raw_value!r}")
 
 
-def repo_output_path_env(name: str, root: Path, default: Path) -> Path:
-    """Parse an optional output path, resolving relative values from the repository root."""
-    raw_value = os.environ.get(name)
-    if raw_value is None:
-        return default
-    if not raw_value.strip():
-        raise ValueError(f"{name} must not be empty")
-    path = Path(raw_value).expanduser()
-    return path if path.is_absolute() else root / path
-
-
 def _tracked_figure_target_from_env[MissingTrackedTarget](
     name: str,
     root: Path,
@@ -120,10 +145,27 @@ def _tracked_figure_target_from_env[MissingTrackedTarget](
     if not configured.strip():
         raise ValueError(f"{name} must not be empty")
     path = Path(configured)
-    expected = (root / expected_relative).resolve()
-    if path.is_absolute() or (root / path).resolve() != expected:
+    expected = root.resolve() / expected_relative
+    if path != expected_relative or path.is_absolute() or ".." in path.parts:
         raise ValueError(f"{name} must be the repo-relative path {expected_relative.as_posix()!r}")
+    target = root.resolve()
+    for component in expected_relative.parts:
+        target /= component
+        if target.is_symlink() or target.is_junction():
+            raise ValueError(f"{name} must not traverse a symlink or junction: {target}")
     return expected
+
+
+def publish_hero_png(path: Path, render: Callable[[BytesIO], None]) -> None:
+    """Finish rendering in memory before replacing the last successful hero."""
+    with BytesIO() as buffer:
+        render(buffer)
+        payload = buffer.getvalue()
+    if not payload.startswith(b"\x89PNG\r\n\x1a\n"):
+        msg = "spherical hero renderer did not produce a PNG"
+        raise ValueError(msg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    replace_many({path: payload})
 
 
 def tracked_figure_path_from_env(name: str, root: Path, default: Path, expected_relative: Path) -> Path:

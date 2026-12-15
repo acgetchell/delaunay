@@ -43,9 +43,8 @@ pub use uuid::Uuid;
 
 /// Internal storage backend for triangulation data structures.
 ///
-/// This type alias keeps the concrete storage implementation out of public
-/// API signatures while using `DenseSlotMap` unconditionally for construction
-/// and iteration locality.
+/// This wrapper tracks live values separately from transaction tombstones
+/// in the underlying `DenseSlotMap`.
 ///
 /// # Internal Use Only
 ///
@@ -60,7 +59,7 @@ pub use uuid::Uuid;
 /// use delaunay::prelude::collections::StorageMap;
 /// ```
 #[derive(Clone, Debug)]
-pub struct StorageMap<K: Key, V> {
+pub(crate) struct StorageMap<K: Key, V> {
     slots: DenseSlotMap<K, Option<V>>,
     live_len: usize,
 }
@@ -100,7 +99,7 @@ impl<K: Key, V> Iterator for StorageKeys<'_, K, V> {
 impl<K: Key, V> StorageMap<K, V> {
     /// Creates an empty keyed storage map.
     #[must_use]
-    pub fn with_key() -> Self {
+    pub(crate) fn with_key() -> Self {
         Self {
             slots: DenseSlotMap::with_key(),
             live_len: 0,
@@ -109,7 +108,7 @@ impl<K: Key, V> StorageMap<K, V> {
 
     /// Creates an empty keyed storage map with capacity for `capacity` values.
     #[must_use]
-    pub fn with_capacity_and_key(capacity: usize) -> Self {
+    pub(crate) fn with_capacity_and_key(capacity: usize) -> Self {
         Self {
             slots: DenseSlotMap::with_capacity_and_key(capacity),
             live_len: 0,
@@ -117,14 +116,14 @@ impl<K: Key, V> StorageMap<K, V> {
     }
 
     /// Inserts one live value and returns its stable generational key.
-    pub fn insert(&mut self, value: V) -> K {
+    pub(crate) fn insert(&mut self, value: V) -> K {
         let key = self.slots.insert(Some(value));
         self.live_len = self.live_len.saturating_add(1);
         key
     }
 
     /// Removes one live value and invalidates its key immediately.
-    pub fn remove(&mut self, key: K) -> Option<V> {
+    pub(crate) fn remove(&mut self, key: K) -> Option<V> {
         let value = self.slots.remove(key).flatten()?;
         self.live_len = self.live_len.saturating_sub(1);
         Some(value)
@@ -167,37 +166,37 @@ impl<K: Key, V> StorageMap<K, V> {
 
     /// Returns a shared reference to one live value.
     #[must_use]
-    pub fn get(&self, key: K) -> Option<&V> {
+    pub(crate) fn get(&self, key: K) -> Option<&V> {
         self.slots.get(key).and_then(Option::as_ref)
     }
 
     /// Returns a mutable reference to one live value.
     #[must_use]
-    pub fn get_mut(&mut self, key: K) -> Option<&mut V> {
+    pub(crate) fn get_mut(&mut self, key: K) -> Option<&mut V> {
         self.slots.get_mut(key).and_then(Option::as_mut)
     }
 
     /// Returns whether `key` identifies a live value.
     #[must_use]
-    pub fn contains_key(&self, key: K) -> bool {
+    pub(crate) fn contains_key(&self, key: K) -> bool {
         self.get(key).is_some()
     }
 
     /// Returns the number of live values.
     #[must_use]
-    pub const fn len(&self) -> usize {
+    pub(crate) const fn len(&self) -> usize {
         self.live_len
     }
 
     /// Iterates over live key/value pairs.
-    pub fn iter(&self) -> impl Iterator<Item = (K, &V)> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (K, &V)> {
         self.slots
             .iter()
             .filter_map(|(key, value)| value.as_ref().map(|value| (key, value)))
     }
 
     /// Iterates mutably over live key/value pairs.
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = (K, &mut V)> {
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (K, &mut V)> {
         self.slots
             .iter_mut()
             .filter_map(|(key, value)| value.as_mut().map(|value| (key, value)))
@@ -211,7 +210,7 @@ impl<K: Key, V> StorageMap<K, V> {
     }
 
     /// Iterates over shared live values.
-    pub fn values(&self) -> impl Iterator<Item = &V> {
+    pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
         self.iter().map(|(_, value)| value)
     }
 }

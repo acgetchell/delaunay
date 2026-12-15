@@ -115,6 +115,11 @@ impl DelaunayRepairPolicy {
 /// This policy is **validation-only** (non-mutating) and is distinct from
 /// [`DelaunayRepairPolicy`], which performs flip-based repairs.
 ///
+/// A Euclidean triangulation without proof that it covers the complete point
+/// set must check all vertices after each insertion that leaves simplices,
+/// even under [`Self::EndOnly`]. For example, after vertex deletion a local
+/// cavity check can miss a conflict across a nonconvex boundary.
+///
 /// # ⚠️ Performance Warning
 ///
 /// For fixed dimension, complete Euclidean point-set owners can pass an
@@ -140,11 +145,11 @@ impl DelaunayRepairPolicy {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DelaunayCheckPolicy {
-    /// Run global Delaunay validation once after batch construction
+    /// Schedule global Delaunay validation once after batch construction
     /// (the builder's `build()` / `build_with_kernel()`).
     ///
-    /// Incremental insertion does not automatically run a final global check because there is no
-    /// intrinsic “end” signal; call
+    /// Incremental insertion has no end signal to trigger a final check.
+    /// Even if mandatory checks ran during insertion, call
     /// [`DelaunayTriangulation::is_valid_delaunay`](crate::DelaunayTriangulation::is_valid_delaunay)
     /// or
     /// [`DelaunayTriangulation::validate`](crate::DelaunayTriangulation::validate)
@@ -274,11 +279,10 @@ mod tests {
         DelaunayRepairPostconditionFailure, FlipError, RepairQueueOrder,
     };
     use crate::core::vertex::Vertex;
-    use crate::delaunay_model::DelaunayTriangulation;
+
     use crate::delaunay_test_support::init_tracing;
-    use crate::triangulation::validation::TopologyGuarantee;
+
     use crate::vertex;
-    use std::num::NonZeroUsize;
 
     // =========================================================================
     // Delaunay repair helper methods

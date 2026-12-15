@@ -9,9 +9,9 @@ use crate::geometry::traits::coordinate::{
     HashCoordinate, InvalidCoordinateValue,
 };
 use num_traits::cast;
-use serde::de::{Error, IgnoredAny, SeqAccess, Visitor};
+use serde::de::{DeserializeSeed, Error, IgnoredAny, SeqAccess, Visitor};
 use serde::ser::SerializeTuple;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::any;
 use std::cmp::Ordering;
 use std::convert::TryFrom;
@@ -119,7 +119,8 @@ impl<const D: usize> Default for ValidatedCoordinates<D> {
 /// fallible so non-finite coordinates are rejected before storage, and signed
 /// zero is canonicalized so equality, hashing, and ordering agree.
 /// Deserialization accepts exactly `D` numeric coordinates and passes them
-/// through the same checked constructor; strings and nulls are rejected.
+/// through the same checked constructor. Integer tokens exposed by the codec
+/// must convert to `f64` exactly. Strings and nulls are rejected.
 ///
 /// # Properties
 ///
@@ -325,7 +326,7 @@ impl<const D: usize> Default for Point<D> {
 impl<const D: usize> Serialize for Point<D> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
-        S: serde::Serializer,
+        S: Serializer,
     {
         let mut tuple = serializer.serialize_tuple(D)?;
         for coord in self.coords.as_array() {
@@ -335,11 +336,59 @@ impl<const D: usize> Serialize for Point<D> {
     }
 }
 
+/// Request an f64 from typed codecs while preserving integer tokens supplied
+/// by self-describing codecs until their round-trip check has succeeded.
+struct CoordinateSeed(usize);
+
+impl<'de> DeserializeSeed<'de> for CoordinateSeed {
+    type Value = f64;
+
+    fn deserialize<DE: Deserializer<'de>>(self, decoder: DE) -> Result<f64, DE::Error> {
+        decoder.deserialize_f64(self)
+    }
+}
+
+impl Visitor<'_> for CoordinateSeed {
+    type Value = f64;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        write!(formatter, "a numeric coordinate at index {}", self.0)
+    }
+
+    fn visit_f64<E: Error>(self, value: f64) -> Result<f64, E> {
+        Ok(value)
+    }
+
+    fn visit_i64<E: Error>(self, value: i64) -> Result<f64, E> {
+        self.checked_integer(value)
+    }
+
+    fn visit_u64<E: Error>(self, value: u64) -> Result<f64, E> {
+        self.checked_integer(value)
+    }
+}
+
+impl CoordinateSeed {
+    fn checked_integer<T: cast::NumCast + Copy + fmt::Debug + PartialEq, E: Error>(
+        self,
+        value: T,
+    ) -> Result<f64, E> {
+        Point::<1>::try_from([value])
+            .map(|point| point.to_array()[0])
+            .map_err(|_| {
+                E::custom(format_args!(
+                    "integer coordinate {value:?} at index {} cannot be represented exactly as f64",
+                    self.0
+                ))
+            })
+    }
+}
+
 // Implement Deserialize manually so raw serialized coordinates parse through the validated boundary.
 impl<'de, const D: usize> Deserialize<'de> for Point<D> {
     fn deserialize<DE>(deserializer: DE) -> Result<Self, DE::Error>
     where
-        DE: serde::Deserializer<'de>,
+        DE: Deserializer<'de>,
     {
         struct ArrayVisitor<const D: usize>;
 
@@ -354,12 +403,10 @@ impl<'de, const D: usize> Deserialize<'de> for Point<D> {
             where
                 A: SeqAccess<'de>,
             {
-                // Request the known numeric type so non-self-describing formats
-                // do not need deserialize_any to interpret coordinate values.
                 let mut coords = [0.0; D];
                 for (index, coordinate) in coords.iter_mut().enumerate() {
                     *coordinate = seq
-                        .next_element()?
+                        .next_element_seed(CoordinateSeed(index))?
                         .ok_or_else(|| Error::invalid_length(index, &self))?;
                 }
                 if seq.next_element::<IgnoredAny>()?.is_some() {
@@ -476,10 +523,10 @@ mod tests {
     use super::*;
     use approx::assert_relative_eq;
     use std::assert_matches;
-    use std::cmp::Ordering;
+
     use std::collections::hash_map::DefaultHasher;
     use std::collections::{HashMap, HashSet};
-    use std::hash::{Hash, Hasher};
+
     use std::mem;
 
     // Helper function to hash any hashable value with the default hasher.

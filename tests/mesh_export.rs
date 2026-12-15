@@ -517,6 +517,18 @@ fn mesh_export_periodic_offsets_must_identify_distinct_matching_images() {
 }
 
 #[test]
+fn toroidal_export_rejects_symmetric_neighbor_erasure() {
+    let mut export = one_vertex_torus_export();
+    for adjacency in &mut export.adjacency {
+        adjacency.neighbor_simplex_id = None;
+    }
+    assert_matches!(
+        export.validate(),
+        Err(VisualizationDataValidationError::PeriodicBoundary { .. })
+    );
+}
+
+#[test]
 fn mesh_export_periodic_shape_is_checked_before_vertex_slots() {
     let original = one_vertex_torus_export();
     let simplex_id = original.simplices[0].id;
@@ -1113,6 +1125,21 @@ fn mesh_export_validation_rejects_one_sided_self_neighbor() -> Result<(), MeshEx
         VisualizationDataValidationError::AsymmetricAdjacency {
             simplex_id,
             facet_index,
+            neighbor_simplex_id: simplex_id,
+        },
+    )
+}
+
+#[test]
+fn mesh_export_rejects_an_unpaired_third_self_link() -> Result<(), MeshExportTestError> {
+    let mut export = reciprocal_self_neighbor_export();
+    let simplex_id = export.simplices[0].id;
+    export.adjacency[2].neighbor_simplex_id = Some(simplex_id);
+    assert_validation_error(
+        &export,
+        VisualizationDataValidationError::AsymmetricAdjacency {
+            simplex_id,
+            facet_index: 0,
             neighbor_simplex_id: simplex_id,
         },
     )

@@ -135,7 +135,6 @@ pub type SimplexVertexKeysMap = FastHashMap<SimplexKey, SimplexVertexKeyBuffer>;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::tds::{SimplexKey, VertexKey};
     use slotmap::SlotMap;
 
     #[test]

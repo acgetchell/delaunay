@@ -77,7 +77,45 @@ tries to launch a manifest that Cargo did not package.
 
 ## Test Categories
 
+<a id="property-tests"></a>
+
 ### 🎲 Property-Based Testing
+
+Run the default integration suite with `just test-integration` or the
+[`slow-tests` bucket](#routine-test-buckets) with `just test-slow`.
+`just test-integration-fast` skips test names containing `prop_`.
+To run one module, use `cargo test --release --test <module>` with the filename
+without `.rs`. Exact predicates can be much slower in debug mode.
+
+#### Running and reproducing properties
+
+```bash
+cargo test --release --test proptest_predicates
+PROPTEST_CASES=128 cargo test --release --test proptest_point
+PROPTEST_RNG_SEED=12345 cargo test --release --test proptest_triangulation -- --nocapture --test-threads=1
+```
+
+[The shared configuration](common/proptest_config.rs) supplies a fallback of
+32 cases per property. Proptest does not read [`proptest.toml`](../proptest.toml)
+directly. [Configuration tests](proptest_config.rs) keep that declaration in
+sync with the Rust default. Expensive suites may select a smaller fallback.
+`PROPTEST_CASES` overrides both defaults.
+
+For a failure, keep the minimized input and repeat the failing module with
+the original seed in place of `12345`. Use the test name to narrow the run.
+If the typed error leaves the cause unclear, follow the
+[diagnostics guide](../docs/diagnostics.md#property-test-failures).
+See [writing properties](../docs/dev/testing.md#property-tests) for input
+selection and regression coverage.
+
+#### Regression files
+
+Proptest replays saved cases before generating new ones. Commit generated
+cases for real failures and let Proptest manage the file format. Keep named
+fixed-bug tests in [`regressions.rs`](regressions.rs).
+
+- [Delaunay triangulation cases](proptest_delaunay_triangulation.proptest-regressions)
+- [Simulation of Simplicity cases](proptest_sos.proptest-regressions)
 
 #### [`proptest_predicates.rs`](./proptest_predicates.rs)
 
@@ -96,8 +134,6 @@ Property-based tests for geometric predicates using proptest to verify mathemati
 - **Cross-Predicate Consistency**:
   - Degenerate orientation implies potential insphere failures
   - Robustness under near-degenerate configurations
-
-**Run with:** `cargo test --test proptest_predicates` or included in `just test`
 
 #### [`proptest_point.rs`](./proptest_point.rs)
 
@@ -125,8 +161,6 @@ Property-based tests for Point data structures verifying fundamental properties.
   - Consistency with equality
   - Antisymmetry and transitivity
 
-**Run with:** `cargo test --test proptest_point` or included in `just test`
-
 #### [`proptest_tds.rs`](./proptest_tds.rs)
 
 Property-based tests for the Levels 1–2 element and combinatorial-consistency
@@ -151,8 +185,6 @@ invariants owned by `Tds`.
 
 **Dimensions Tested:** 2D-5D; 5D full TDS property variants over the 10-second budget run through `just test-slow`.
 
-**Run with:** `cargo test --release --test proptest_tds` or included in `just test`
-
 #### [`proptest_orientation.rs`](./proptest_orientation.rs)
 
 Property-based tests focused on coherent orientation invariants in the TDS layer.
@@ -164,8 +196,6 @@ Property-based tests focused on coherent orientation invariants in the TDS layer
 - **Incremental coherence**: orientation remains coherent after each successful insertion
 
 **Dimensions Tested:** 2D-5D; 5D full orientation property variants over the 10-second budget run through `just test-slow`.
-
-**Run with:** `cargo test --release --test proptest_orientation` or included in `just test`
 
 #### [`proptest_triangulation.rs`](./proptest_triangulation.rs)
 
@@ -192,8 +222,6 @@ Levels 1–2 `Tds`, together with generic kernel-backed geometric operations
 The properties tested are generic Triangulation-layer concerns applicable to any triangulation with a kernel.
 
 **Dimensions Tested:** 2D-5D; 4D/5D quality and facet-topology variants over the 10-second budget run through `just test-slow`.
-
-**Run with:** `cargo test --test proptest_triangulation` or included in `just test`
 
 #### [`proptest_delaunay_triangulation.rs`](./proptest_delaunay_triangulation.rs)
 
@@ -225,8 +253,6 @@ Property-based tests for `DelaunayTriangulation` invariants (all Delaunay-specif
 
 **Dimensions Tested:** 2D-5D; variants over the 10-second budget run through `just test-slow`.
 
-**Run with:** `cargo test --release --test proptest_delaunay_triangulation` or included in `just test`
-
 #### [`proptest_simplex.rs`](./proptest_simplex.rs)
 
 Property-based tests for Simplex data structure verifying simplex-level invariants and topological consistency.
@@ -239,8 +265,6 @@ Property-based tests for Simplex data structure verifying simplex-level invarian
 - **Vertex References**: All vertex keys are valid and consistent
 
 **Dimensions Tested:** 2D-5D; 5D full simplex property variants over the 10-second budget run through `just test-slow`.
-
-**Run with:** `cargo test --release --test proptest_simplex`
 
 #### [`proptest_convex_hull.rs`](./proptest_convex_hull.rs)
 
@@ -255,8 +279,6 @@ Property-based tests for convex hull computation verifying hull properties and i
 
 **Dimensions Tested:** 2D-5D; 5D convex-hull property variants over the 10-second budget run through `just test-slow`.
 
-**Run with:** `cargo test --release --test proptest_convex_hull`
-
 #### [`proptest_facet.rs`](./proptest_facet.rs)
 
 Property-based tests for Facet operations verifying facet adjacency and orientation across neighboring simplices.
@@ -270,8 +292,6 @@ Property-based tests for Facet operations verifying facet adjacency and orientat
 
 **Dimensions Tested:** 2D-5D; 5D full facet property variants over the 10-second budget run through `just test-slow`.
 
-**Run with:** `cargo test --release --test proptest_facet`
-
 #### [`proptest_geometry.rs`](./proptest_geometry.rs)
 
 Property-based tests for geometric utilities and predicates.
@@ -282,8 +302,6 @@ Property-based tests for geometric utilities and predicates.
 - **Insphere/Outsphere Consistency**: Points are consistently classified relative to circumsphere
 - **Circumsphere Invariants**: Simplex vertices lie on their circumsphere
 - **Geometric Utility Correctness**: Helper functions produce valid results
-
-**Run with:** `cargo test --release --test proptest_geometry`
 
 #### [`proptest_sos.rs`](./proptest_sos.rs)
 
@@ -301,9 +319,9 @@ that a valid SoS implementation must satisfy.
 - **Insphere Determinism**: same co-spherical input always produces the same sign
 - **Random Robustness**: never panics on arbitrary finite inputs (orientation and insphere)
 
-**Dimensions Tested:** 2D–5D (via `gen_sos_tests!` macro)
-
-**Run with:** `cargo test --test proptest_sos` or included in `just test-integration`
+**Dimensions tested** include the full 2D–5D suite from `gen_sos_tests!` and
+6D robustness properties for orientation and in-sphere. Bounded unit tests
+cover exactly degenerate 6D inputs.
 
 #### [`proptest_serialization.rs`](./proptest_serialization.rs)
 
@@ -319,52 +337,30 @@ Property-based tests for serialization and deserialization verifying data preser
 
 **Dimensions Tested:** 2D-5D; serialization property variants over the 10-second budget run through `just test-slow`.
 
-**Run with:** `cargo test --release --test proptest_serialization`
+#### [`proptest_euler_characteristic.rs`](proptest_euler_characteristic.rs)
 
-**Property Testing Notes:**
+Compares simplex counts and the computed Euler characteristic with the expected
+value for the triangulation's topology in 2D–5D.
 
-- Property tests use randomized inputs to discover edge cases
-- Tests may take longer than unit tests due to multiple iterations
-- Failures include shrunk minimal failing cases for debugging
-- Integration properties default to 32 cases unless they configure a suite-specific local fallback
-- Configure test cases via `PROPTEST_CASES=N`; when set, it takes precedence over both repository and suite-specific
-  fallbacks
-- Reproduce failures using `PROPTEST_RNG_SEED=<seed>` from test output
-- For deterministic ordering when debugging, use `--test-threads=1`
-- Always prefer `--release` mode for representative performance
+#### [`proptest_flips.rs`](proptest_flips.rs)
 
-**About `.proptest-regressions` Files:**
+Checks that public k=1 subdivision and its inverse preserve topology and Euler
+characteristic in 2D–5D.
 
-Proptest automatically captures minimal failing test cases in `.proptest-regressions` files located in the
-`tests/` directory. These files serve as regression test suites:
+#### [`proptest_safe_conversions.rs`](proptest_safe_conversions.rs)
 
-- **Purpose**: Minimal failing cases that are re-run first to guard against regressions
+Checks bit preservation for finite coordinates, indexed errors for invalid
+coordinates and integer conversion within the supported precision.
 
-- **Version Control**: Always commit these files so CI and all developers validate past failures
+#### [`proptest_toroidal.rs`](proptest_toroidal.rs)
 
-- **Automatic Updates**: Tests automatically update these files when new failures are discovered
+Checks coordinate bounds, idempotent canonicalization, `T^2` validity under
+reflection and input permutation, and simplex quality after applying lattice offsets.
 
-- **Do Not Hand-Edit**: Let proptest manage these files; manual edits may break the format
+#### [`proptest_vertex.rs`](proptest_vertex.rs)
 
-- **Reproduction**: To debug a failure, copy the seed from test output:
-
-  ```bash
-  PROPTEST_RNG_SEED=12345 cargo test --release --test proptest_triangulation -- --nocapture
-  ```
-
-- **Performance Note**: Regression cases run before random cases; many entries can slow tests
-
-- **Filtering**: Use test filters to narrow scope when iterating on specific properties
-
-- **Maintenance**: It's acceptable to prune obsolete entries in follow-up PRs (keep diffs focused)
-
-**Current Proptest Regression Files:**
-
-- `proptest_delaunay_triangulation.proptest-regressions`
-- `proptest_sos.proptest-regressions`
-
-These generated property-test corpora are separate from fixed-bug integration
-regressions, which belong in [`regressions.rs`](./regressions.rs).
+Checks equality, ordering, hashing, UUID uniqueness and coordinate validation
+for vertices in 2D–5D.
 
 ### 🔧 Debugging and Analysis Tools
 
@@ -534,49 +530,23 @@ not in the default test suite.
 
 ## Running Tests
 
-### All Integration Tests
+<a id="all-integration-tests"></a>
+<a id="individual-test-files"></a>
+<a id="performance-considerations"></a>
+<a id="test-output"></a>
 
-```bash
-# Run all integration tests (recommended)
-just test-integration
+| Goal | Command |
+|------|---------|
+| Run the default integration suite in release mode | `just test-integration` |
+| Run one target and show its output | `cargo test --release --test delaunay_incremental_insertion -- --nocapture` |
+| Run circumsphere debug tools with `diagnostics` | `just test-diagnostics` |
+| Run the public allocation tests with `count-allocations` | `just test-allocation` |
+| Run slow correctness cases | `just test-slow` |
 
-# Run with verbose output for debugging
-just test-diagnostics
-```
-
-### Individual Test Files
-
-```bash
-# Run specific test file
-cargo test --test <test_file_name>
-
-# Examples
-just test-diagnostics                            # circumsphere_debug_tools
-cargo test --test delaunay_incremental_insertion # specific integration test
-just test-allocation                             # allocation measurement wiring
-```
-
-### Performance Considerations
-
-⚠️ **Important**: Integration tests may run significantly slower in debug mode. For optimal performance and accurate performance
-measurements, run tests in release mode:
-
-```bash
-# Recommended: Run in release mode
-just test-integration
-
-# Debug mode with verbose output
-just test-diagnostics
-```
-
-### Test Output
-
-Many integration tests produce detailed analysis output:
-
-```bash
-# See detailed test output
-just test-diagnostics
-```
+Use release mode for representative runtimes. See
+[reproducing properties](#running-and-reproducing-properties) for case counts
+and seed replay, and the [validation matrix](../docs/dev/commands.md#validation-command-selection)
+for the checks to run before handoff.
 
 ## Test Development Guidelines
 

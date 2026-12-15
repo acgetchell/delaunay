@@ -88,12 +88,23 @@ struct TopologySnapshot {
 /// unlike successful roundtrips that may legitimately replace simplex keys.
 #[derive(Debug, PartialEq)]
 struct FailureSnapshot {
+    owner: delaunay::tds::TopologyOwnerId,
     generation: u64,
     global_topology: GlobalTopology<4>,
     topology_guarantee: TopologyGuarantee,
     validation_policy: ValidationPolicy,
-    vertices: Vec<(VertexKey, Uuid, [u64; 4])>,
+    vertices: Vec<VertexFailureSnapshot>,
     simplices: Vec<SimplexFailureSnapshot>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct VertexFailureSnapshot {
+    key: VertexKey,
+    uuid: Uuid,
+    coordinates: [u64; 4],
+    data: Option<()>,
+    hint: Option<SimplexKey>,
+    incident: Vec<SimplexKey>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -108,18 +119,20 @@ struct SimplexFailureSnapshot {
 
 fn snapshot_failure_state(tri: &Tri4) -> FailureSnapshot {
     FailureSnapshot {
+        owner: tri.topology_owner_id(),
         generation: tri.topology_generation(),
         global_topology: tri.global_topology(),
         topology_guarantee: tri.topology_guarantee(),
         validation_policy: tri.validation_policy(),
         vertices: tri
             .vertices()
-            .map(|(key, vertex)| {
-                (
-                    key,
-                    vertex.uuid(),
-                    vertex.point().coords().map(f64::to_bits),
-                )
+            .map(|(key, vertex)| VertexFailureSnapshot {
+                key,
+                uuid: vertex.uuid(),
+                coordinates: vertex.point().coords().map(f64::to_bits),
+                data: vertex.data().copied(),
+                hint: vertex.incident_simplex(),
+                incident: tri.adjacent_simplices(key).collect(),
             })
             .collect(),
         simplices: tri

@@ -21,7 +21,7 @@ use delaunay::prelude::topology::validation::{
     validate_ridge_links, validate_vertex_links,
 };
 use delaunay::prelude::try_dedup_vertices_epsilon;
-use delaunay::try_vertices_from_points;
+use delaunay::vertices_from_points;
 use la_stack::VectorAngle;
 use std::{array::from_fn, hint::black_box, time::Duration};
 
@@ -41,8 +41,8 @@ fn axis_simplex<const D: usize>(height: f64) -> Vec<Point<D>> {
     points
 }
 
-/// Certifies the actual filter decision so a thin simplex is never merely
-/// assumed to exercise exact fallback. `N` is the homogeneous matrix size.
+/// Check the backend's filter independently of the timed orientation call.
+/// `det_sign_exact` owns that decision in production. `N` is the homogeneous order.
 fn bench_orientation<const D: usize, const N: usize>(group: &mut BenchmarkGroup<'_, WallTime>) {
     assert_eq!(N, D + 1);
     let mut cancellation = axis_simplex::<D>(1.0);
@@ -105,7 +105,7 @@ where
         .map(|value| safe_usize_to_scalar(value).or_abort())
         .product::<f64>();
     let points = axis_simplex::<D>(height);
-    let vertices = try_vertices_from_points(&points).or_abort();
+    let vertices = vertices_from_points(&points);
     let dt = DelaunayTriangulationBuilder::new(&vertices)
         .build()
         .or_abort();
@@ -239,7 +239,7 @@ where
             points.push(Point::try_new(coordinates).or_abort());
         }
     }
-    let vertices = try_vertices_from_points(&points).or_abort();
+    let vertices = vertices_from_points(&points);
     let dt = DelaunayTriangulationBuilder::new(&vertices)
         .build()
         .or_abort();
@@ -329,7 +329,7 @@ fn bench_epsilon_deduplication<const D: usize>(group: &mut BenchmarkGroup<'_, Wa
                 points.push(Point::try_new(coordinates).or_abort());
             }
         }
-        let vertices = try_vertices_from_points(&points).or_abort();
+        let vertices = vertices_from_points(&points);
         let unique = try_dedup_vertices_epsilon(&vertices, 0.5).or_abort();
         assert_eq!(unique.len(), 64);
         for (index, vertex) in unique.iter().enumerate() {

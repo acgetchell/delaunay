@@ -9,6 +9,30 @@ use super::{FastBuildHasher, FastHashMap, FastHashSet};
 // UTILITY FUNCTIONS
 // =============================================================================
 
+/// Read at most one item beyond a fixed arity. Report the full count for
+/// exact-size sources and the observed lower bound for a longer stream.
+pub(crate) fn collect_bounded<T, const N: usize>(
+    items: impl IntoIterator<Item = T>,
+    expected: usize,
+) -> (super::SmallBuffer<T, N>, usize)
+where
+    [T; N]: smallvec::Array<Item = T>,
+{
+    let mut iter = items.into_iter();
+    let mut values = super::SmallBuffer::new();
+    for item in iter.by_ref().take(expected) {
+        values.push(item);
+    }
+    let count = if values.len() == expected && iter.next().is_some() {
+        expected
+            .saturating_add(1)
+            .saturating_add(iter.size_hint().0)
+    } else {
+        values.len()
+    };
+    (values, count)
+}
+
 /// Creates a `FastHashMap` with pre-allocated capacity using the optimal hasher.
 /// This is more efficient than using the default constructor when the expected size is known.
 ///

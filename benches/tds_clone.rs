@@ -17,7 +17,7 @@ use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, 
 use delaunay::prelude::construction::{DelaunayTriangulation, Vertex};
 use delaunay::prelude::generators::generate_random_points_in_range_seeded;
 use delaunay::prelude::geometry::{AdaptiveKernel, CoordinateRange, ExactPredicates};
-use delaunay::try_vertices_from_points;
+use delaunay::vertices_from_points;
 use std::hint::black_box;
 use std::time::Duration;
 
@@ -55,7 +55,7 @@ fn generate_vertices<const D: usize>(requested_vertices: usize, seed: u64) -> Ve
     let points =
         generate_random_points_in_range_seeded::<D>(requested_vertices, benchmark_bounds(), seed)
             .or_abort();
-    try_vertices_from_points(&points).or_abort()
+    vertices_from_points(&points)
 }
 
 /// Build the triangulation snapshot that each benchmark iteration clones.

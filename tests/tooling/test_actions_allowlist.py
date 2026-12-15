@@ -118,9 +118,10 @@ def test_real_recipe_rejects_new_unapproved_composite(tmp_path: Path) -> None:
     result = run_command("just", command, cwd=tmp_path, check=False)
     assert result.returncode == 1
     assert f"{action}:4:" in result.stderr
-    expanded = run_command("just", ["--dry-run", "ci"], cwd=ROOT)
+    expanded = run_command("just", ["--dry-run", "ci-portable"], cwd=ROOT)
     assert "actions allowlist --policy .github/settings/actions-selected.json .github/workflows .github/actions" in expanded.stderr
-    assert "run: just ci" in (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_bytes())
+    assert any(step.get("run") == "just ci-portable" for step in workflow["jobs"]["portable"]["steps"])
 
 
 def test_privileged_references_remain_excluded_from_updater() -> None:
@@ -176,6 +177,41 @@ def test_portable_ci_checks_the_same_action_scope_as_the_updater() -> None:
     assert {"--offline", "--no-sync", "--no-python-downloads"} <= set(shlex.split(check_line))
     update_line = next(line for line in updated.splitlines() if "actions update --policy" in line)
     assert shlex.split(check_line)[-2:] == shlex.split(update_line)[-3:-1] == [".github/workflows", ".github/actions/setup-just/action.yml"]
+
+
+def test_reviewed_actions_plan_updates_codeql_and_setup_uv_together(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Model only upstream resolution and exercise the complete consumer workflow inventory."""
+    shutil.copytree(ROOT / ".github", tmp_path / ".github")
+    policy = tmp_path / ".github/action-updates.toml"
+    inputs = ["--policy", str(policy), ".github/workflows", ".github/actions/setup-just/action.yml"]
+    prefix = ["--root", str(tmp_path), "actions"]
+    targets = {"github/codeql-action": ("v99.0.1", SHA), "astral-sh/setup-uv": ("v99.0.2", "2" * 40)}
+    candidates = [arg for action, (tag, sha) in targets.items() for arg in ("--candidate", f"{action}@{tag}={sha}")]
+
+    def resolve(action: str, target: str, _root: Path) -> tuple[str, str]:
+        tag, sha = targets["/".join(action.split("/")[:2])]
+        assert target == tag
+        return sha, tag
+
+    monkeypatch.setattr(action_updates, "resolve", resolve)
+    before = {path: path.read_bytes() for path in (tmp_path / ".github").rglob("*") if path.is_file()}
+    update = [*prefix, "update", *inputs, *candidates]
+    assert main([*update, "--dry-run"]) == 0
+    assert all(path.read_bytes() == original for path, original in before.items())
+    plan = next(line.removeprefix("Plan ID: ") for line in capsys.readouterr().out.splitlines() if line.startswith("Plan ID: "))
+    assert main([*update, "--apply-plan", plan]) == 0
+    assert main([*prefix, "check", *inputs]) == 0
+    updated = tomllib.loads(policy.read_text(encoding="utf-8"))
+    (release,) = updated["consistency"]["releases"]
+    assert (release["tag"], release["commit"]) == targets["github/codeql-action"]
+    assert all(updated["actions"][member] == release["tag"] for member in CODEQL)
+    assert updated["actions"]["astral-sh/setup-uv"] == "latest"
+    tag, sha = targets["astral-sh/setup-uv"]
+    for path, original in before.items():
+        if b"uses: astral-sh/setup-uv@" in original:
+            assert path.read_bytes().count(f"astral-sh/setup-uv@{sha} # {tag}".encode()) == original.count(b"uses: astral-sh/setup-uv@")
 
 
 def test_coupled_action_pins_leave_dependabot_security_updates_eligible() -> None:

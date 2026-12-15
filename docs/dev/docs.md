@@ -20,6 +20,18 @@ repository.
 
 ## Documentation Ownership
 
+- Track proposed work, priorities and release assignments in
+  [GitHub issues](https://github.com/acgetchell/delaunay/issues) and
+  [milestones](https://github.com/acgetchell/delaunay/milestones). Link to them
+  from the relevant guide instead of copying a backlog or release schedule.
+- Each release tracker owns readiness, validation on the release revision,
+  publication and downstream verification. Keep repeatable procedures in the
+  [release guide](../RELEASING.md) and record each run's results in its tracker.
+- Active guides describe current behavior, contracts and procedures. Give each
+  topic one owner and link to it from other guides. Move completed investigations
+  and migration history to the [archive](../archive/), preserving their context.
+  Keep measured results and provenance with their generated reports and
+  [retained evidence](../performance-runs/).
 - `README.md` owns evaluation and getting started: introduction, "Use this crate
   for" immediately afterward, capabilities, quickstart, and links to the API,
   workflows, and scientific contracts.

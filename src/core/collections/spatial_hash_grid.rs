@@ -376,8 +376,7 @@ pub(crate) mod test_support {
 mod tests {
     use super::*;
     use crate::core::collections::FastHashSet;
-    use crate::core::tds::VertexKey;
-    use crate::geometry::traits::coordinate::InvalidCoordinateValue;
+
     use approx::assert_abs_diff_eq;
     use slotmap::SlotMap;
     use std::assert_matches;

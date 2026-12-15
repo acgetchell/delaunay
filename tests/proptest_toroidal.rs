@@ -18,6 +18,7 @@ use delaunay::prelude::geometry::{RobustKernel, normalized_volume, radius_ratio}
 use delaunay::prelude::topology::spaces::{TopologicalSpace, ToroidalSpace};
 use delaunay::vertex;
 use proptest::prelude::*;
+use std::array::from_fn;
 
 // =============================================================================
 // Strategies
@@ -84,7 +85,7 @@ fn transformed_periodic_vertices_t2(
     let mut vertices: Vec<(usize, Vertex<(), 2>)> = (0..7)
         .map(|index| {
             let index_f64 = f64::from(u32::try_from(index).expect("fixture index fits in u32"));
-            let coords = std::array::from_fn(|axis| {
+            let coords = from_fn(|axis| {
                 let axis_f64 = f64::from(u32::try_from(axis).expect("fixture axis fits in u32"));
                 let stride = 0.037_f64.mul_add(axis_f64 + 1.0, multipliers[axis]);
                 let base = 0.9_f64.mul_add(((index_f64 + 1.0) * stride).fract(), 0.05);
@@ -187,11 +188,11 @@ repo_proptest! {
             // Independent triangle formulas in the explicit unit-domain lift.
             // This checks the published owner/offset wiring, complementing the
             // dimension-generic local chart fixtures in the quality module.
-            let points: [[f64; 2]; 3] = std::array::from_fn(|slot| {
+            let points: [[f64; 2]; 3] = from_fn(|slot| {
                 let vertex = triangulation.vertex(simplex.vertices()[slot]).expect("validated vertex");
-                std::array::from_fn(|axis| vertex.point().coords()[axis] + f64::from(offsets[slot][axis]))
+                from_fn(|axis| vertex.point().coords()[axis] + f64::from(offsets[slot][axis]))
             });
-            let edges: [f64; 3] = std::array::from_fn(|i| {
+            let edges: [f64; 3] = from_fn(|i| {
                 let next = (i + 1) % 3;
                 (points[next][0] - points[i][0]).hypot(points[next][1] - points[i][1])
             });

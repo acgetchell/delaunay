@@ -31,6 +31,7 @@ mod proptest_config;
 use delaunay::geometry::sos::{sos_insphere_sign, sos_orientation_sign};
 use delaunay::prelude::geometry::{CoordinateConversionError, Point};
 use proptest::prelude::*;
+use std::array::from_fn;
 
 // =============================================================================
 // HELPERS
@@ -99,7 +100,7 @@ macro_rules! gen_sos_tests {
                         .iter()
                         .map(|arr| {
                             // Last coordinate forced to 0 → co-hyperplanar.
-                            let coords: [f64; $dim] = std::array::from_fn(|i| {
+                            let coords: [f64; $dim] = from_fn(|i| {
                                 if i < $dim - 1 { f64::from(arr[i]) } else { 0.0 }
                             });
                             Point::try_new(coords).expect("finite point coordinates")
@@ -127,7 +128,7 @@ macro_rules! gen_sos_tests {
                     let points: Vec<Point<$dim>> = raw
                         .iter()
                         .map(|arr| {
-                            let coords: [f64; $dim] = std::array::from_fn(|i| {
+                            let coords: [f64; $dim] = from_fn(|i| {
                                 if i < $dim - 1 { f64::from(arr[i]) } else { 0.0 }
                             });
                             Point::try_new(coords).expect("finite point coordinates")
@@ -159,7 +160,7 @@ macro_rules! gen_sos_tests {
                     let points: Vec<Point<$dim>> = raw
                         .iter()
                         .map(|arr| {
-                            let coords: [f64; $dim] = std::array::from_fn(|i| {
+                            let coords: [f64; $dim] = from_fn(|i| {
                                 if i < $dim - 1 { f64::from(arr[i]) } else { 0.0 }
                             });
                             Point::try_new(coords).expect("finite point coordinates")
@@ -172,7 +173,7 @@ macro_rules! gen_sos_tests {
                     let translated: Vec<Point<$dim>> = points
                         .iter()
                         .map(|p| {
-                            let coords: [f64; $dim] = std::array::from_fn(|i| {
+                            let coords: [f64; $dim] = from_fn(|i| {
                                 p.coords()[i] + f64::from(offset[i])
                             });
                             Point::try_new(coords).expect("finite point coordinates")
@@ -197,8 +198,8 @@ macro_rules! gen_sos_tests {
                     base in $uniform(small_int()),
                     sides in $uniform(positive_int()),
                 ) {
-                    let base_f64: [f64; $dim] = std::array::from_fn(|i| f64::from(base[i]));
-                    let sides_f64: [f64; $dim] = std::array::from_fn(|i| f64::from(sides[i]));
+                    let base_f64: [f64; $dim] = from_fn(|i| f64::from(base[i]));
+                    let sides_f64: [f64; $dim] = from_fn(|i| f64::from(sides[i]));
 
                     // Simplex: origin corner + D axis-aligned neighbours.
                     let mut simplex: Vec<Point<$dim>> = Vec::with_capacity($dim + 1);
@@ -211,7 +212,7 @@ macro_rules! gen_sos_tests {
 
                     // Test point: diagonally opposite corner (on the circumsphere).
                     let test = Point::try_new(
-                        std::array::from_fn(|i| base_f64[i] + sides_f64[i]),
+                        from_fn(|i| base_f64[i] + sides_f64[i]),
                     ).expect("finite point coordinates");
                     let sign = sos_insphere_sign(&simplex, &test).unwrap();
                     prop_assert!(sign == 1 || sign == -1,
@@ -224,8 +225,8 @@ macro_rules! gen_sos_tests {
                     base in $uniform(small_int()),
                     sides in $uniform(positive_int()),
                 ) {
-                    let base_f64: [f64; $dim] = std::array::from_fn(|i| f64::from(base[i]));
-                    let sides_f64: [f64; $dim] = std::array::from_fn(|i| f64::from(sides[i]));
+                    let base_f64: [f64; $dim] = from_fn(|i| f64::from(base[i]));
+                    let sides_f64: [f64; $dim] = from_fn(|i| f64::from(sides[i]));
 
                     let mut simplex: Vec<Point<$dim>> = Vec::with_capacity($dim + 1);
                     simplex.push(Point::try_new(base_f64).expect("finite point coordinates"));
@@ -236,7 +237,7 @@ macro_rules! gen_sos_tests {
                     }
 
                     let test = Point::try_new(
-                        std::array::from_fn(|i| base_f64[i] + sides_f64[i]),
+                        from_fn(|i| base_f64[i] + sides_f64[i]),
                     ).expect("finite point coordinates");
                     let s1 = sos_insphere_sign(&simplex, &test).unwrap();
                     let s2 = sos_insphere_sign(&simplex, &test).unwrap();

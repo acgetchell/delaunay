@@ -21,6 +21,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::TopologyGuarantee;
 use crate::collections::{MAX_PRACTICAL_DIMENSION_SIZE, SimplexKeyBuffer, SmallBuffer};
 use crate::core::vertex::Vertex;
 use crate::flips::{
@@ -28,6 +29,7 @@ use crate::flips::{
     RidgeHandle, TriangleHandle,
 };
 use crate::tds::{EdgeKey, FacetHandle, SimplexKey, TopologyOwner, TopologyOwnerId, VertexKey};
+use crate::topology::traits::GlobalTopology;
 
 /// Raw Pachner move request for explicit triangulation editing.
 ///
@@ -156,6 +158,7 @@ pub enum PachnerMove<U, const D: usize> {
 pub struct PachnerProposal<U, const D: usize> {
     owner_id: TopologyOwnerId,
     topology_generation: u64,
+    topology_context: Option<(TopologyGuarantee, GlobalTopology<D>)>,
     pachner_move: PachnerMove<U, D>,
     feasibility: PachnerMoveFeasibility<D>,
 }
@@ -165,12 +168,14 @@ impl<U, const D: usize> PachnerProposal<U, D> {
     const fn from_validated(
         owner_id: TopologyOwnerId,
         topology_generation: u64,
+        topology_context: Option<(TopologyGuarantee, GlobalTopology<D>)>,
         pachner_move: PachnerMove<U, D>,
         feasibility: PachnerMoveFeasibility<D>,
     ) -> Self {
         Self {
             owner_id,
             topology_generation,
+            topology_context,
             pachner_move,
             feasibility,
         }
@@ -334,7 +339,7 @@ impl<U, const D: usize> PachnerProposal<U, D> {
 
     /// Validates this provenanced proposal against a topology owner without mutating it.
     ///
-    /// This checks owner identity and topology generation before returning the
+    /// This checks owner identity, generation, and topology context before returning the
     /// deterministic pre-mutation flip conditions proven when the proposal was
     /// parsed. The returned feasibility report is borrowed from the proposal;
     /// clone it explicitly when a detached before/after comparison must outlive
@@ -344,7 +349,9 @@ impl<U, const D: usize> PachnerProposal<U, D> {
     ///
     /// Returns [`FlipError::WrongTopologyOwner`] when this proposal was parsed
     /// by another topology owner, or [`FlipError::StaleTopologyProposal`] when
-    /// it was parsed before the current structural generation. Raw-request
+    /// it was parsed before the current structural generation. A change in
+    /// guarantee or global topology can also invalidate a proposal without
+    /// mutating storage ([`FlipError::StaleTopologyContext`]). Raw-request
     /// validation failures are returned by [`PachnerMoves::propose_pachner`],
     /// before a proposal exists.
     ///
@@ -396,7 +403,8 @@ impl<U, const D: usize> PachnerProposal<U, D> {
     ///
     /// Returns [`FlipError::WrongTopologyOwner`] when this proposal was parsed
     /// by another topology owner, [`FlipError::StaleTopologyProposal`] when it
-    /// was parsed before the current structural generation, or another
+    /// was parsed before the current structural generation,
+    /// [`FlipError::StaleTopologyContext`] for changed topology assumptions, or another
     /// [`FlipError`] from the selected flip primitive when the local
     /// configuration cannot be mutated. On error, the selected primitive
     /// preserves its usual failure-atomic mutation contract.
@@ -706,7 +714,7 @@ fn validate_proposal_provenance<const D: usize, T, U>(
     proposal: &PachnerProposal<U, D>,
 ) -> Result<(), FlipError>
 where
-    T: TopologyOwner + ?Sized,
+    T: TopologyOwner + BistellarFlips<D> + ?Sized,
 {
     let expected = owner.topology_owner_id();
     if proposal.owner_id() != &expected {
@@ -722,6 +730,12 @@ where
             proposal_generation: proposal.topology_generation(),
             current_generation,
         });
+    }
+
+    // Strict TDS promotion can preserve storage identity and generation
+    // while changing both the admissible moves and the periodic chart.
+    if proposal.topology_context != owner.flip_topology_context() {
+        return Err(FlipError::StaleTopologyContext);
     }
 
     Ok(())
@@ -775,6 +789,7 @@ where
         Ok(PachnerProposal::from_validated(
             self.topology_owner_id(),
             self.topology_generation(),
+            self.flip_topology_context(),
             pachner_move,
             feasibility,
         ))
@@ -785,12 +800,15 @@ where
 mod tests {
     use std::assert_matches;
 
+    use crate::tds::Tds;
+    use crate::topology::traits::topological_space::ToroidalConstructionMode;
     use slotmap::KeyData;
 
     use super::*;
     use crate::triangulation::Triangulation;
     use crate::{
-        DelaunayTriangulationBuilder, TopologyGuarantee, geometry::kernel::AdaptiveKernel, vertex,
+        DelaunayTriangulationBuilder, TriangulationBuilder, geometry::kernel::AdaptiveKernel,
+        vertex,
     };
 
     type Tri2 = Triangulation<AdaptiveKernel<f64>, (), (), 2>;
@@ -996,6 +1014,96 @@ mod tests {
             .expect("k=1 inverse should preserve Levels 1-3");
         dt.validate_realization()
             .expect("k=1 inverse should preserve Level 4");
+    }
+
+    #[test]
+    fn periodic_domain_change_invalidates_cached_feasibility() {
+        let (tds, _) = Tds::periodic_grid_t2_for_test(false);
+        let topology = |x| {
+            GlobalTopology::try_toroidal([x, 1.0], ToroidalConstructionMode::PeriodicImagePoint)
+                .unwrap()
+        };
+        let mut tri = TriangulationBuilder::new(tds, AdaptiveKernel::new())
+            .global_topology(topology(1.0))
+            .build()
+            .unwrap();
+        let proposal = tri
+            .simplices()
+            .find_map(|(simplex_key, _)| {
+                tri.propose_pachner(PachnerMove::K1Insert {
+                    simplex_key,
+                    vertex: vertex!([0.25, 0.0625]).unwrap(),
+                })
+                .ok()
+            })
+            .expect("the grid contains the interior query point");
+        tri.try_set_global_topology(topology(1.0)).unwrap();
+        proposal.can_attempt_on(&tri).unwrap();
+        assert!(
+            tri.try_set_global_topology(GlobalTopology::Hyperbolic)
+                .is_err()
+        );
+        proposal.can_attempt_on(&tri).unwrap();
+        tri.try_set_global_topology(topology(1.125)).unwrap();
+        let before = serde_json::to_value(&tri.tds).unwrap();
+        assert_matches!(
+            proposal.can_attempt_on(&tri),
+            Err(FlipError::StaleTopologyContext)
+        );
+        assert_matches!(
+            proposal.attempt_on(&mut tri),
+            Err(FlipError::StaleTopologyContext)
+        );
+        assert_eq!(serde_json::to_value(&tri.tds).unwrap(), before);
+        tri.validate_realization().unwrap();
+    }
+
+    #[test]
+    fn strict_repromotion_invalidates_proposals_under_a_weaker_guarantee() {
+        let tri = k2_roundtrip_dt();
+        let facet = flippable_k2_facet(&tri);
+        let proposal = tri.propose_pachner(PachnerMove::K2 { facet }).unwrap();
+        let mut rebuilt = TriangulationBuilder::new(tri.into_tds(), AdaptiveKernel::new())
+            .topology_guarantee(TopologyGuarantee::Pseudomanifold)
+            .build()
+            .unwrap();
+        assert_eq!(
+            rebuilt.topology_generation(),
+            proposal.topology_generation()
+        );
+        let before = serde_json::to_value(&rebuilt.tds).unwrap();
+        assert_matches!(
+            rebuilt.can_flip_k2(facet),
+            Err(FlipError::FlipTopologyNotAdmissible { .. })
+        );
+        assert_matches!(
+            proposal.can_attempt_on(&rebuilt),
+            Err(FlipError::StaleTopologyContext)
+        );
+        assert_matches!(
+            proposal.attempt_on(&mut rebuilt),
+            Err(FlipError::StaleTopologyContext)
+        );
+        assert_eq!(serde_json::to_value(&rebuilt.tds).unwrap(), before);
+    }
+
+    #[test]
+    fn guarantee_change_invalidates_feasibility_before_mutation() {
+        let mut tri = k2_roundtrip_dt();
+        let facet = flippable_k2_facet(&tri);
+        let proposal = tri.propose_pachner(PachnerMove::K2 { facet }).unwrap();
+        tri.try_set_topology_guarantee(TopologyGuarantee::Pseudomanifold)
+            .unwrap();
+        let before = serde_json::to_value(&tri.tds).unwrap();
+        assert_matches!(
+            proposal.can_attempt_on(&tri),
+            Err(FlipError::StaleTopologyProposal { .. })
+        );
+        assert_matches!(
+            proposal.attempt_on(&mut tri),
+            Err(FlipError::StaleTopologyProposal { .. })
+        );
+        assert_eq!(serde_json::to_value(&tri.tds).unwrap(), before);
     }
 
     #[test]

@@ -16,7 +16,7 @@ use delaunay::{
         geometry::{CoordinateRange, ExactPredicates, RobustKernel},
         query::ConvexHull,
     },
-    try_vertices_from_points,
+    vertices_from_points,
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -212,7 +212,7 @@ where
             generate_random_points_in_ball_seeded::<D>(vertex_count.get(), 1.0, seed)?
         }
     };
-    let vertices = try_vertices_from_points(&points)?;
+    let vertices = vertices_from_points(&points);
     Ok(DelaunayTriangulationBuilder::new(&vertices)
         .topology_guarantee(TopologyGuarantee::PLManifold)
         .build_with_kernel(&RobustKernel::new())?)

@@ -6,13 +6,13 @@ import os
 import subprocess
 import sys
 import tempfile
-import tomllib
 from pathlib import Path
 
 from research_repo_tools.files import replace_many
 from research_repo_tools.host_metadata import capture_profile
 from research_repo_tools.measurement import MeasurementConfig, load_measurement
 from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics
+from research_repo_tools.release_metadata import read_package_info
 
 DIAGNOSTIC_TARGETS = {
     "timing": "construction_scaling",
@@ -51,13 +51,11 @@ def _selected_measurement(root: Path, destination: Path, suite: str, selected_fi
 
 
 def _write_metadata(root: Path) -> None:
+    """Write profile metadata, preferring explicit mode and BENCH_FILTER_VALUE over suite defaults."""
     manifest = root / "Cargo.toml"
     try:
-        version = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["version"]
-        if not isinstance(version, str) or not version.strip():
-            message = "package.version must be a nonempty string"
-            raise ValueError(message)
-    except (ValueError, KeyError, TypeError) as error:
+        version = read_package_info(root, kind="cargo").version
+    except ValueError as error:
         message = f"Cannot read package.version from {manifest}: {error}"
         raise ValueError(message) from error
     mode = os.environ.get("PROFILE_METADATA_MODE") or ("development" if os.environ.get("PROFILING_DEV_MODE") == "1" else "production")

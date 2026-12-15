@@ -253,6 +253,7 @@ enforce that contract.
 | Need | Read |
 |-----|-----|
 | Development guidance index | `docs/dev/README.md` |
+| Integrating la-stack or research-repo-tools, filing upstream issues, retiring workarounds | `docs/dev/upstream_integration.md` |
 | Git, GitHub CLI, issue dependencies, branch names, commit messages | `docs/dev/git.md` |
 | Validation command selection and `just` recipes | `docs/dev/commands.md` |
 | Rust API, naming, error, panic, prelude, and implementation conventions | `docs/dev/rust.md`, then its focused links |

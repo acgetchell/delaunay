@@ -1160,10 +1160,13 @@ struct SimplexRemovalCandidate {
 
 /// Deterministic deletion quality score for a simplex: lower = better quality.
 ///
-/// Uses the edge-length aspect-ratio conditioning heuristic described in
-/// `REFERENCES.md`'s mesh quality and simplex-shape references, especially
-/// Shewchuk's "What Is a Good Linear Element?". The score operates directly on
-/// the `Tds` without requiring a full `Triangulation` or circumsphere
+/// The score adds `1e-12` times the population variance of edge lengths to
+/// the longest-to-shortest edge ratio. [Welford's recurrence](https://doi.org/10.1080/00401706.1962.10490022)
+/// accumulates the corrected sum of squares. The weight is a local heuristic.
+/// Scaling lengths by `k` scales the variance by `k²`, so the ranking can
+/// change even for unequal ratios. See the mesh quality section of `REFERENCES.md`.
+///
+/// The score operates directly on the `Tds` without requiring a full `Triangulation` or circumsphere
 /// computation. Invalid handles, missing vertices, empty edge sets,
 /// zero-length edges, and non-finite geometry are ranked as [`f64::MAX`] so
 /// they sort as the worst deletion candidates.
@@ -1220,7 +1223,6 @@ fn simplex_quality_score<U, V, const D: usize>(tds: &Tds<U, V, D>, simplex_key: 
     if !min_edge.is_finite() || !max_edge.is_finite() || min_edge <= 0.0 {
         return f64::MAX;
     }
-    // Primary: aspect ratio; secondary: edge-length variance as tiebreaker.
     let score = variance.mul_add(1e-12, max_edge / min_edge);
     if score.is_finite() { score } else { f64::MAX }
 }

@@ -85,10 +85,10 @@ use crate::refinement::RefinementError;
 use crate::topology::traits::topological_space::{GlobalTopology, ToroidalConstructionMode};
 use crate::triangulation::Triangulation;
 use crate::triangulation::rollback::TriangulationRollbackTransaction;
-use crate::triangulation::validation::TopologyGuarantee;
+use crate::triangulation::validation::{TopologyGuarantee, ValidationPolicy};
 use crate::validation::{
-    DelaunayLevelFiveCertificate, DelaunayTriangulationValidationError,
-    certify_level_five_for_refinement,
+    DelaunayLevelFiveCertificate, DelaunayTriangulationRefinementError,
+    DelaunayTriangulationValidationError, certify_level_five_for_refinement,
 };
 use thiserror::Error;
 
@@ -178,7 +178,7 @@ impl<K, U, V, const D: usize> DelaunayRefinementBuilder<K, U, V, D, StrictDelaun
     /// use delaunay::prelude::delaunayize::DelaunayRefinementBuilder;
     /// use delaunay::prelude::geometry::AdaptiveKernel;
     /// use delaunay::prelude::triangulation::Triangulation;
-    /// use delaunay::{DelaunayTriangulation, DelaunayTriangulationRefinementError};
+    /// use delaunay::prelude::delaunayize::{DelaunayTriangulation, DelaunayTriangulationRefinementError};
     ///
     /// fn certify(
     ///     triangulation: Triangulation<AdaptiveKernel<f64>, (), (), 2>,
@@ -217,7 +217,7 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`DelaunayTriangulationRefinementError`](crate::DelaunayTriangulationRefinementError)
+    /// Returns [`DelaunayTriangulationRefinementError`]
     /// when the Level 5
     /// predicate rejects the candidate. The failure retains the unchanged
     /// Levels 1–4 triangulation.
@@ -230,7 +230,7 @@ where
     /// };
     /// use delaunay::prelude::delaunayize::DelaunayRefinementBuilder;
     /// use delaunay::prelude::geometry::{AdaptiveKernel, CoordinateConversionError};
-    /// use delaunay::prelude::validation::DelaunayTriangulationRefinementError;
+    /// use delaunay::prelude::delaunayize::DelaunayTriangulationRefinementError;
     ///
     /// # #[derive(Debug, thiserror::Error)]
     /// # enum ExampleError {
@@ -259,10 +259,8 @@ where
     /// ```
     pub fn build(
         self,
-    ) -> Result<
-        DelaunayTriangulation<K, U, V, D>,
-        crate::validation::DelaunayTriangulationRefinementError<K, U, V, D>,
-    > {
+    ) -> Result<DelaunayTriangulation<K, U, V, D>, DelaunayTriangulationRefinementError<K, U, V, D>>
+    {
         let Self {
             triangulation,
             mode: _,
@@ -613,6 +611,13 @@ pub type DelaunayizeRefinementError<K, U, V, const D: usize> =
 #[derive(Clone, Debug, Error, PartialEq)]
 #[non_exhaustive]
 pub enum SimplexDataRestoreError {
+    /// A rebuild skipped or moved an input vertex.
+    #[error("fallback rebuild failed to preserve vertex {uuid}")]
+    VertexNotPreserved {
+        /// Original vertex identity.
+        uuid: uuid::Uuid,
+    },
+
     /// A rebuilt simplex could not resolve its vertex UUID identity.
     #[error("rebuilt simplex identity lookup failed: {source}")]
     SimplexIdentity {
@@ -647,6 +652,7 @@ type SimplexDataByVertexUuids<V> = FastHashMap<SimplexVertexUuidBuffer, SimplexD
 struct FallbackRebuildSnapshot<U, V, const D: usize> {
     vertices: Vec<Vertex<U, D>>,
     simplex_data: SimplexDataByVertexUuids<V>,
+    validation_policy: ValidationPolicy,
     topology_guarantee: TopologyGuarantee,
     global_topology: GlobalTopology<D>,
 }
@@ -685,6 +691,7 @@ where
     Ok(FallbackRebuildSnapshot {
         vertices,
         simplex_data,
+        validation_policy: triangulation.validation_policy(),
         topology_guarantee: triangulation.topology_guarantee(),
         global_topology: triangulation.global_topology(),
     })
@@ -835,15 +842,30 @@ where
 {
     let builder = DelaunayTriangulationBuilder::new(snapshot.vertices())
         .simplex_data_type::<V>()
-        .topology_guarantee(snapshot.topology_guarantee);
+        .topology_guarantee(snapshot.topology_guarantee)
+        .validation_policy(snapshot.validation_policy);
     let builder = match snapshot.global_topology {
         GlobalTopology::Toroidal {
             domain,
             mode: ToroidalConstructionMode::PeriodicImagePoint,
-        } => builder.toroidal(domain),
+        } => builder.rebuild_toroidal(domain),
         global_topology => builder.global_topology(global_topology),
     };
     let mut rebuilt = builder.build_with_kernel(kernel)?;
+    // Batch construction can skip near-duplicates or perturb a coordinate.
+    // Fallback refinement promises the original vertices and payloads.
+    for original in snapshot.vertices() {
+        let uuid = original.uuid();
+        let preserved = rebuilt
+            .vertex_key_from_uuid(&uuid)
+            .and_then(|key| rebuilt.vertex(key))
+            .is_some_and(|vertex| {
+                vertex.point() == original.point() && vertex.data() == original.data()
+            });
+        if !preserved {
+            return Err(SimplexDataRestoreError::VertexNotPreserved { uuid }.into());
+        }
+    }
     restore_simplex_data(&mut rebuilt, snapshot.simplex_data())?;
     Ok(rebuilt)
 }
@@ -1143,6 +1165,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TriangulationConstructionError;
     use crate::core::algorithms::flips::{
         DelaunayRepairDiagnostics, FlipError, RepairQueueOrder, complete_first_repair_attempt,
     };
@@ -1151,7 +1174,6 @@ mod tests {
     use crate::tds::{Tds, TdsError, VertexKey};
     use crate::validation::DelaunayVerificationError;
     use crate::vertex;
-    use crate::{DelaunayTriangulationBuilder, TriangulationConstructionError};
     use slotmap::KeyData;
     use std::error::Error as StdError;
 
@@ -1292,6 +1314,7 @@ mod tests {
         Ok(FallbackRebuildSnapshot {
             vertices,
             simplex_data,
+            validation_policy: ValidationPolicy::ExplicitOnly,
             topology_guarantee: TopologyGuarantee::DEFAULT,
             global_topology: GlobalTopology::DEFAULT,
         })
@@ -1877,6 +1900,69 @@ mod tests {
     }
 
     #[test]
+    fn periodic_rebuild_preserves_published_representatives() {
+        let vertices = [
+            [0.1, 0.2],
+            [0.4, 0.7],
+            [0.7, 0.3],
+            [0.2, 0.9],
+            [0.8, 0.6],
+            [0.5, 0.1],
+            [0.3, 0.5],
+        ]
+        .map(|coords| vertex!(coords).unwrap());
+        let kernel = RobustKernel::new();
+        let owner = DelaunayTriangulationBuilder::<(), 2>::new(&vertices)
+            .try_toroidal([1.0, 1.0])
+            .unwrap()
+            .build_triangulation_with_kernel(&kernel)
+            .unwrap();
+        let snapshot = snapshot_rebuild_state(&owner).unwrap();
+        let rebuilt = rebuild_preserving_data(&kernel, &snapshot).unwrap();
+        assert_eq!(rebuilt.global_topology(), owner.global_topology());
+        assert_eq!(rebuilt.number_of_vertices(), vertices.len());
+        for original in snapshot.vertices() {
+            let key = rebuilt.vertex_key_from_uuid(&original.uuid()).unwrap();
+            assert_eq!(rebuilt.vertex(key).unwrap().point(), original.point());
+        }
+        rebuilt.validate().unwrap();
+    }
+
+    #[test]
+    fn fallback_never_loses_a_nearby_distinct_vertex() {
+        let vertices = [
+            vertex![0.0, 0.0; data = 0].unwrap(),
+            vertex![1.0, 0.0; data = 1].unwrap(),
+            vertex![1.0, 1.0; data = 2].unwrap(),
+            vertex![1.0 - 2.0_f64.powi(-50), 1.0; data = 3].unwrap(),
+        ];
+        let owner = DelaunayTriangulationBuilder::try_from_vertices_and_simplices(
+            &vertices,
+            &[vec![0, 1, 2], vec![0, 2, 3]],
+        )
+        .unwrap()
+        .build_triangulation()
+        .unwrap();
+        let identity = owner.tds.topology_owner_id();
+        let before = serde_json::to_value(&owner.tds).unwrap();
+        let failure = DelaunayRefinementBuilder::new(owner)
+            .repair_by_flips()
+            .max_flips(0)
+            .fallback_rebuild(true)
+            .build()
+            .unwrap_err();
+        assert!(matches!(
+            failure.reason(),
+            DelaunayizeError::DelaunayRepairFailedWithRebuildRestore {
+                restore_error: SimplexDataRestoreError::VertexNotPreserved { .. },
+                ..
+            }
+        ));
+        assert_eq!(failure.owner().tds.topology_owner_id(), identity);
+        assert_eq!(serde_json::to_value(&failure.owner().tds).unwrap(), before);
+    }
+
+    #[test]
     fn test_rebuild_restores_simplex_data() {
         init_tracing();
         let vertices = [
@@ -1886,6 +1972,7 @@ mod tests {
         ];
         let mut dt = DelaunayTriangulationBuilder::new(&vertices)
             .simplex_data_type::<i32>()
+            .validation_policy(ValidationPolicy::Always)
             .build()
             .unwrap();
         let original_simplex_key = dt.simplices().next().unwrap().0;
@@ -1897,6 +1984,7 @@ mod tests {
 
         let (_, rebuilt_simplex) = rebuilt.simplices().next().unwrap();
         assert_eq!(rebuilt_simplex.data(), Some(&42));
+        assert_eq!(rebuilt.validation_policy(), ValidationPolicy::Always);
         assert!(rebuilt.validate().is_ok());
     }
 
