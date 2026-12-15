@@ -15,8 +15,10 @@ use crate::core::simplex::{NeighborSlot, Simplex, SimplexValidationError};
 use crate::core::tds::{SimplexKey, Tds, TdsError, VertexKey};
 use crate::geometry::matrix::{BigRational, LaError};
 use crate::geometry::point::Point;
-use crate::geometry::predicates::{InSphere, circumsphere_coordinate_bounds};
-use crate::geometry::robust_predicates::{robust_insphere, strict_insphere_consistency_enabled};
+use crate::geometry::predicates::{InSphere, Orientation, circumsphere_coordinate_bounds};
+use crate::geometry::robust_predicates::{
+    robust_insphere, robust_orientation, strict_insphere_consistency_enabled,
+};
 use crate::geometry::traits::coordinate::CoordinateConversionError;
 use crate::geometry::util::circumsphere::exact_circumcenter_from_coordinates;
 use crate::topology::traits::global_topology_model::{
@@ -71,6 +73,20 @@ pub enum DelaunayValidationError {
         vertex_key: VertexKey,
         /// Typed model failure.
         source: GlobalTopologyModelError,
+    },
+    /// Affine dependence prevents a unique Euclidean circumsphere.
+    #[error("Simplex {simplex_key:?} has no unique circumsphere")]
+    DegenerateSimplex {
+        /// Simplex whose orientation is zero.
+        simplex_key: SimplexKey,
+    },
+    /// The simplex orientation could not be evaluated.
+    #[error("Cannot determine orientation of simplex {simplex_key:?}: {source}")]
+    Orientation {
+        /// Simplex being checked.
+        simplex_key: SimplexKey,
+        /// Typed predicate failure.
+        source: CoordinateConversionError,
     },
     /// The exact circumsphere certificate could not be formed.
     #[error("Cannot form circumsphere of simplex {simplex_key:?}: {source}")]
@@ -293,13 +309,26 @@ fn first_delaunay_violation_witness<U, V, const D: usize>(
     for &vkey in &simplex_vertex_keys {
         let Some(v) = tds.vertex(vkey) else {
             return Err(DelaunayValidationError::TriangulationState {
-                source: TdsError::VertexNotFound {
+                source: TdsError::MissingSimplexVertex {
                     vertex_key: vkey,
-                    context: format!("Delaunay property validation for simplex {simplex_key:?}"),
+                    simplex_key,
+                    context: "Delaunay property validation",
                 },
             });
         };
         simplex_vertex_points.push(*v.point());
+    }
+
+    // A bare TDS carries no realization proof. Even an empty external
+    // vertex set cannot certify an undefined circumsphere.
+    if robust_orientation(simplex_vertex_points).map_err(|source| {
+        DelaunayValidationError::Orientation {
+            simplex_key,
+            source,
+        }
+    })? == Orientation::DEGENERATE
+    {
+        return Err(DelaunayValidationError::DegenerateSimplex { simplex_key });
     }
 
     let bounds = use_bounds
@@ -737,9 +766,10 @@ fn exact_periodic_simplex_points<U, V, const D: usize>(
         .map(|(slot, &vertex_key)| {
             let vertex = tds.vertex(vertex_key).ok_or_else(|| {
                 DelaunayValidationError::TriangulationState {
-                    source: TdsError::VertexNotFound {
+                    source: TdsError::MissingSimplexVertex {
                         vertex_key,
-                        context: format!("periodic Delaunay report for {simplex_key:?}"),
+                        simplex_key,
+                        context: "periodic Delaunay report",
                     },
                 }
             })?;
@@ -1012,6 +1042,25 @@ mod tests {
     };
 
     #[test]
+    fn euclidean_property_rejects_a_singular_simplex_without_external_vertices() {
+        let vertices = [
+            vertex![0.0, 0.0].unwrap(),
+            vertex![0.25, 0.0].unwrap(),
+            vertex![0.5, 0.0].unwrap(),
+        ];
+        let tds: Tds<(), (), 2> = TdsBuilder::new(&vertices, &[vec![0, 1, 2]])
+            .build()
+            .unwrap();
+        let key = tds.simplex_keys().next().unwrap();
+        for error in [
+            is_delaunay_property_only(&tds).unwrap_err(),
+            delaunay_violation_report(&tds, &GlobalTopology::Euclidean, None).unwrap_err(),
+        ] {
+            assert_matches!(error, DelaunayValidationError::DegenerateSimplex { simplex_key } if simplex_key == key);
+        }
+    }
+
+    #[test]
     fn periodic_traversal_singular_chart_keeps_exact_source() {
         // Three collinear corners have no finite circle, independently of
         // lattice images. This is a property-scan error fixture, not Level 4.
@@ -1123,8 +1172,8 @@ mod tests {
         tds.remove_vertex_storage_only_for_test(vertex_key);
         let error = delaunay_violation_report(&tds, &topology, Some(&[simplex_key])).unwrap_err();
         assert_matches!(error, DelaunayValidationError::TriangulationState {
-            source: TdsError::VertexNotFound { vertex_key: missing, ref context },
-        } if missing == vertex_key && context.contains(&format!("{simplex_key:?}")));
+            source: TdsError::MissingSimplexVertex { vertex_key: missing, simplex_key: found, context: "periodic Delaunay report" },
+        } if missing == vertex_key && found == simplex_key);
     }
 
     #[test]
@@ -1773,12 +1822,12 @@ mod tests {
         assert_matches!(
             err,
             DelaunayValidationError::TriangulationState {
-                source: TdsError::VertexNotFound {
+                source: TdsError::MissingSimplexVertex {
                     vertex_key,
-                    ref context,
+                    simplex_key: found,
+                    context: "Delaunay property validation",
                 },
-            } if vertex_key == invalid_vkey
-                && context.contains(&format!("{simplex_key:?}"))
+            } if vertex_key == invalid_vkey && found == simplex_key
         );
     }
 

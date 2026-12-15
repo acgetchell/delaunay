@@ -579,10 +579,7 @@ where
         &mut self,
         vertex_key: VertexKey,
     ) -> Result<VertexRemovalOutcome, VertexRemovalError> {
-        self.remove_vertex_with_repair_seeds_with_options(
-            vertex_key,
-            VertexRemovalProofOptions::default(),
-        )
+        self.remove_vertex_with_proof_options(vertex_key, VertexRemovalProofOptions::default())
     }
 
     /// Publishes a general cavity deletion only after cumulative Levels 1–4 validation.
@@ -590,7 +587,7 @@ where
         &mut self,
         vertex_key: VertexKey,
     ) -> Result<usize, VertexRemovalError> {
-        self.remove_vertex_with_repair_seeds_with_options(
+        self.remove_vertex_with_proof_options(
             vertex_key,
             VertexRemovalProofOptions {
                 full_realization_validation: true,
@@ -601,7 +598,7 @@ where
     }
 
     /// Runs vertex removal with private proof controls used by the owning rollback regression.
-    fn remove_vertex_with_repair_seeds_with_options(
+    fn remove_vertex_with_proof_options(
         &mut self,
         vertex_key: VertexKey,
         proof_options: VertexRemovalProofOptions,
@@ -1402,42 +1399,6 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     /// # Errors
     ///
     /// Returns error if simplices cannot be accessed.
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// use delaunay::prelude::construction::DelaunayTriangulationBuilder;
-    ///
-    /// # #[derive(Debug, thiserror::Error)]
-    /// # enum ExampleError {
-    /// #     #[error(transparent)]
-    /// #     Construction(#[from] delaunay::DelaunayTriangulationConstructionError),
-    /// #     #[error(transparent)]
-    /// #     Tds(#[from] delaunay::prelude::tds::TdsError),
-    /// #     #[error(transparent)]
-    /// #     Coordinate(#[from] delaunay::prelude::geometry::CoordinateConversionError),
-    /// # }
-    /// # fn main() -> Result<(), ExampleError> {
-    /// // A single simplex has no over-shared facets.
-    /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
-    /// ];
-    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
-    ///
-    /// let simplex_keys: Vec<_> = dt.simplices().map(|(ck, _)| ck).collect();
-    /// let has_issues = dt
-    ///     .as_triangulation()
-    ///     .has_local_facet_issues(&simplex_keys)
-    ///     ?;
-    /// assert!(!has_issues);
-    ///
-    /// // Note: This method is most useful for checking newly created simplices
-    /// // after insertion/removal operations.
-    /// # Ok(())
-    /// # }
-    /// ```
     pub(crate) fn detect_local_facet_issues(
         &self,
         simplices: &[SimplexKey],
@@ -1446,8 +1407,12 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
         // This is O(k * D) instead of O(N * D)
         let mut facet_to_simplices = FacetIssuesMap::default();
 
-        // Index facets from the specified simplices
+        // A repeated key is one simplex. Keep distinct periodic facet slots within it.
+        let mut seen = SimplexKeySet::default();
         for &simplex_key in simplices {
+            if !seen.insert(simplex_key) {
+                continue;
+            }
             let Some(simplex) = self.tds.simplex(simplex_key) else {
                 continue; // Simplex was removed, skip
             };
@@ -1485,8 +1450,8 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
 
     /// Detects over-shared facets using only the supplied `simplices`.
     ///
-    /// A facet is over-shared when it occurs more than twice among these
-    /// simplices. Incident simplices omitted from the slice are not counted,
+    /// A facet is over-shared when it occurs more than twice among the distinct
+    /// supplied simplices. Incident simplices omitted from the slice are not counted,
     /// so this is not a global check of each supplied simplex's facets.
     ///
     /// This read-only query exposes only the diagnostic fact, not the
@@ -1495,6 +1460,22 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     /// # Errors
     ///
     /// Returns [`TdsError`] if live simplex or vertex storage is inconsistent.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// # fn main() -> DelaunayResult<()> {
+    /// # let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let keys: Vec<_> = tri.simplices().map(|(key, _)| key).collect();
+    /// assert_eq!(keys.len(), 1);
+    /// assert!(!tri.has_local_facet_issues(&[keys[0]; 3])?);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn has_local_facet_issues(&self, simplices: &[SimplexKey]) -> Result<bool, TdsError> {
         Ok(self.detect_local_facet_issues(simplices)?.is_some())
     }
@@ -1918,6 +1899,10 @@ mod tests {
 
                     let simplex_keys: Vec<_> = tri.simplices().map(|(key, _)| key).collect();
                     assert!(tri.local_facet_repair(&simplex_keys).unwrap().is_none());
+                    let repeated = [simplex_keys[0]; 3];
+                    assert!(!tri.has_local_facet_issues(&repeated).unwrap());
+                    assert!(tri.local_facet_repair(&repeated).unwrap().is_none());
+                    assert!(tri.tds.contains_simplex(simplex_keys[0]));
                     assert_eq!(tri.tds.number_of_simplices(), 1, "{}D: Should still have 1 simplex", $dim);
                 }
             }
@@ -2388,7 +2373,7 @@ mod tests {
         let before = tri.tds.clone_for_rollback();
         let owner_before = tri.tds.topology_owner_id();
         let generation_before = tri.tds.generation();
-        let result = tri.remove_vertex_with_repair_seeds_with_options(
+        let result = tri.remove_vertex_with_proof_options(
             vertex_key,
             VertexRemovalProofOptions {
                 corrupt_realization_before_final_check: true,

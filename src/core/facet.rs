@@ -96,6 +96,7 @@ use std::{
     vec::IntoIter,
 };
 use thiserror::Error;
+use uuid::Uuid;
 
 // =============================================================================
 // ERROR TYPES
@@ -121,7 +122,7 @@ pub enum FacetError {
     #[error("Vertex UUID not found in mapping: {uuid}")]
     VertexNotFound {
         /// The UUID that was not found.
-        uuid: uuid::Uuid,
+        uuid: Uuid,
     },
     /// Facet has insufficient vertices for the given dimension.
     #[error(
@@ -148,7 +149,7 @@ pub enum FacetError {
         /// The number of entries in the cache.
         cache_size: usize,
         /// The vertex UUIDs that generated the facet key.
-        vertex_uuids: Vec<uuid::Uuid>,
+        vertex_uuids: Vec<Uuid>,
     },
     /// Expected exactly one adjacent simplex for boundary facet.
     #[error("Expected exactly 1 adjacent simplex for boundary facet, found {found}")]
@@ -2265,9 +2266,9 @@ pub fn facet_key_from_vertices(vertices: &[VertexKey]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::tds::{Tds, TdsBuilder, VertexKey};
+    use crate::core::tds::TdsBuilder;
     use crate::core::test_support::single_simplex_tds;
-    use crate::core::vertex::Vertex;
+
     use crate::geometry::kernel::AdaptiveKernel;
     use crate::triangulation::Triangulation;
     use crate::vertex;

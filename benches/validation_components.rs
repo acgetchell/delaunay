@@ -3,7 +3,7 @@
 //! Manual diagnostics extracted from `profiling_suite`; excluded from release signals.
 //! Fixtures are initialized inside selected Criterion callbacks, before timing.
 
-use bench_utils::{OrAbort, abort_benchmark};
+use bench_utils::{OrAbort, abort_benchmark, retry_attempts};
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use delaunay::prelude::construction::{
     ConstructionOptions, DelaunayTriangulationBuilder, RetryPolicy,
@@ -15,8 +15,8 @@ pub mod bench_utils;
 #[path = "common/profiling_fixtures.rs"]
 mod profiling_fixtures;
 use profiling_fixtures::{
-    DEFAULT_SEED, PointDistribution, bench_time, criterion_config, gen_points, retry_attempts,
-    scale_cases, seed_for_case, validated_fixture, vertices_from_points,
+    DEFAULT_SEED, PointDistribution, bench_time, criterion_config, gen_points, scale_cases,
+    seed_for_case, validated_fixture, vertices_from_points,
 };
 
 /// Benchmark topology validation over a prebuilt triangulation.

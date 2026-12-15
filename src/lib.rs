@@ -225,8 +225,8 @@
 //!   **element validity** checks.
 //!   Level 1 (elements) validation checks invariants such as:
 //!   - **Vertex coordinates** – finite (no NaN/∞) and UUID is non-nil.
-//!   - **Simplex shape** – exactly D+1 distinct vertex keys, valid UUID, and neighbor buffer length
-//!     (if present) is D+1.
+//!   - **Simplex shape** – exactly D+1 distinct keys, or distinct (key, lattice offset)
+//!     pairs for periodic simplices, a valid UUID, and D+1 neighbor slots when present.
 //!
 //!   These checks are surfaced via [`Vertex::is_valid`](crate::tds::Vertex::is_valid),
 //!   [`Vertex::vertex_report`](crate::tds::Vertex::vertex_report),
@@ -239,7 +239,8 @@
 //!   Level 2 (Combinatorial Consistency) validation checks invariants such as:
 //!   - **Vertex mappings** – every vertex UUID has a corresponding key and vice versa.
 //!   - **Simplex mappings** – every simplex UUID has a corresponding key and vice versa.
-//!   - **No duplicate simplices** – no two maximal simplices share the same vertex set.
+//!   - **No duplicate simplices** – compare vertex sets by UUID. In a periodic quotient,
+//!     compare lifted UUIDs and offsets modulo a common lattice translation.
 //!   - **Facet incidence** – each facet is one-sided or two-sided; topology
 //!     metadata decides whether a one-sided facet is semantic boundary.
 //!   - **Neighbor consistency** – neighbor relationships are mutual and reference a shared facet.
@@ -874,7 +875,8 @@ mod core {
             TdsRollbackTransaction, TdsRollbackWindow,
         };
         pub(crate) use snapshot::{
-            RawTdsSnapshot, TdsSnapshot, TdsSnapshotError, ValidatedTdsSerialization,
+            MAX_CBOR_PAYLOAD_DEPTH, RawTdsSnapshot, TdsSnapshot, TdsSnapshotError,
+            ValidatedTdsSerialization,
         };
     }
 
@@ -959,18 +961,17 @@ pub mod geometry {
     }
     /// Validated coordinate-range types.
     pub mod coordinate_range;
-    /// Validated periodic domains shared by geometry and topology.
-    pub mod periodic;
-    /// Pure labeled-simplex realization predicates used by Level 4 validation.
-    pub mod realization;
-    #[macro_use]
-    pub mod matrix;
     /// Geometric kernel abstraction (CGAL-style).
     pub mod kernel;
+    pub mod matrix;
+    /// Validated periodic domains shared by geometry and topology.
+    pub mod periodic;
     pub mod point;
     pub mod predicates;
     /// Geometric quality measures for d-dimensional simplices
     pub mod quality;
+    /// Pure labeled-simplex realization predicates used by Level 4 validation.
+    pub mod realization;
     /// Enhanced predicates with improved numerical robustness
     pub mod robust_predicates;
     /// Simulation of Simplicity (SoS) for deterministic degeneracy resolution
@@ -1181,47 +1182,31 @@ pub use crate::validation_report::{
     InvariantError, InvariantKind, InvariantViolation, TriangulationValidationReport,
 };
 
-/// Creates vertices from points by re-validating coordinates at the public boundary.
+/// Creates one vertex per validated point, preserving order and coordinate bits.
 ///
-/// This helper is useful when point generators or parsing code have already
-/// produced [`Point`](crate::geometry::Point) values, but the caller still wants
-/// vertex construction to pass through the same fallible validation path as
-/// [`tds::Vertex::try_new`]. New vertices have fresh UUIDs, no user data, and no
-/// incident simplex pointer until inserted into a triangulation data structure.
-///
-/// # Errors
-///
-/// Returns [`geometry::CoordinateConversionError`] when any point coordinate
-/// cannot be converted exactly to finite `f64`.
+/// Each vertex receives a fresh UUID, no payload and no incident simplex.
+/// Use [`tds::Vertex::try_new`] for raw coordinates that still need validation.
 ///
 /// # Examples
 ///
 /// ```rust
-/// use delaunay::prelude::geometry::{
-///     CoordinateConversionError, CoordinateValidationError, Point,
-/// };
-/// use delaunay::try_vertices_from_points;
+/// use delaunay::prelude::geometry::{CoordinateValidationError, Point};
+/// use delaunay::vertices_from_points;
 ///
-/// # #[derive(Debug, thiserror::Error)]
-/// # enum ExampleError {
-/// #     #[error(transparent)]
-/// #     Conversion(#[from] CoordinateConversionError),
-/// #     #[error(transparent)]
-/// #     Validation(#[from] CoordinateValidationError),
-/// # }
-/// # fn main() -> Result<(), ExampleError> {
+/// # fn main() -> Result<(), CoordinateValidationError> {
 /// let points = [Point::try_new([0.0, 0.0])?, Point::try_new([1.0, 0.0])?];
-/// let vertices = try_vertices_from_points(&points)?;
-/// assert_eq!(vertices.len(), 2);
+/// let vertices = vertices_from_points(&points);
+/// assert_eq!(vertices[1].point(), &points[1]);
 /// # Ok(())
 /// # }
 /// ```
-pub fn try_vertices_from_points<const D: usize>(
+#[must_use]
+pub fn vertices_from_points<const D: usize>(
     points: &[geometry::Point<D>],
-) -> Result<Vec<tds::Vertex<(), D>>, geometry::CoordinateConversionError> {
+) -> Vec<tds::Vertex<(), D>> {
     points
         .iter()
-        .map(|point| tds::Vertex::try_new(*point.coords()))
+        .map(|&point| tds::Vertex::from_validated_point(point, None))
         .collect()
 }
 
@@ -1250,7 +1235,6 @@ pub fn try_vertices_from_points<const D: usize>(
 ///     DelaunayTriangulationBuilder, DelaunayTriangulationConstructionError, vertex,
 /// };
 /// use delaunay::prelude::geometry::CoordinateConversionError;
-/// use delaunay::prelude::topology::validation;
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -1380,6 +1364,18 @@ pub mod collections {
 /// [`Tds`](crate::tds::Tds) container, validation reports, or TDS-specific
 /// helpers without reaching into the internal implementation namespace.
 ///
+/// Import Jaccard comparisons from [`delaunay::query`](crate::query) or
+/// [`prelude::query`]. The [migration guide](https://github.com/acgetchell/delaunay/blob/main/docs/MIGRATING.md#jaccard-comparisons)
+/// shows how to update imports from v0.8.5.
+///
+/// ```compile_fail,E0432
+/// use delaunay::tds::jaccard_index;
+/// ```
+///
+/// ```compile_fail,E0432
+/// use delaunay::prelude::tds::jaccard_distance;
+/// ```
+///
 /// # Examples
 ///
 /// ```rust
@@ -1408,9 +1404,6 @@ pub mod tds {
         usize_to_u8, validate_uuid, verify_facet_index_consistency,
     };
     pub use crate::core::vertex::*;
-    pub use crate::triangulation::jaccard::{
-        format_jaccard_report, jaccard_distance, jaccard_index,
-    };
 }
 
 /// Public low-level algorithms that are useful outside full construction.
@@ -1549,7 +1542,7 @@ pub mod prelude {
         TriangulationRealizationSimplexPairDetail, TriangulationRealizationValidationError,
         TriangulationRealizationValidationErrorKind, TriangulationRealizationValidationReport,
         TriangulationValidationError, TriangulationValidationReport, ValidationConfigurationError,
-        ValidationPolicy, try_vertices_from_points,
+        ValidationPolicy, vertices_from_points,
     };
 
     // Re-export utility items, but avoid exporting the util module names themselves.
@@ -1711,7 +1704,7 @@ pub mod prelude {
             DelaunayIncrementalBuilderError, DelaunayTriangulation, FinalDelaunayValidationContext,
             FinalTopologyValidationContext, SpatialIndexConstructionFailure, TopologyGuarantee,
             Triangulation, TriangulationConstructionError, TriangulationRealizationValidationError,
-            try_vertices_from_points,
+            vertices_from_points,
         };
         pub use crate::{
             TriangulationBuildFailure, TriangulationBuilder, TriangulationBuilderError,
@@ -2014,7 +2007,10 @@ pub mod prelude {
             DelaunayizeRefinementError, DelaunayizeResult, SimplexDataRestoreError,
             SimplexValidationError,
         };
-        pub use crate::{DelaunayTriangulation, DelaunayTriangulationBuilder, RefinementError};
+        pub use crate::{
+            DelaunayTriangulation, DelaunayTriangulationBuilder,
+            DelaunayTriangulationRefinementError, RefinementError,
+        };
     }
 
     /// Delaunay-level validation APIs, reports, and construction diagnostics.

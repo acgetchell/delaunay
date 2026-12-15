@@ -17,8 +17,8 @@ use crate::DelaunayTriangulationConstructionError;
 use crate::builder::DelaunayTriangulationBuilder;
 use crate::core::simplex::SimplexValidationError;
 use crate::core::tds::{
-    RawTdsSnapshot, SimplexKey, Tds, TdsError, TdsMutationError, TdsSnapshot, TdsSnapshotError,
-    ValidatedTdsSerialization, VertexKey,
+    MAX_CBOR_PAYLOAD_DEPTH, RawTdsSnapshot, SimplexKey, Tds, TdsError, TdsMutationError,
+    TdsSnapshot, TdsSnapshotError, ValidatedTdsSerialization, VertexKey,
 };
 use crate::core::traits::data_type::{DataDeserialize, DataSerialize};
 use crate::core::vertex::Vertex;
@@ -1160,6 +1160,13 @@ pub enum DelaunayCheckpointError {
         #[source]
         source: ToroidalDomainError,
     },
+    /// Resolving the validated TDS into a canonical snapshot failed.
+    #[error("failed to construct the checkpoint snapshot: {source}")]
+    SnapshotConstruction {
+        /// Typed relationship or identity failure before encoding.
+        #[source]
+        source: Box<DelaunayCheckpointTdsHydrationError>,
+    },
     /// Encoding the already validated TDS into its embedded checkpoint image failed.
     #[error("failed to encode the canonical checkpoint TDS image: {message}")]
     TdsSerialization {
@@ -1211,7 +1218,7 @@ impl PreparedPayload {
     /// Captures and validates one present payload for the digest-v1 value model.
     fn capture<T: ?Sized + Serialize>(payload: &T) -> Result<Self, DelaunayCheckpointError> {
         let canonical = canonical_fragment(payload)?;
-        let value = decode_canonical_payload_value(&canonical)?;
+        let value = decode_canonical_payload_value(&canonical, MAX_CBOR_PAYLOAD_DEPTH)?;
         Ok(Self { value, canonical })
     }
 
@@ -1503,7 +1510,8 @@ impl<'bytes> CanonicalPayloadCursor<'bytes> {
     }
 
     /// Parses one value from digest-v1's injective Serde representation.
-    fn value(&mut self) -> Result<Value, DelaunayCheckpointError> {
+    /// Containers consume one level, including maps whose entries are separate fragments.
+    fn value(&mut self, remaining: usize) -> Result<Value, DelaunayCheckpointError> {
         match self.byte()? {
             0 => ciborium::value::Integer::try_from(self.i128()?)
                 .map(Value::Integer)
@@ -1524,15 +1532,16 @@ impl<'bytes> CanonicalPayloadCursor<'bytes> {
                 1 => Ok(Value::Bool(true)),
                 _ => Err(DelaunayCheckpointError::UnsupportedPayloadValue),
             },
+            6..=8 if remaining == 0 => Err(DelaunayCheckpointError::UnsupportedPayloadValue),
             6 => {
                 let tag = self.u64()?;
-                Ok(Value::Tag(tag, Box::new(self.value()?)))
+                Ok(Value::Tag(tag, Box::new(self.value(remaining - 1)?)))
             }
             7 => {
                 let len = self.len()?;
                 let mut values = Vec::with_capacity(len);
                 for _ in 0..len {
-                    values.push(self.value()?);
+                    values.push(self.value(remaining - 1)?);
                 }
                 Ok(Value::Array(values))
             }
@@ -1541,8 +1550,8 @@ impl<'bytes> CanonicalPayloadCursor<'bytes> {
                 let mut values = Vec::with_capacity(len);
                 for _ in 0..len {
                     values.push((
-                        decode_canonical_payload_value(self.fragment()?)?,
-                        decode_canonical_payload_value(self.fragment()?)?,
+                        decode_canonical_payload_value(self.fragment()?, remaining - 1)?,
+                        decode_canonical_payload_value(self.fragment()?, remaining - 1)?,
                     ));
                 }
                 Ok(Value::Map(values))
@@ -1553,9 +1562,12 @@ impl<'bytes> CanonicalPayloadCursor<'bytes> {
 }
 
 /// Converts one validated digest-v1 fragment into its passive CBOR value.
-fn decode_canonical_payload_value(bytes: &[u8]) -> Result<Value, DelaunayCheckpointError> {
+fn decode_canonical_payload_value(
+    bytes: &[u8],
+    remaining: usize,
+) -> Result<Value, DelaunayCheckpointError> {
     let mut cursor = CanonicalPayloadCursor::new(bytes);
-    let value = cursor.value()?;
+    let value = cursor.value(remaining)?;
     if !cursor.is_finished() {
         return Err(DelaunayCheckpointError::UnsupportedPayloadValue);
     }
@@ -2055,7 +2067,7 @@ impl<'a, S: CanonicalSink> Serializer for &'a mut CanonicalEncoder<S> {
     fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
         Ok(CanonicalMap {
             encoder: self,
-            entries: Vec::with_capacity(len.unwrap_or(0)),
+            entries: Vec::new(),
             pending_key: None,
             expected: len,
         })
@@ -2068,7 +2080,7 @@ impl<'a, S: CanonicalSink> Serializer for &'a mut CanonicalEncoder<S> {
     ) -> Result<Self::SerializeStruct, Self::Error> {
         Ok(CanonicalMap {
             encoder: self,
-            entries: Vec::with_capacity(len),
+            entries: Vec::new(),
             pending_key: None,
             expected: Some(len),
         })
@@ -2084,7 +2096,7 @@ impl<'a, S: CanonicalSink> Serializer for &'a mut CanonicalEncoder<S> {
         Ok(CanonicalStructVariant {
             encoder: self,
             name: variant,
-            entries: Vec::with_capacity(len),
+            entries: Vec::new(),
             expected: len,
         })
     }
@@ -2255,8 +2267,8 @@ where
     let snapshot =
         validated
             .snapshot()
-            .map_err(|source| DelaunayCheckpointError::TdsSerialization {
-                message: source.to_string(),
+            .map_err(|source| DelaunayCheckpointError::SnapshotConstruction {
+                source: Box::new(source.into()),
             })?;
     snapshot.try_map_payloads(
         |payload| PreparedPayload::capture(*payload),
@@ -2830,11 +2842,7 @@ where
     }
 }
 
-impl<U, V, const D: usize> DelaunayCheckpointV1<U, V, D>
-where
-    U: Clone,
-    V: Clone,
-{
+impl<U, V, const D: usize> DelaunayCheckpointV1<U, V, D> {
     /// Restores a legacy checkpoint with the default robust kernel.
     ///
     /// # Errors
@@ -3085,8 +3093,8 @@ impl<U, V, const D: usize> DelaunayCheckpoint<U, V, D> {
 
 impl<U, V, const D: usize> DelaunayCheckpoint<U, V, D>
 where
-    U: Clone + DataDeserialize,
-    V: Clone + DataDeserialize,
+    U: DataDeserialize,
+    V: DataDeserialize,
 {
     /// Restores the checkpoint with the default robust exact-predicate kernel.
     ///
@@ -3371,8 +3379,6 @@ fn restore_tds_with_provenance<K, U, V, const D: usize>(
 >
 where
     K: Kernel<D, Scalar = f64>,
-    U: Clone,
-    V: Clone,
 {
     DelaunayTriangulation::try_restore_with_provenance(
         tds,
@@ -3391,8 +3397,8 @@ fn restore_checkpoint<K, U, V, const D: usize>(
 ) -> Result<DelaunayTriangulation<K, U, V, D>, DelaunayCheckpointLoadError>
 where
     K: ExactPredicates<D>,
-    U: Clone + DataDeserialize,
-    V: Clone + DataDeserialize,
+    U: DataDeserialize,
+    V: DataDeserialize,
 {
     if wire.schema_version != DELAUNAY_CHECKPOINT_SCHEMA_VERSION {
         return Err(DelaunayCheckpointError::UnsupportedSchemaVersion {
@@ -3472,10 +3478,8 @@ where
     ///   [`DelaunayCheckpointError::IncompletePayloadMapEntry`], or
     ///   [`DelaunayCheckpointError::UnsupportedPayloadValue`] when a user
     ///   payload cannot be represented injectively by digest-v1; or
-    /// - [`DelaunayCheckpointError::MissingVertexReference`],
-    ///   [`DelaunayCheckpointError::MissingNeighborSlots`], or
-    ///   [`DelaunayCheckpointError::MissingNeighborReference`] when canonical
-    ///   TDS relationships cannot be resolved.
+    /// - [`DelaunayCheckpointError::SnapshotConstruction`] when a typed snapshot
+    ///   error prevents resolution of canonical TDS relationships.
     ///
     /// # Examples
     ///
@@ -3562,10 +3566,8 @@ where
     ///   [`DelaunayCheckpointError::IncompletePayloadMapEntry`], or
     ///   [`DelaunayCheckpointError::UnsupportedPayloadValue`] when a user
     ///   payload cannot be represented injectively by digest-v1;
-    /// - [`DelaunayCheckpointError::MissingVertexReference`],
-    ///   [`DelaunayCheckpointError::MissingNeighborSlots`], or
-    ///   [`DelaunayCheckpointError::MissingNeighborReference`] when canonical
-    ///   TDS relationships cannot be resolved; or
+    /// - [`DelaunayCheckpointError::SnapshotConstruction`] when a typed snapshot
+    ///   error prevents resolution of canonical TDS relationships; or
     /// - [`DelaunayCheckpointError::DigestMismatch`],
     ///   [`DelaunayCheckpointError::FVectorMismatch`], or
     ///   [`DelaunayCheckpointError::EulerCharacteristicMismatch`] when the
@@ -3684,9 +3686,9 @@ where
 /// policy together before re-establishing Levels 1–5.
 ///
 /// ```rust
-/// # use delaunay::prelude::checkpoint::{DelaunayCheckpoint, DelaunayCheckpointLoadError};
-/// # use delaunay::prelude::construction::DelaunayTriangulationBuilder;
-/// # use delaunay::prelude::geometry::AdaptiveKernel;
+/// use delaunay::prelude::checkpoint::{DelaunayCheckpoint, DelaunayCheckpointLoadError};
+/// use delaunay::prelude::construction::DelaunayTriangulationBuilder;
+/// use delaunay::prelude::geometry::AdaptiveKernel;
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
 /// #     #[error(transparent)]
@@ -3698,7 +3700,7 @@ where
 /// #     #[error(transparent)]
 /// #     Coordinate(#[from] delaunay::prelude::geometry::CoordinateConversionError),
 /// # }
-/// # fn example() -> Result<(), ExampleError> {
+/// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
 ///     delaunay::vertex![0.0, 0.0, 0.0]?,
 ///     delaunay::vertex![1.0, 0.0, 0.0]?,
@@ -3720,8 +3722,8 @@ where
 impl<'de, U, V, const D: usize> Deserialize<'de>
     for DelaunayTriangulation<RobustKernel<f64>, U, V, D>
 where
-    U: Clone + DataDeserialize,
-    V: Clone + DataDeserialize,
+    U: DataDeserialize,
+    V: DataDeserialize,
     RobustKernel<f64>: ExactPredicates<D>,
 {
     fn deserialize<De>(deserializer: De) -> Result<Self, De::Error>
@@ -3751,8 +3753,6 @@ mod tests {
     use crate::triangulation::Triangulation;
     use crate::triangulation::flips::BistellarFlips;
     use crate::vertex;
-    use ciborium::value::Value;
-    use serde::ser::{SerializeMap, SerializeTupleVariant};
     use std::{assert_matches, cell::Cell, collections::BTreeMap};
 
     /// Establishes the proof before encoding a test fixture.
@@ -3766,6 +3766,27 @@ mod tests {
         let validated = prepare_checkpoint_tds(tds)?;
         let prepared = prepare_checkpoint_payloads(&validated)?;
         encode_prepared_tds(prepared)
+    }
+
+    #[test]
+    fn untrusted_payload_lengths_cannot_force_allocations() {
+        let mut encoder = CanonicalEncoder::new(Vec::new());
+        for result in [
+            SerializeMap::end(encoder.serialize_map(Some(usize::MAX)).unwrap()),
+            SerializeStruct::end(encoder.serialize_struct("S", usize::MAX).unwrap()),
+            encoder
+                .serialize_struct_variant("E", 0, "V", usize::MAX)
+                .unwrap()
+                .end(),
+        ] {
+            assert_matches!(
+                result,
+                Err(DelaunayCheckpointError::PayloadCollectionLengthMismatch {
+                    expected: usize::MAX,
+                    actual: 0,
+                })
+            );
+        }
     }
 
     /// Encodes one present payload through the original streaming digest path.
@@ -4402,6 +4423,64 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_payload_depth_reserves_room_for_snapshot_fields() {
+        type Owner = DelaunayTriangulation<RobustKernel<f64>, Value, (), 2>;
+
+        let mut value = Value::from(1);
+        for _ in 0..248 {
+            value = Value::Array(vec![value]);
+        }
+        let captured = PreparedPayload::capture(&value).unwrap();
+        let mut bytes = Vec::new();
+        ciborium::ser::into_writer(&captured, &mut bytes).unwrap();
+        let restored: PreparedPayload = ciborium::de::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(restored.value, value);
+
+        // Include the TDS record and payload wrapper in the decoder's depth budget.
+        let mut owner: Owner = serde_json::from_value(triangle_checkpoint()).unwrap();
+        let key = owner.vertices().next().unwrap().0;
+        owner.set_vertex_data(key, Some(value.clone())).unwrap();
+        let json = serde_json::to_vec(&owner).unwrap();
+        let mut cbor = Vec::new();
+        ciborium::ser::into_writer(&owner, &mut cbor).unwrap();
+        for decoded in [
+            serde_json::from_slice::<Owner>(&json).unwrap(),
+            ciborium::de::from_reader::<Owner, _>(cbor.as_slice()).unwrap(),
+        ] {
+            let mut payloads = decoded.vertices().filter_map(|(_, vertex)| vertex.data());
+            assert_eq!(payloads.next(), Some(&value));
+            assert_eq!(payloads.next(), None);
+        }
+
+        for _ in 248..300 {
+            value = Value::Array(vec![value]);
+        }
+        assert_matches!(
+            PreparedPayload::capture(&value),
+            Err(DelaunayCheckpointError::UnsupportedPayloadValue)
+        );
+    }
+
+    #[test]
+    fn canonical_payload_depth_includes_tags_map_keys_and_values() {
+        let nested = Value::Tag(42, Box::new(Value::Array(Vec::new())));
+        for entry in [(nested.clone(), Value::from(1)), (Value::from(1), nested)] {
+            let map = Value::Map(vec![entry]);
+            let bytes = canonical_fragment(&map).unwrap();
+            assert_eq!(decode_canonical_payload_value(&bytes, 3).unwrap(), map);
+            assert_matches!(
+                decode_canonical_payload_value(&bytes, 2),
+                Err(DelaunayCheckpointError::UnsupportedPayloadValue)
+            );
+        }
+        let scalar = canonical_fragment(&5_u32).unwrap();
+        assert_eq!(
+            decode_canonical_payload_value(&scalar, 0).unwrap(),
+            Value::from(5)
+        );
+    }
+
+    #[test]
     fn canonical_payload_range_and_tag_failures_are_typed() {
         assert_eq!(
             canonical_fragment(&i128::MAX).unwrap_err(),
@@ -4513,6 +4592,43 @@ mod tests {
         let checkpoint: DelaunayCheckpointV1<OwnedSerdePayload, OwnedSerdePayload, 2> =
             serde_json::from_slice(&json).unwrap();
         assert_eq!(checkpoint.wire.tds.number_of_vertices(), 0);
+    }
+
+    #[test]
+    fn checkpoints_restore_without_cloning_payloads() {
+        type Owner =
+            DelaunayTriangulation<RobustKernel<f64>, OwnedSerdePayload, OwnedSerdePayload, 2>;
+        let vertices = [
+            vertex!([0.0, 0.0]).unwrap(),
+            vertex!([1.0, 0.0]).unwrap(),
+            vertex!([0.0, 1.0]).unwrap(),
+        ];
+        let original: DelaunayTriangulation<RobustKernel<f64>, (), (), 2> =
+            DelaunayTriangulationBuilder::new(&vertices)
+                .build_with_kernel(&RobustKernel::new())
+                .unwrap();
+        let encoded = serde_json::to_vec(&original).unwrap();
+        let direct: Owner = serde_json::from_slice(&encoded).unwrap();
+        let checkpoint: DelaunayCheckpoint<OwnedSerdePayload, OwnedSerdePayload, 2> =
+            serde_json::from_slice(&encoded).unwrap();
+        let legacy = DelaunayTriangulationV1Wire::<_, 2> {
+            schema_version: 1,
+            topology_guarantee: original.topology_guarantee().into(),
+            global_topology: LegacyGlobalTopologyWire::Euclidean {},
+            validation_policy: original.validation_policy().into(),
+            tds: original.into_triangulation().into_tds(),
+        };
+        let v1: DelaunayCheckpointV1<OwnedSerdePayload, OwnedSerdePayload, 2> =
+            serde_json::from_slice(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+        for restored in [
+            direct,
+            checkpoint.try_into_delaunay().unwrap(),
+            v1.try_into_delaunay().unwrap(),
+        ] {
+            assert_eq!(restored.number_of_vertices(), 3);
+            assert_eq!(restored.number_of_simplices(), 1);
+            restored.validate().unwrap();
+        }
     }
 
     #[test]

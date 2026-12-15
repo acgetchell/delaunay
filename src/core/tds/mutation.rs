@@ -341,7 +341,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// See the unit tests for usage examples of this pub(crate) method.
     pub(crate) fn insert_vertex_with_mapping(
         &mut self,
-        vertex: Vertex<U, D>,
+        mut vertex: Vertex<U, D>,
     ) -> Result<VertexKey, TdsConstructionError> {
         let vertex_uuid = vertex.uuid();
 
@@ -352,6 +352,9 @@ impl<U, V, const D: usize> Tds<U, V, D> {
             });
         }
 
+        // A copied vertex can carry a simplex key from its previous owner.
+        // This TDS assigns a local hint when it attaches the first simplex.
+        vertex.set_incident_simplex(None);
         let vertex_key = self.vertices.insert(vertex);
         self.journal_incidence_before_write([vertex_key]);
         if let Err(source) = self.insert_empty_vertex_incidence(vertex_key) {
@@ -400,12 +403,11 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         self.insert_simplex_with_mapping_impl(simplex, SimplexInsertionTopologyCheck::Checked)
     }
 
-    /// Atomically inserts a simplex after validating vertex provenance.
+    /// Atomically inserts a simplex after checking vertex membership.
     ///
-    /// Cavity filling, flips, and explicit construction should only build
-    /// `simplex` from vertex keys that came from this TDS and are still live. This
-    /// method still verifies that invariant in every build mode so stale keys
-    /// fail with a typed error instead of corrupting TDS invariants.
+    /// Callers must obtain the keys from this TDS. Missing or stale keys fail
+    /// in every build mode, but matching slot numbers from another owner
+    /// cannot be distinguished from local keys.
     ///
     /// # Errors
     ///
@@ -1458,7 +1460,8 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         Ok(())
     }
 
-    fn reciprocal_neighbor_updates_for_neighbor_update(
+    /// Resolve stale and replacement links before journaling any neighbor writes.
+    fn plan_reciprocal_updates(
         &self,
         simplex_key: SimplexKey,
         neighbors: &[Option<SimplexKey>],
@@ -1503,11 +1506,9 @@ impl<U, V, const D: usize> Tds<U, V, D> {
             let Some(old_neighbor_key) = old_neighbor_key else {
                 continue;
             };
+            // A periodic neighbor can occupy several distinct lifted facets.
             if old_neighbor_key == simplex_key
-                || new_neighbors
-                    .iter()
-                    .copied()
-                    .any(|neighbor_key| neighbor_key == Some(old_neighbor_key))
+                || new_neighbors.get(facet_idx) == Some(&Some(old_neighbor_key))
             {
                 continue;
             }
@@ -1524,16 +1525,12 @@ impl<U, V, const D: usize> Tds<U, V, D> {
                             context: "clearing stale reciprocal neighbor".to_string(),
                         },
                     })?;
-            let mirror_idx = simplex
-                .mirror_facet_index(facet_idx, old_neighbor_simplex)
-                .ok_or_else(|| TdsError::InvalidNeighbors {
-                    reason: NeighborValidationError::MirrorFacetMissing {
-                        simplex_uuid: simplex.uuid(),
-                        facet_index: facet_idx,
-                        neighbor_uuid: old_neighbor_simplex.uuid(),
-                        context: "clearing old back-reference".to_string(),
-                    },
-                })?;
+            let mirror_idx = Self::orientation_mirror_facet_index(
+                simplex,
+                facet_idx,
+                old_neighbor_simplex,
+                "clearing old back-reference",
+            )?;
             let back_ref = old_neighbor_simplex.neighbor_key(mirror_idx).flatten();
             if back_ref == Some(simplex_key) {
                 reciprocal_updates.push((old_neighbor_key, mirror_idx, None));
@@ -1570,16 +1567,12 @@ impl<U, V, const D: usize> Tds<U, V, D> {
                             context: "setting reciprocal neighbor".to_string(),
                         },
                     })?;
-            let mirror_idx = simplex
-                .mirror_facet_index(facet_idx, neighbor_simplex)
-                .ok_or_else(|| TdsError::InvalidNeighbors {
-                    reason: NeighborValidationError::MirrorFacetMissing {
-                        simplex_uuid: simplex.uuid(),
-                        facet_index: facet_idx,
-                        neighbor_uuid: neighbor_simplex.uuid(),
-                        context: "setting back-reference".to_string(),
-                    },
-                })?;
+            let mirror_idx = Self::orientation_mirror_facet_index(
+                simplex,
+                facet_idx,
+                neighbor_simplex,
+                "setting back-reference",
+            )?;
             let existing_back_ref = neighbor_simplex.neighbor_key(mirror_idx).flatten();
             if let Some(existing_back_ref) = existing_back_ref
                 && existing_back_ref != simplex_key
@@ -1681,17 +1674,12 @@ impl<U, V, const D: usize> Tds<U, V, D> {
                 neighbor,
                 "staging a topology-candidate neighbor slot",
             )?;
-            if simplex.mirror_facet_index(facet_idx, neighbor).is_none() {
-                return Err(TdsError::InvalidNeighbors {
-                    reason: NeighborValidationError::MirrorFacetMissing {
-                        simplex_uuid,
-                        facet_index: facet_idx,
-                        neighbor_uuid: neighbor.uuid(),
-                        context: "staging a topology-candidate neighbor slot".to_string(),
-                    },
-                }
-                .into());
-            }
+            Self::orientation_mirror_facet_index(
+                simplex,
+                facet_idx,
+                neighbor,
+                "staging a topology-candidate neighbor slot",
+            )?;
         }
 
         self.journal_simplex_before_write(simplex_key);
@@ -1790,8 +1778,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         // (includes length check: neighbors.len() == D+1)
         self.validate_neighbor_topology(simplex_key, neighbors)?;
         self.validate_neighbor_update_matches_facet_incidence(simplex_key, neighbors)?;
-        let reciprocal_updates =
-            self.reciprocal_neighbor_updates_for_neighbor_update(simplex_key, neighbors)?;
+        let reciprocal_updates = self.plan_reciprocal_updates(simplex_key, neighbors)?;
 
         self.journal_simplex_before_write(simplex_key);
         let simplex_uuid = {
@@ -1836,10 +1823,6 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// removes any stale back-references that can still be resolved, and then
     /// installs the proven reciprocal links. All fallible checks happen before
     /// the first write so a rejected repair leaves the TDS unchanged.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "preflight and commit remain adjacent so neighbor repair cannot write before every facet check succeeds"
-    )]
     pub(in crate::core) fn repair_neighbors_by_key_from_facet_incidence(
         &mut self,
         simplex_key: SimplexKey,
@@ -1905,16 +1888,12 @@ impl<U, V, const D: usize> Tds<U, V, D> {
                 neighbor,
                 "checking reciprocal slots before neighbor repair",
             )?;
-            let mirror_idx = simplex
-                .mirror_facet_index(facet_idx, neighbor)
-                .ok_or_else(|| TdsError::InvalidNeighbors {
-                    reason: NeighborValidationError::MirrorFacetMissing {
-                        simplex_uuid,
-                        facet_index: facet_idx,
-                        neighbor_uuid: neighbor.uuid(),
-                        context: "checking reciprocal slots before neighbor repair".to_string(),
-                    },
-                })?;
+            let mirror_idx = Self::orientation_mirror_facet_index(
+                simplex,
+                facet_idx,
+                neighbor,
+                "checking reciprocal slots before neighbor repair",
+            )?;
             new_back_references.push((neighbor_key, mirror_idx));
         }
 
@@ -2480,11 +2459,9 @@ impl<U, V, const D: usize> UnverifiedTds<U, V, D> {
 mod tests {
     use super::*;
     use crate::core::facet::facet_key_from_vertices;
-    use crate::core::simplex::Simplex;
+
     use crate::core::tds::TdsBuilder;
-    use crate::core::tds::errors::{
-        PeriodicQuotientFacetKeyDerivationFailure, TriangulationConstructionState,
-    };
+    use crate::core::tds::errors::PeriodicQuotientFacetKeyDerivationFailure;
     use crate::core::tds::rollback::test_support::NonClonePayload;
     use crate::vertex;
     use slotmap::KeyData;
@@ -3571,6 +3548,45 @@ mod tests {
     }
 
     generate_stage_neighbor_slot_tests!(2, 3, 4, 5);
+
+    #[test]
+    fn set_neighbors_preserves_distinct_lifted_mirrors_on_one_vertex_t2() {
+        let (mut tds, _) = Tds::periodic_one_vertex_t2_for_test();
+        let keys: Vec<_> = tds.simplex_keys().collect();
+        assert_eq!(keys.len(), 2);
+        let before = serde_json::to_value(&tds).unwrap();
+        tds.set_neighbors_by_key(keys[0], &[Some(keys[1]); 3])
+            .expect("each lifted edge has its own reciprocal slot");
+        tds.validate().unwrap();
+        assert_eq!(serde_json::to_value(&tds).unwrap(), before);
+    }
+
+    #[test]
+    fn stale_periodic_neighbor_clears_only_the_matching_lifted_slot() {
+        let (tds, _) = Tds::periodic_one_vertex_t2_for_test();
+        let keys: Vec<_> = tds.simplex_keys().collect();
+        let [first, second] = keys.as_slice() else {
+            panic!("the unit square has two triangles");
+        };
+        let simplex = tds.simplex(*first).unwrap();
+        let old = [Some(*second); 3];
+        // The two triangles share a vertical edge, a diagonal and a horizontal
+        // edge. All three have the same endpoint UUIDs and neighbor key.
+        for (facet, mirror) in [(0, 1), (1, 2), (2, 0)] {
+            let mut new = old;
+            new[facet] = None;
+            let mut updates = Vec::new();
+            tds.collect_stale_reciprocal_neighbor_updates(
+                *first,
+                simplex,
+                &old,
+                &new,
+                &mut updates,
+            )
+            .unwrap();
+            assert_eq!(updates, [(*second, mirror, None)]);
+        }
+    }
 
     #[test]
     fn test_set_neighbors_by_key_updates_reciprocal_back_reference() {

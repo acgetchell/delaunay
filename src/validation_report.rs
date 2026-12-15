@@ -39,7 +39,7 @@ pub enum InvariantKind {
     VertexIncidence,
     /// Maintained vertex→simplices incidence index is complete and consistent.
     VertexToSimplicesIndex,
-    /// No duplicate maximal simplices with identical vertex sets.
+    /// Maximal simplices have distinct vertex sets modulo common periodic translation.
     DuplicateSimplices,
     /// Facet sharing invariants (each facet shared by at most 2 simplices).
     FacetSharing,

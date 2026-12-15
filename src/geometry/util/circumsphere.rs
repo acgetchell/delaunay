@@ -306,28 +306,16 @@ impl From<LaError> for CircumcenterError {
 /// ACM Transactions on Graphics 29, no. 4 (July 26, 2010): 119:1-119:11.
 /// <https://doi.org/10.1145/1778765.1778856>.
 ///
-/// The circumcenter C of a simplex with points `x_0`, `x_1`, ..., `x_n` is the
-/// solution to the system:
+/// Each edge vector `vᵢ = xᵢ − x₀` is normal to the perpendicular bisector
+/// of that edge. Equidistance gives the row equation
+/// `vᵢ · (C − x₀) = ‖vᵢ‖² / 2` for the circumcenter `C`.
 ///
-/// C = x₀ + 1/2 (A^-1*B)
-///
-/// Where:
-///
-/// A is a matrix (to be inverted) of the form:
-///     (x_1-x0) for all coordinates in x1, x0
-///     (x2-x0) for all coordinates in x2, x0
-///     ... for all `x_n` in the simplex
-///
-/// These are the perpendicular bisectors of the edges of the simplex.
-///
-/// And:
-///
-/// B is a vector of the form:
-///     ||x₁-x₀||²
-///     ||x₂-x₀||²
-///     ... for all `x_n` in the simplex
-///
-/// The resulting vector gives the coordinates of the circumcenter.
+/// The fast path solves `A y = b` by LU, with rows `vᵢ` and entries
+/// `bᵢ = ‖vᵢ‖²`, then computes `C = x₀ + y / 2`. If forming a row or its
+/// squared norm overflows, the squared norm is subnormal or zero, or LU flags
+/// a numerically singular pivot, the fallback rebuilds and solves the system
+/// from the original coordinates in exact rational arithmetic before rounding
+/// the center.
 ///
 /// # Arguments
 ///
@@ -335,13 +323,13 @@ impl From<LaError> for CircumcenterError {
 ///
 /// # Returns
 /// The circumcenter as a `Point<D>` if successful, or an error if the
-/// simplex is degenerate or the matrix inversion fails.
+/// simplex is degenerate or the linear solve fails.
 ///
 /// # Errors
 ///
 /// Returns an error if:
 /// - The points do not form a valid simplex
-/// - The matrix inversion fails due to degeneracy
+/// - The linear solve fails due to degeneracy
 /// - The computed center cannot be represented with finite coordinates
 ///
 /// # Example
@@ -361,6 +349,19 @@ impl From<LaError> for CircumcenterError {
 /// # }
 /// ```
 pub fn circumcenter<const D: usize>(points: &[Point<D>]) -> Result<Point<D>, CircumcenterError> {
+    Ok(solve_circumsphere(points)?.center)
+}
+
+/// Keep the relative solution separate from the rounded absolute center.
+/// A representable center can still lie more than `f64::MAX` from a vertex.
+pub(crate) struct CircumsphereSolution<const D: usize> {
+    pub(crate) center: Point<D>,
+    pub(crate) offset: Result<LaVector<D>, LaError>,
+}
+
+pub(crate) fn solve_circumsphere<const D: usize>(
+    points: &[Point<D>],
+) -> Result<CircumsphereSolution<D>, CircumcenterError> {
     // LCOV_EXCL_START
     #[cfg(debug_assertions)]
     if std::env::var_os("DELAUNAY_DEBUG_UNUSED_IMPORTS").is_some() {
@@ -391,8 +392,6 @@ pub fn circumcenter<const D: usize>(points: &[Point<D>]) -> Result<Point<D>, Cir
 
     let mut a = Matrix::<D>::zero();
     let mut b_arr = [0.0f64; D];
-    let mut fast_system_is_finite = true;
-
     for i in 0..D {
         let coords_point = points[i + 1].coords();
 
@@ -401,21 +400,22 @@ pub fn circumcenter<const D: usize>(points: &[Point<D>]) -> Result<Point<D>, Cir
         let difference =
             match LaVector::<D>::try_new(from_fn(|axis| coords_point[axis] - coords_0[axis])) {
                 Ok(difference) => difference,
-                Err(LaError::NonFinite { .. }) => {
-                    fast_system_is_finite = false;
-                    continue;
-                }
+                Err(LaError::NonFinite { .. }) => return exact_circumcenter_from_points(points),
                 Err(source) => return Err(source.into()),
             };
         for (j, &coordinate) in difference.as_array().iter().enumerate() {
             matrix_set(&mut a, i, j, coordinate)?;
         }
 
-        // Rounded squared distances belong only to the finite fast system.
-        // On overflow, rebuild from the original coordinates in exact arithmetic.
+        // la-stack rejects nonfinite squared lengths. Zero and subnormal
+        // lengths also need the original inputs to avoid a rounded-away row.
         match difference.norm_squared() {
-            Ok(squared_distance) => b_arr[i] = squared_distance,
-            Err(LaError::NonFinite { .. }) => fast_system_is_finite = false,
+            Ok(squared_distance) if squared_distance >= f64::MIN_POSITIVE => {
+                b_arr[i] = squared_distance;
+            }
+            Ok(_) | Err(LaError::NonFinite { .. }) => {
+                return exact_circumcenter_from_points(points);
+            }
             Err(source) => return Err(source.into()),
         }
     }
@@ -427,55 +427,51 @@ pub fn circumcenter<const D: usize>(points: &[Point<D>]) -> Result<Point<D>, Cir
     // `RationalMatrix::solve` (fraction-free elimination, then explicit final
     // coordinate rounding) for a robust result. This replaces the old `lu(0.0)`
     // zero-tolerance fallback, which could silently accept truly singular matrices.
-    let circumcenter_coords = if fast_system_is_finite {
-        let b_vec = LaVector::<D>::try_new(b_arr)?;
-        match a.lu(DEFAULT_SINGULAR_TOL) {
-            Ok(lu) => {
-                let solution = lu
-                    .solve(b_vec)
-                    .map_err(CircumcenterError::from)?
-                    .into_array();
-                from_fn(|index| 0.5_f64.mul_add(solution[index], coords_0[index]))
-            }
-            Err(LaError::Singular {
-                reason: SingularityReason::Numerical { .. },
-                ..
-            }) => {
-                // Exact-arithmetic fallback: LU rejected the system as
-                // near-singular, so we use la-stack's rational-input solve.
-                // This path is cold — well-conditioned simplices return above.
-                cold_path();
-                // LCOV_EXCL_START
-                #[cfg(debug_assertions)]
-                if std::env::var_os("DELAUNAY_DEBUG_LU_FALLBACK").is_some() {
-                    tracing::debug!(
-                        "circumcenter<{D}>: LU near-singular, forming and solving the system rationally"
-                    );
-                }
-                // LCOV_EXCL_STOP
-                exact_circumcenter_from_points(points)?
-            }
-            Err(e) => {
-                cold_path();
-                return Err(e.into());
-            }
+    let b_vec = LaVector::<D>::try_new(b_arr)?;
+    match a.lu(DEFAULT_SINGULAR_TOL) {
+        Ok(lu) => {
+            let solution = lu
+                .solve(b_vec)
+                .map_err(CircumcenterError::from)?
+                .into_array();
+            let center = Point::try_new(from_fn(|index| {
+                0.5_f64.mul_add(solution[index], coords_0[index])
+            }))?;
+            Ok(CircumsphereSolution {
+                center,
+                offset: LaVector::try_new(solution.map(|value| 0.5 * value)),
+            })
         }
-    } else {
-        // Finite source coordinates can still overflow while subtracting or
-        // squaring in binary64. Build the cold-path system from the source
-        // coordinates instead of publishing an error from a rounded
-        // intermediate.
-        cold_path();
-        exact_circumcenter_from_points(points)?
-    };
-
-    Ok(Point::try_new(circumcenter_coords)?)
+        Err(LaError::Singular {
+            reason: SingularityReason::Numerical { .. },
+            ..
+        }) => {
+            // Exact-arithmetic fallback: LU rejected the system as
+            // near-singular, so we use la-stack's rational-input solve.
+            // This path is cold — well-conditioned simplices return above.
+            cold_path();
+            // LCOV_EXCL_START
+            #[cfg(debug_assertions)]
+            if std::env::var_os("DELAUNAY_DEBUG_LU_FALLBACK").is_some() {
+                tracing::debug!(
+                    "circumcenter<{D}>: LU near-singular, forming and solving the system rationally"
+                );
+            }
+            // LCOV_EXCL_STOP
+            exact_circumcenter_from_points(points)
+        }
+        Err(e) => {
+            cold_path();
+            Err(e.into())
+        }
+    }
 }
 
 /// Forms and solves the circumcenter system entirely in exact rational arithmetic.
+#[cold]
 fn exact_circumcenter_from_points<const D: usize>(
     points: &[Point<D>],
-) -> Result<[f64; D], CircumcenterError> {
+) -> Result<CircumsphereSolution<D>, CircumcenterError> {
     // Point construction already proves finiteness, and every finite binary64
     // coordinate has an exact rational representation.
     let reference = points[0].coords().map(|coordinate| {
@@ -486,9 +482,12 @@ fn exact_circumcenter_from_points<const D: usize>(
             BigRational::from_float(coordinate).expect("validated Point coordinates are finite")
         })
     });
-    Ok(exact_circumcenter_from_coordinates(&reference, others)?
-        .to_rounded_f64()?
-        .into_array())
+    let exact = exact_circumcenter_from_coordinates(&reference, others)?;
+    let center = Point::try_new(exact.to_rounded_f64()?.into_array())?;
+    let coordinates = exact.into_array();
+    let offset =
+        RationalVector::<D>::try_from_fn(|i| &coordinates[i] - &reference[i])?.to_rounded_f64();
+    Ok(CircumsphereSolution { center, offset })
 }
 
 /// Exact circumcenter shared by binary64 simplices and periodic covering charts.
@@ -531,7 +530,7 @@ pub(crate) fn exact_circumcenter_from_coordinates<const D: usize>(
 ///
 /// # Errors
 ///
-/// Propagates errors from [`circumcenter`] and [`circumradius_with_center`].
+/// Propagates the solve errors documented for [`circumcenter`].
 /// Even when the center is finite, an unrepresentable center-to-vertex
 /// displacement or norm returns [`CircumcenterError::LinearAlgebraFailure`]
 /// with the underlying [`LaError`].
@@ -555,18 +554,18 @@ pub(crate) fn exact_circumcenter_from_coordinates<const D: usize>(
 /// # }
 /// ```
 pub fn circumradius<const D: usize>(points: &[Point<D>]) -> Result<f64, CircumcenterError> {
-    let circumcenter = circumcenter(points)?;
-    circumradius_with_center(points, &circumcenter)
+    Ok(solve_circumsphere(points)?.offset?.norm()?)
 }
 
 /// Calculate the circumradius given a precomputed circumcenter.
 ///
-/// This is a helper function that calculates the circumradius when the circumcenter
-/// is already known, avoiding redundant computation.
-/// It measures the distance to `points[0]` and accepts any nonempty slice. The
-/// caller must supply the correct center to interpret this distance as a
-/// circumradius; this function does not check simplex arity, nondegeneracy, or
-/// equidistance from the remaining points.
+/// This measures the distance from the supplied center to `points[0]` and
+/// accepts any nonempty slice. The caller must supply the correct center.
+/// This function does not check simplex arity, nondegeneracy, or equidistance
+/// from the remaining points.
+///
+/// Prefer [`circumradius`] when a large translation can round the center
+/// onto a vertex. It measures the offset before adding the first vertex.
 ///
 /// # Arguments
 ///
@@ -632,8 +631,24 @@ mod tests {
     use la_stack::UnrepresentableReason;
 
     use super::*;
-    use crate::geometry::matrix::BigRational;
+    use crate::geometry::predicates::{InSphere, insphere_distance};
     use crate::geometry::util::conversions::{ValueConversionFailureReason, safe_usize_to_scalar};
+
+    #[test]
+    fn translated_circumsphere_preserves_offset_and_inside_query() {
+        for origin in [0.0, 2.0_f64.powi(53)] {
+            let point = |x, y| Point::try_new([origin + x, origin + y]).unwrap();
+            let triangle = |leg| [point(0.0, 0.0), point(leg, 0.0), point(0.0, leg)];
+            // The center is (1, 1) relative to the first vertex. At 2^53 both
+            // absolute coordinates round back to that vertex.
+            assert_relative_eq!(circumradius(&triangle(2.0)).unwrap(), 2.0_f64.sqrt());
+            // 31^2 + 33^2 < 2 * 33^2, well outside the tolerance band.
+            assert_eq!(
+                insphere_distance(&triangle(66.0), point(64.0, 66.0)).unwrap(),
+                InSphere::INSIDE
+            );
+        }
+    }
 
     /// Known lengths exercise the geometry boundary independently of the backend norm.
     fn assert_stable_radius<const D: usize>() {
@@ -692,7 +707,8 @@ mod tests {
                 points.push(Point::try_new(coords).unwrap());
             }
             points.swap(1, D);
-            let center = exact_circumcenter_from_points(&points).unwrap();
+            let solution = exact_circumcenter_from_points(&points).unwrap();
+            let center = *solution.center.coords();
             for coordinate in center {
                 assert_relative_eq!(coordinate, expected);
             }

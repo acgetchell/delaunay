@@ -4,7 +4,13 @@
 //! helpers. These adapters keep benchmark setup code concise while preserving
 //! the original error message from fallible constructors and setup routines.
 
-use std::{fmt::Display, process};
+use std::{fmt::Display, num::NonZeroUsize, process};
+
+/// Parses the nonzero retry count in a fixed benchmark policy.
+#[must_use]
+pub fn retry_attempts(value: usize) -> NonZeroUsize {
+    NonZeroUsize::new(value).unwrap_or_else(|| abort_benchmark("retry count must be positive"))
+}
 
 /// Prints fatal setup or measured-operation failures regardless of logging configuration.
 pub fn abort_benchmark(message: impl Display) -> ! {

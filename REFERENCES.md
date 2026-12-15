@@ -113,7 +113,7 @@ These references support specialized features and high-dimensional computations 
 - Chazelle, B. "An Optimal Convex Hull Algorithm in Any Fixed Dimension."
   *Discrete & Computational Geometry* 10, no. 4 (1993): 377-409. DOI: [10.1007/BF02573985](https://doi.org/10.1007/BF02573985)
 - Mulmuley, K. "Computational Geometry: An Introduction Through Randomized Algorithms."
-  New Jersey: Prentice Hall, 1994. ISBN: 978-0-13-336363-6
+  New Jersey: Prentice Hall, 1994. ISBN: 978-0-13-336363-0
 - Seidel, R. "The Upper Bound Theorem for Polytopes: An Easy Proof of Its Asymptotic Version."
   *Computational Geometry* 5, no. 2 (1995): 115-116. DOI: [10.1016/0925-7721(95)00013-Y](https://doi.org/10.1016/0925-7721(95)00013-Y)
 
@@ -137,6 +137,9 @@ decompositions used in topology, numerical methods, and periodic triangulations 
 
 - Freudenthal, H. "Simplizialzerlegungen von beschränkter Flachheit."
   *Annals of Mathematics* 43, no. 3 (1942): 580–582.
+- Kuhn, H. W. "Some Combinatorial Lemmas in Topology."
+  *IBM Journal of Research and Development* 4, no. 5 (1960): 518–524.
+  DOI: [10.1147/rd.45.0518](https://doi.org/10.1147/rd.45.0518)
 - Hatcher, A. *Algebraic Topology*. Cambridge University Press, 2002.
   (See discussions of simplicial decompositions and product spaces.)
 - Munkres, J. R. *Elements of Algebraic Topology*. Addison–Wesley, 1984.
@@ -165,6 +168,13 @@ High-dimensional convex hull bounds are covered under [High-Dimensional Computat
 
 - Brown, K.Q. "Voronoi Diagrams from Convex Hulls." *Information Processing Letters* 9, no. 5 (1979): 223-228.
   DOI: [10.1016/0020-0190(79)90074-7](https://doi.org/10.1016/0020-0190(79)90074-7)
+
+### Spherical Delaunay facets
+
+- Edelsbrunner, H., and Nikitenko, A. "Random Inscribed Polytopes Have Similar Radius Functions as Poisson–Delaunay Mosaics."
+  *The Annals of Applied Probability* 28, no. 5 (2018), 3215–3238.
+  [10.1214/18-AAP1389](https://doi.org/10.1214/18-AAP1389).
+  See the [empty small-cap construction](https://pub.ista.ac.at/~edels/Papers/2018-J-02-PoissonSphere.pdf#page=10).
 
 ### Related Incremental Convex Hull Construction
 
@@ -207,7 +217,8 @@ explains the implementation's budgets, rollback, and certification limits.
 - Blandford, D.K., Blelloch, G.E., and Kadow, C. "Engineering a Compact Parallel Delaunay Algorithm in 3D."
   *Proceedings of the Twenty-Second Annual Symposium on Computational Geometry* (2006): 292-300.
   DOI: [10.1145/1137856.1137900](https://doi.org/10.1145/1137856.1137900)
-- de Berg, M., et al. "Computational Geometry: Algorithms and Applications." 3rd ed. Berlin: Springer-Verlag, 2008.
+- de Berg, M., Cheong, O., van Kreveld, M., and Overmars, M.
+  "Computational Geometry: Algorithms and Applications." 3rd ed. Berlin: Springer-Verlag, 2008.
   DOI: [10.1007/978-3-540-77974-2](https://doi.org/10.1007/978-3-540-77974-2)
 - Devillers, O. "The Delaunay Hierarchy." *International Journal of Foundations of Computer Science* 13,
   no. 2 (2002): 163-180. DOI: [10.1142/S0129054102001035](https://doi.org/10.1142/S0129054102001035)
@@ -228,7 +239,7 @@ explains the implementation's budgets, rollback, and certification limits.
 - Voronoi, G. F. "Nouvelles applications des paramètres continus à la théorie des formes quadratiques."
   *Journal für die reine und angewandte Mathematik* 133 (1908): 97-178; 134 (1908): 198-287.
 - Aurenhammer, F., Klein, R., and Lee, D.-T. *Voronoi Diagrams and Delaunay Triangulations*.
-  World Scientific, 2013. ISBN: 978-981-4447-62-1
+  World Scientific, 2013. ISBN: 978-981-4447-63-8
 
 ### Lifted Paraboloid Method
 
@@ -247,7 +258,10 @@ explains the implementation's budgets, rollback, and certification limits.
   DOI: [10.1007/978-3-642-04128-0_6](https://doi.org/10.1007/978-3-642-04128-0_6)
   Full version: INRIA Research Report RR-6823,
   <https://inria.hal.science/inria-00356871>
-- The CGAL Project. "3D Periodic Triangulations." *CGAL User and Reference Manual*.
+- Kruithof, N. "2D Periodic Triangulations." *CGAL User and Reference Manual*.
+  Available at <https://doc.cgal.org/latest/Periodic_2_triangulation_2/>
+- Caroli, M., Pellé, A., Rouxel-Labbé, M., and Teillaud, M. "3D Periodic Triangulations."
+  *CGAL User and Reference Manual*.
   Available at: <https://doc.cgal.org/latest/Periodic_3_triangulation_3/>
 
 ### Point Location in Triangulations
@@ -360,8 +374,8 @@ These references ensure the library's geometric computations are mathematically 
   [la-stack's `VectorAngle`](https://docs.rs/la-stack/0.5.0/la_stack/trait.VectorAngle.html).
   Its [derivation](https://github.com/acgetchell/la-stack/blob/v0.5.0/docs/mathematical_basis.md#unsigned-vector-angles)
   describes power-of-two scaling, compensated exterior products, and the small-angle
-  quotient that preserves representable subnormal angles. Delaunay owns radius checks
-  and arc-length scaling. This is a rounded distance, not an exact predicate.
+  quotient that preserves representable subnormal angles. The resulting arc length
+  is a rounded distance. See the [numerical integration policy](docs/dev/upstream_integration.md#numerical-operations).
 
 ## Mesh Quality Metrics
 
@@ -378,6 +392,8 @@ and selecting high-quality simplices during triangulation repair.
 - Shewchuk, J.R. "What Is a Good Linear Finite Element? Interpolation, Conditioning, Anisotropy,
   and Quality Measures." Unpublished preprint, December 31, 2002.
   Available at: <https://people.eecs.berkeley.edu/~jrs/papers/elemj.pdf>
+- Welford, B. P. "Note on a Method for Calculating Corrected Sums of Squares and Products."
+  *Technometrics* 4, no. 3 (1962), 419–420. [10.1080/00401706.1962.10490022](https://doi.org/10.1080/00401706.1962.10490022)
 
 ### Radius Ratio and Aspect Ratio Metrics
 
@@ -425,7 +441,8 @@ and citable research software artifact.
   "Software Citation Principles." *PeerJ Computer Science* 2 (2016): e86.
   DOI: [10.7717/peerj-cs.86](https://doi.org/10.7717/peerj-cs.86)
 - Wilson, G., Aruliah, D. A., Brown, C. T., Chue Hong, N. P., Davis, M.,
-  Guy, R. T., Haddock, S. H. D., et al. "Best Practices for Scientific Computing."
+  Guy, R. T., Haddock, S. H. D., Huff, K. D., Mitchell, I. M., Plumbley, M. D.,
+  Waugh, B., White, E. P., and Wilson, P. "Best Practices for Scientific Computing."
   *PLOS Biology* 12, no. 1 (2014): e1001745.
   DOI: [10.1371/journal.pbio.1001745](https://doi.org/10.1371/journal.pbio.1001745)
 - Wilson, G., Bryan, J., Cranston, K., Kitzes, J., Nederbragt, L., and Teal, T. K.
@@ -467,14 +484,15 @@ realizations, and the topology-only manifold / PL-manifold validation logic in t
   and welds. See the library's [terminology mapping](docs/topology.md#simplicial-terminology-and-notation).
 - Munkres, J. R. *Elements of Algebraic Topology*. Addison–Wesley, 1984.
 - Rourke, C. P., and Sanderson, B. J. *Introduction to Piecewise-Linear Topology*. Springer, 1972.
-- Stillwell, J. *Euler's Gem: The Polyhedron Formula and the Birth of Topology*. Princeton University Press, 2010.
+- Richeson, D. S. *Euler's Gem: The Polyhedron Formula and the Birth of Topology*. Princeton University Press, 2008.
 - Zomorodian, A. *Topology for Computing*. Cambridge University Press, 2005.
 
 ## Realized-Simplex Overlap Detection (Level 4 Validation)
 
-These references support the sweep-and-prune broad phase used by affine Level 4
-realization validation. The [method overview](docs/scientific_basis.md#realized-simplex-overlap-detection)
-connects it to exact barycentric intersection checks; the
+These references support the Level 4 sweep in positive-dimensional Euclidean charts.
+Periodic charts enumerate simplex pairs and test relevant translated images.
+The [method overview](docs/scientific_basis.md#realized-simplex-overlap-detection)
+connects both paths to exact barycentric checks. The
 [realization contract](docs/construction_and_validation.md#level-4-valid-realization)
 owns the caller-facing guarantees.
 

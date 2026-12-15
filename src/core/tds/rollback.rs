@@ -7,6 +7,7 @@ use crate::core::tds::errors::TriangulationConstructionState;
 use crate::core::tds::incidence::VertexIncidenceSnapshot;
 use crate::core::tds::{SimplexKey, Tds, VertexKey};
 use crate::core::vertex::Vertex;
+use std::marker::PhantomData;
 use std::mem::needs_drop;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -337,7 +338,9 @@ impl<U, V, const D: usize> Tds<U, V, D> {
             .store(journal.initial_generation, Ordering::Relaxed);
     }
 
-    /// Commits and closes the active journal.
+    /// Commits and closes the active journal. Retain removed records until
+    /// all tombstones are finalized and the parent journal is consistent.
+    /// A payload destructor may unwind once those records are released.
     fn commit_active_journal(&mut self) {
         let mut journal = self
             .rollback_journals
@@ -349,10 +352,10 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         );
 
         let Some(parent) = self.rollback_journals.last() else {
-            for (key, _) in journal.removed_simplices {
+            for &(key, _) in &journal.removed_simplices {
                 self.simplices.finalize_tombstone(key);
             }
-            for (key, _) in journal.removed_vertices {
+            for &(key, _) in &journal.removed_vertices {
                 self.vertices.finalize_tombstone(key);
             }
             return;
@@ -361,17 +364,15 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         let removed_parent_inserted_simplices: Vec<_> = journal
             .removed_simplices
             .extract_if(.., |(key, _)| parent.contains_inserted_simplex(*key))
-            .map(|(key, _)| key)
             .collect();
         let removed_parent_inserted_vertices: Vec<_> = journal
             .removed_vertices
             .extract_if(.., |(key, _)| parent.contains_inserted_vertex(*key))
-            .map(|(key, _)| key)
             .collect();
-        for key in removed_parent_inserted_simplices {
+        for &(key, _) in &removed_parent_inserted_simplices {
             self.simplices.finalize_tombstone(key);
         }
-        for key in removed_parent_inserted_vertices {
+        for &(key, _) in &removed_parent_inserted_vertices {
             self.vertices.finalize_tombstone(key);
         }
 
@@ -432,7 +433,7 @@ where
 {
     owner: &'owner mut O,
     finished: bool,
-    _payload: std::marker::PhantomData<(U, V)>,
+    _payload: PhantomData<(U, V)>,
 }
 
 impl<'owner, O, U, V, const D: usize> TdsOwnerRollbackTransaction<'owner, O, U, V, D>
@@ -445,7 +446,7 @@ where
         Self {
             owner,
             finished: false,
-            _payload: std::marker::PhantomData,
+            _payload: PhantomData,
         }
     }
 
@@ -454,28 +455,34 @@ where
         &mut *self.owner
     }
 
+    /// Wrapper guards must also stay disarmed if dropping a payload unwinds.
+    pub(crate) const fn is_finished(&self) -> bool {
+        self.finished
+    }
+
     /// Restores the owner while keeping the transaction open for another attempt.
     pub(crate) fn restore(&mut self) {
+        self.finished = true;
         self.owner.rollback_tds_mut().rollback_active_journal();
         self.owner.rollback_tds_mut().begin_rollback_journal();
+        self.finished = false;
     }
 
     /// Commits the mutation, preventing the drop guard from restoring it.
     pub(crate) fn commit(mut self) {
-        self.owner.rollback_tds_mut().commit_active_journal();
-        self.finished = true;
+        self.commit_in_place();
     }
 
     /// Restores the before-image and closes the transaction.
     pub(crate) fn rollback(mut self) {
-        self.owner.rollback_tds_mut().rollback_active_journal();
         self.finished = true;
+        self.owner.rollback_tds_mut().rollback_active_journal();
     }
 
     /// Commits for wrapper guards that own their own drop policy.
     pub(crate) fn commit_in_place(&mut self) {
-        self.owner.rollback_tds_mut().commit_active_journal();
         self.finished = true;
+        self.owner.rollback_tds_mut().commit_active_journal();
     }
 }
 
@@ -529,8 +536,33 @@ mod tests {
     use crate::core::tds::rollback::test_support::NonClonePayload;
     use crate::core::tds::{TdsBuilder, TdsSnapshot};
     use crate::vertex;
-    use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn commit_disarms_guard_before_dropping_removed_payloads() {
+        #[derive(Debug)]
+        struct PanicsOnDrop;
+
+        impl Drop for PanicsOnDrop {
+            fn drop(&mut self) {
+                panic!("payload destructor");
+            }
+        }
+
+        let mut tds = Tds::<PanicsOnDrop, (), 2>::empty();
+        let key = tds
+            .insert_vertex_with_mapping(vertex![0.0, 0.0; data = PanicsOnDrop].unwrap())
+            .unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut transaction = TdsRollbackTransaction::begin(&mut tds);
+            transaction.tds_mut().remove_vertex(key).unwrap();
+            transaction.commit();
+        }));
+        assert!(result.is_err());
+        assert!(tds.rollback_journals.is_empty());
+        assert!(tds.vertex(key).is_none());
+        assert_eq!(tds.number_of_vertices(), 0);
+    }
 
     #[derive(Debug)]
     struct CloneTracked(Arc<AtomicUsize>);

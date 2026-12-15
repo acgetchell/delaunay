@@ -59,7 +59,7 @@ pub mod bench_utils;
 use bench_utils::{OrAbort, abort_benchmark};
 
 fn finite_point<const D: usize>(coords: [f64; D]) -> Point<D> {
-    Point::try_new(coords).unwrap_or_else(|_| std::process::abort())
+    Point::try_new(coords).or_abort()
 }
 
 fn coordinate_range(min: f64, max: f64) -> CoordinateRange<f64> {
@@ -306,9 +306,8 @@ fn bench_hot_path(c: &mut Criterion) {
         );
     }
 
-    // 5D — Stage 1 in `insphere_from_matrix` is skipped because `det_errbound()`
-    // returns None for D ≥ 5; all queries go straight to Stage 2.  This is kept
-    // here as a Stage-2-dominant reference group rather than a hot path.
+    // In 5D, la-stack uses exact orientation. The separate in-sphere interval
+    // filter can still certify well-separated queries.
     {
         let simplex = standard_simplex::<5>();
         let queries = hot_queries::<5>();

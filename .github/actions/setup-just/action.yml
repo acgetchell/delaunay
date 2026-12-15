@@ -81,7 +81,6 @@ runs:
           uv run --locked --managed-python --only-group tooling research-repo-tools toolchain sync
         )
         uv run --locked --no-sync --no-python-downloads research-repo-tools toolchain run -- uv sync --locked --managed-python --group dev --group notebooks
-        uv run --locked --no-sync --no-python-downloads research-repo-tools semgrep setup
         uv run --locked --no-sync --no-python-downloads research-repo-tools toolchain export
         uv run --locked --no-sync --no-python-downloads research-repo-tools --version
 
@@ -96,8 +95,13 @@ runs:
         uv run --locked --no-sync --no-python-downloads research-repo-tools toolchain sync "${cargo_tools[@]}"
         uv run --locked --no-sync --no-python-downloads research-repo-tools toolchain run --tool cargo -- rustup component add rustfmt
         uv sync --locked --managed-python --group dev
-        uv run --locked --no-sync --no-python-downloads research-repo-tools semgrep setup
         uv run --locked --no-sync --no-python-downloads research-repo-tools toolchain export "${cargo_tools[@]}" --tool dprint --tool rumdl
+
+    - name: Verify the locked Semgrep scanner
+      shell: bash
+      run: >-
+        uv run --locked --no-sync --no-python-downloads python -I -c
+        'from pathlib import Path; from research_repo_tools.semgrep_tool import verify; verify(Path.cwd())'
 
     - name: Cache consumer Rust builds
       if: inputs.cache == 'true' && inputs.consumer-cache == 'true'

@@ -15,7 +15,7 @@ mod proptest_config;
 use delaunay::prelude::construction::{DelaunayTriangulation, TopologyGuarantee, Vertex};
 use delaunay::prelude::geometry::RobustKernel;
 use delaunay::prelude::query::*;
-use delaunay::try_vertices_from_points;
+use delaunay::vertices_from_points;
 use proptest::prelude::*;
 use proptest_config::with_default_cases;
 use std::collections::HashSet;
@@ -84,7 +84,7 @@ macro_rules! test_serialization_properties {
                     vertices in prop::collection::vec(
                         prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
                         $min_vertices..=$max_vertices
-                    ).prop_map(|v| try_vertices_from_points(&v).expect("finite point coordinates"))
+                    ).prop_map(|v| vertices_from_points(&v))
                 ) {
                     prop_assume!(unique_vertex_count(&vertices) > $dim);
                     let dt = DelaunayTriangulation::builder(&vertices)
@@ -148,7 +148,7 @@ macro_rules! test_serialization_properties {
                     vertices in prop::collection::vec(
                         prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
                         $min_vertices..=$max_vertices
-                    ).prop_map(|v| try_vertices_from_points(&v).expect("finite point coordinates"))
+                    ).prop_map(|v| vertices_from_points(&v))
                 ) {
                     prop_assume!(unique_vertex_count(&vertices) > $dim);
                     let dt = DelaunayTriangulation::builder(&vertices)
@@ -183,7 +183,7 @@ macro_rules! test_serialization_properties {
                     vertices in prop::collection::vec(
                         prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
                         $min_vertices..=$max_vertices
-                    ).prop_map(|v| try_vertices_from_points(&v).expect("finite point coordinates"))
+                    ).prop_map(|v| vertices_from_points(&v))
                 ) {
                     // Need more than a minimal simplex for meaningful membership coverage.
                     prop_assume!(unique_vertex_count(&vertices) > $dim + 1);
@@ -241,7 +241,7 @@ macro_rules! test_serialization_properties {
                     vertices in prop::collection::vec(
                         prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
                         $min_vertices..=$max_vertices
-                    ).prop_map(|v| try_vertices_from_points(&v).expect("finite point coordinates"))
+                    ).prop_map(|v| vertices_from_points(&v))
                 ) {
                     prop_assume!(unique_vertex_count(&vertices) > $dim);
                     let dt = DelaunayTriangulation::builder(&vertices)

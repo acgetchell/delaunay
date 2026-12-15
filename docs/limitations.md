@@ -96,8 +96,9 @@ failures and exhausted active-set budgets return typed errors. The fallback
 permits 50,000 candidates, covering all 43,758 active sets at D=8, and stops
 early when it finds an overlap witness. This does not extend construction,
 TDS arity, `ExactPredicates`, or complete SoS support.
-See the [kernel-adoption evidence](la_stack_adoption.md) for the numerical
-contracts, independent checks, and local performance measurements.
+The [numerical robustness guide](numerical_robustness_guide.md#certified-simplex-intersection-separation)
+explains the current separation checks. The [archived la-stack 0.5.x record](archive/la_stack_adoption.md#independent-correctness-evidence)
+documents the original correctness tests and local measurements.
 
 For D=4 through D=6, orientation goes directly to exact arithmetic, while the
 relative in-sphere determinant can still be interval-certified. For D ≥ 7,
@@ -109,7 +110,7 @@ point-driven constructors require `ExactPredicates` and are supported through D=
 ## Numerical Robustness
 
 The default `AdaptiveKernel` is the recommended default. It combines a
-provable f64 fast filter, exact Bareiss determinant signs, and SoS
+provable f64 fast filter, exact determinant signs, and SoS
 tie-breaking. Use `RobustKernel` when you need explicit
 `BOUNDARY`/`DEGENERATE` signals instead of SoS resolving ties.
 
@@ -209,4 +210,4 @@ These are not currently implemented:
   JSON export are available through the existing examples and CLI.
 - Voronoi diagram extraction.
 
-The roadmap for active follow-up work is in [`roadmap.md`](roadmap.md).
+Follow [GitHub issues](https://github.com/acgetchell/delaunay/issues) for work on these gaps.

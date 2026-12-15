@@ -3,7 +3,8 @@
 //! Point location algorithms for triangulations.
 //!
 //! Implements facet-walking point location for finding the simplex containing
-//! a query point in O(√n) to O(n^(1/D)) expected time.
+//! a query point. A good hint can shorten the walk. The fallback scans all
+//! simplices in the worst case, with up to D + 1 facet tests per simplex.
 //!
 //! # Algorithm
 //!
@@ -30,7 +31,7 @@ use crate::core::util::canonical_points::{
     CanonicalFacetPointError, CanonicalSimplexPointError, sorted_facet_points_with_extra,
     sorted_simplex_points,
 };
-use crate::geometry::kernel::Kernel;
+use crate::geometry::kernel::{Kernel, RobustKernel};
 use crate::geometry::point::Point;
 use crate::geometry::traits::coordinate::CoordinateConversionError;
 use crate::topology::traits::topological_space::TopologyKind;
@@ -92,9 +93,9 @@ fn ridge_fan_dump_enabled() -> bool {
 pub enum LocateResult {
     /// Point is strictly inside the simplex
     InsideSimplex(SimplexKey),
-    /// Point is on a facet between two simplices
+    /// Point lies in the relative interior of a facet, including a hull facet.
     OnFacet(SimplexKey, u8), // simplex_key, facet_index
-    /// Point is on an edge (lower-dimensional simplex)
+    /// Point lies on a positive-dimensional face of codimension at least two.
     OnEdge(SimplexKey),
     /// Point is on a vertex
     OnVertex(VertexKey),
@@ -770,7 +771,9 @@ pub(crate) struct LocateTrace {
 /// # Arguments
 ///
 /// * `tds` - The triangulation data structure
-/// * `kernel` - Geometric kernel for orientation tests
+/// * `kernel` - Orients each stored simplex. A [`RobustKernel`] evaluates the
+///   query against its facets so exact incidence remains visible even when
+///   the supplied kernel breaks ties symbolically.
 /// * `point` - Query point to locate
 /// * `hint` - Optional starting simplex (uses arbitrary simplex if None)
 ///
@@ -790,7 +793,6 @@ pub(crate) struct LocateTrace {
 /// Basic point location in a 4D simplex:
 ///
 /// ```rust
-/// use delaunay::prelude::algorithms::*;
 /// use delaunay::prelude::{algorithms::*, construction::*, geometry::*};
 ///
 /// # #[derive(Debug, thiserror::Error)]
@@ -799,8 +801,6 @@ pub(crate) struct LocateTrace {
 /// #     Construction(#[from] delaunay::DelaunayTriangulationConstructionError),
 /// #     #[error(transparent)]
 /// #     Locate(#[from] delaunay::prelude::algorithms::LocateError),
-/// #     #[error(transparent)]
-/// #     Conflict(#[from] delaunay::prelude::algorithms::ConflictError),
 /// #     #[error(transparent)]
 /// #     Coordinate(#[from] delaunay::prelude::geometry::CoordinateConversionError),
 /// # }
@@ -814,19 +814,20 @@ pub(crate) struct LocateTrace {
 ///     delaunay::vertex![0.0, 0.0, 0.0, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+/// let tds = dt.into_triangulation().into_tds();
 /// let kernel = FastKernel::<f64>::new();
 ///
 /// // Point inside the 4-simplex
 /// let inside_point = Point::try_from([0.2, 0.2, 0.2, 0.2])?;
-/// let inside = dt.locate(&inside_point, None)?;
+/// let inside = locate(&tds, &kernel, &inside_point, None)?;
 /// std::assert_matches!(
 ///     inside,
-///     LocateResult::InsideSimplex(simplex_key) if dt.contains_simplex(simplex_key)
+///     LocateResult::InsideSimplex(simplex_key) if tds.contains_simplex(simplex_key)
 /// );
 ///
 /// // Point outside the convex hull
 /// let outside_point = Point::try_from([2.0, 2.0, 2.0, 2.0])?;
-/// let outside = dt.locate(&outside_point, None)?;
+/// let outside = locate(&tds, &kernel, &outside_point, None)?;
 /// std::assert_matches!(outside, LocateResult::Outside);
 /// # Ok(())
 /// # }
@@ -835,8 +836,6 @@ pub(crate) struct LocateTrace {
 /// Using a hint simplex for faster location:
 ///
 /// ```rust
-/// use delaunay::prelude::geometry::RobustKernel;
-/// use delaunay::prelude::algorithms::*;
 /// use delaunay::prelude::{algorithms::*, construction::*, geometry::*};
 ///
 /// # #[derive(Debug, thiserror::Error)]
@@ -845,8 +844,6 @@ pub(crate) struct LocateTrace {
 /// #     Construction(#[from] delaunay::DelaunayTriangulationConstructionError),
 /// #     #[error(transparent)]
 /// #     Locate(#[from] delaunay::prelude::algorithms::LocateError),
-/// #     #[error(transparent)]
-/// #     Conflict(#[from] delaunay::prelude::algorithms::ConflictError),
 /// #     #[error(transparent)]
 /// #     Coordinate(#[from] delaunay::prelude::geometry::CoordinateConversionError),
 /// # }
@@ -860,15 +857,16 @@ pub(crate) struct LocateTrace {
 ///     delaunay::vertex![0.0, 0.0, 0.0, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+/// let tds = dt.into_triangulation().into_tds();
 /// let kernel = RobustKernel::<f64>::default();
 ///
 /// // Get a simplex to use as hint (spatially close to query point)
-/// let Some((hint_simplex, _)) = dt.simplices().next() else {
+/// let Some((hint_simplex, _)) = tds.simplices().next() else {
 ///     return Ok(());
 /// };
 /// let query_point = Point::try_from([0.15, 0.15, 0.15, 0.15])?;
 ///
-/// let located = dt.locate(&query_point, Some(hint_simplex))?;
+/// let located = locate(&tds, &kernel, &query_point, Some(hint_simplex))?;
 /// std::assert_matches!(located, LocateResult::InsideSimplex(_));
 /// # Ok(())
 /// # }
@@ -899,7 +897,6 @@ where
 /// # Examples
 ///
 /// ```rust
-/// use delaunay::prelude::algorithms::*;
 /// use delaunay::prelude::{algorithms::*, construction::*, geometry::*};
 ///
 /// # #[derive(Debug, thiserror::Error)]
@@ -908,8 +905,6 @@ where
 /// #     Construction(#[from] delaunay::DelaunayTriangulationConstructionError),
 /// #     #[error(transparent)]
 /// #     Locate(#[from] delaunay::prelude::algorithms::LocateError),
-/// #     #[error(transparent)]
-/// #     Conflict(#[from] delaunay::prelude::algorithms::ConflictError),
 /// #     #[error(transparent)]
 /// #     Coordinate(#[from] delaunay::prelude::geometry::CoordinateConversionError),
 /// # }
@@ -921,10 +916,11 @@ where
 /// ];
 /// let dt: DelaunayTriangulation<_, (), (), 2> =
 ///     DelaunayTriangulationBuilder::new(&vertices).build()?;
+/// let tds = dt.into_triangulation().into_tds();
 /// let kernel = FastKernel::<f64>::new();
 ///
 /// let query_point = Point::try_from([0.3, 0.3])?;
-/// let (_result, stats) = dt.locate_with_stats(&query_point, None)?;
+/// let (_result, stats) = locate_with_stats(&tds, &kernel, &query_point, None)?;
 ///
 /// // In well-conditioned cases, the facet-walk should converge without falling back.
 /// assert!(!stats.fell_back_to_scan());
@@ -940,7 +936,7 @@ pub fn locate_with_stats<K, U, V, const D: usize>(
 where
     K: Kernel<D, Scalar = f64>,
 {
-    let trace = locate_with_trace(tds, kernel, point, hint)?;
+    let trace = walk(tds, kernel, point, hint, LocationMode::Geometric)?;
     Ok((trace.result, trace.stats))
 }
 
@@ -958,6 +954,61 @@ pub(crate) fn locate_with_trace<K, U, V, const D: usize>(
 where
     K: Kernel<D, Scalar = f64>,
 {
+    walk(tds, kernel, point, hint, LocationMode::Insertion)
+}
+
+#[derive(Clone, Copy)]
+enum LocationMode {
+    Geometric,
+    Insertion,
+}
+
+/// Track vanishing barycentric coordinates while walking or scanning.
+#[derive(Default)]
+struct Incidence {
+    first: Option<u8>,
+    multiple: bool,
+}
+
+impl Incidence {
+    fn classify<U, V, const D: usize>(
+        self,
+        tds: &Tds<U, V, D>,
+        key: SimplexKey,
+        point: &Point<D>,
+    ) -> Result<LocateResult, LocateError> {
+        let Some(facet) = self.first else {
+            return Ok(LocateResult::InsideSimplex(key));
+        };
+        let simplex = tds
+            .simplex(key)
+            .ok_or(LocateError::InvalidSimplex { simplex_key: key })?;
+        for &vertex_key in simplex.vertices() {
+            let vertex = tds
+                .vertex(vertex_key)
+                .ok_or(LocateError::MissingSimplexVertex {
+                    simplex_key: key,
+                    vertex_key,
+                })?;
+            if vertex.point() == point {
+                return Ok(LocateResult::OnVertex(vertex_key));
+            }
+        }
+        Ok(if self.multiple {
+            LocateResult::OnEdge(key)
+        } else {
+            LocateResult::OnFacet(key, facet)
+        })
+    }
+}
+
+fn walk<K: Kernel<D, Scalar = f64>, U, V, const D: usize>(
+    tds: &Tds<U, V, D>,
+    kernel: &K,
+    point: &Point<D>,
+    hint: Option<SimplexKey>,
+    mode: LocationMode,
+) -> Result<LocateTrace, LocateError> {
     const MAX_STEPS: usize = 10000;
 
     if tds.number_of_simplices() == 0 {
@@ -992,7 +1043,7 @@ where
                 reason: LocateFallbackReason::CycleDetected,
                 steps: stats.walk_steps,
             });
-            let result = locate_by_scan(tds, kernel, point)?;
+            let result = scan(tds, kernel, point, mode)?;
             return Ok(LocateTrace {
                 result,
                 stats,
@@ -1008,10 +1059,19 @@ where
 
         let facet_count = simplex.number_of_vertices();
         ensure_locate_simplex_arity::<D>(current_simplex, facet_count)?;
+        let mut incidence = Incidence::default();
         let mut found_outside_facet = false;
 
         for facet_idx in 0..facet_count {
-            if is_point_outside_facet(tds, kernel, current_simplex, facet_idx, point)? {
+            if outside_facet(
+                tds,
+                kernel,
+                current_simplex,
+                facet_idx,
+                point,
+                mode,
+                &mut incidence,
+            )? {
                 if let Some(neighbor_key) = simplex.neighbor_key(facet_idx).flatten() {
                     current_simplex = neighbor_key;
                     found_outside_facet = true;
@@ -1024,7 +1084,7 @@ where
                     steps: stats.walk_steps,
                 });
                 return Ok(LocateTrace {
-                    result: locate_by_scan(tds, kernel, point)?,
+                    result: scan(tds, kernel, point, mode)?,
                     stats,
                     terminal_simplex: current_simplex,
                 });
@@ -1033,7 +1093,7 @@ where
 
         if !found_outside_facet {
             return Ok(LocateTrace {
-                result: LocateResult::InsideSimplex(current_simplex),
+                result: incidence.classify(tds, current_simplex, point)?,
                 stats,
                 terminal_simplex: current_simplex,
             });
@@ -1044,7 +1104,7 @@ where
         reason: LocateFallbackReason::StepLimit,
         steps: stats.walk_steps,
     });
-    let result = locate_by_scan(tds, kernel, point)?;
+    let result = scan(tds, kernel, point, mode)?;
     Ok(LocateTrace {
         result,
         stats,
@@ -1060,20 +1120,38 @@ pub(crate) fn locate_by_scan<K, U, V, const D: usize>(
 where
     K: Kernel<D, Scalar = f64>,
 {
+    scan(tds, kernel, point, LocationMode::Insertion)
+}
+
+fn scan<K: Kernel<D, Scalar = f64>, U, V, const D: usize>(
+    tds: &Tds<U, V, D>,
+    kernel: &K,
+    point: &Point<D>,
+    mode: LocationMode,
+) -> Result<LocateResult, LocateError> {
     for (simplex_key, simplex) in tds.simplices() {
+        let mut incidence = Incidence::default();
         let mut found_outside_facet = false;
         let facet_count = simplex.number_of_vertices();
         ensure_locate_simplex_arity::<D>(simplex_key, facet_count)?;
 
         for facet_idx in 0..facet_count {
-            if is_point_outside_facet(tds, kernel, simplex_key, facet_idx, point)? {
+            if outside_facet(
+                tds,
+                kernel,
+                simplex_key,
+                facet_idx,
+                point,
+                mode,
+                &mut incidence,
+            )? {
                 found_outside_facet = true;
                 break;
             }
         }
 
         if !found_outside_facet {
-            return Ok(LocateResult::InsideSimplex(simplex_key));
+            return incidence.classify(tds, simplex_key, point);
         }
     }
 
@@ -1108,12 +1186,14 @@ where
 ///
 /// Returns [`LocateError`] if the simplex or facet cannot provide valid
 /// orientation predicate input.
-fn is_point_outside_facet<K, U, V, const D: usize>(
+fn outside_facet<K, U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     kernel: &K,
     simplex_key: SimplexKey,
     facet_idx: usize,
     query_point: &Point<D>,
+    mode: LocationMode,
+    incidence: &mut Incidence,
 ) -> Result<bool, LocateError>
 where
     K: Kernel<D, Scalar = f64>,
@@ -1164,7 +1244,24 @@ where
     let last = query_simplex.len() - 1;
     query_simplex[last] = *query_point;
 
-    let query_orientation = kernel.orientation(&query_simplex)?;
+    // Symbolic tie-breaking selects an insertion cavity, but a geometric
+    // query needs the unperturbed sign to detect exact incidence.
+    let query_orientation = match mode {
+        LocationMode::Insertion => kernel.orientation(&query_simplex)?,
+        LocationMode::Geometric => {
+            let sign = RobustKernel::new().orientation(&query_simplex)?;
+            if sign == 0 {
+                let index =
+                    u8::try_from(facet_idx).map_err(|_| LocateError::InvalidFacetIndex {
+                        simplex_key,
+                        facet_index: facet_idx,
+                        facet_count: vertex_count,
+                    })?;
+                incidence.multiple |= incidence.first.replace(index).is_some();
+            }
+            sign
+        }
+    };
 
     // If orientations differ, query point and opposite vertex are on
     // opposite sides of the facet → point is "outside" (should cross)
@@ -1229,9 +1326,10 @@ const fn conflict_simplex_points_error(
     }
 }
 
-/// Find all simplices whose circumspheres contain the query point (conflict region).
+/// Traverse the conflict component reachable from a seed simplex.
 ///
-/// Uses BFS traversal starting from a located simplex to find all simplices in conflict.
+/// Breadth-first search expands only through conflicts. Other components
+/// can be missed, so a complete conflict query must scan every simplex.
 /// A simplex is in conflict if the query point lies inside **or on** its circumsphere.
 ///
 /// # Arguments
@@ -1243,7 +1341,7 @@ const fn conflict_simplex_points_error(
 ///
 /// # Returns
 ///
-/// Returns a buffer of all `SimplexKey`s whose circumspheres contain the point.
+/// Returns keys for conflicts reached during the seeded traversal.
 ///
 /// # Errors
 ///
@@ -1473,6 +1571,29 @@ where
     Ok(conflict_simplices)
 }
 
+/// Generic triangulations have no Delaunay connectivity guarantee for conflicts.
+pub(crate) fn all_conflicts<K: Kernel<D, Scalar = f64>, U, V, const D: usize>(
+    tds: &Tds<U, V, D>,
+    kernel: &K,
+    point: &Point<D>,
+    start_simplex: SimplexKey,
+) -> Result<SimplexKeyBuffer, ConflictError> {
+    if !tds.contains_simplex(start_simplex) {
+        return Err(ConflictError::InvalidStartSimplex {
+            simplex_key: start_simplex,
+        });
+    }
+    let mut conflicts = SimplexKeyBuffer::new();
+    for (key, simplex) in tds.simplices() {
+        let points = sorted_simplex_points(tds, simplex)
+            .map_err(|error| conflict_simplex_points_error(key, error))?;
+        if kernel.in_sphere(&points, point)? >= 0 {
+            conflicts.push(key);
+        }
+    }
+    Ok(conflicts)
+}
+
 /// Verify that a BFS-found conflict region is complete by brute-force scanning all simplices.
 ///
 /// This debug-only function compares the conflict region found by BFS traversal against
@@ -1494,40 +1615,18 @@ pub(crate) fn verify_conflict_region_completeness<K, U, V, const D: usize>(
     kernel: &K,
     point: &Point<D>,
     bfs_conflict_simplices: &SimplexKeyBuffer,
-) -> usize
+) -> Result<usize, ConflictError>
 where
     K: Kernel<D, Scalar = f64>,
 {
     let bfs_set: FastHashSet<SimplexKey> = bfs_conflict_simplices.iter().copied().collect();
     let mut missed_count = 0usize;
     let mut brute_force_count = 0usize;
-    let mut malformed_simplices = 0usize;
-    let mut predicate_errors = 0usize;
 
     for (simplex_key, simplex) in tds.simplices() {
-        let simplex_points = match sorted_simplex_points(tds, simplex) {
-            Ok(points) => points,
-            Err(error) => {
-                malformed_simplices += 1;
-                tracing::debug!(
-                    simplex_key = ?simplex_key,
-                    vertex_keys = ?simplex.vertices(),
-                    error = %error,
-                    "verify_conflict_region: skipping malformed simplex"
-                );
-                continue;
-            }
-        };
-        let Ok(sign) = kernel.in_sphere(&simplex_points, point) else {
-            predicate_errors += 1;
-            tracing::debug!(
-                simplex_key = ?simplex_key,
-                vertex_keys = ?simplex.vertices(),
-                "verify_conflict_region: in_sphere predicate failed"
-            );
-            continue;
-        };
-
+        let simplex_points = sorted_simplex_points(tds, simplex)
+            .map_err(|error| conflict_simplex_points_error(simplex_key, error))?;
+        let sign = kernel.in_sphere(&simplex_points, point)?;
         if sign >= 0 {
             brute_force_count += 1;
             if !bfs_set.contains(&simplex_key) {
@@ -1581,15 +1680,13 @@ where
         }
     }
 
-    if missed_count > 0 || malformed_simplices > 0 || predicate_errors > 0 {
+    if missed_count > 0 {
         tracing::warn!(
             bfs_conflict = bfs_conflict_simplices.len(),
             brute_force_conflict = brute_force_count,
             missed = missed_count,
-            malformed_simplices,
-            predicate_errors,
             query_point = ?point,
-            "verify_conflict_region: INCOMPLETE — missed simplices or evaluation failures"
+            "verify_conflict_region: INCOMPLETE — missed simplices"
         );
     } else {
         tracing::debug!(
@@ -1599,7 +1696,7 @@ where
         );
     }
 
-    missed_count
+    Ok(missed_count)
 }
 
 /// Encodes one conflict-facet index without losing its simplex and range context.
@@ -2084,7 +2181,25 @@ mod tests {
     use crate::core::test_support::single_simplex_tds;
     #[cfg(any(debug_assertions, feature = "diagnostics"))]
     use crate::core::test_support::tds_from_specs;
-    use crate::geometry::kernel::{FastKernel, RobustKernel};
+    use crate::geometry::kernel::{AdaptiveKernel, FastKernel};
+
+    fn is_point_outside_facet<K: Kernel<D, Scalar = f64>, U, V, const D: usize>(
+        tds: &Tds<U, V, D>,
+        kernel: &K,
+        simplex: SimplexKey,
+        facet: usize,
+        point: &Point<D>,
+    ) -> Result<bool, LocateError> {
+        outside_facet(
+            tds,
+            kernel,
+            simplex,
+            facet,
+            point,
+            LocationMode::Insertion,
+            &mut Incidence::default(),
+        )
+    }
     use crate::vertex;
     use slotmap::KeyData;
     use std::assert_matches;
@@ -2541,6 +2656,66 @@ mod tests {
             found_outside,
             "Expected point to be outside at least one facet"
         );
+    }
+
+    #[test]
+    fn geometric_location_preserves_incidence() {
+        fn check<K: Kernel<D, Scalar = f64>, const D: usize>(kernel: &K) {
+            let vertices: Vec<_> = (0..=D)
+                .map(|i| {
+                    let mut coords = [0.0; D];
+                    if i > 0 {
+                        coords[i - 1] = 1.0;
+                    }
+                    vertex!(coords).unwrap()
+                })
+                .collect();
+            let tds = single_simplex_tds(&vertices);
+            let (key, simplex) = tds.simplices().next().unwrap();
+            let vertex = simplex.vertices()[0];
+            let mut edge = [0.0; D];
+            edge[0] = 0.5;
+            let mut facet = [0.125; D];
+            facet[D - 1] = 0.0;
+            for (point, expected) in [
+                (
+                    *tds.vertex(vertex).unwrap().point(),
+                    LocateResult::OnVertex(vertex),
+                ),
+                (
+                    Point::try_new(facet).unwrap(),
+                    LocateResult::OnFacet(key, u8::try_from(D).unwrap()),
+                ),
+                (
+                    Point::try_new(edge).unwrap(),
+                    if D == 2 {
+                        LocateResult::OnFacet(key, 2)
+                    } else {
+                        LocateResult::OnEdge(key)
+                    },
+                ),
+            ] {
+                assert_eq!(locate(&tds, kernel, &point, None).unwrap(), expected);
+                assert_eq!(
+                    locate_with_stats(&tds, kernel, &point, Some(key))
+                        .unwrap()
+                        .0,
+                    expected
+                );
+                assert_eq!(
+                    scan(&tds, kernel, &point, LocationMode::Geometric).unwrap(),
+                    expected
+                );
+            }
+        }
+        check::<_, 2>(&AdaptiveKernel::new());
+        check::<_, 3>(&AdaptiveKernel::new());
+        check::<_, 4>(&AdaptiveKernel::new());
+        check::<_, 5>(&AdaptiveKernel::new());
+        check::<_, 2>(&RobustKernel::new());
+        check::<_, 3>(&RobustKernel::new());
+        check::<_, 4>(&RobustKernel::new());
+        check::<_, 5>(&RobustKernel::new());
     }
 
     #[test]
@@ -3466,6 +3641,13 @@ mod tests {
         let kernel = FastKernel::<f64>::new();
         let point = Point::try_new([0.3_f64, 0.3_f64]).expect("finite point coordinates");
 
+        #[cfg(feature = "diagnostics")]
+        assert_matches!(
+            verify_conflict_region_completeness(&tds, &kernel, &point, &SimplexKeyBuffer::new()),
+            Err(ConflictError::MissingSimplexVertex { simplex_key: key, vertex_key })
+                if key == simplex_key && vertex_key == missing
+        );
+
         // BFS visits the simplex; canonical point collection rejects the missing vertex.
         let result = find_conflict_region(&tds, &kernel, &point, simplex_key);
         assert!(
@@ -3533,7 +3715,7 @@ mod tests {
                 &kernel,
                 &point,
                 &conflict_simplices,
-            );
+            ).unwrap();
             assert_eq!(
                 missed, 0,
                 "BFS conflict region should be complete for interior point in {}D",
@@ -3612,7 +3794,7 @@ mod tests {
         let point = Point::try_new([0.3, 0.3]).expect("finite point coordinates");
         let empty_bfs = SimplexKeyBuffer::new();
 
-        let missed = verify_conflict_region_completeness(&dt, &kernel, &point, &empty_bfs);
+        let missed = verify_conflict_region_completeness(&dt, &kernel, &point, &empty_bfs).unwrap();
         assert!(
             missed > 0,
             "Empty BFS result should detect missed conflict simplices"
@@ -3638,7 +3820,8 @@ mod tests {
         let conflict_simplices = find_conflict_region(&dt, &kernel, &point, start_simplex).unwrap();
         assert!(conflict_simplices.is_empty());
 
-        let missed = verify_conflict_region_completeness(&dt, &kernel, &point, &conflict_simplices);
+        let missed =
+            verify_conflict_region_completeness(&dt, &kernel, &point, &conflict_simplices).unwrap();
         assert_eq!(
             missed, 0,
             "Outside point should produce zero missed simplices"
@@ -3682,7 +3865,7 @@ mod tests {
         let mut truncated = SimplexKeyBuffer::new();
         truncated.push(full_conflict[0]);
 
-        let missed = verify_conflict_region_completeness(&dt, &kernel, &point, &truncated);
+        let missed = verify_conflict_region_completeness(&dt, &kernel, &point, &truncated).unwrap();
         assert!(
             missed >= 1,
             "Truncated BFS should detect at least 1 missed conflict simplex, got {missed}"

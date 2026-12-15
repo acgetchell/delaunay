@@ -30,13 +30,13 @@ jobs:
         # ok: delaunay.github-actions.external-action-sha-pinned
         # allowlist: approved
         # ok: delaunay.github-actions.external-action-version-comment
-        # ok: delaunay.github-actions.checkout-persist-credentials-false
+        # ok: rrt.github-actions.checkout-persist-credentials-false
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
 
       - name: Checkout without explicit credential persistence
-        # ruleid: delaunay.github-actions.checkout-persist-credentials-false
+        # ruleid: rrt.github-actions.checkout-persist-credentials-false
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
       - name: Moving tag action
@@ -78,7 +78,7 @@ jobs:
       - name: Interpolated github-script
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
-          # ruleid: delaunay.github-actions.github-script-no-expression-interpolation
+          # ruleid: rrt.github-actions.github-script-no-expression-interpolation
           script: |
             core.info("${{ github.ref_name }}");
 
@@ -87,16 +87,16 @@ jobs:
         env:
           SAFE_REF_NAME: ${{ github.ref_name }}
         with:
-          # ok: delaunay.github-actions.github-script-no-expression-interpolation
+          # ok: rrt.github-actions.github-script-no-expression-interpolation
           script: |
             core.info(process.env.SAFE_REF_NAME);
 
       - name: Unlocked uv sync
-        # ruleid: delaunay.github-actions.uv-sync-locked-in-workflows
+        # ruleid: rrt.github-actions.uv-sync-locked-in-workflows
         run: uv sync
 
       - name: Locked uv sync
-        # ok: delaunay.github-actions.uv-sync-locked-in-workflows
+        # ok: rrt.github-actions.uv-sync-locked-in-workflows
         run: uv sync --locked
 
       - name: Unlocked uv run

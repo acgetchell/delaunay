@@ -39,7 +39,7 @@
 //! - **Method**: [`Tds::is_valid()`](crate::prelude::tds::Tds::is_valid)
 //! - **Checks**:
 //!   - UUID ↔ Key mapping consistency
-//!   - No duplicate simplices (same vertex sets)
+//!   - Distinct simplex vertex sets modulo common periodic translation
 //!   - Facet sharing invariant (≤2 simplices per facet)
 //!   - Neighbor consistency (mutual relationships)
 //!   - Stored simplex orderings induce opposite orientations on ordinary shared facets
@@ -1791,6 +1791,8 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
                 source: Box::new(source),
             });
         }
+        // Cached Pachner feasibility also depends on the topology guarantee.
+        self.tds.bump_generation();
         Ok(())
     }
 }

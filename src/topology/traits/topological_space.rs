@@ -159,7 +159,7 @@ pub enum ToroidalConstructionMode {
 /// intended space. The metadata does not itself canonicalize coordinates or
 /// rewire adjacency; construction APIs decide whether quotient connectivity
 /// exists.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlobalTopology<const D: usize> {
     /// Euclidean (flat) space.
     Euclidean,

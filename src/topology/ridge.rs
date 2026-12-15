@@ -42,7 +42,10 @@
 
 use super::manifold::ManifoldError;
 use crate::core::{
-    collections::{Entry, FastHashMap, SmallBuffer, VertexKeyBuffer, fast_hash_map_with_capacity},
+    collections::{
+        Entry, FastHashMap, SmallBuffer, VertexKeyBuffer, collect_bounded,
+        fast_hash_map_with_capacity,
+    },
     tds::{SimplexKey, Tds, TdsError, VertexKey},
     vertex::Vertex,
 };
@@ -68,14 +71,16 @@ pub enum RidgeCandidateError {
 
     /// The supplied vertex count does not match the ridge arity `D - 1`.
     #[error(
-        "ridge candidate vertex count mismatch for {dimension}D: expected {expected}, got {actual}"
+        "ridge candidate vertex count mismatch for {dimension}D: expected {expected}, got {bound}{actual}",
+        bound = if .actual > .expected { "at least " } else { "" }
     )]
     WrongArity {
         /// Requested triangulation dimension.
         dimension: usize,
         /// Expected number of ridge vertices.
         expected: usize,
-        /// Actual number of supplied vertices.
+        /// Exact count for short or exact-size inputs. For other long
+        /// iterators this is a lower bound, since parsing stops at the first excess key.
         actual: usize,
     },
 
@@ -189,13 +194,13 @@ impl<const D: usize> RidgeCandidate<D> {
             return Err(RidgeCandidateError::UnsupportedDimension { dimension: D });
         }
 
-        let mut vertices: VertexKeyBuffer = vertices.into_iter().collect();
         let expected = D - 1;
-        if vertices.len() != expected {
+        let (mut vertices, actual): (VertexKeyBuffer, _) = collect_bounded(vertices, expected);
+        if actual != expected {
             return Err(RidgeCandidateError::WrongArity {
                 dimension: D,
                 expected,
-                actual: vertices.len(),
+                actual,
             });
         }
 
@@ -1355,7 +1360,9 @@ pub(crate) fn build_ridge_star_map_for_simplices<U, V, const D: usize>(
 
     let simplices = simplices.into_iter();
     let (lower_bound, upper_bound) = simplices.size_hint();
-    let estimated_simplex_count = upper_bound.unwrap_or(lower_bound);
+    let estimated_simplex_count = upper_bound
+        .unwrap_or(lower_bound)
+        .min(tds.number_of_simplices());
     let ridges_per_simplex = (D + 1).saturating_mul(D) / 2;
     let estimated_unique_ridges = estimated_simplex_count
         .saturating_mul(ridges_per_simplex)
@@ -2499,6 +2506,13 @@ mod tests {
             )
             .unwrap();
 
+        let key = tds.simplex_keys().next().unwrap();
+        let empty = iter::repeat_n(key, usize::MAX).take_while(|_| false);
+        assert!(
+            build_ridge_star_map_for_simplices(&tds, empty)
+                .unwrap()
+                .is_empty()
+        );
         let map = build_ridge_star_map_for_simplices(&tds, iter::empty::<SimplexKey>()).unwrap();
         assert!(map.is_empty());
     }
@@ -2653,6 +2667,21 @@ mod tests {
         let v0 = VertexKey::from(KeyData::from_ffi(1));
         let v1 = VertexKey::from(KeyData::from_ffi(2));
         let v2 = VertexKey::from(KeyData::from_ffi(3));
+        assert!(matches!(
+            RidgeCandidate::<3>::try_from_vertices(iter::repeat_n(v0, usize::MAX)),
+            Err(RidgeCandidateError::WrongArity {
+                actual: usize::MAX,
+                ..
+            })
+        ));
+        let endless = iter::repeat(v0).enumerate().map(|(i, v)| {
+            assert!(i < 3);
+            v
+        });
+        assert!(RidgeCandidate::<3>::try_from_vertices(endless).is_err());
+        let filtered = [v0, v1, v2, v0, v1].into_iter().filter(|_| true);
+        let error = RidgeCandidate::<3>::try_from_vertices(filtered).unwrap_err();
+        assert!(error.to_string().contains("expected 2, got at least 3"));
         match RidgeCandidate::<3>::try_from_vertices([v0, v1, v2]) {
             Err(RidgeCandidateError::WrongArity {
                 expected, actual, ..

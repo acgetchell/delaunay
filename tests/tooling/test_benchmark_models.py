@@ -31,6 +31,15 @@ class TestCircumsphereTestCase:
         assert test_case.dimension == "3D"
         assert test_case.get_winner() == "insphere_lifted"  # Lowest time
 
+    def test_tied_minimum_has_no_single_winner(self) -> None:
+        """The order in which estimates are loaded cannot decide a tie."""
+        for names in (("lifted", "distance"), ("distance", "lifted")):
+            methods = {name: CircumspherePerformanceData(name, 800.0) for name in names}
+            methods["slower"] = CircumspherePerformanceData("slower", 1200.0)
+            case = CircumsphereTestCase("tie", "3D", methods)
+            assert case.get_winner() is None
+            assert case.lowest_mean_methods() == ("distance", "lifted")
+
     def test_get_winner_empty_methods(self) -> None:
         """Test get_winner with empty methods dict."""
         test_case = CircumsphereTestCase("test_empty", "3D", {})

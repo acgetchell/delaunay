@@ -17,7 +17,7 @@ use delaunay::prelude::geometry::{
     AdaptiveKernel, CoordinateRange, ExactPredicates, LabeledSimplexRealization,
     SimplexIntersectionFailure, validate_simplex_intersection,
 };
-use delaunay::{try_vertices_from_points, vertex};
+use delaunay::{vertex, vertices_from_points};
 
 /// Shared benchmark setup error helpers.
 #[path = "common/bench_utils.rs"]
@@ -181,7 +181,7 @@ where
     let bounds = CoordinateRange::try_new(-100.0, 100.0).or_abort();
     let points = generate_random_points_in_range_seeded::<D>(vertex_count, bounds, REALISTIC_SEED)
         .or_abort();
-    let vertices = try_vertices_from_points(&points).or_abort();
+    let vertices = vertices_from_points(&points);
     let triangulation = DelaunayTriangulationBuilder::new(&vertices)
         .build()
         .unwrap_or_else(|error| {

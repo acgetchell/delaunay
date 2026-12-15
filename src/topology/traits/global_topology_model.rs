@@ -235,7 +235,7 @@ impl<const D: usize> GlobalTopologyModel<D> for EuclideanModel {
 /// public metadata stores a validated domain and construction mode, while this
 /// type applies those invariants to coordinate canonicalization and periodic
 /// orientation lifting.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ToroidalModel<const D: usize> {
     /// Validated fundamental-domain periods.
     pub domain: ToroidalDomain<D>,
@@ -412,7 +412,7 @@ impl<const D: usize> GlobalTopologyModel<D> for HyperbolicModel {
 }
 
 /// Internal adapter from public [`GlobalTopology`] metadata to concrete behavior models.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlobalTopologyModelAdapter<const D: usize> {
     /// Euclidean behavior.
     Euclidean(EuclideanModel),

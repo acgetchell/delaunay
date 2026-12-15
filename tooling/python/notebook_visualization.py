@@ -1,14 +1,16 @@
 """Validated 3D visualization records shared by repository notebooks."""
 
-import json
 import math
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
+from fractions import Fraction
 from functools import cache
 from itertools import combinations
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Never, cast
+
+from notebook_utils import finite_number, read_notebook_json
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -147,14 +149,9 @@ def _fail_type(message: str) -> Never:
     raise TypeError(message)
 
 
-def _reject_json_constant(value: str) -> object:
-    raise ValueError(f"JSON artifact contains non-finite value {value}")
-
-
 def load_json_object(path: Path) -> JsonObject:
     """Load one strict top-level JSON object."""
-    with path.open(encoding="utf-8") as file:
-        value = json.load(file, parse_constant=_reject_json_constant)
+    value = read_notebook_json(path)
     if not isinstance(value, dict):
         _fail_type(f"expected top-level JSON object in {path}")
     return cast("JsonObject", value)
@@ -162,12 +159,7 @@ def load_json_object(path: Path) -> JsonObject:
 
 def finite_coordinate(value: object, context: str) -> float:
     """Parse one finite coordinate from a Rust JSON export."""
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        raise TypeError(f"{context} must be a finite JSON number, got {value!r}")
-    coordinate = float(value)
-    if not math.isfinite(coordinate):
-        raise ValueError(f"{context} must be finite, got {coordinate!r}")
-    return coordinate
+    return finite_number(value, context)
 
 
 def exact_integer(value: object, context: str) -> int:
@@ -189,6 +181,7 @@ def point3(value: object) -> Point3:
 
 
 def _metadata(data: JsonObject) -> JsonObject:
+    """Return the original metadata for a nonperiodic 3D v1 or v2 complex."""
     metadata = data.get("metadata")
     if not isinstance(metadata, dict):
         _fail_type("visualization field 'metadata' must be an object")
@@ -207,6 +200,7 @@ def _metadata(data: JsonObject) -> JsonObject:
 
 
 def _spherical_vertices(data: JsonObject, expected_vertex_count: int) -> tuple[Point3, ...]:
+    """Require the advertised vertex count and finite unit vectors within the plotting tolerance."""
     raw_vertices = data.get("vertices")
     if not isinstance(raw_vertices, list):
         _fail_type("spherical hero field 'vertices' must be a list")
@@ -225,18 +219,50 @@ def _spherical_vertices(data: JsonObject, expected_vertex_count: int) -> tuple[P
         if not math.isclose(squared_norm, 1.0, rel_tol=0.0, abs_tol=1.0e-12):
             raise ValueError(f"spherical hero vertices[{vertex_index}] must lie on the unit sphere")
         vertices.append(point)
+    if len(set(vertices)) != len(vertices):
+        msg = "spherical hero vertices must have distinct coordinates"
+        raise ValueError(msg)
     return tuple(vertices)
 
 
-def _validate_closed_triangle_incidence(simplices: Sequence[Triangle]) -> None:
-    """Require every surface edge to have exactly two incident triangles."""
+def _connected(graph: Mapping[int, set[int]]) -> bool:
+    """Visit the vertices of a nonempty undirected graph from one component."""
+    if not graph:
+        return False
+    pending = [next(iter(graph))]
+    visited: set[int] = set()
+    while pending:
+        vertex = pending.pop()
+        if vertex not in visited:
+            visited.add(vertex)
+            pending.extend(graph[vertex] - visited)
+    return len(visited) == len(graph)
+
+
+def _validate_closed_triangle_incidence(simplices: Sequence[Triangle], vertex_count: int) -> None:
+    """Certify a connected closed surface with a single cycle at each vertex."""
     edges = Counter(frozenset(edge) for simplex in simplices for edge in combinations(simplex, 2))
     for edge, count in edges.items():
         if count != 2:
             raise ValueError(f"spherical hero edge {sorted(edge)} must belong to exactly two triangles, got {count}")
 
+    # Edge degree two makes each link 2-regular. Disjoint cycles would
+    # identify several surface neighborhoods at the same vertex.
+    links: list[dict[int, set[int]]] = [{} for _ in range(vertex_count)]
+    for a, b, c in simplices:
+        for vertex, left, right in ((a, b, c), (b, c, a), (c, a, b)):
+            links[vertex].setdefault(left, set()).add(right)
+            links[vertex].setdefault(right, set()).add(left)
+    for vertex, link in enumerate(links):
+        if not _connected(link):
+            raise ValueError(f"spherical hero vertex {vertex} must have one connected link")
+    if not _connected({vertex: set(link) for vertex, link in enumerate(links)}):
+        msg = "spherical hero surface must be connected"
+        raise ValueError(msg)
+
 
 def _spherical_simplices(data: JsonObject, vertex_count: int) -> tuple[Triangle, ...]:
+    """Check distinct in-range triangles, sphere face count, and closed edge incidence."""
     raw_simplices = data.get("simplices")
     if not isinstance(raw_simplices, list):
         _fail_type("spherical hero field 'simplices' must be a list")
@@ -265,7 +291,7 @@ def _spherical_simplices(data: JsonObject, vertex_count: int) -> tuple[Triangle,
             raise ValueError(f"spherical hero simplices[{simplex_index}] is a duplicate triangle {sorted(key)}")
         seen.add(key)
         simplices.append(simplex)
-    _validate_closed_triangle_incidence(simplices)
+    _validate_closed_triangle_incidence(simplices, vertex_count)
     return tuple(simplices)
 
 
@@ -291,6 +317,7 @@ def load_spherical_hero(path: Path, *, expected_vertex_count: int) -> SphericalH
 
 
 def _vertex_coordinates(data: JsonObject) -> dict[str, Point3]:
+    """Index finite three-dimensional coordinates by unique exported vertex ID."""
     records = data.get("vertices")
     if not isinstance(records, list):
         _fail_type("visualization field 'vertices' must be a list")
@@ -308,6 +335,7 @@ def _vertex_coordinates(data: JsonObject) -> dict[str, Point3]:
 
 
 def _simplex_vertex_map(data: JsonObject) -> dict[str, SimplexVertices]:
+    """Preserve local tetrahedron slot order when indexing the exported connectivity."""
     records = data.get("simplices")
     if not isinstance(records, list):
         _fail_type("visualization field 'simplices' must be a list")
@@ -336,6 +364,7 @@ def _simplex_vertex_map(data: JsonObject) -> dict[str, SimplexVertices]:
 
 
 def _simplex_neighbor_map(data: JsonObject, simplices: dict[str, SimplexVertices]) -> dict[str, NeighborSlots]:
+    """Index each adjacency by its opposite vertex slot, retaining boundary entries."""
     records = data.get("adjacency")
     if not isinstance(records, list):
         _fail_type("visualization field 'adjacency' must be a list")
@@ -494,21 +523,49 @@ def _point_mean(points: Sequence[Point3]) -> Point3:
     """Average nonempty finite points without overflowing intermediate sums."""
     coordinates = []
     for axis in range(3):
-        scale = max(abs(point[axis]) for point in points)
-        # Normalizing first bounds the sum by the point count, and the final
-        # average remains within the finite input range even near float max.
-        coordinate = 0.0 if scale == 0.0 else (math.fsum(point[axis] / scale for point in points) / len(points)) * scale
+        try:
+            coordinate = math.fsum(point[axis] for point in points) / len(points)
+        except OverflowError:
+            # A finite mean can have an unrepresentable partial sum.
+            coordinate = float(sum(Fraction(point[axis]) for point in points) / len(points))
         coordinates.append(coordinate)
     return (coordinates[0], coordinates[1], coordinates[2])
 
 
-def convex_hull_facets(data: JsonObject) -> list[HullFacet]:
-    """Parse 3D convex-hull facet polygons from the CLI export."""
-    if data.get("dimension") != 3:
-        raise TypeError(f"expected 3D convex hull export, got dimension {data.get('dimension')!r}")
+def evenly_spaced[T](ordered: list[T], limit: int) -> list[T]:
+    """Cap a sorted sample while retaining both extremes when possible."""
+    if limit < 1:
+        msg = "display limit must be positive"
+        raise ValueError(msg)
+    if len(ordered) <= limit:
+        return ordered.copy()
+    if limit == 1:
+        return [ordered[len(ordered) // 2]]
+    return [ordered[i * (len(ordered) - 1) // (limit - 1)] for i in range(limit)]
+
+
+def _check_counts(metadata: Mapping[str, Any], visualization: Visualization3D, *, required: bool) -> None:
+    """Match declared counts to the parsed mesh, allowing minimal legacy metadata."""
+    for field, count in (("vertex_count", len(visualization.coordinates)), ("simplex_count", len(visualization.simplices))):
+        if (required or field in metadata) and exact_integer(metadata.get(field), field) != count:
+            raise ValueError(f"{field} must equal {count}")
+
+
+def convex_hull_facets(data: JsonObject, visualization: Visualization3D) -> list[HullFacet]:
+    """Require a v1 hull of the same 3D mesh, independent of export IDs and winding."""
+    if data.get("schema") != "delaunay.convex_hull" or exact_integer(data.get("schema_version"), "hull schema_version") != 1:
+        msg = "unsupported convex hull schema"
+        raise ValueError(msg)
+    if exact_integer(data.get("dimension"), "hull dimension") != 3:
+        msg = "expected a 3D convex hull"
+        raise ValueError(msg)
+    _check_counts(data, visualization, required=True)
     records = data.get("facets")
     if not isinstance(records, list):
         _fail_type("convex hull export field 'facets' must be a list")
+    if not records or exact_integer(data.get("facet_count"), "facet_count") != len(records):
+        msg = "facet_count must match a nonempty facet list"
+        raise ValueError(msg)
     facets: list[HullFacet] = []
     for record in records:
         if not isinstance(record, dict):
@@ -518,6 +575,10 @@ def convex_hull_facets(data: JsonObject) -> list[HullFacet]:
             _fail_type("3D convex hull facets must contain three coordinate arrays")
         points = tuple(point3(value) for value in coordinates)
         facets.append((points[0], points[1], points[2]))
+    boundary = Counter(tuple(sorted(visualization.coordinates[key] for key in face)) for face in visualization.boundary_faces)
+    if Counter(tuple(sorted(facet)) for facet in facets) != boundary:
+        msg = "convex hull facets do not match the triangulation boundary"
+        raise ValueError(msg)
     return facets
 
 
@@ -601,83 +662,85 @@ def render_readme_figure(
     plotting = _readme_plotting_backend()
     background = "none" if config.transparent else "black"
     figure = plotting.pyplot.figure(figsize=(12.0, 6.0), facecolor=background)
-    axes = [
-        figure.add_subplot(1, 2, 1, projection="3d"),
-        figure.add_subplot(1, 2, 2, projection="3d"),
-    ]
-    figure.subplots_adjust(left=0.055, right=0.945, bottom=0.11, top=0.89, wspace=0.08)
-    triangulation_axis, hull_axis = axes
+    try:
+        axes = [
+            figure.add_subplot(1, 2, 1, projection="3d"),
+            figure.add_subplot(1, 2, 2, projection="3d"),
+        ]
+        figure.subplots_adjust(left=0.055, right=0.945, bottom=0.11, top=0.89, wspace=0.08)
+        triangulation_axis, hull_axis = axes
 
-    for axis in axes:
-        axis.set_facecolor(background)
-        axis.set_axis_off()
-        _apply_axis_limits(axis, selection.axis_limits)
-        axis.set_proj_type("ortho")
-        axis.view_init(elev=20.0, azim=37.0)
+        for axis in axes:
+            axis.set_facecolor(background)
+            axis.set_axis_off()
+            _apply_axis_limits(axis, selection.axis_limits)
+            axis.set_proj_type("ortho")
+            axis.view_init(elev=20.0, azim=37.0)
 
-    hull_axis.add_collection3d(
-        plotting.polygon_collection_3d(
-            selection.hull_polygons,
-            facecolors=_palette_colors(plotting.pyplot, len(selection.hull_polygons), stride=5, offset=1),
-            edgecolors="#050505",
-            linewidths=0.36,
-            alpha=0.9,
-            zsort="average",
-        )
-    )
-    hull_axis.scatter(
-        [point[0] for point in selection.hull_vertices],
-        [point[1] for point in selection.hull_vertices],
-        [point[2] for point in selection.hull_vertices],
-        s=6.0,
-        color="#ef4444",
-        alpha=0.96,
-        depthshade=False,
-    )
-    if selection.boundary_polygons:
-        triangulation_axis.add_collection3d(
+        hull_axis.add_collection3d(
             plotting.polygon_collection_3d(
-                selection.boundary_polygons,
-                facecolors="#14b8a6",
-                edgecolors="#22d3ee",
-                linewidths=0.14,
-                alpha=0.045,
+                selection.hull_polygons,
+                facecolors=_palette_colors(plotting.pyplot, len(selection.hull_polygons), stride=5, offset=1),
+                edgecolors="#050505",
+                linewidths=0.36,
+                alpha=0.9,
                 zsort="average",
             )
         )
-    if selection.cutaway_polygons:
+        hull_axis.scatter(
+            [point[0] for point in selection.hull_vertices],
+            [point[1] for point in selection.hull_vertices],
+            [point[2] for point in selection.hull_vertices],
+            s=6.0,
+            color="#ef4444",
+            alpha=0.96,
+            depthshade=False,
+        )
+        if selection.boundary_polygons:
+            triangulation_axis.add_collection3d(
+                plotting.polygon_collection_3d(
+                    selection.boundary_polygons,
+                    facecolors="#14b8a6",
+                    edgecolors="#22d3ee",
+                    linewidths=0.14,
+                    alpha=0.045,
+                    zsort="average",
+                )
+            )
+        if selection.cutaway_polygons:
+            triangulation_axis.add_collection3d(
+                plotting.polygon_collection_3d(
+                    selection.cutaway_polygons,
+                    facecolors=_palette_colors(plotting.pyplot, len(selection.cutaway_polygons), stride=7, offset=3),
+                    edgecolors="#060606",
+                    linewidths=0.10,
+                    alpha=0.18,
+                    zsort="average",
+                )
+            )
         triangulation_axis.add_collection3d(
-            plotting.polygon_collection_3d(
-                selection.cutaway_polygons,
-                facecolors=_palette_colors(plotting.pyplot, len(selection.cutaway_polygons), stride=7, offset=3),
-                edgecolors="#060606",
-                linewidths=0.10,
-                alpha=0.18,
-                zsort="average",
+            plotting.line_collection_3d(
+                selection.cutaway_edges,
+                colors="#60a5fa",
+                linewidths=0.20,
+                alpha=0.21,
             )
         )
-    triangulation_axis.add_collection3d(
-        plotting.line_collection_3d(
-            selection.cutaway_edges,
-            colors="#60a5fa",
-            linewidths=0.20,
-            alpha=0.21,
+        triangulation_axis.scatter(
+            [point[0] for point in selection.points],
+            [point[1] for point in selection.points],
+            [point[2] for point in selection.points],
+            s=1.8,
+            color="#f43f5e",
+            alpha=0.32,
+            depthshade=False,
         )
-    )
-    triangulation_axis.scatter(
-        [point[0] for point in selection.points],
-        [point[1] for point in selection.points],
-        [point[2] for point in selection.points],
-        s=1.8,
-        color="#f43f5e",
-        alpha=0.32,
-        depthshade=False,
-    )
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    figure.savefig(output_path, dpi=200, facecolor=figure.get_facecolor(), transparent=config.transparent)
-    plotting.pyplot.show()
-    plotting.pyplot.close(figure)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        figure.savefig(output_path, dpi=200, facecolor=figure.get_facecolor(), transparent=config.transparent)
+        plotting.pyplot.show()
+    finally:
+        plotting.pyplot.close(figure)
     return ReadmeFigureResult(
         output_path=output_path,
         hull_facets=len(selection.hull_polygons),
@@ -698,7 +761,7 @@ def load_visualization_3d(path: Path) -> Visualization3D:
     simplices = _simplex_vertex_map(data)
     neighbors = _simplex_neighbor_map(data, simplices)
     _validate_references(coordinates, simplices, neighbors)
-    return Visualization3D(
+    visualization = Visualization3D(
         metadata=metadata,
         coordinates=coordinates,
         simplices=simplices,
@@ -707,3 +770,5 @@ def load_visualization_3d(path: Path) -> Visualization3D:
         boundary_faces=faces_by_boundary_state(simplices, neighbors, boundary=True),
         axis_limits=coordinate_axis_limits(list(coordinates.values())),
     )
+    _check_counts(metadata, visualization, required=False)
+    return visualization

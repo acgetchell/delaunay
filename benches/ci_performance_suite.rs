@@ -58,13 +58,12 @@ use delaunay::prelude::geometry::{
 use delaunay::prelude::query::ConvexHull;
 use delaunay::prelude::tds::Tds;
 use delaunay::prelude::triangulation::{Triangulation, TriangulationBuilder};
-use delaunay::try_vertices_from_points;
 use std::{env, hint::black_box, num::NonZeroUsize, sync::Once};
 
 /// Shared benchmark setup error helpers.
 #[path = "common/bench_utils.rs"]
 pub mod bench_utils;
-use bench_utils::{OrAbort, OrAbortWithContext, abort_benchmark};
+use bench_utils::{OrAbort, OrAbortWithContext, abort_benchmark, retry_attempts};
 
 #[path = "common/flip_fixtures.rs"]
 mod flip_fixtures;
@@ -119,14 +118,16 @@ struct ProofBoundaryFixture<const D: usize> {
 }
 
 fn finite_point<const D: usize>(coords: [f64; D]) -> Point<D> {
-    Point::try_new(coords).unwrap_or_else(|_| std::process::abort())
+    Point::try_new(coords).or_abort()
 }
 
-fn retry_attempts(value: usize) -> NonZeroUsize {
-    let Some(attempts) = NonZeroUsize::new(value) else {
-        unreachable!("hard-coded retry attempt count must be non-zero");
-    };
-    attempts
+// CI copies this harness onto the baseline. The point-slice helper changed
+// name and return type after v0.8.5, so use the shared constructor in setup.
+fn fixture_vertices<const D: usize>(points: &[Point<D>]) -> Vec<Vertex<(), D>> {
+    points
+        .iter()
+        .map(|point| Vertex::try_new(*point.coords()).or_abort())
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -462,7 +463,7 @@ where
         seed,
     )
     .or_abort();
-    let source_vertices = try_vertices_from_points(&points).or_abort();
+    let source_vertices = fixture_vertices(&points);
     let attempts = retry_attempts(8);
     let options = ConstructionOptions::default().with_retry_policy(RetryPolicy::Shuffled {
         attempts,
@@ -563,7 +564,7 @@ fn prepare_inserts<const D: usize>(
         .or_abort(),
         Dataset::Adversarial => generate_adv_points::<D>(count, seed),
     };
-    try_vertices_from_points(&points).or_abort()
+    fixture_vertices(&points)
 }
 
 fn find_seed_vertices<const D: usize>(
@@ -580,7 +581,7 @@ where
         let candidate_seed = start_seed.wrapping_add(offset as u64);
         let points =
             generate_random_points_in_range_seeded::<D>(count, bounds, candidate_seed).or_abort();
-        let vertices = try_vertices_from_points(&points).or_abort();
+        let vertices = fixture_vertices(&points);
 
         let options = ConstructionOptions::default().with_retry_policy(RetryPolicy::Shuffled {
             attempts,
@@ -608,7 +609,7 @@ where
     AdaptiveKernel<f64>: ExactPredicates<D>,
 {
     let points = generate_adv_points::<D>(count, seed);
-    let vertices = try_vertices_from_points(&points).or_abort();
+    let vertices = fixture_vertices(&points);
     let options = ConstructionOptions::default().with_retry_policy(RetryPolicy::Shuffled {
         attempts,
         base_seed: Some(seed),

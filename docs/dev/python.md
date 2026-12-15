@@ -3,11 +3,9 @@
 Guidance for repository-owned Python, including scientific modules under `tooling/python/`
 and static-analysis fixtures under `tests/semgrep/`.
 
-The Rust library is the primary product. Consumer-owned Python benchmarks,
-hardware, notebook, and evidence utilities remain in this repository.
-Common maintenance belongs to the pinned research-repo-tools package.
-Keep them typed and predictable so failures are visible in CI instead of being
-hidden behind loose mocks or broad exception handling.
+Use the [upstream integration guide](upstream_integration.md#local-python-modules)
+to decide which code belongs here. Keep Delaunay modules typed and predictable
+so loose mocks and broad exception handling cannot hide failures in CI.
 
 ---
 

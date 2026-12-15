@@ -1667,7 +1667,6 @@ mod tests {
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     use slotmap::KeyData;
     use std::assert_matches;
-    use std::iter::once;
 
     #[derive(Clone)]
     struct FailingInSphereKernel;

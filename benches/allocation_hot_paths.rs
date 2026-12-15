@@ -7,18 +7,13 @@
 //! ```bash
 //! cargo bench --profile perf --bench allocation_hot_paths --features count-allocations -- --noplot
 //! ```
-//!
-//! Without `count-allocations`, this target compiles and reports a no-op
-//! placeholder so workspace benchmark compile checks remain feature-neutral.
 
 use criterion::{criterion_group, criterion_main};
-#[cfg(feature = "count-allocations")]
 #[path = "common/bench_utils.rs"]
 mod bench_utils;
 
-#[cfg(feature = "count-allocations")]
 mod allocation_contracts {
-    use super::bench_utils::{OrAbort, OrAbortWithContext};
+    use super::bench_utils::{OrAbort, OrAbortWithContext, retry_attempts};
     use allocation_counter::AllocationInfo;
     use approx::assert_relative_eq;
     use criterion::{BenchmarkGroup, BenchmarkId, Criterion, measurement::WallTime};
@@ -34,9 +29,11 @@ mod allocation_contracts {
     };
     use delaunay::prelude::query::{EdgeKey, measure_with_result};
     use delaunay::prelude::tds::{SimplexKey, TdsError, VertexKey, facet_key_from_vertices};
-    use delaunay::{try_vertices_from_points, vertex};
-    use std::{assert_matches, hint::black_box, num::NonZeroUsize, time::Duration};
+    use delaunay::{vertex, vertices_from_points};
+    use std::{assert_matches, hint::black_box, time::Duration};
     use thiserror::Error;
+    #[cfg(feature = "bench-logging")]
+    use tracing_subscriber::EnvFilter;
 
     const CANARY_COUNT_2D: usize = 4_000;
     const CANARY_COUNT_3D: usize = 750;
@@ -83,13 +80,6 @@ mod allocation_contracts {
         vertex_count: usize,
     }
 
-    fn retry_attempts(value: usize) -> NonZeroUsize {
-        let Some(attempts) = NonZeroUsize::new(value) else {
-            unreachable!("hard-coded retry attempt count must be non-zero");
-        };
-        attempts
-    }
-
     fn benchmark_bounds() -> CoordinateRange<f64> {
         CoordinateRange::try_new(-100.0_f64, 100.0).or_abort()
     }
@@ -97,7 +87,7 @@ mod allocation_contracts {
     fn canary_vertices<const D: usize>(count: usize, seed: u64) -> Vec<Vertex<(), D>> {
         let points =
             generate_random_points_in_range_seeded::<D>(count, benchmark_bounds(), seed).or_abort();
-        try_vertices_from_points(&points).or_abort()
+        vertices_from_points(&points)
     }
 
     fn first_simplex_key<const D: usize>(
@@ -508,6 +498,7 @@ mod allocation_contracts {
             .vertex_count
             .saturating_mul(fixture.vertex_count.saturating_add(1))
             / 2;
+        #[cfg(feature = "bench-logging")]
         let legacy_reservation = edge_set_reservation::<D>(occurrences);
         let bounded_reservation = edge_set_reservation::<D>(occurrences.min(vertex_pairs));
         let (edge_count, observed) = measure_with_result(|| tri.edges().count());
@@ -518,12 +509,15 @@ mod allocation_contracts {
             tri.build_edge_index().or_abort().number_of_edges(),
             expected_edges
         );
-        eprintln!(
-            "edge_query_reservation dimension={D} vertices={} simplices={} edges={expected_edges} legacy_reserve_bytes={} observed_bytes={}",
-            fixture.vertex_count,
-            fixture.simplex_count,
-            legacy_reservation.bytes_total,
-            observed.bytes_total,
+        #[cfg(feature = "bench-logging")]
+        tracing::info!(
+            dimension = D,
+            vertices = fixture.vertex_count,
+            simplices = fixture.simplex_count,
+            edges = expected_edges,
+            legacy_reserve_bytes = legacy_reservation.bytes_total,
+            observed_bytes = observed.bytes_total,
+            "edge_query_reservation"
         );
 
         group.bench_function(
@@ -706,6 +700,12 @@ mod allocation_contracts {
     }
 
     pub fn bench_allocation_hot_paths(c: &mut Criterion) {
+        #[cfg(feature = "bench-logging")]
+        {
+            let filter =
+                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+            let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+        }
         let mut group = c.benchmark_group("allocation_hot_paths");
         group.sample_size(SAMPLE_SIZE);
         group.warm_up_time(Duration::from_secs(1));
@@ -719,15 +719,7 @@ mod allocation_contracts {
     }
 }
 
-#[cfg(feature = "count-allocations")]
 use allocation_contracts::bench_allocation_hot_paths;
-
-#[cfg(not(feature = "count-allocations"))]
-fn bench_allocation_hot_paths(c: &mut criterion::Criterion) {
-    let mut group = c.benchmark_group("allocation_hot_paths");
-    group.bench_function("count_allocations_feature_disabled", |b| b.iter(|| ()));
-    group.finish();
-}
 
 criterion_group!(benches, bench_allocation_hot_paths);
 criterion_main!(benches);

@@ -134,7 +134,7 @@ round-trip exactly.
 
 `adjacency[*].facet_index` is aligned with the simplex's vertex list: facet
 `i` is opposite `simplices[*].vertex_ids[i]`. A `null` neighbor marks a
-boundary facet.
+boundary facet. Toroidal meshes have no boundary, so every toroidal slot must name a neighbor.
 
 For a toroidal simplex, slot `i` is realized at
 `vertex.coordinates + periodic.simplex_vertex_offsets[simplex.id][i] * periodic.periods`,

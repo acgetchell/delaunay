@@ -321,26 +321,29 @@ where
     ///
     /// ```rust
     /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayIncrementalBuilder, DelaunayIncrementalBuilderError,
+    ///     DelaunayResult, DelaunayTriangulationBuilder,
     /// };
     /// use delaunay::prelude::insertion::{InsertionError, InsertionOutcome};
     ///
     /// # fn main() -> DelaunayResult<()> {
-    /// let mut dt: DelaunayIncrementalBuilder<_, (), (), 3> =
-    ///     DelaunayIncrementalBuilder::new();
+    /// let vertices = [
+    ///     delaunay::vertex![0.0, 0.0]?,
+    ///     delaunay::vertex![1.0, 0.0]?,
+    ///     delaunay::vertex![0.0, 1.0]?,
+    /// ];
+    /// let mut dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
-    /// let vertex = delaunay::vertex![0.0, 0.0, 0.0]?;
+    /// let vertex = delaunay::vertex![0.25, 0.25]?;
     /// let (outcome, stats) = dt.insert_with_statistics(vertex)?;
     ///
     /// assert!(stats.success());
     /// std::assert_matches!(outcome, InsertionOutcome::Inserted { .. });
     ///
-    /// let duplicate_vertex = delaunay::vertex![0.0, 0.0, 0.0]?;
+    /// let duplicate_vertex = delaunay::vertex![0.25, 0.25]?;
     /// let duplicate = dt.insert_with_statistics(duplicate_vertex);
     /// std::assert_matches!(
     ///     duplicate,
-    ///     Err(DelaunayIncrementalBuilderError::Insertion { source })
-    ///         if matches!(source.as_ref(), InsertionError::DuplicateCoordinates { .. })
+    ///     Err(InsertionError::DuplicateCoordinates { .. })
     /// );
     /// # Ok(())
     /// # }
@@ -377,22 +380,26 @@ where
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayIncrementalBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
     /// use delaunay::prelude::insertion::InsertionOutcome;
     ///
     /// # fn main() -> DelaunayResult<()> {
-    /// let mut dt: DelaunayIncrementalBuilder<_, (), (), 3> =
-    ///     DelaunayIncrementalBuilder::new();
+    /// let vertices = [
+    ///     delaunay::vertex![0.0, 0.0]?,
+    ///     delaunay::vertex![1.0, 0.0]?,
+    ///     delaunay::vertex![0.0, 1.0]?,
+    /// ];
+    /// let mut dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
     /// let (outcome, stats) = dt
-    ///     .insert_best_effort_with_statistics(delaunay::vertex![0.0, 0.0, 0.0]?)?;
+    ///     .insert_best_effort_with_statistics(delaunay::vertex![0.25, 0.25]?)?;
     ///
     /// assert!(stats.success());
     /// std::assert_matches!(outcome, InsertionOutcome::Inserted { .. });
     ///
     /// let vertices_before_duplicate = dt.number_of_vertices();
     /// let (duplicate_outcome, duplicate_stats) = dt
-    ///     .insert_best_effort_with_statistics(delaunay::vertex![0.0, 0.0, 0.0]?)?;
+    ///     .insert_best_effort_with_statistics(delaunay::vertex![0.25, 0.25]?)?;
     ///
     /// std::assert_matches!(duplicate_outcome, InsertionOutcome::Skipped { .. });
     /// assert!(duplicate_stats.skipped_duplicate());
@@ -435,7 +442,10 @@ where
                         )?;
                     }
                     delaunay.maybe_check_after_insertion()?;
-                    InsertionOutcome::Inserted { vertex_key, hint }
+                    InsertionOutcome::Inserted {
+                        vertex_key,
+                        hint: delaunay.insertion_state.last_inserted_simplex,
+                    }
                 }
                 other @ InsertionOutcome::Skipped { .. } => other,
             };
@@ -547,7 +557,8 @@ where
             }
             Err(
                 e @ (DelaunayRepairError::NonConvergent { .. }
-                | DelaunayRepairError::PostconditionFailed { .. }),
+                | DelaunayRepairError::PostconditionFailed { .. }
+                | DelaunayRepairError::VerificationFailed { .. }),
             ) => {
                 // Robust fallback: retry with `RobustKernel` which guarantees exact
                 // predicate evaluation without promising convergence of flips.
@@ -643,8 +654,8 @@ where
         seed_simplices
     }
 
-    /// Runs policy-controlled global validation after insertion so expensive
-    /// Delaunay checks stay opt-in for incremental workflows.
+    /// A local cavity only certifies complete Euclidean point sets. Explicit
+    /// connectivity can have distant conflicts across a nonconvex boundary.
     pub(crate) fn maybe_check_after_insertion(&self) -> Result<(), InsertionError> {
         if self.tri.tds.number_of_simplices() == 0 {
             return Ok(());
@@ -652,7 +663,9 @@ where
 
         let policy = self.insertion_state.delaunay_check_policy;
         let insertion_count = self.insertion_state.delaunay_repair_insertion_count;
-        if !policy.should_check(insertion_count) {
+        let needs_global_certificate = self.global_topology().is_euclidean()
+            && !self.euclidean_report_domain.supports_local_certificate();
+        if !needs_global_certificate && !policy.should_check(insertion_count) {
             return Ok(());
         }
 
@@ -665,15 +678,18 @@ where
 mod tests {
     use super::*;
     use crate::core::algorithms::flips::{
-        DelaunayRepairDiagnostics, DelaunayRepairError, DelaunayRepairStats, RepairQueueOrder,
+        DelaunayRepairDiagnostics, DelaunayRepairStats, RepairQueueOrder,
     };
     use crate::core::simplex::Simplex;
     use crate::core::tds::{Tds, TdsError};
     use crate::delaunay_test_support::init_tracing;
     use crate::draft::DelaunayTriangulationDraft;
     use crate::flips::BistellarFlips;
-    use crate::geometry::kernel::AdaptiveKernel;
+    use crate::geometry::kernel::{AdaptiveKernel, ExactPredicates, RobustKernel};
+    use crate::geometry::point::Point;
+    use crate::geometry::traits::coordinate::CoordinateConversionError;
     use crate::incremental_builder::DelaunayIncrementalBuilder;
+    use crate::prelude::construction::DelaunayTriangulationBuilder;
     use crate::repair::{DelaunayCheckPolicy, DelaunayRepairPolicy};
     use crate::topology::traits::topological_space::GlobalTopology;
     use crate::vertex;
@@ -681,6 +697,142 @@ mod tests {
     use std::assert_matches;
     use std::iter::once;
     use std::sync::Arc;
+
+    fn explicit_disk(
+        coords: &[[f64; 2]],
+        simplices: &[Vec<usize>],
+    ) -> DelaunayTriangulation<RobustKernel<f64>, (), (), 2> {
+        let vertices: Vec<Vertex<(), 2>> = coords
+            .iter()
+            .map(|&coords| vertex!(coords).unwrap())
+            .collect();
+        DelaunayTriangulationBuilder::try_from_vertices_and_simplices(&vertices, simplices)
+            .unwrap()
+            .topology_guarantee(TopologyGuarantee::PLManifold)
+            .build_with_kernel(&RobustKernel::new())
+            .unwrap()
+    }
+
+    #[test]
+    fn insertion_on_nonconvex_disk_rejects_disconnected_conflict_atomically() {
+        // The first and last triangles conflict. Their only shared vertex is
+        // the origin, so the connected cavity cannot cover both.
+        let mut dt = explicit_disk(
+            &[
+                [0., 0.],
+                [1., 0.],
+                [1., 0.25],
+                [0., 1.],
+                [-1., 0.],
+                [0., -1.],
+            ],
+            &[vec![0, 2, 3], vec![0, 3, 4], vec![0, 4, 5], vec![0, 5, 1]],
+        );
+        dt.validate().unwrap();
+        let before = dt.tri.tds.generation();
+        let keys: Vec<_> = dt.simplices().map(|(key, _)| key).collect();
+        for stats in [false, true] {
+            let point = vertex![0.25, 0.125].unwrap();
+            let result = if stats {
+                dt.insert_with_statistics(point).map(|_| ())
+            } else {
+                dt.insert_vertex(point).map(|_| ())
+            };
+            assert_matches!(result, Err(InsertionError::DelaunayValidationFailed { .. }));
+            assert_eq!(dt.tri.tds.generation(), before);
+            assert_eq!(dt.number_of_vertices(), 6);
+            assert!(keys.iter().copied().eq(dt.simplices().map(|(key, _)| key)));
+            dt.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn insertion_after_duplicate_has_the_same_admission() {
+        for skipped in [false, true] {
+            let mut dt = explicit_disk(&[[0., 0.], [10., 0.], [0., 10.]], &[vec![0, 1, 2]]);
+            if skipped {
+                let (outcome, _) = dt
+                    .insert_best_effort_with_statistics(vertex![0., 0.].unwrap())
+                    .unwrap();
+                assert_matches!(
+                    outcome,
+                    InsertionOutcome::Skipped {
+                        error: InsertionError::DuplicateCoordinates { .. }
+                    }
+                );
+            }
+            dt.insert_vertex(vertex![5e-10, 5e-10].unwrap()).unwrap();
+            dt.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn insertion_boundary_split_returns_only_live_hints() {
+        let mut dt = explicit_disk(
+            &[[-1., 0.], [1., 0.], [0., 0.5], [-1., 0.25], [1., 0.25]],
+            &[vec![0, 1, 2], vec![0, 2, 3], vec![1, 4, 2]],
+        );
+        let (outcome, _) = dt.insert_with_statistics(vertex![0., 0.].unwrap()).unwrap();
+        let InsertionOutcome::Inserted { vertex_key, hint } = outcome else {
+            panic!("boundary midpoint should be inserted");
+        };
+        dt.validate().unwrap();
+        if let Some(key) = hint {
+            assert!(dt.tri.tds.simplex(key).unwrap().contains_vertex(vertex_key));
+        }
+    }
+
+    #[derive(Clone)]
+    struct FailingMidpointKernel;
+
+    impl Kernel<2> for FailingMidpointKernel {
+        type Scalar = f64;
+
+        fn orientation(&self, points: &[Point<2>]) -> Result<i32, CoordinateConversionError> {
+            AdaptiveKernel::new().orientation(points)
+        }
+
+        fn in_sphere(
+            &self,
+            points: &[Point<2>],
+            query: &Point<2>,
+        ) -> Result<i32, CoordinateConversionError> {
+            if points
+                .iter()
+                .chain(once(query))
+                .any(|p| p.coords().iter().all(|&x| x == 0.0))
+            {
+                return Err(CoordinateConversionError::UnsupportedMatrixDimension {
+                    requested: 3,
+                    max: 2,
+                });
+            }
+            AdaptiveKernel::new().in_sphere(points, query)
+        }
+    }
+
+    impl ExactPredicates<2> for FailingMidpointKernel {}
+
+    #[test]
+    fn insertion_boundary_split_recovers_inconclusive_predicates() {
+        let vertices = [
+            vertex![-1., 0.].unwrap(),
+            vertex![1., 0.].unwrap(),
+            vertex![0., 0.5].unwrap(),
+            vertex![-1., 0.25].unwrap(),
+            vertex![1., 0.25].unwrap(),
+        ];
+        let mut dt = DelaunayTriangulationBuilder::try_from_vertices_and_simplices(
+            &vertices,
+            &[vec![0, 1, 2], vec![0, 2, 3], vec![1, 4, 2]],
+        )
+        .unwrap()
+        .topology_guarantee(TopologyGuarantee::PLManifold)
+        .build_with_kernel(&FailingMidpointKernel)
+        .unwrap();
+        dt.insert_vertex(vertex![0., 0.].unwrap()).unwrap();
+        dt.validate().unwrap();
+    }
 
     #[must_use]
     fn synthetic_nonconvergent_error() -> DelaunayRepairError {

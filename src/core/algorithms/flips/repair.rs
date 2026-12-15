@@ -935,7 +935,7 @@ where
         kernel,
         retry_seed_simplices,
         global_topology,
-        PostconditionMode::Repair,
+        PostconditionMode::Strict,
         outcome.last_applied_flip.as_ref(),
         ConnectivityPostcondition::Check,
     )?;
@@ -1078,7 +1078,7 @@ where
                 kernel,
                 seed_simplices,
                 global_topology,
-                PostconditionMode::Repair,
+                PostconditionMode::Strict,
                 outcome.last_applied_flip.as_ref(),
                 ConnectivityPostcondition::Check,
             )
@@ -2090,7 +2090,6 @@ mod tests {
     use crate::geometry::kernel::{AdaptiveKernel, FastKernel};
     use crate::geometry::point::Point;
     use crate::geometry::traits::coordinate::CoordinateConversionError;
-    use crate::triangulation::validation::TopologyGuarantee;
     use crate::vertex;
     use slotmap::KeyData;
     use std::assert_matches;

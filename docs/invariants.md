@@ -185,8 +185,8 @@ Level 3 topology and Level 4 realization conditions. Strict mode does not
 mutate the input or allocate a rollback snapshot; success preserves the TDS
 owner identity, generation, simplex ordering, and stored orientation exactly.
 The explicit `.canonicalizing()` mode may normalize orientation before the same
-Levels 3–4 certification. It therefore keeps one TDS snapshot and restores the
-exact input on every failure. The generic `TriangulationDraft` is internal
+Levels 3–4 certification. It journals touched structural records and restores
+the exact input on every failure. The generic `TriangulationDraft` is internal
 publication state, not another public route across the same proof boundary. It
 stores a crate-private `UnverifiedTriangulation` wrapper until successful
 Levels 3–4 certification consumes that wrapper and returns the public
@@ -257,8 +257,9 @@ it never stores a partially valid `DelaunayTriangulation`. The insertion that
 first creates a maximal simplex finishes Levels 1–2, attempts canonical Levels
 3–4 publication, and then performs Level 5 certification. Direct TDS draft
 assembly preserves every `VertexKey` returned during bootstrap. The transition
-keeps a rollback copy of the small bootstrap state and restores its exact owner
-identity, generation, vertices, keys, and caches if any proof fails. After
+journals changes to the draft and saves the auxiliary bootstrap state. If any
+proof fails, rollback restores the owner identity, generation, vertices, keys
+and caches. After
 success, the builder stores a Levels 1–5
 `DelaunayTriangulation`, and every later insertion uses the owner's normal
 transactional invariant-preserving path. `finish()` publishes the verified
@@ -374,8 +375,9 @@ Triangulation -> DelaunayRefinementBuilder
 
 `TriangulationBuilder` default strict mode preserves owner identity, generation, and
 simplex ordering on success and avoids a full rollback snapshot. Its
-explicit canonicalizing mode may change simplex ordering and generation on success; its
-snapshot and copy cost are linear in the TDS representation. Both modes return
+explicit canonicalizing mode may change simplex ordering and generation on
+success. Its rollback journal preserves the original payloads in place.
+Neither mode requires cloneable payloads. Both modes return
 the unchanged TDS on failure and invoke the same non-mutating Levels 3–4
 certification proof. `DelaunayRefinementBuilder` applies the equivalent rule at
 Level 5: strict mode is non-mutating and snapshot-free, while repair mode pays
@@ -532,9 +534,12 @@ of orientation / in-sphere predicates.[^shewchuk1997]
 Edelsbrunner and Shah establish incremental topological flipping for regular
 triangulations; Delaunay triangulations are regular, so that result supplies the
 mathematical basis for the crate's flip-repair stage.[^edelshah1996] Pachner's
-theorem separately characterizes PL-homeomorphic manifolds through bistellar
-moves, which is why the repair boundary requires a PL-manifold proof rather than
-mere pseudomanifold incidence.[^pachner1991] These results do not promise that
+theorem characterizes PL homeomorphism of **closed** combinatorial manifolds
+by bistellar moves.[^pachner1991] For connected manifolds with nonempty
+boundary, the corresponding result uses elementary shellings and their inverses
+([Lickorish, Theorems 5.9–5.10](../REFERENCES.md#lickorish1999)).
+The crate requires a PL-manifold proof for local repair so that admissible
+moves preserve PL type. These results do not promise that
 every arbitrary local queue order on every supported higher-dimensional input
 will reach a Delaunay triangulation within a fixed engineering budget. The crate
 therefore treats repair as bounded and fallible, rolls back failed attempts, and
@@ -554,9 +559,10 @@ In practice, floating-point degeneracy matters:
   (`DelaunayTriangulation::is_valid_delaunay`) when a workflow requires
   certainty.
 
-Internally, the crate’s Level 5 verifier prefers fast, local flip-based checks over the naive
-O(simplices × vertices) brute-force test. This reflects the standard theoretical relationship between
-Delaunay optimality and local flip predicates.[^edelshah1996][^impl-flips][^impl-delaunay-validation]
+For complete Euclidean point sets, a local flip certificate can avoid checking
+every simplex against every vertex.[^edelshah1996][^impl-flips] Explicit connectivity
+without that guarantee requires global checks. Periodic quotients use exact
+empty-circumsphere checks against the nearest lattice images.[^impl-delaunay-validation]
 
 ### Robust predicate envelope
 
@@ -573,10 +579,10 @@ Exact orientation and exact relative-coordinate in-sphere support, including the
 experiments may still be useful, but they are outside the strongest predicate and repair contract.
 
 "Exact" applies to construction as well as elimination. The relative in-sphere
-cold path converts each original finite binary64 coordinate to the
-`BigRational` type re-exported by `la-stack`, then performs subtraction and
-squaring locally. `la-stack`'s `RationalMatrix` owns determinant elimination
-without an intermediate `f64` rounding.
+cold path converts each original finite binary64 coordinate to `BigRational`
+before subtraction and squaring. Determinant elimination uses those exact
+entries without intermediate `f64` rounding. See the
+[numerical integration policy](dev/upstream_integration.md#numerical-operations).
 The near-singular circumcenter cold path applies the same rule to its linear
 system and rounds only the final solution. The fast paths remain
 allocation-free: outward-rounded interval bounds certify ordinary in-sphere
@@ -786,19 +792,13 @@ geometric interpretation is undefined.
 
 Hilbert ordering refers to sorting vertices along a space-filling Hilbert curve
 prior to incremental insertion.[^moon2001][^cgal-spatial-sorting][^impl-hilbert]
-Hilbert curves have strong locality-preserving properties: points that are close in Euclidean space tend to be close along the
-curve parameterization.
+Points near each other along a Hilbert curve tend to be close in space. Processing them together can improve
+cache locality and point-location hints. The reverse implication need not hold across cell boundaries.
 
-In the context of incremental Delaunay construction, improved locality reduces
-the spatial extent of insertion cavities, leading to fewer affected simplices,
-smaller flip cascades, and more stable intermediate triangulations. This can
-significantly improve cache behavior and reduce the likelihood of numerically
-fragile configurations during construction.
-
-Hilbert ordering does not change the formal correctness guarantees of the
-triangulation. Its impact is strictly on performance, robustness, and practical
-convergence behavior, particularly in higher dimensions where cavity growth and
-flip complexity can otherwise become large.
+The validation guarantees apply to the vertices retained after preprocessing. With Hilbert ordering and
+`DedupPolicy::Exact` or `DedupPolicy::Epsilon`, distinct inputs in the same quantized cell can be coalesced.
+Use `DedupPolicy::Off` to disable cell coalescing, or choose a non-Hilbert insertion order to apply only the
+requested duplicate policy. See [Hilbert preprocessing](numerical_robustness_guide.md#layer-1-hilbert-sort-preprocessing-dedup-batch-construction).
 
 In this crate, Hilbert indices are computed using Skilling’s algorithm and used for batch preprocessing
 (see [`src/core/util/hilbert.rs`](../src/core/util/hilbert.rs)).[^skilling2004][^impl-hilbert]
@@ -819,17 +819,14 @@ Important caveats:
 - Even under PL-manifold constraints, numerical predicates can be borderline for ill-conditioned
   inputs, which can lead to non-progressing local operations.
 
-Since v0.7.3, the default `AdaptiveKernel` applies **Simulation of Simplicity (SoS)** to both
-orientation and insphere predicates. The implementation expands the complete
-exact symbolic determinant through D=6 rather than stopping after first-order
-cofactors, breaking exact-degeneracy ties deterministically and eliminating
-the most common source of non-progressing flip cycles. The `ExactPredicates` marker trait ensures
-that flip repair entry points only accept kernels with provably correct in-sphere sign decisions in
-the supported dimensions. Exact orientation and exact in-sphere support both extend through D=6;
-repair entry points are gated by the Delaunay-predicate contract. Remaining
-convergence risks at large scale are primarily cavity/topology interactions, pathological input
-conditioning, or workflows outside the supported predicate envelope rather than ambiguous predicate
-ties.
+The default `AdaptiveKernel` uses filtered-exact signs for orientation and
+insphere predicates.[^shewchuk1997] For exact ties it applies **Simulation of
+Simplicity** (SoS) following [Edelsbrunner and Mücke, [7]](../REFERENCES.md#inline-citation-keys).
+In dimensions 1 through 6, the complete symbolic determinant gives consistent
+decisions for the same configuration in canonical order. Flip repair requires
+the `ExactPredicates` contract. Consistent signs alone cannot ensure that a
+sequence of local moves converges. Cavity topology and the order of pending
+flips can still lead to non-progressing cycles.
 
 The crate therefore treats flip/repair as a best-effort procedure with explicit validation hooks:
 
@@ -859,9 +856,9 @@ Some limitations are inherent to incremental high-dimensional computational geom
 - **Iterative refinement constraints**: cavity-based insertion and flip-based repair are local
   procedures. In rare cases, local refinement can be blocked by topology or by non-progressing
   numerical predicates.
-- **Numerical precision**: floating-point robustness is a fundamental constraint. Exact predicates
-  with SoS (via `AdaptiveKernel`) substantially reduce failures, but extreme coordinate magnitudes
-  or ill-conditioned point sets can still trigger edge cases.[^shewchuk1997]
+- **Numerical precision**: floating-point robustness is a fundamental constraint. A filtered sign can
+  require exact fallback.[^shewchuk1997] Symbolic perturbation resolves exact
+  ties, but cannot restore an unrepresentable intermediate coordinate.
 
 Ordering and preprocessing can mitigate (but not eliminate) these issues:
 
@@ -880,7 +877,7 @@ For the project-wide bibliography (including references not cited here), see [`R
 
 [^edelsbrunner2001]: Herbert Edelsbrunner. *Geometry and Topology for Mesh Generation*. Cambridge University Press, 2001.
     DOI: <https://doi.org/10.1017/CBO9780511530067>.
-[^cgal-tds3]: CGAL Project. *Triangulation Data Structure* (TDS_3) documentation.
+[^cgal-tds3]: Clément Jamin, Sylvain Pion and Monique Teillaud. *3D Triangulation Data Structure*. CGAL.
     <https://doc.cgal.org/latest/TDS_3/index.html>.
 [^impl-tds]: Implementation: [src/core/tds/model.rs](../src/core/tds/model.rs),
     [src/core/tds/mutation.rs](../src/core/tds/mutation.rs),
@@ -901,13 +898,13 @@ For the project-wide bibliography (including references not cited here), see [`R
 [^impl-delaunay-validation]: Implementation: [src/delaunay/property_validation.rs](../src/delaunay/property_validation.rs).
 [^hatcher2002]: Allen Hatcher. *Algebraic Topology*. Cambridge University Press, 2002.
     Free online version: <https://pi.math.cornell.edu/~hatcher/AT/ATpage>.
-[^rourke-sanderson]: C. P. Rourke and B. J. Sanderson. *Introduction to Piecewise-Linear Topology*. Springer, 1972.
+[^rourke-sanderson]: C. P. Rourke and B. J. Sanderson. *Introduction to Piecewise-Linear Topology*. Springer, 1982 revised reprint of the 1972 original.
     DOI: <https://doi.org/10.1007/978-3-642-81735-9>.
 [^bowyer1981]: A. Bowyer. “Computing Dirichlet Tessellations.” *The Computer Journal* 24(2), 1981.
     DOI: <https://doi.org/10.1093/comjnl/24.2.162>.
 [^watson1981]: D. F. Watson. “Computing the n-dimensional Delaunay tessellation with application to Voronoi polytopes.”
     *The Computer Journal* 24(2), 1981. DOI: <https://doi.org/10.1093/comjnl/24.2.167>.
-[^cgal-triangulation3]: CGAL Project. *3D Triangulations* (Triangulation_3) documentation.
+[^cgal-triangulation3]: Clément Jamin, Sylvain Pion and Monique Teillaud. *3D Triangulations*. CGAL.
     <https://doc.cgal.org/latest/Triangulation_3/>.
 [^impl-insertion-primitives]: Implementation: [src/core/algorithms/insertion.rs](../src/core/algorithms/insertion.rs).
 [^devillers-walking]: Olivier Devillers, Sylvain Pion, Monique Teillaud. “Walking in a Triangulation.”
@@ -916,7 +913,7 @@ For the project-wide bibliography (including references not cited here), see [`R
 [^moon2001]: Bongki Moon, H. V. Jagadish, Christos Faloutsos, Joel H. Saltz.
     “Analysis of the Clustering Properties of the Hilbert Space-Filling Curve.”
     *IEEE Transactions on Knowledge and Data Engineering* 13(1), 2001. DOI: <https://doi.org/10.1109/69.908985>.
-[^cgal-spatial-sorting]: CGAL Project. *Spatial Sorting* documentation.
+[^cgal-spatial-sorting]: Christophe Delage and Olivier Devillers. *Spatial Sorting*. CGAL.
     <https://doc.cgal.org/latest/Spatial_sorting/index.html>.
 [^impl-hilbert]: Implementation: [src/core/util/hilbert.rs](../src/core/util/hilbert.rs) (Skilling’s Hilbert index).
 [^skilling2004]: John Skilling. “Programming the Hilbert curve.” *AIP Conference Proceedings* 707, 2004.

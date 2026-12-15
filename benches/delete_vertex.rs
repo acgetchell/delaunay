@@ -29,10 +29,14 @@ use std::{hint::black_box, time::Duration};
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use delaunay::TopologyGuarantee;
 use delaunay::prelude::construction::{DelaunayTriangulation, Vertex};
+use delaunay::prelude::deletion::DeleteVertexError;
 use delaunay::prelude::generators::generate_random_points_in_range_seeded;
 use delaunay::prelude::geometry::{AdaptiveKernel, CoordinateRange, ExactPredicates, Point};
 use delaunay::prelude::tds::VertexKey;
-use delaunay::try_vertices_from_points;
+use delaunay::prelude::triangulation::TriangulationValidationError;
+use delaunay::prelude::validation::InvariantError;
+use delaunay::tds::TopologyOwner;
+use delaunay::vertices_from_points;
 use la_stack::Vector;
 
 /// Shared benchmark setup error helpers.
@@ -48,7 +52,7 @@ const COSPHERICAL_RADIUS: f64 = 0.25;
 const LARGE_COORDINATE_SCALE: f64 = 1.0e6;
 
 fn finite_point<const D: usize>(coords: [f64; D]) -> Point<D> {
-    Point::try_new(coords).unwrap_or_else(|_| std::process::abort())
+    Point::try_new(coords).or_abort()
 }
 
 fn interior_bounds() -> CoordinateRange<f64> {
@@ -116,7 +120,7 @@ fn generate_vertices<const D: usize>(
     };
 
     points.extend(generated_points);
-    try_vertices_from_points(&points).or_abort()
+    vertices_from_points(&points)
 }
 
 /// Generate well-conditioned interior points inside the canonical simplex.
@@ -219,7 +223,7 @@ fn simplex_points<const D: usize>() -> Vec<Point<D>> {
 
 /// Generate the minimal full-dimensional simplex for the rollback benchmark.
 fn simplex_vertices<const D: usize>() -> Vec<Vertex<(), D>> {
-    try_vertices_from_points(&simplex_points::<D>()).or_abort()
+    vertices_from_points(&simplex_points::<D>())
 }
 
 /// Deterministic radial coordinate for a point inside the canonical simplex.
@@ -327,7 +331,7 @@ where
     // Positive coordinates with sum 0.4 in 4D or 0.5 in 5D establish a strictly
     // interior point, with a large margin relative to floating-point rounding.
     points.push(finite_point([0.1; D]));
-    let vertices = try_vertices_from_points(&points).or_abort();
+    let vertices = vertices_from_points(&points);
     let triangulation: BenchTriangulation<D> =
         DelaunayTriangulation::builder(&vertices).build().or_abort();
     assert_eq!(
@@ -505,12 +509,54 @@ where
     group.finish();
 }
 
+/// An early lookup error would bypass the rollback path under measurement.
+fn reject_invalid_remnant<const D: usize>(
+    triangulation: &mut BenchTriangulation<D>,
+    key: VertexKey,
+) -> DeleteVertexError
+where
+    AdaptiveKernel<f64>: ExactPredicates<D>,
+{
+    match triangulation.delete_vertex(key) {
+        Err(DeleteVertexError::InvariantViolation { source })
+            if matches!(
+                source.as_ref(),
+                InvariantError::Triangulation {
+                    source: TriangulationValidationError::IsolatedVertex { .. },
+                }
+            ) =>
+        {
+            DeleteVertexError::InvariantViolation { source }
+        }
+        result => abort_benchmark(format!("unexpected {D}D deletion result: {result:?}")),
+    }
+}
+
 /// Register the minimal-simplex rollback case for one dimension.
 fn bench_rollback_dimension<const D: usize>(c: &mut Criterion, dim_label: &str)
 where
     AdaptiveKernel<f64>: ExactPredicates<D>,
 {
     let source = build_rollback_source::<D>();
+    let mut probe = source.triangulation.clone();
+    let owner = probe.topology_owner_id();
+    let generation = probe.topology_generation();
+    reject_invalid_remnant(&mut probe, source.vertex_key);
+    assert_eq!(owner, probe.topology_owner_id());
+    assert_eq!(generation, probe.topology_generation());
+    assert!(
+        probe
+            .vertices()
+            .map(|(k, _)| k)
+            .eq(source.triangulation.vertices().map(|(k, _)| k))
+    );
+    assert!(
+        probe
+            .simplices()
+            .map(|(k, _)| k)
+            .eq(source.triangulation.simplices().map(|(k, _)| k))
+    );
+    probe.validate().or_abort();
     let mut group = c.benchmark_group(format!("delete_vertex/rollback/{dim_label}"));
     group.sample_size(SAMPLE_SIZE);
     group.warm_up_time(WARM_UP_TIME);
@@ -530,7 +576,10 @@ where
             b.iter_batched(
                 || source.triangulation.clone(),
                 |mut triangulation| {
-                    black_box(triangulation.delete_vertex(source.vertex_key).unwrap_err());
+                    black_box(reject_invalid_remnant(
+                        &mut triangulation,
+                        source.vertex_key,
+                    ));
                     black_box(triangulation)
                 },
                 BatchSize::SmallInput,

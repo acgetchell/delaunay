@@ -13,9 +13,9 @@ use std::sync::LazyLock;
 use super::predicates::{
     InSphere, Orientation, RelativeInsphereSigns, insphere_distance,
     relative_insphere_classification, relative_insphere_determinant_sign, relative_insphere_signs,
-    try_orientation_from_matrix,
+    simplex_orientation,
 };
-use crate::geometry::matrix::{DeterminantSign, MAX_STACK_MATRIX_DIM, matrix_set};
+use crate::geometry::matrix::{DeterminantSign, MAX_STACK_MATRIX_DIM};
 use crate::geometry::point::Point;
 use crate::geometry::traits::coordinate::CoordinateConversionError;
 
@@ -107,9 +107,10 @@ pub enum InsphereConsistencyError {
 ///
 /// # Sign Convention
 ///
-/// The relative lifted matrix has rows `[p_i - q, |p_i - q|²]`, where `q` is
-/// `test_point`. Its raw determinant is normalized by the homogeneous simplex
-/// orientation from [`simplex_orientation`](crate::geometry::predicates::simplex_orientation):
+/// As in [`crate::geometry::predicates::insphere_lifted`], subtract the first
+/// simplex vertex `p₀` from `p₁, …, p_D` and then from `test_point`. For each
+/// displacement `v`, append its squared norm to form the row `[v, ‖v‖²]`.
+/// Normalize the determinant by the orientation from [`simplex_orientation`]
 /// `effective_sign = raw_sign * (-1)^(D + 1) * orientation_sign`.
 /// A positive effective sign means [`InSphere::INSIDE`]; a negative one means
 /// [`InSphere::OUTSIDE`]. Thus, for [`Orientation::POSITIVE`], an inside point
@@ -344,11 +345,11 @@ fn relative_exact_insphere<const D: usize>(
     }
 }
 
-/// Enhanced orientation predicate with robustness improvements.
+/// Compute the exact orientation with the same contract as [`simplex_orientation`].
 ///
-/// Uses [`la_stack::Matrix::det_direct_with_errbound`] for augmented matrices
-/// of size at most 4 (D ≤ 3), then exact Bareiss arithmetic when inconclusive.
-/// Dimensions D=4–6 always use exact arithmetic; larger dimensions return an error.
+/// [`la_stack::Matrix::det_sign_exact`] filters homogeneous matrices of order
+/// at most four, then uses exact integers for inconclusive signs. Dimensions
+/// 4–6 always use exact integers. Larger dimensions return an error.
 ///
 /// # Errors
 ///
@@ -377,30 +378,7 @@ fn relative_exact_insphere<const D: usize>(
 pub fn robust_orientation<const D: usize>(
     simplex_points: &[Point<D>],
 ) -> Result<Orientation, CoordinateConversionError> {
-    if simplex_points.len() != D + 1 {
-        return Err(CoordinateConversionError::InvalidSimplexPointCount {
-            actual: simplex_points.len(),
-            expected: D + 1,
-            dimension: D,
-        });
-    }
-
-    let k = D + 1;
-
-    try_with_la_stack_matrix!(k, |matrix| {
-        for (i, point) in simplex_points.iter().enumerate() {
-            for (j, &v) in point.coords().iter().enumerate() {
-                matrix_set(&mut matrix, i, j, v)?;
-            }
-
-            // Add constant term
-            matrix_set(&mut matrix, i, D, 1.0)?;
-        }
-
-        // Route through the exact-sign orientation helper for provably correct
-        // orientation classification on finite inputs.
-        Ok(try_orientation_from_matrix(&matrix, k)?)
-    })
+    simplex_orientation(simplex_points)
 }
 
 // ============================================================================
@@ -477,7 +455,7 @@ mod tests {
 
     use super::*;
     use crate::geometry::matrix::{
-        LaError, LaVector, Matrix,
+        LaError, LaVector, Matrix, matrix_set,
         test_support::{matrix_get, with_la_stack_matrix},
     };
     use crate::geometry::predicates;
@@ -816,6 +794,62 @@ mod tests {
 
         assert_eq!(robust, Orientation::POSITIVE);
         assert_eq!(robust, reference);
+    }
+
+    #[test]
+    fn orientation_signs_agree_across_filter_and_exact_paths() {
+        fn check<const D: usize>(mut points: Vec<Point<D>>, expected: Orientation) {
+            let assert_sign = |points: &[Point<D>], sign| {
+                assert_eq!(predicates::simplex_orientation(points), Ok(sign));
+                assert_eq!(robust_orientation(points), Ok(sign));
+            };
+            assert_sign(&points, expected);
+            points.swap(1, 2);
+            assert_sign(
+                &points,
+                if expected == Orientation::POSITIVE {
+                    Orientation::NEGATIVE
+                } else {
+                    Orientation::POSITIVE
+                },
+            );
+            points[2] = points[1];
+            assert_sign(&points, Orientation::DEGENERATE);
+        }
+
+        fn basis<const D: usize>() -> Vec<Point<D>> {
+            (0..=D)
+                .map(|row| {
+                    Point::try_new(std::array::from_fn(
+                        |i| if row == i + 1 { 1.0 } else { 0.0 },
+                    ))
+                    .unwrap()
+                })
+                .collect()
+        }
+
+        // The exact determinant is scale², even when that product cannot be
+        // represented as a nonzero finite f64.
+        for scale in [1.0, f64::MAX, f64::from_bits(1)] {
+            check(
+                [[0.0; 2], [scale, 0.0], [0.0, scale]]
+                    .map(|p| Point::try_new(p).unwrap())
+                    .to_vec(),
+                Orientation::POSITIVE,
+            );
+        }
+        check(
+            [[0.0; 2], [1.0, 1.0], [1.0, 1.0 + f64::EPSILON]]
+                .map(|p| Point::try_new(p).unwrap())
+                .to_vec(),
+            Orientation::POSITIVE,
+        );
+
+        // The homogeneous matrix of the origin and basis has sign (-1)^D.
+        check(basis::<3>(), Orientation::NEGATIVE);
+        check(basis::<4>(), Orientation::POSITIVE);
+        check(basis::<5>(), Orientation::NEGATIVE);
+        check(basis::<6>(), Orientation::POSITIVE);
     }
 
     #[test]

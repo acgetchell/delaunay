@@ -242,7 +242,7 @@ pub(super) fn prepare_bistellar_flip<U, V, const D: usize>(
     if k_move >= 2
         && k_move < D
         && let Some(existing_simplex) =
-            find_simplex_containing_simplex(tds, inserted_face_vertices, removed_simplices)?
+            find_surviving_coface(tds, inserted_face_vertices, removed_simplices)?
     {
         if repair_trace_enabled() || env::var_os("DELAUNAY_REPAIR_DEBUG_FACETS").is_some() {
             tracing::debug!(
@@ -996,7 +996,7 @@ pub(super) fn flip_trial_neighbor_orientation_parity<V, const D: usize>(
 /// Returns [`FlipError::DanglingVertexIncidence`] if
 /// [`Tds::simplex_keys_containing_vertex`] yields a simplex key that is no
 /// longer present in storage.
-pub(super) fn find_simplex_containing_simplex<U, V, const D: usize>(
+pub(super) fn find_surviving_coface<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     simplex_vertices: &[VertexKey],
     removed_simplices: &[SimplexKey],

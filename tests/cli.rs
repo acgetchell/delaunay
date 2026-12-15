@@ -592,6 +592,47 @@ mod cli_tests {
     }
 
     #[test]
+    fn pachner_stress_validates_the_final_partial_interval_in_4d() {
+        let summary = target_json_path("stress-final-4d");
+        let progress = target_artifact_path("stress-final-4d", "csv");
+        let output = run_pachner_stress(&[
+            "--dimension",
+            "4d",
+            "--mode",
+            "round-trip",
+            "--vertices",
+            "6",
+            "--attempts",
+            "3",
+            "--validate-every",
+            "2",
+            "--key-refresh-every",
+            "1",
+            "--retry-attempts",
+            "4",
+            "--seed",
+            "7",
+            "--quiet",
+            "--progress-csv",
+            progress.to_str().unwrap(),
+            "--summary-json",
+            summary.to_str().unwrap(),
+        ]);
+        assert_success(&output);
+        let json = file_json(&summary);
+        assert_eq!(json["dimension"], 4);
+        assert_eq!(json["report"]["completed_steps"], 3);
+        assert_eq!(json["report"]["validations"], 2);
+        let csv = fs::read_to_string(progress).unwrap();
+        let steps: Vec<_> = csv
+            .lines()
+            .skip(1)
+            .map(|line| line.split(',').nth(6).unwrap())
+            .collect();
+        assert_eq!(steps, ["2", "3"]);
+    }
+
+    #[test]
     fn pachner_stress_accepts_small_quiet_summary_run() {
         let summary_path = target_json_path("pachner-stress-summary");
         let progress_path = target_artifact_path("pachner-stress-progress", "csv");

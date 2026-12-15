@@ -10,7 +10,7 @@ use delaunay::prelude::geometry::{
     AdaptiveKernel, CoordinateConversionError, CoordinateRange, ExactPredicates, Kernel, Point,
 };
 use delaunay::prelude::insertion::InsertionError;
-use delaunay::{try_vertices_from_points, vertex};
+use delaunay::{vertex, vertices_from_points};
 
 #[path = "common/bench_utils.rs"]
 pub mod bench_utils;
@@ -59,7 +59,7 @@ fn fixture(count: usize) -> Triangulation3d {
     let range = CoordinateRange::try_new(0.02, 0.25).or_abort();
     let points =
         generate_random_points_in_range_seeded::<3>(count - vertices.len(), range, 510).or_abort();
-    vertices.extend(try_vertices_from_points(&points).or_abort());
+    vertices.extend(vertices_from_points(&points));
     let triangulation = DelaunayTriangulation::builder(&vertices)
         .build_with_kernel(&FailingQueryKernel)
         .or_abort();

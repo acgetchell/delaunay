@@ -2,7 +2,7 @@
 
 > Archived snapshot from 2026-04-23. Current operational limits are tracked in
 > [`../limitations.md`](../limitations.md), and active follow-up work is tracked
-> in [`../roadmap.md`](../roadmap.md).
+> in [GitHub issues](https://github.com/acgetchell/delaunay/issues).
 
 ## Status (v0.7.5)
 

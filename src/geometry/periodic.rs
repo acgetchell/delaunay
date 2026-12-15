@@ -66,6 +66,9 @@ pub struct ToroidalDomain<const D: usize> {
     periods: [f64; D],
 }
 
+// Construction excludes NaN, so equality of the stored periods is reflexive.
+impl<const D: usize> Eq for ToroidalDomain<D> {}
+
 impl<const D: usize> ToroidalDomain<D> {
     /// Creates a validated toroidal domain from raw periods.
     ///

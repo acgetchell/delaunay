@@ -10,6 +10,7 @@ class CircumspherePerformanceData:
     method: str  # insphere, insphere_distance, insphere_lifted
     time_ns: float
     relative_performance: float | None = None
+    # Caller-supplied annotation only. Use get_winner() or lowest_mean_methods() for rankings.
     winner: bool = False
 
 
@@ -22,8 +23,12 @@ class CircumsphereTestCase:
     methods: dict[str, CircumspherePerformanceData]
     is_boundary_case: bool = False  # True for boundary/edge cases with early-exit optimizations
 
+    def lowest_mean_methods(self) -> tuple[str, ...]:
+        """List all minima by name using the unrounded observed means."""
+        minimum = min((method.time_ns for method in self.methods.values()), default=None)
+        return tuple(sorted(name for name, method in self.methods.items() if method.time_ns == minimum))
+
     def get_winner(self) -> str | None:
-        """Get the method name with the best performance."""
-        if not self.methods:
-            return None
-        return min(self.methods.keys(), key=lambda m: self.methods[m].time_ns)
+        """Return the unique minimum, or None for a tie or an empty sample."""
+        minima = self.lowest_mean_methods()
+        return minima[0] if len(minima) == 1 else None

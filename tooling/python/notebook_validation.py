@@ -1,9 +1,9 @@
 """Validated DTOs for the validation notebook's Rust-generated JSON artifact."""
 
-import json
-import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
+
+from notebook_utils import finite_number, read_notebook_json
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -58,10 +58,6 @@ class ValidationCase:
     visual: ValidationVisual
 
 
-def _reject_json_constant(value: str) -> object:
-    raise ValueError(f"JSON artifact contains non-finite value {value}")
-
-
 def _object(value: Any, context: str) -> JsonObject:
     if not isinstance(value, dict):
         raise TypeError(f"{context} must be a JSON object")
@@ -84,15 +80,6 @@ def _integer(value: Any, context: str) -> int:
     if type(value) is not int:
         raise TypeError(f"{context} must be an integer")
     return value
-
-
-def _number(value: Any, context: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        raise TypeError(f"{context} must be a finite JSON number")
-    number = float(value)
-    if not math.isfinite(number):
-        raise ValueError(f"{context} must be finite, got {number!r}")
-    return number
 
 
 def _indices(value: Any, context: str) -> tuple[int, ...]:
@@ -127,8 +114,8 @@ def _point(raw_point: Any, context: str) -> ValidationPoint:
     return ValidationPoint(
         label=_string(point.get("label"), f"{context}.label"),
         coordinates=(
-            _number(coordinates[0], f"{context}.x"),
-            _number(coordinates[1], f"{context}.y"),
+            finite_number(coordinates[0], f"{context}.x"),
+            finite_number(coordinates[1], f"{context}.y"),
         ),
     )
 
@@ -140,13 +127,13 @@ def _circumcircle(value: Any, context: str) -> CircumcircleWitness | None:
     center = _list(circle.get("center"), f"{context}.center")
     if len(center) != 2:
         raise ValueError(f"{context}.center must have length 2")
-    radius = _number(circle.get("radius"), f"{context}.radius")
+    radius = finite_number(circle.get("radius"), f"{context}.radius")
     if radius <= 0.0:
         raise ValueError(f"{context}.radius must be positive, got {radius}")
     return CircumcircleWitness(
         center=(
-            _number(center[0], f"{context}.center.x"),
-            _number(center[1], f"{context}.center.y"),
+            finite_number(center[0], f"{context}.center.x"),
+            finite_number(center[1], f"{context}.center.y"),
         ),
         radius=radius,
     )
@@ -179,6 +166,7 @@ def _validate_visual_indices(visual: ValidationVisual, context: str) -> None:
 
 
 def _visual(raw_visual: Any, context: str) -> ValidationVisual:
+    """Check witness references against their local point and simplex lists before rendering."""
     visual = _object(raw_visual, context)
     points = tuple(_point(raw_point, f"{context}.points[{index}]") for index, raw_point in enumerate(_list(visual.get("points"), f"{context}.points")))
     parsed = ValidationVisual(
@@ -196,15 +184,20 @@ def _visual(raw_visual: Any, context: str) -> ValidationVisual:
 
 
 def _case(raw_case: Any, context: str, *, expected_level: int) -> ValidationCase:
+    """Require the next validation level in order and parse its structured witness."""
     case = _object(raw_case, context)
     level = _integer(case.get("level"), f"{context}.level")
     if level != expected_level:
         raise ValueError(f"{context}.level must be {expected_level}, got {level}")
+    status = _string(case.get("status"), f"{context}.status")
+    expected_status = "passed" if level == 0 else "failed_as_expected"
+    if status != expected_status:
+        raise ValueError(f"{context}.status must be {expected_status!r}, got {status!r}")
     return ValidationCase(
         level=level,
         layer=_string(case.get("layer"), f"{context}.layer"),
         title=_string(case.get("title"), f"{context}.title"),
-        status=_string(case.get("status"), f"{context}.status"),
+        status=status,
         public_check=_string(case.get("public_check"), f"{context}.public_check"),
         public_reference=_string(case.get("public_reference"), f"{context}.public_reference"),
         input_summary=_string(case.get("input_summary"), f"{context}.input_summary"),
@@ -216,8 +209,7 @@ def _case(raw_case: Any, context: str, *, expected_level: int) -> ValidationCase
 
 def load_validation_demo(path: Path) -> tuple[ValidationCase, tuple[ValidationCase, ...]]:
     """Parse and validate a complete ``delaunay.validation_demo`` artifact."""
-    with path.open(encoding="utf-8") as handle:
-        artifact = json.load(handle, parse_constant=_reject_json_constant)
+    artifact = read_notebook_json(path)
     root = _object(artifact, str(path))
     if root.get("schema") != "delaunay.validation_demo":
         raise ValueError(f"unexpected validation-demo schema: expected 'delaunay.validation_demo', got {root.get('schema')!r}")

@@ -1,4 +1,10 @@
-# Performance Evidence Data
+# Historical performance evidence policy
+
+This layout was proposed for the [legacy report](../../../performance.md).
+No pair was retained here. The [current report](../../../performance_current.md)
+links to its inputs in [retained runs](../../../performance-runs/).
+
+## Original policy
 
 This directory retains the exact shared Criterion comparison JSON and evidence
 envelope for every artifact-backed report promoted to

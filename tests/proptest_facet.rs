@@ -14,7 +14,7 @@ mod proptest_config;
 
 use delaunay::prelude::construction::{DelaunayTriangulation, TopologyGuarantee};
 use delaunay::prelude::query::*;
-use delaunay::try_vertices_from_points;
+use delaunay::vertices_from_points;
 use proptest::prelude::*;
 use std::collections::HashMap;
 
@@ -43,7 +43,7 @@ macro_rules! test_facet_properties {
                     vertices in prop::collection::vec(
                         prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
                         $min_vertices..=$max_vertices
-                    ).prop_map(|v| try_vertices_from_points(&v).expect("finite point coordinates"))
+                    ).prop_map(|v| vertices_from_points(&v))
                 ) {
                     let dt = DelaunayTriangulation::builder(&vertices)
                         .topology_guarantee(TopologyGuarantee::PLManifold)
@@ -72,7 +72,7 @@ macro_rules! test_facet_properties {
                     vertices in prop::collection::vec(
                         prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
                         $min_vertices..=$max_vertices
-                    ).prop_map(|v| try_vertices_from_points(&v).expect("finite point coordinates"))
+                    ).prop_map(|v| vertices_from_points(&v))
                 ) {
                     let dt = DelaunayTriangulation::builder(&vertices)
                         .topology_guarantee(TopologyGuarantee::PLManifold)
@@ -101,7 +101,7 @@ macro_rules! test_facet_properties {
                     vertices in prop::collection::vec(
                         prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
                         $min_vertices..=$max_vertices
-                    ).prop_map(|v| try_vertices_from_points(&v).expect("finite point coordinates"))
+                    ).prop_map(|v| vertices_from_points(&v))
                 ) {
                     let dt = DelaunayTriangulation::builder(&vertices)
                         .topology_guarantee(TopologyGuarantee::PLManifold)
@@ -126,7 +126,7 @@ macro_rules! test_facet_properties {
                     vertices in prop::collection::vec(
                         prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
                         $min_vertices..=$max_vertices
-                    ).prop_map(|v| try_vertices_from_points(&v).expect("finite point coordinates"))
+                    ).prop_map(|v| vertices_from_points(&v))
                 ) {
                     let dt = DelaunayTriangulation::builder(&vertices)
                         .topology_guarantee(TopologyGuarantee::PLManifold)
@@ -170,7 +170,7 @@ macro_rules! test_facet_multiplicity {
                     vertices in prop::collection::vec(
                         prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
                         $min_vertices..=$max_vertices
-                    ).prop_map(|v| try_vertices_from_points(&v).expect("finite point coordinates"))
+                    ).prop_map(|v| vertices_from_points(&v))
                 ) {
                     let dt = DelaunayTriangulation::builder(&vertices)
                         .topology_guarantee(TopologyGuarantee::PLManifold)

@@ -559,7 +559,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::simplex::Simplex;
     use crate::core::tds::Tds;
     use crate::geometry::kernel::FastKernel;
     use crate::topology::traits::global_topology_model::GlobalTopologyModelError;

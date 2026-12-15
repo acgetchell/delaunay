@@ -9,5 +9,5 @@ msrv = "1.100.1"
 # not lint levels.
 
 # serde_derive and thiserror-impl require syn 3, while stable zerocopy-derive
-# still requires syn 2 through Criterion and proptest.
+# still requires syn 2 via zerocopy and half in the ciborium dependency tree.
 allowed-duplicate-crates = [ "syn" ]

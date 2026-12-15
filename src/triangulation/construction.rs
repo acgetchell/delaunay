@@ -19,9 +19,7 @@ use crate::core::tds::{
     SimplexKey, Tds, TdsConstructionError, TdsDraft, TdsDraftError, TdsDraftInsertionError,
     TdsError, VertexKey,
 };
-use crate::core::traits::data_type::DataType;
 use crate::core::vertex::Vertex;
-use crate::geometry::kernel::Kernel;
 use crate::geometry::point::Point;
 use crate::geometry::predicates::Orientation;
 use crate::geometry::robust_predicates::robust_orientation;
@@ -34,6 +32,7 @@ use crate::triangulation::realization::TriangulationRealizationValidationError;
 use crate::triangulation::validation::TriangulationValidationError;
 use crate::validation::DelaunayTriangulationValidationError;
 use crate::validation_report::InvariantError;
+use std::fmt;
 use thiserror::Error;
 
 /// Classifies the construction phase that failed final Levels 1–3 validation.
@@ -53,8 +52,8 @@ pub enum FinalTopologyValidationContext {
     RandomGeneration,
 }
 
-impl std::fmt::Display for FinalTopologyValidationContext {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for FinalTopologyValidationContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ConstructionFinalize => {
                 f.write_str("topology validation failed after construction")
@@ -84,8 +83,8 @@ pub enum FinalDelaunayValidationContext {
     PeriodicQuotientDelaunay,
 }
 
-impl std::fmt::Display for FinalDelaunayValidationContext {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for FinalDelaunayValidationContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ConstructionFinalize => {
                 f.write_str("Delaunay validation failed after construction")
@@ -580,9 +579,7 @@ pub enum TriangulationConstructionError {
 
 impl<K, U, V, const D: usize> Triangulation<K, U, V, D>
 where
-    K: Kernel<D, Scalar = f64>,
-    U: DataType,
-    V: DataType,
+    U: Clone,
 {
     /// Build initial D-simplex from D+1 vertices with degeneracy validation.
     ///
@@ -702,7 +699,7 @@ where
         let mut draft = TdsDraft::new();
         let mut vertex_keys = SmallBuffer::<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE>::new();
         for vertex in vertices {
-            let vkey = draft.insert_vertex(*vertex)?;
+            let vkey = draft.insert_vertex(vertex.clone())?;
             vertex_keys.push(vkey);
         }
 
@@ -751,7 +748,7 @@ mod tests {
     use crate::core::simplex::NeighborSlot;
     use crate::core::tds::TriangulationConstructionState;
     use crate::geometry::kernel::FastKernel;
-    use crate::geometry::traits::coordinate::{CoordinateValidationError, InvalidCoordinateValue};
+    use crate::geometry::traits::coordinate::InvalidCoordinateValue;
     use crate::vertex;
     use std::assert_matches;
 

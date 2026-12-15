@@ -17,10 +17,13 @@
 //!   TDS validation before returning the value.
 //!
 //! Downstream crates should normally use `Serialize`/`Deserialize` on `Tds<U, V, D>`
-//! instead of the crate-private records. That path preserves vertex payloads
-//! (`U`) and simplex payloads (`V`) whenever those types satisfy the crate's data
-//! serialization bounds, while keeping `VertexKey` and `SimplexKey` out of the
-//! durable format. Semantic reconstruction failures remain available through
+//! instead of the crate-private records. Slotmap keys stay out of the durable
+//! format. Vertex and simplex payloads must round-trip through the selected
+//! codec. Serde bounds alone do not guarantee this. For example, JSON encodes
+//! both `Some(())` and `None` as null inside a present `Option<()>` payload.
+//! Use distinct tagged variants such as `enum State { Missing, Present }`
+//! with `#[serde(tag = "state")]` to preserve the distinction.
+//! Semantic reconstruction failures remain available through
 //! [`TdsSnapshotError`] when a higher-level persistence boundary needs typed
 //! diagnostics. The raw snapshot shape is serde-backed today, but its role is a
 //! persistence boundary rather than a serde-specific domain model.
@@ -56,6 +59,10 @@ use std::{
     ops::{Deref, DerefMut},
     sync::{Arc, atomic::AtomicU64},
 };
+
+/// Ciborium's reader allows 256 nested containers. Reserve eight for the
+/// snapshot, entity sequence, record, payload wrapper and codec framing.
+pub(crate) const MAX_CBOR_PAYLOAD_DEPTH: usize = 248;
 
 // =============================================================================
 // SNAPSHOT ERROR TYPES

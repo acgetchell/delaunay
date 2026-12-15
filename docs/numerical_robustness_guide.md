@@ -36,8 +36,8 @@ coordinate model/API rather than as arbitrary scalar genericity.
 
 Orientation and insphere predicates use staged evaluation:
 
-1. **Certified fast filters** — orientation uses
-   `la_stack::Matrix::det_direct_with_errbound()` for matrices of size at most 4.
+1. **Certified fast filters** — orientation calls `la_stack::Matrix::det_sign_exact()`
+   once. It filters homogeneous matrices up to order four internally.
    Relative in-sphere construction uses `la_stack::Interval` to enclose coordinate
    differences and squared norms before rounding can lose information, then
    `IntervalMatrix::det_sign()` for matrices of size at most 7 (D ≤ 6).
@@ -50,19 +50,22 @@ Orientation and insphere predicates use staged evaluation:
    matrix to `la_stack::RationalMatrix::det_sign`. This distinction matters:
    sending already-rounded `f64` differences or squared norms to an exact
    determinant would only compute the exact sign of the wrong matrix.
-3. **Exact degeneracy and kernel policy** — exact zero produces
-   `BOUNDARY` / `DEGENERATE`; `AdaptiveKernel` applies deterministic Simulation
-   of Simplicity (SoS) tie-breaking to those finite degeneracies through D ≤ 6.
-   Invalid inputs and failed computations produce typed errors, not degeneracy
-   classifications. Only `robust_insphere` has the unsupported-dimension
-   distance fallback described below; that fallback can also return an error.
+3. **Exact ties and kernel policy** — `simplex_orientation` and `robust_orientation` report
+   `DEGENERATE` for zero orientation. For a nondegenerate simplex, an exactly cospherical query
+   gives `BOUNDARY` before symbolic tie-breaking.
 
-This applies to `simplex_orientation`, `insphere`, `insphere_lifted`, `robust_orientation`,
-and `robust_insphere`.
+A zero-orientation simplex has no unique circumsphere. For a nonvertex query, `insphere` and
+`insphere_lifted` return a typed `DegenerateSimplex` error, which `FastKernel` propagates.
+Only `insphere` short-circuits a vertex query to `BOUNDARY` before the orientation check.
+`robust_insphere` conservatively reports `BOUNDARY` on zero orientation and has the
+unsupported-dimension distance fallback described below. `AdaptiveKernel` breaks ties
+with deterministic Simulation of Simplicity (SoS) in dimensions 1 through 6.
+Invalid inputs and failed computations retain their typed errors.
 
-The fast-filter analysis follows Shewchuk [1], exact determinant signs use the
-Bareiss algorithm [6], and symbolic tie-breaking follows Edelsbrunner and
-Mücke [7]. The numbered entries are maintained in
+The fast-filter analysis follows Shewchuk [1]. For orientation, la-stack
+uses direct integer expansion through matrix order four and Bareiss
+elimination [6] for larger orders. Symbolic tie-breaking follows Edelsbrunner
+and Mücke [7]. The numbered entries are maintained in
 [`REFERENCES.md`](../REFERENCES.md#inline-citation-keys).
 
 **Dimension limits:** the stack-allocated matrix dispatch supports up to 7×7 matrices
@@ -98,7 +101,7 @@ Most users won't call these functions directly; instead, select a kernel.
 Kernels control which predicate implementations are used by the triangulation algorithms:
 
 - `AdaptiveKernel<T>` **(default)**: provably correct predicates with zero configuration
-  in the supported exact dimensions. Uses exact arithmetic (fast filter + Bareiss)
+  in the supported exact dimensions. Uses filtered-exact arithmetic
   for orientation and insphere, and adds Simulation of Simplicity (`SoS`) so
   degenerate ties are broken deterministically. Orientation and insphere queries
   return ±1 rather than 0 for finite ordered inputs, including repeated
@@ -214,12 +217,12 @@ do so will re-introduce order-dependent SoS behavior.
 Incremental insertion is transactional: if an insertion attempt fails, the triangulation is
 rolled back to the pre-insertion state.
 
-Some geometric degeneracies are retryable via a small deterministic perturbation with
-**progressive magnitude**: each retry multiplies the perturbation by ×10, spanning
-several orders of magnitude across the retry budget. The base magnitude is
-scale-invariant — it is proportional to the local feature size (nearest-vertex distance)
-and uses ≈√machine_epsilon as the base factor (`1e-8` for `f64`).
-With the default 3 retries, the ladder is:
+Retryable insertion failures use a deterministic signed displacement. The local scale is the
+nearest vertex distance in the hint simplex when available, otherwise the nearest distance
+across all vertices. With no candidates it defaults to 1.0. The scale has a floor of `1e-15`.
+
+Each retry multiplies the base magnitude by ten. For zero-based axis `i`, multiply the
+magnitude by `i + 1` and apply the deterministic sign. The default base magnitudes are
 
 - attempt 1: `1e-7 × local_scale`
 - attempt 2: `1e-6 × local_scale`
@@ -303,18 +306,18 @@ Forming the system first in `f64` and passing it to an exact solver is
 insufficient because cancellation may already have erased the affine offset the
 solver is meant to recover.
 
-`la-stack` owns denominator clearing, fraction-free Bareiss elimination,
-pivoting, and exact singularity diagnostics. Delaunay owns geometric matrix
-construction and semantic predicate interpretation. Runtime-selected exact LP
-bases use the same rational-input backend through matrix order 10, covering
-the `D + 2` systems needed by standalone simplex-intersection queries through
-geometric dimension 8. This is separate from the built-in exact-predicate and
-SoS contract, which remains D ≤ 6. Provisional LP basis
-navigation may use rounded floating-point values; certification always solves
-the original rational system. Exact arithmetic remains temporary geometric or
-LP state and is not stored in triangulation owners or public certificates.
+See [upstream integration](dev/upstream_integration.md#numerical-operations)
+for the division of work between geometric construction and exact arithmetic.
 
 ### Certified simplex-intersection separation
+
+Standalone simplex-intersection queries support geometric dimensions through
+D = 8. Their linear programs (LPs) use exact rational systems of order
+up to `D + 2`, reaching order 10. Built-in exact predicates and SoS remain limited
+to D ≤ 6. Provisional LP basis selection may use rounded floating-point
+values. Certification always solves the original rational system. Exact
+arithmetic stays in temporary geometric or LP state. Triangulations and
+public certificates store no exact arithmetic state.
 
 Level 4 shared-vertex separation uses
 `la_stack::Vector::dot_with_errbound` on the original coordinates. It reuses
@@ -322,8 +325,6 @@ the shared vertex's certified projection and outward interval thresholds to
 prove that each non-shared projection clears the unit dual margin. No coordinate
 difference is rounded before certification. Equality, an overlapping bound,
 an unavailable certificate, or a range error continues to exact certification.
-Axis construction, shared labels, and intersection witnesses remain geometric
-responsibilities in Delaunay.
 
 ## Duplicate vertex handling
 
@@ -369,12 +370,14 @@ See `order_vertices_hilbert` (called from `order_vertices_by_strategy`) in
 ### Layer 2: Per-insertion duplicate coordinate check
 
 Every call to `insert_transactional` checks the incoming vertex against existing
-vertices before attempting insertion. When a hash-grid spatial index is
-available and its simplex size covers the current tolerance, this is an amortized
-local lookup; otherwise it falls back to a linear scan.
+vertices before attempting insertion. A local lookup requires a hash grid whose
+cell size covers the tolerance and whose neighboring cells cover all candidates
+even after rounding. If either check fails or the index is unavailable, insertion
+scans every existing vertex.
 
-The check uses a scale-aware **distance** tolerance, not a fixed squared-distance
-threshold. For `f64`, the relative factor is `1e-10`.
+Insertion rejects distances at or below the tolerance. Epsilon preprocessing
+uses the strict comparison `distance < epsilon`. For `f64`, the relative factor
+for insertion is `1e-10`.
 The actual tolerance is estimated from a nearby simplex span or local feature
 scale, with a small ULP-scaled floor for translated coordinate systems. The
 comparison is overflow-safe: it compares squared distances against

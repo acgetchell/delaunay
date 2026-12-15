@@ -303,6 +303,7 @@ when its link proof cannot be re-established. General high-dimensional fan
 deletion has the same proof limitation. Serialization also rejects present
 payloads containing CBOR null/unit values, whose nested `Option` states cannot
 all be distinguished by that codec; use explicitly tagged payload enums.
+Both checkpoint writers allow at most 248 nested payload containers, including maps, arrays and CBOR tags.
 Absent entity payloads are supported. `DelaunayRefinementBuilder` remains the
 consuming, explicit boundary for subsequent Level 5 certification or repair.
 
@@ -483,8 +484,9 @@ boundaries:
   checks nor repairs Level 5 and avoids a rollback snapshot.
 - Explicit `.canonicalizing()` mode may normalize geometric orientation before
   the same final Levels 3–4 proof. That successful transformation may change
-  simplex ordering and generation. A storage-linear TDS snapshot makes the
-  mutation failure-atomic. Both modes return `TriangulationBuildFailure` with
+  simplex ordering and generation. A journal records structural changes so
+  rollback preserves the original payloads without cloning them.
+  Both modes return `TriangulationBuildFailure` with
   the exact input TDS if publication fails. Orientation normalization preserves
   `TriangulationRealizationValidationError` through
   `InsertionError::OrientationValidationFailed`, including predicate and
@@ -541,9 +543,9 @@ predicate family before reuse.
 - **Toroidal image quotient.** The image cover supplies candidates. The
   quotient pairs lifted facets by translation-normalized signatures and proves
   its own topology and lifted realization through `TriangulationBuilder`.
-  Image-quotient provenance records how it was built. The same refinement
-  terminal checks quotient flip predicates in the lifted chart before
-  returning `DelaunayTriangulation`.
+  The refinement terminal checks each lifted simplex against the nearest
+  periodic images of the vertices using an exact empty-circumsphere test
+  before returning `DelaunayTriangulation`.
 - **Spherical prototype (`S^2` and `S^3`).** `SphericalDelaunayBuilder`
   establishes point and simplex validity, closed intrinsic manifold topology,
   and nondegenerate center-separated simplices from the ambient convex hull.
@@ -1193,11 +1195,12 @@ enough for future regular, weighted, Gabriel, alpha, constrained, or related pre
 
 ### What It Checks
 
-- **Delaunay property**: Euclidean owners are verified against the global
-  empty-circumsphere condition, with local flip predicates (k=2/k=3 and
-  inverses) serving as a fast sufficient certificate when they reach their
-  stronger normal form; non-Euclidean owners use topology-aware local predicates
-- Uses geometric predicates from the kernel (`insphere` test)
+- **Euclidean owners** can certify a complete point set with robust local flip predicates. If the
+  certificate fails or connectivity lacks that provenance, Level 5 checks the global empty-circumsphere
+  condition exactly. The separate `verify_via_flip_predicates()` diagnostic uses the owner's kernel.
+- **Toroidal owners** use an exact periodic scan. For each lifted simplex, compute its circumcenter and
+  check the nearest lattice image of every quotient vertex, including other images of simplex vertices.
+  A point strictly inside the circumsphere fails the check. Exact ties are allowed.
 - **Spherical prototype**: `SphericalDelaunayTriangulation` keeps Level 5 Geometric Predicates
   backend-specific. Its `S^2`/`S^3` path checks the spherical empty-cap
   condition by requiring each simplex to be an ambient supporting hull facet in
@@ -1246,6 +1249,7 @@ tests and diagnostics.
 ### Complexity
 
 - **Time**:
+  - For toroidal owners, all four APIs below spend O(simplices × vertices) on Level 5 at fixed dimension.
   - `DelaunayTriangulation::is_valid_delaunay()` (Level 5 only): O(simplices) when the local
     certificate succeeds; O(simplices × vertices) for the exact Euclidean fallback.
   - `DelaunayTriangulation::validate()` (Levels 1–5): Levels 1-4 plus the same certified Level 5 path.
@@ -1346,6 +1350,7 @@ Start: Do you need to validate?
 - The O(simplices × vertices) empty-circumsphere path is the Euclidean fallback
   when connectivity lacks complete-point-set provenance or the stronger local
   flip-normal-form check fails or is inconclusive.
+  Toroidal owners always use the periodic scan at that cost.
 
 In practice, `DelaunayTriangulation::validate()` is usually dominated by Level 3 Intrinsic PL Topology work or
 Level 4 pairwise realization checks, depending on mesh size and overlap candidates.
@@ -1522,9 +1527,9 @@ PL-manifold + `ExactPredicates`).
 | 3 | `Triangulation::validate()` | `triangulation` | Levels 1–2 plus face enumeration and link checks |
 | 4 | `Triangulation::is_valid_realization()` | `triangulation` | O(simplices² × f(D)) |
 | 4 | `Triangulation::validate_realization()` | `triangulation` | Levels 1–3 plus O(simplices² × f(D)) |
-| 5 | `DelaunayTriangulation::is_valid_delaunay()` | `delaunay` | O(simplices) certified fast path; O(simplices × vertices) fallback |
-| 5 | `DelaunayTriangulation::validate()` | `delaunay` | Levels 1-4 + certified fast path or exact fallback |
-| — | `DelaunayTriangulation::validation_report()` | `delaunay` | Levels 1-4 + O(simplices) certified fast path; O(simplices × vertices) fallback |
+| 5 | `DelaunayTriangulation::is_valid_delaunay()` | `delaunay` | O(simplices) Euclidean certificate or O(simplices × vertices) fallback or toroidal scan |
+| 5 | `DelaunayTriangulation::validate()` | `delaunay` | Levels 1-4 + Euclidean certificate, exact fallback or toroidal scan |
+| — | `DelaunayTriangulation::validation_report()` | `delaunay` | Levels 1–4 plus the same Level 5 costs |
 
 ---
 

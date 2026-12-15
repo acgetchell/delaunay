@@ -20,7 +20,7 @@ use delaunay::prelude::construction::{
 use delaunay::prelude::geometry::{
     AdaptiveKernel, ExactPredicates, FastKernel, Kernel, Point, RobustKernel,
 };
-use delaunay::{try_vertices_from_points, vertex};
+use delaunay::{vertex, vertices_from_points};
 use proptest::prelude::*;
 use std::collections::{BTreeSet, HashMap};
 
@@ -69,7 +69,7 @@ fn axis_aligned_simplex_vertices<const D: usize>(
         points.push(Point::try_new(coordinates).expect("finite point coordinates"));
     }
 
-    try_vertices_from_points(&points).expect("finite point coordinates")
+    vertices_from_points(&points)
 }
 
 /// Places a vertex strictly inside the generated axis-aligned simplex.

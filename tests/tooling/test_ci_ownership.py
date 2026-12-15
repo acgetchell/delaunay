@@ -63,7 +63,7 @@ def test_remote_subsets_preserve_every_local_validator() -> None:
         "bench-compile",
         "examples",
     } <= native
-    assert {"semgrep-test", "fmt-check", "yaml-fmt-check", "markdown-check"} <= portable
+    assert {"semgrep-validate", "semgrep-test", "fmt-check", "yaml-fmt-check", "markdown-check"} <= portable
 
 
 def test_native_tooling_failures_surface_before_scientific_test_buckets() -> None:
@@ -72,9 +72,9 @@ def test_native_tooling_failures_surface_before_scientific_test_buckets() -> Non
     assert commands.index("uv run --locked --no-sync pytest") < commands.index("cargo nextest run")
 
 
-@pytest.mark.parametrize("failure", [False, True])
+@pytest.mark.parametrize(("options", "failure"), [([], False), ([], True), (["--recover-run", "31"], False), (["--resume-fetch", "31"], False)])
 def test_release_benchmark_dispatch_forwards_one_literal_tag(
-    tmp_path: Path, native_console_scripts: Callable[[Path, str, dict[str, str]], Path], *, failure: bool
+    tmp_path: Path, native_console_scripts: Callable[[Path, str, dict[str, str]], Path], options: list[str], *, failure: bool
 ) -> None:
     """Exercise actual recipe forwarding into the shared release controller without shell interpolation."""
     tag = "v0.9.0 $(touch SHOULD_NOT_EXIST); 'literal'"
@@ -87,16 +87,17 @@ def test_release_benchmark_dispatch_forwards_one_literal_tag(
         '    return int(os.environ["DISPATCH_EXIT"])\n',
         {"just": "main"},
     )
-    (tmp_path / "justfile").write_text(f"import '{(ROOT / 'justfile').as_posix()}'\n", encoding="utf-8")
+    shutil.copyfile(ROOT / "justfile", tmp_path / "justfile")
+    shutil.copytree(ROOT / "just", tmp_path / "just")
     result = run_command(
         resolve_executable("just", cwd=ROOT),
-        ["release-benchmarks", tag],
+        ["release-benchmarks", tag, *options],
         cwd=tmp_path,
         env=os.environ | {"PATH": f"{outside}{os.pathsep}{os.environ['PATH']}", "ARGUMENTS": str(arguments), "DISPATCH_EXIT": "17" if failure else "0"},
         check=False,
     )
     assert result.returncode == (17 if failure else 0), result.stderr
-    assert json.loads(arguments.read_bytes())[1:] == ["_release-controller", "release", "workflow", "benchmarks", tag]
+    assert json.loads(arguments.read_bytes())[1:] == ["_release-controller", "release", "workflow", "benchmarks", tag, *options]
     assert not (tmp_path / "SHOULD_NOT_EXIST").exists()
 
 
@@ -209,9 +210,12 @@ def test_portable_setup_matches_the_managed_checks() -> None:
         f"toolchain sync {cargo_tools}",
         "toolchain run --tool cargo -- rustup component add rustfmt",
         "sync --locked --managed-python --group dev",
-        "semgrep setup",
         f"toolchain export {cargo_tools} --tool dprint --tool rumdl",
     ]
+    scanner = steps["Verify the locked Semgrep scanner"]
+    assert "if" not in scanner
+    assert shlex.split(scanner["run"])[:-1] == ["uv", "run", "--locked", "--no-sync", "--no-python-downloads", "python", "-I", "-c"]
+    run_command("bash", ["-euc", scanner["run"]], cwd=ROOT)
 
 
 @pytest.mark.parametrize(("runner_os", "fallback"), [("Windows", "false"), ("Linux", "unset")])

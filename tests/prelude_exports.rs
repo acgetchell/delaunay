@@ -10,7 +10,9 @@
     reason = "tests preserve typed construction, repair, and delaunayize errors"
 )]
 
-use std::{assert_matches, error::Error, iter, mem::size_of, num::NonZeroUsize};
+use std::{
+    assert_matches, collections::HashSet, error::Error, iter, mem::size_of, num::NonZeroUsize,
+};
 
 use approx::{abs_diff_eq, assert_relative_eq};
 use slotmap::KeyData;
@@ -73,8 +75,8 @@ use delaunay::prelude::construction::{
     SphericalDelaunayValidationError, SphericalSimplex, SphericalSimplexError,
     SphericalValidationLayer, TopologyGuarantee, ToroidalDomain as ConstructionToroidalDomain,
     TriangulationRealizationValidationError as ConstructionTriangulationRealizationValidationError,
-    Vertex, VertexValidationError,
-    try_vertices_from_points as construction_try_vertices_from_points, vertex,
+    Vertex, VertexValidationError, vertex,
+    vertices_from_points as construction_vertices_from_points,
 };
 use delaunay::prelude::delaunayize::{
     DelaunayRefinementBuilder,
@@ -216,7 +218,6 @@ use delaunay::prelude::triangulation::{
     ValidationConfigurationError as TriangulationValidationConfigurationError,
     ValidationPolicy as TriangulationValidationPolicy, vertex as triangulation_vertex,
 };
-use delaunay::prelude::try_vertices_from_points as prelude_try_vertices_from_points;
 use delaunay::prelude::validation::InvariantError;
 use delaunay::prelude::validation::{
     DelaunayValidationError as FocusedDelaunayValidationError,
@@ -233,6 +234,7 @@ use delaunay::prelude::validation::{
     delaunay_violation_report as focused_delaunay_violation_report,
     find_delaunay_violations as focused_find_delaunay_violations,
 };
+use delaunay::prelude::vertices_from_points as prelude_vertices_from_points;
 use delaunay::prelude::{
     ConstructionStatistics as RootPreludeConstructionStatistics,
     CoordinateRange as RootCoordinateRange, DelaunayError as RootDelaunayError,
@@ -315,6 +317,10 @@ use delaunay::{
     DelaunayIncrementalBuilder as RootDelaunayIncrementalBuilder,
     DelaunayIncrementalBuilderError as RootDelaunayIncrementalBuilderError,
 };
+use delaunay::{
+    prelude, prelude::query as focused, query, vertices_from_points as root_vertices_from_points,
+};
+
 #[derive(Debug, thiserror::Error)]
 enum RootApiExportTestError {
     #[error(transparent)]
@@ -335,6 +341,8 @@ enum RootApiExportTestError {
 
 #[derive(Debug, thiserror::Error)]
 enum PreludeExportTestError {
+    #[error(transparent)]
+    FlipKind(#[from] delaunay::prelude::pachner::BistellarFlipKindError),
     #[error(transparent)]
     CoordinateRange(#[from] CoordinateRangeError),
     #[error(transparent)]
@@ -440,9 +448,6 @@ impl From<InvalidCoordinateValue> for PreludeExportTestError {
 /// Proves the direct flips module keeps the expert trait bound available.
 const fn assert_bistellar_flips(_: &impl BistellarFlips<3, VertexData = ()>) {}
 
-/// Proves the root flips module exports the same public trait bound.
-const fn assert_root_bistellar_flips(_: &impl BistellarFlips<3, VertexData = ()>) {}
-
 /// Proves explicit topology edits are available on kernel-backed triangulations.
 const fn assert_bistellar_flips_for_kernel<T: BistellarFlips<2, VertexData = ()>>() {}
 
@@ -508,10 +513,7 @@ fn assert_pachner_prelude_exports(
     let proposal = dt.propose_pachner(pachner_move)?;
     assert_eq!(proposal.owner_id(), &dt.topology_owner_id());
     let feasibility = proposal.can_attempt_on(dt)?;
-    assert_eq!(
-        feasibility.kind,
-        PachnerBistellarFlipKind::try_k1(3).expect("3D k=1 move kind should be valid")
-    );
+    assert_eq!(feasibility.kind, PachnerBistellarFlipKind::try_k1(3)?);
     assert!(feasibility.inserted_face_vertices.is_none());
     Ok(())
 }
@@ -826,7 +828,7 @@ fn query_preludes_export_simplex_data_fill_error() -> Result<(), PreludeExportTe
     let mut dt = DelaunayTriangulationBuilder::new(&vertices)
         .simplex_data_type::<usize>()
         .build()?;
-    let data: ScopedSimplexSecondaryMap<usize> = ScopedSimplexSecondaryMap::new();
+    let data: ScopedSimplexSecondaryMap<(Uuid, usize)> = ScopedSimplexSecondaryMap::new();
 
     let err = dt
         .try_fill_simplex_data_from(&data)
@@ -1325,13 +1327,45 @@ fn root_exports_cover_flattened_public_api() -> Result<(), RootApiExportTestErro
         RootVisualizationSchema
     );
     assert_bistellar_flips(dt.as_triangulation());
-    assert_root_bistellar_flips(dt.as_triangulation());
 
     let result = ModuleDelaunayRefinementBuilder::new(dt.into_triangulation())
         .repair_by_flips()
         .build()
         .map_err(delaunay::RefinementError::into_reason)?;
     assert!(!result.outcome.used_fallback_rebuild);
+    Ok(())
+}
+
+#[test]
+fn query_exports_cover_jaccard_comparisons() -> Result<(), focused::JaccardComputationError> {
+    let cases = [
+        (HashSet::from([1, 2]), HashSet::from([2]), 0.5, 0.5),
+        (HashSet::from([1, 2, 3]), HashSet::from([3, 4]), 0.25, 0.75),
+    ];
+    for (a, b, overlap, separation) in cases {
+        for index in [
+            query::jaccard_index,
+            focused::jaccard_index,
+            prelude::jaccard_index,
+        ] {
+            assert_relative_eq!(index(&a, &b)?, overlap, epsilon = f64::EPSILON);
+        }
+        for distance in [
+            query::jaccard_distance,
+            focused::jaccard_distance,
+            prelude::jaccard_distance,
+        ] {
+            assert_relative_eq!(distance(&a, &b)?, separation, epsilon = f64::EPSILON);
+        }
+        for report in [
+            query::format_jaccard_report,
+            focused::format_jaccard_report,
+            prelude::format_jaccard_report,
+        ] {
+            let text = report(&a, &b, "left", "right")?;
+            assert!(text.contains("left") && text.contains("right"));
+        }
+    }
     Ok(())
 }
 
@@ -1354,10 +1388,6 @@ fn flip_exports_cover_orientation_check_stage() {
     assert_matches!(
         RootFlipOrientationCheckStage::AfterTrialMutation,
         RootFlipOrientationCheckStage::AfterTrialMutation
-    );
-    assert_matches!(
-        DirectFlipOrientationCheckStage::BeforeMutation,
-        DirectFlipOrientationCheckStage::BeforeMutation
     );
 }
 
@@ -1719,12 +1749,18 @@ fn query_preludes_cover_borrowed_adjacency_view() -> Result<(), PreludeExportTes
     let facade_neighbors: QueryFacadeSimplexNeighborIndex<'_> =
         dt.build_simplex_neighbor_index()?;
     let root_neighbors: RootSimplexNeighborIndex<'_> = dt.build_simplex_neighbor_index()?;
-    let Some((vertex_key, _)) = dt.vertices().next() else {
-        panic!("the tetrahedron fixture must expose its vertices");
-    };
-    let Some((simplex_key, _)) = dt.simplices().next() else {
-        panic!("the tetrahedron fixture must expose its simplex");
-    };
+    let (vertex_key, _) = dt
+        .vertices()
+        .next()
+        .ok_or(PreludeExportTestError::MissingFixture {
+            context: "tetrahedron vertex",
+        })?;
+    let (simplex_key, _) = dt
+        .simplices()
+        .next()
+        .ok_or(PreludeExportTestError::MissingFixture {
+            context: "tetrahedron simplex",
+        })?;
 
     assert_eq!(query_adjacency.number_of_edges(), 6);
     assert_eq!(
@@ -1980,9 +2016,10 @@ fn generator_prelude_covers_validated_coordinate_ranges() -> Result<(), PreludeE
     let _ = builder;
     let invalid_builder =
         RandomTriangulationBuilder::<2>::try_new(NonZeroUsize::MIN, (-1.0_f64, 1.0));
-    let Err(RandomTriangulationBuilderError::PointCount { .. }) = invalid_builder else {
-        panic!("expected RandomTriangulationBuilderError::PointCount");
-    };
+    assert_matches!(
+        invalid_builder.err(),
+        Some(RandomTriangulationBuilderError::PointCount { .. })
+    );
 
     let root_range = RootCoordinateRange::try_new(-1.0_f64, 1.0)?;
     assert_relative_eq!(root_range.bounds().0, -1.0, epsilon = f64::EPSILON);
@@ -1997,6 +2034,21 @@ fn generator_prelude_covers_validated_coordinate_ranges() -> Result<(), PreludeE
         InvalidPositiveScalar::NonPositive { value: 0.0 }
     );
     Ok(())
+}
+
+fn explicit_validation_error(
+    error: DelaunayTriangulationConstructionError,
+) -> Result<TdsError, PreludeExportTestError> {
+    let DelaunayTriangulationConstructionError::ExplicitConstruction {
+        source: ExplicitConstructionError::TdsAssembly { source },
+    } = error
+    else {
+        return Err(error.into());
+    };
+    match *source {
+        TdsConstructionError::ValidationError { source } => Ok(source),
+        other => Err(other.into()),
+    }
 }
 
 #[test]
@@ -2014,21 +2066,7 @@ fn construction_prelude_covers_explicit_tds_preflight_errors() -> Result<(), Pre
     )?
     .build()
     .expect_err("duplicate explicit topology should fail TDS assembly");
-    let DelaunayTriangulationConstructionError::ExplicitConstruction {
-        source:
-            ExplicitConstructionError::TdsAssembly {
-                source: duplicate_source,
-            },
-    } = duplicate_error
-    else {
-        panic!("expected explicit TDS assembly error");
-    };
-    let TdsConstructionError::ValidationError {
-        source: explicit_duplicate,
-    } = *duplicate_source
-    else {
-        panic!("expected TDS validation source");
-    };
+    let explicit_duplicate = explicit_validation_error(duplicate_error)?;
     assert_matches!(
         explicit_duplicate,
         TdsError::DuplicateExplicitSimplices {
@@ -2053,21 +2091,7 @@ fn construction_prelude_covers_explicit_tds_preflight_errors() -> Result<(), Pre
     )?
     .build()
     .expect_err("overshared explicit topology should fail TDS assembly");
-    let DelaunayTriangulationConstructionError::ExplicitConstruction {
-        source:
-            ExplicitConstructionError::TdsAssembly {
-                source: overshared_source,
-            },
-    } = overshared_error
-    else {
-        panic!("expected explicit TDS assembly error");
-    };
-    let TdsConstructionError::ValidationError {
-        source: explicit_facet_sharing,
-    } = *overshared_source
-    else {
-        panic!("expected TDS validation source");
-    };
+    let explicit_facet_sharing = explicit_validation_error(overshared_error)?;
     assert_matches!(
         explicit_facet_sharing,
         TdsError::ExplicitFacetSharingViolation {
@@ -2680,14 +2704,30 @@ fn triangulation_prelude_covers_generic_layer() -> Result<(), PreludeExportTestE
 }
 
 #[test]
-fn construction_prelude_covers_random_point_generation_failure_variant()
--> Result<(), PreludeExportTestError> {
-    let points = [Point::try_new([0.0, 0.0])?, Point::try_new([1.0, 0.0])?];
-    let root_prelude_vertices = prelude_try_vertices_from_points(&points)?;
-    let construction_prelude_vertices = construction_try_vertices_from_points(&points)?;
-    assert_eq!(root_prelude_vertices.len(), 2);
-    assert_eq!(construction_prelude_vertices.len(), 2);
+fn vertices_from_points_preserves_validated_points() -> Result<(), PreludeExportTestError> {
+    let point = Point::try_new([f64::from_bits(1), -0.0])?;
+    let points = [point, Point::try_new([f64::MAX, -1.0])?, point];
+    let root_prelude_vertices = prelude_vertices_from_points(&points);
+    let construction_prelude_vertices = construction_vertices_from_points(&points);
+    let mut ids = HashSet::new();
+    for vertices in [root_prelude_vertices, construction_prelude_vertices] {
+        assert_eq!(vertices.len(), points.len());
+        for (vertex, expected) in vertices.iter().zip(points) {
+            assert_eq!(
+                vertex.point().coords().map(f64::to_bits),
+                expected.coords().map(f64::to_bits)
+            );
+            assert!(ids.insert(vertex.uuid()));
+            assert!(vertex.data().is_none());
+            assert!(vertex.incident_simplex().is_none());
+        }
+    }
+    assert_eq!(root_vertices_from_points::<2>(&[]), []);
+    Ok(())
+}
 
+#[test]
+fn construction_prelude_covers_random_point_generation_failure_variant() {
     let width_overflow = GeneratorRandomPointGenerationError::CoordinateRangeWidthOverflow {
         min: -f64::MAX,
         max: f64::MAX,
@@ -2771,8 +2811,6 @@ fn construction_prelude_covers_random_point_generation_failure_variant()
         ConstructionDelaunayTriangulationValidationError::VerificationFailed { source }
             if source.to_string().contains("disconnected the triangulation")
     );
-
-    Ok(())
 }
 
 #[test]

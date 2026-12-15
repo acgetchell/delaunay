@@ -1,8 +1,10 @@
 """Regression tests for validation-notebook witness checks and artifact rendering."""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -21,6 +23,20 @@ from notebook_validation_rendering import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.parametrize(("triangle", "reason"), [((0, 0, 2), "distinct noncollinear"), ((0, 1, 2), "not strictly inside")])
+def test_small_plot_residual_is_not_an_incircle_proof(triangle: tuple[int, ...], reason: str) -> None:
+    case = visual_case(
+        5,
+        ((1.0, 0.0), (1.0 + 2**-40, 2**-20), (1.0 + 2**-40, -(2**-20)), (0.0, 0.0)),
+        (triangle,),
+        highlighted_simplices=frozenset({0}),
+        invalid_points=frozenset({3}),
+        circumcircle=CircumcircleWitness(center=(0.0, 0.0), radius=1.0),
+    )
+    with pytest.raises(ValueError, match=reason):
+        validate_case_visual_invariants(case, 4)
 
 
 def visual_case(  # noqa: PLR0913 - compact builder for varied witness fixtures
@@ -59,9 +75,9 @@ def visual_case(  # noqa: PLR0913 - compact builder for varied witness fixtures
     )
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
+def valid_validation_cases() -> tuple[ValidationCase, ...]:
+    """Return independently valid witness fixtures for all five levels."""
+    return (
         visual_case(1, ((0.0, 0.0), (1.0, 0.0), (0.0, 1.0)), ((0, 1, 2),), invalid_points=frozenset({0})),
         visual_case(
             2,
@@ -89,10 +105,56 @@ def visual_case(  # noqa: PLR0913 - compact builder for varied witness fixtures
             invalid_points=frozenset({3}),
             circumcircle=CircumcircleWitness(center=(0.0, 0.0), radius=1.0),
         ),
-    ],
-)
+    )
+
+
+@pytest.mark.parametrize("case", valid_validation_cases())
 def test_visual_witnesses_cover_all_validation_levels(case: ValidationCase) -> None:
     validate_case_visual_invariants(case, case.level - 1)
+
+
+@pytest.mark.parametrize("triangle", [(0, 0, 2), (0, 1, 2)])
+def test_level_four_requires_distinct_vertices(triangle: tuple[int, ...]) -> None:
+    case = visual_case(4, ((0.0, 0.0), (0.0, 0.0), (1.0, 1.0)), (triangle,), highlighted_simplices=frozenset({0}))
+    with pytest.raises(ValueError, match="three distinct vertices"):
+        validate_case_visual_invariants(case, 3)
+
+
+@pytest.mark.parametrize("radius", [2.0**-40, 2.0**-600, 2.0**600])
+def test_level_five_preserves_scaled_circumcircle_witness(radius: float) -> None:
+    case = visual_case(
+        5,
+        ((radius, 0.0), (0.0, radius), (-radius, 0.0), (0.0, 0.0)),
+        ((0, 1, 2),),
+        highlighted_simplices=frozenset({0}),
+        invalid_points=frozenset({3}),
+        circumcircle=CircumcircleWitness(center=(0.0, 0.0), radius=radius),
+    )
+    validate_case_visual_invariants(case, 4)
+    left, right, _, _ = rendering_module.axes_limits([(radius, 0.0)], ((0.0, 0.0), radius))
+    assert 0.7 < 2 * radius / (right - left) < 0.8
+
+
+def test_level_five_highlight_requires_the_shared_diagonal() -> None:
+    case = visual_case(
+        5,
+        ((0.0, 0.0), (4.0, 0.0), (4.0, 2.0), (1.0, 2.0)),
+        ((0, 1, 2), (0, 2, 3)),
+        highlighted_simplices=frozenset({0}),
+        invalid_points=frozenset({3}),
+        circumcircle=CircumcircleWitness(center=(2.0, 1.0), radius=5.0**0.5),
+    )
+    validate_case_visual_invariants(replace(case, visual=replace(case.visual, highlighted_edges=((0, 2),))), 4)
+    # Both alternative points are strictly inside the circumcircle, but the
+    # second triangle overlaps the first or collapses onto the shared edge.
+    for point in ((3.0, 1.0), (2.0, 1.0)):
+        points = (*case.visual.points[:3], replace(case.visual.points[3], coordinates=point))
+        invalid = replace(case.visual, points=points, highlighted_edges=((0, 2),))
+        with pytest.raises(ValueError, match="shared diagonal"):
+            validate_case_visual_invariants(replace(case, visual=invalid), 4)
+    for edge in ((1, 3), (0, 0), (0, 1)):
+        with pytest.raises(ValueError, match="shared diagonal"):
+            validate_case_visual_invariants(replace(case, visual=replace(case.visual, highlighted_edges=(edge,))), 4)
 
 
 @pytest.mark.parametrize("scale", [2.0**-30, 2.0**-600])
@@ -262,39 +324,6 @@ def test_save_figure_png_writes_only_requested_scratch_path(tmp_path: Path) -> N
     assert set(tmp_path.rglob("validation.png")) == {scratch}
 
 
-def valid_validation_cases() -> tuple[ValidationCase, ...]:
-    """Return independently valid witness fixtures for all five levels."""
-    return (
-        visual_case(1, ((0.0, 0.0), (1.0, 0.0), (0.0, 1.0)), ((0, 1, 2),), invalid_points=frozenset({0})),
-        visual_case(
-            2,
-            ((0.0, 0.0), (1.0, 0.0), (0.0, 1.0)),
-            ((0, 1, 2), (2, 1, 0)),
-            duplicate_simplices=((0, 1, 2),),
-        ),
-        visual_case(
-            3,
-            ((0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (2.0, 2.0)),
-            ((0, 1, 2),),
-            isolated_points=frozenset({3}),
-        ),
-        visual_case(
-            4,
-            ((0.0, 0.0), (1.0, 0.0), (2.0, 0.0)),
-            ((0, 1, 2),),
-            highlighted_simplices=frozenset({0}),
-        ),
-        visual_case(
-            5,
-            ((1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, 0.0)),
-            ((0, 1, 2),),
-            highlighted_simplices=frozenset({0}),
-            invalid_points=frozenset({3}),
-            circumcircle=CircumcircleWitness(center=(0.0, 0.0), radius=1.0),
-        ),
-    )
-
-
 def write_validation_figure_set(directory: Path, marker: bytes, *, obsolete: bool = False) -> None:
     """Write one exact synthetic PNG set with optional obsolete owned output."""
     directory.mkdir(parents=True)
@@ -383,6 +412,30 @@ def test_validation_figure_currentness_cli_accepts_matching_sets(
     assert captured.err == ""
 
 
+def test_figure_lifetime_covers_all_drawing_steps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    backend = MagicMock()
+    monkeypatch.setattr(rendering_module, "_plotting_backend", lambda: backend)
+    cases = valid_validation_cases()
+    target = tmp_path / "figure.png"
+    with pytest.raises(ValueError, match="Levels 1-5"):
+        rendering_module.render_validation_case_figure(replace(cases[0], level=0), target)
+    with pytest.raises(ValueError, match="Levels 1-4"):
+        rendering_module.render_validation_layer_map(cases[-1], target)
+    backend.pyplot.subplots.assert_not_called()
+    figure, axis = MagicMock(), MagicMock()
+    backend.pyplot.subplots.return_value = (figure, axis)
+    axis.set_axis_off.side_effect = RuntimeError("drawing failure")
+    with pytest.raises(RuntimeError, match="drawing failure"):
+        rendering_module.render_validation_hierarchy_figure(target)
+    backend.pyplot.close.assert_called_once_with(figure)
+    backend.pyplot.close.reset_mock()
+    backend.pyplot.subplots.return_value = (figure, axis)
+    monkeypatch.setattr(rendering_module, "draw_visual", MagicMock(side_effect=RuntimeError("drawing failure")))
+    with pytest.raises(RuntimeError, match="drawing failure"):
+        rendering_module.render_validation_case_figure(cases[-1], target)
+    backend.pyplot.close.assert_called_once_with(figure)
+
+
 def test_render_serialization_failure_preserves_previous_complete_sets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A staged render failure cannot change scratch or tracked publications."""
     scratch = tmp_path / "scratch"
@@ -425,6 +478,20 @@ def test_render_validation_figure_set_publishes_exact_scratch_and_tracked_sets(t
     assert rendered == tuple(scratch / name for name in EXPECTED_VALIDATION_FIGURE_NAMES)
     validate_validation_figure_set(scratch)
     validate_validation_figure_set(tracked)
+    for directory in (scratch, tracked):
+        for level, name in enumerate(EXPECTED_VALIDATION_FIGURE_NAMES):
+            assert (directory / name).read_bytes() == PNG_SIGNATURE + (f"level-{level}".encode() if level else b"hierarchy")
+
+
+def test_render_rejects_overlapping_directories_before_writing(tmp_path: Path) -> None:
+    parent = tmp_path / "published"
+    child = parent / "nested"
+    write_validation_figure_set(parent, b"previous")
+    before = directory_snapshot(parent)
+    for scratch, tracked in ((child, parent), (parent, child), (parent, parent)):
+        with pytest.raises(ValueError, match="disjoint"):
+            render_validation_figure_set(valid_validation_cases(), scratch, tracked_directory=tracked)
+        assert directory_snapshot(parent) == before
 
 
 def test_validation_notebook_keeps_render_cell_as_orchestration() -> None:

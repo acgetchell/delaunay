@@ -70,6 +70,7 @@
 use crate::geometry::matrix::{LaError, MatrixError, StackMatrixDispatchError};
 use crate::geometry::robust_predicates::InsphereConsistencyError;
 use crate::geometry::util::circumsphere::CircumcenterError;
+use num_traits::ToPrimitive;
 use ordered_float::OrderedFloat;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
@@ -335,7 +336,7 @@ impl CoordinateConversionValue {
     /// Builds a best-effort typed payload from a numeric value.
     pub(crate) fn from_numeric_debug<T>(value: &T) -> Self
     where
-        T: Debug + num_traits::ToPrimitive,
+        T: Debug + ToPrimitive,
     {
         value
             .to_f64()
@@ -390,7 +391,7 @@ impl CoordinateValues {
     /// them as display strings.
     pub(crate) fn from_numeric_slice<T>(values: &[T]) -> Self
     where
-        T: Debug + num_traits::ToPrimitive,
+        T: Debug + ToPrimitive,
     {
         Self(
             values
@@ -1203,7 +1204,6 @@ mod tests {
     use std::assert_matches;
     use std::collections::{HashSet, hash_map::DefaultHasher};
     use std::error::Error;
-    use std::hash::Hasher;
 
     // Use the global tolerance constants
 

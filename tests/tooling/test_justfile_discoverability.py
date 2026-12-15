@@ -107,7 +107,7 @@ def test_local_and_ci_setup_use_the_locked_package() -> None:
     assert "research-repo-tools toolchain sync" in action
     assert "research-repo-tools toolchain export" in action
     assert "cargo install" not in action
-    assert "research-repo-tools semgrep setup" in action
+    assert "from research_repo_tools.semgrep_tool import verify; verify(Path.cwd())" in action
     assert "uv run --locked --managed-python --only-group tooling research-repo-tools setup" in (REPO_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
     assert "CONTRIBUTING.md#getting-started" in (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     for workflow_name in ("audit.yml", "benchmarks.yml"):
@@ -125,6 +125,27 @@ def test_run_recipe_uses_the_repository_lockfile() -> None:
     command = result.stdout + result.stderr
 
     assert "cargo run --locked --profile perf --features cli --bin delaunay --" in command
+
+
+def test_run_preserves_cli_arguments() -> None:
+    """Keep user paths as one argument through the actual Just shell."""
+    path = "my files/host's validation.json"
+    result = run_safe_command(
+        "just",
+        ["--set", "managed", "printf '%s\\0'", "run", "validation-demo", "--output", path],
+        cwd=REPO_ROOT,
+    )
+    assert result.stdout.split("\0")[-4:] == ["validation-demo", "--output", path, ""]
+
+
+@pytest.mark.parametrize("dimension", [2, 3, 4, 5])
+def test_debug_recipe_quotes_environment_values(dimension: int) -> None:
+    literal = "12 34'quoted"
+    result = dry_run(REPO_ROOT, f"debug-large-scale-{dimension}d", (literal, literal))
+    command = next(line for line in (result.stdout + result.stderr).splitlines() if "DELAUNAY_LARGE_DEBUG_N_" in line)
+    words = shlex.split(command)
+    assert f"DELAUNAY_LARGE_DEBUG_N_{dimension}D={literal}" in words
+    assert f"DELAUNAY_LARGE_DEBUG_REPAIR_EVERY={literal}" in words
 
 
 def test_cli_recipe_runs_binary_unit_and_integration_targets() -> None:
@@ -440,7 +461,11 @@ def test_release_recipes_forward_shared_policy_arguments() -> None:
     command = dry_run(REPO_ROOT, "update-version", ("v0.9.0", "--date", "2026-10-04", "--dry-run"))
     rendered = command.stdout + command.stderr
     assert 'research-repo-tools release update "$@"' in rendered
-    assert "cargo metadata --locked --format-version 1 --no-deps" in rendered
+    locked = dry_run(REPO_ROOT, "cargo-lock-check")
+    for recipe in (rendered, locked.stdout + locked.stderr):
+        metadata = next(line for line in recipe.splitlines() if "cargo metadata" in line)
+        assert "cargo metadata --locked --format-version 1" in metadata
+        assert "--no-deps" not in metadata
     assert "research-repo-tools release check" not in rendered
     strict_check = dry_run(REPO_ROOT, "release-version-check")
     assert "research-repo-tools release check --final-release" in strict_check.stdout + strict_check.stderr

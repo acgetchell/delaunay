@@ -261,14 +261,14 @@ impl<const D: usize> SphericalDelaunayTriangulation<D> {
     ///     SphericalDelaunayTriangulation,
     /// };
     ///
-    /// # fn sample() -> Result<SphericalDelaunayTriangulation<2>, SphericalDelaunayConstructionError> {
-    /// #     SphericalDelaunayBuilder::<2>::try_new([
-    /// #         [1.0, 1.0, 1.0],
-    /// #         [1.0, -1.0, -1.0],
-    /// #         [-1.0, 1.0, -1.0],
-    /// #         [-1.0, -1.0, 1.0],
-    /// #     ])?.build()
-    /// # }
+    /// fn sample() -> Result<SphericalDelaunayTriangulation<2>, SphericalDelaunayConstructionError> {
+    ///     SphericalDelaunayBuilder::<2>::try_new([
+    ///         [1.0, 1.0, 1.0],
+    ///         [1.0, -1.0, -1.0],
+    ///         [-1.0, 1.0, -1.0],
+    ///         [-1.0, -1.0, 1.0],
+    ///     ])?.build()
+    /// }
     /// let triangulation = sample()?;
     ///
     /// assert_eq!(triangulation.points().len(), 4);
@@ -289,14 +289,14 @@ impl<const D: usize> SphericalDelaunayTriangulation<D> {
     ///     SphericalDelaunayTriangulation,
     /// };
     ///
-    /// # fn sample() -> Result<SphericalDelaunayTriangulation<2>, SphericalDelaunayConstructionError> {
-    /// #     SphericalDelaunayBuilder::<2>::try_new([
-    /// #         [1.0, 1.0, 1.0],
-    /// #         [1.0, -1.0, -1.0],
-    /// #         [-1.0, 1.0, -1.0],
-    /// #         [-1.0, -1.0, 1.0],
-    /// #     ])?.build()
-    /// # }
+    /// fn sample() -> Result<SphericalDelaunayTriangulation<2>, SphericalDelaunayConstructionError> {
+    ///     SphericalDelaunayBuilder::<2>::try_new([
+    ///         [1.0, 1.0, 1.0],
+    ///         [1.0, -1.0, -1.0],
+    ///         [-1.0, 1.0, -1.0],
+    ///         [-1.0, -1.0, 1.0],
+    ///     ])?.build()
+    /// }
     /// let triangulation = sample()?;
     ///
     /// assert_eq!(triangulation.simplices().len(), 4);

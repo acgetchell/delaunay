@@ -422,9 +422,9 @@ pub enum NeighborValidationError {
         /// Validation context.
         context: String,
     },
-    /// Shared-vertex analysis found more than one possible mirror facet.
+    /// More than one neighbor slot could mirror the facet, including in a periodic self-neighbor.
     #[error(
-        "Mirror facet is ambiguous: simplex {simplex_uuid} and neighbor {neighbor_uuid} differ by more than one vertex"
+        "Mirror facet is ambiguous: simplex {simplex_uuid} has multiple matching slots in neighbor {neighbor_uuid}"
     )]
     MirrorFacetAmbiguous {
         /// UUID of the source simplex.
@@ -762,6 +762,16 @@ pub enum TdsError {
         /// Description of the context where the lookup failed.
         context: String,
     },
+    /// A simplex references a vertex missing from storage.
+    #[error("vertex {vertex_key:?} missing from simplex {simplex_key:?} during {context}")]
+    MissingSimplexVertex {
+        /// Simplex referencing the missing vertex.
+        simplex_key: SimplexKey,
+        /// Missing vertex.
+        vertex_key: VertexKey,
+        /// Operation requiring the vertex.
+        context: &'static str,
+    },
     /// A vertex key was expected in storage but not found.
     ///
     /// This typically indicates a dangling vertex reference or stale key
@@ -885,10 +895,9 @@ pub enum TdsError {
     },
     /// A simplex contains two or more vertices with identical coordinates.
     ///
-    /// This is distinct from [`SimplexValidationError::DuplicateVertices`] which checks
-    /// for duplicate vertex *keys*. This variant detects the case where different
-    /// vertex keys reference geometrically identical points — producing a zero-volume
-    /// simplex that is catastrophic for `SoS` and Pachner moves.
+    /// [`SimplexValidationError::DuplicateVertices`] checks repeated keys or
+    /// periodic (key, offset) pairs. This error instead reports distinct keys
+    /// that resolve to coincident coordinates.
     #[error(
         "Duplicate coordinates in simplex {simplex_id}: vertices {vertex_uuids:?} (keys {vertex_keys:?}) have identical coordinates {coordinates}"
     )]
@@ -976,7 +985,9 @@ impl From<&TdsError> for TdsErrorKind {
             TdsError::MappingInconsistency { .. } => Self::MappingInconsistency,
             TdsError::VertexKeyRetrievalFailed { .. } => Self::VertexKeyRetrievalFailed,
             TdsError::SimplexNotFound { .. } => Self::SimplexNotFound,
-            TdsError::VertexNotFound { .. } => Self::VertexNotFound,
+            TdsError::VertexNotFound { .. } | TdsError::MissingSimplexVertex { .. } => {
+                Self::VertexNotFound
+            }
             TdsError::DimensionMismatch { .. } => Self::DimensionMismatch,
             TdsError::IncompleteConstruction { .. } => Self::IncompleteConstruction,
             TdsError::IndexOutOfBounds { .. } => Self::IndexOutOfBounds,
@@ -1089,7 +1100,7 @@ pub enum TdsInvariantKind {
     VertexIncidence,
     /// Maintained vertex→simplices incidence index is complete and consistent.
     VertexToSimplicesIndex,
-    /// No duplicate maximal simplices with identical vertex sets.
+    /// Maximal simplices have distinct vertex sets modulo common periodic translation.
     DuplicateSimplices,
     /// Facet sharing invariants (each facet shared by at most 2 simplices).
     FacetSharing,
@@ -1143,15 +1154,26 @@ impl TdsValidationReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::facet::FacetError;
-    use crate::core::simplex::SimplexValidationError;
+
     use crate::core::util::uuid::UuidValidationError;
-    use crate::core::vertex::VertexValidationError;
+
     use slotmap::KeyData;
     use std::assert_matches;
 
     fn assert_tds_error_kind(source: &TdsError, expected: TdsErrorKind) {
         assert_eq!(TdsErrorKind::from(source), expected);
+    }
+
+    #[test]
+    fn mirror_ambiguity_allows_a_self_neighbor() {
+        let id = Uuid::nil();
+        let message = NeighborValidationError::MirrorFacetAmbiguous {
+            simplex_uuid: id,
+            neighbor_uuid: id,
+        }
+        .to_string();
+        assert!(message.contains("multiple matching slots"));
+        assert_eq!(message.matches(&id.to_string()).count(), 2);
     }
 
     #[test]

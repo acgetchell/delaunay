@@ -35,10 +35,9 @@ use delaunay::prelude::triangulation::{
     Triangulation, TriangulationBuilder, TriangulationBuilderError, TriangulationEditError,
     TriangulationSnapshot,
 };
-use delaunay::prelude::validation::InvariantError;
 use delaunay::prelude::validation::{
-    DelaunayTriangulationValidationError, TriangulationRealizationValidationError,
-    TriangulationValidationError, ValidationPolicy,
+    DelaunayTriangulationValidationError, InvariantError, RefinementError,
+    TriangulationRealizationValidationError, TriangulationValidationError, ValidationPolicy,
 };
 use delaunay::vertex;
 use serde::{Deserialize, Serialize};
@@ -154,11 +153,11 @@ enum PersistencePayloadRegressionError {
 #[derive(Debug, thiserror::Error)]
 enum VertexOnlyTdsRegressionError {
     #[error(transparent)]
-    Coordinate(#[from] delaunay::prelude::geometry::CoordinateConversionError),
+    Coordinate(#[from] CoordinateConversionError),
     #[error(transparent)]
     Build(#[from] TdsBuilderError),
     #[error(transparent)]
-    Mutation(#[from] delaunay::prelude::tds::TdsMutationError),
+    Mutation(#[from] TdsMutationError),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error(transparent)]
@@ -172,7 +171,7 @@ enum VertexOnlyTdsRegressionError {
 #[derive(Debug, thiserror::Error)]
 enum IncrementalFinishRegressionError {
     #[error(transparent)]
-    Coordinate(#[from] delaunay::prelude::geometry::CoordinateConversionError),
+    Coordinate(#[from] CoordinateConversionError),
     #[error(transparent)]
     Incremental(#[from] DelaunayIncrementalBuilderError),
     #[error(transparent)]
@@ -304,9 +303,7 @@ where
         }
     }
     keys.push(builder.insert_vertex(vertices[D])?);
-    let finished = builder
-        .finish()
-        .map_err(delaunay::RefinementError::into_reason)?;
+    let finished = builder.finish().map_err(RefinementError::into_reason)?;
     finished.validate()?;
     assert_eq!(finished.number_of_vertices(), D + 1);
     assert_eq!(finished.number_of_simplices(), 1);
@@ -333,7 +330,7 @@ where
 {
     snapshot
         .try_into_triangulation(RobustKernel::new())
-        .map_err(delaunay::RefinementError::into_reason)
+        .map_err(RefinementError::into_reason)
 }
 
 fn restore_clone_only_legacy_checkpoint<U: Clone, V: Clone, const D: usize>(
@@ -368,7 +365,7 @@ where
         .validation_policy(ValidationPolicy::Always)
         .canonicalizing()
         .build()
-        .map_err(delaunay::RefinementError::into_reason)?;
+        .map_err(RefinementError::into_reason)?;
     let simplex_key = original
         .simplices()
         .next()
@@ -395,7 +392,7 @@ where
 
     let original = DelaunayRefinementBuilder::new(original)
         .build()
-        .map_err(delaunay::RefinementError::into_reason)?;
+        .map_err(RefinementError::into_reason)?;
     let json = serde_json::to_vec(&original)?;
     let expected: serde_json::Value = serde_json::from_slice(&json)?;
     let checkpoint: DelaunayCheckpoint<PersistencePayload, PersistencePayload, D> =

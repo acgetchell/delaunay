@@ -2,7 +2,7 @@
 //!
 //! When geometric predicates (orientation, in-sphere) evaluate to exactly zero —
 //! meaning points are exactly co-planar, co-spherical, etc. — the SoS technique
-//! provides a deterministic non-zero answer without modifying any coordinates.
+//! provides a deterministic non-zero answer in supported positive dimensions.
 //!
 //! # Algorithm
 //!
@@ -17,7 +17,7 @@
 //!
 //! - **Deterministic**: same input always produces the same sign
 //! - **No coordinate modification**: purely a decision rule
-//! - **Always non-zero**: returns ±1, never 0
+//! - **Non-zero on success**: returns ±1. In dimension zero the in-sphere polynomial vanishes.
 //! - **Dimension-bounded**: complete exact expansion is implemented through D=6
 //! - **Translation-invariant**: orientation minors retain the homogeneous "1"
 //!   column, ensuring that shifting all points by a constant vector does not
@@ -174,7 +174,7 @@ pub fn sos_orientation_sign<const D: usize>(
 ///
 /// Given `D+1` simplex points and a test point whose in-sphere determinant is
 /// exactly zero (test point lies exactly on the circumsphere), this function
-/// returns a deterministic non-zero sign (±1) using Simulation of Simplicity.
+/// returns a deterministic non-zero sign (±1) for `1 ≤ D ≤ 6`.
 ///
 /// The lifted in-sphere matrix (relative coordinates centered on `simplex[0]`)
 /// has the form:
@@ -239,6 +239,9 @@ pub fn sos_orientation_sign<const D: usize>(
 ///
 /// - [`CoordinateConversionError::InvalidSimplexPointCount`] if
 ///   `simplex.len() != D + 1`.
+/// - [`CoordinateConversionError::DegenerateSimplex`] with
+///   `VanishingSosPolynomial` in dimension zero, where there is no
+///   coordinate to perturb.
 /// - [`CoordinateConversionError::UnsupportedMatrixDimension`] above D=6.
 /// - [`CoordinateConversionError::NonFiniteValue`] if any coordinate is
 ///   NaN or infinite.
@@ -466,7 +469,6 @@ fn polynomial_sign<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geometry::point::Point;
     use la_stack::{LaError, PolynomialWork};
     use std::{assert_matches, collections::BTreeMap};
 
@@ -766,6 +768,18 @@ mod tests {
             Err(CoordinateConversionError::UnsupportedMatrixDimension {
                 requested: 8,
                 max: 7,
+            })
+        );
+    }
+
+    #[test]
+    fn insphere_zero_dimension_has_no_perturbation_axis() {
+        let point = Point::<0>::try_new([]).unwrap();
+        assert_matches!(
+            sos_insphere_sign(&[point], &point),
+            Err(CoordinateConversionError::DegenerateSimplex {
+                dimension: 0,
+                reason: DegenerateSimplexReason::VanishingSosPolynomial,
             })
         );
     }

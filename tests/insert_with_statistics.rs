@@ -21,8 +21,9 @@ use std::assert_matches;
 use delaunay::prelude::construction::{
     DelaunayIncrementalBuilder, DelaunayIncrementalBuilderError, TopologyGuarantee, Vertex,
 };
-use delaunay::prelude::geometry::CoordinateValues;
+use delaunay::prelude::geometry::{AdaptiveKernel, CoordinateValues, ExactPredicates};
 use delaunay::prelude::insertion::{InsertionError, InsertionOutcome};
+use delaunay::prelude::tds::TdsDraft;
 
 fn unit_simplex_vertices<const D: usize>() -> Vec<Vertex<(), D>> {
     let mut vertices = vec![vertex!([0.0; D]).unwrap()];
@@ -32,6 +33,66 @@ fn unit_simplex_vertices<const D: usize>() -> Vec<Vertex<(), D>> {
         vertices.push(vertex!(coordinates).unwrap());
     }
     vertices
+}
+
+fn check_copied_vertices<const D: usize>()
+where
+    AdaptiveKernel<f64>: ExactPredicates<D>,
+{
+    let mut source = TdsDraft::<usize, (), D>::new();
+    let keys: Vec<_> = unit_simplex_vertices::<D>()
+        .iter()
+        .enumerate()
+        .map(|(index, v)| {
+            let vertex = vertex!(*v.point().coords(); data = index).unwrap();
+            source.insert_vertex(vertex).unwrap()
+        })
+        .collect();
+    source.insert_simplex(keys.clone()).unwrap();
+    let published = source.finish().unwrap();
+
+    let mut draft = TdsDraft::<usize, (), D>::new();
+    let mut builder =
+        DelaunayIncrementalBuilder::<_, usize, (), D>::with_kernel(AdaptiveKernel::new());
+    let mut new_keys = Vec::new();
+    for key in keys {
+        let copied = *published.vertex(key).unwrap();
+        assert!(copied.incident_simplex().is_some());
+        let staged = draft.insert_vertex(copied).unwrap();
+        new_keys.push(staged);
+        let inserted = builder.insert_vertex(copied).unwrap();
+        for vertex in [
+            draft.vertex(staged).unwrap(),
+            builder.vertex(inserted).unwrap(),
+        ] {
+            assert_eq!(vertex.uuid(), copied.uuid());
+            assert_eq!(vertex.point(), copied.point());
+            assert_eq!(vertex.data(), copied.data());
+        }
+        assert!(draft.vertex(staged).unwrap().incident_simplex().is_none());
+        if builder.number_of_simplices() == 0 {
+            assert!(
+                builder
+                    .vertex(inserted)
+                    .unwrap()
+                    .incident_simplex()
+                    .is_none()
+            );
+        }
+        draft.validate_structure().unwrap();
+        builder.validate_structure().unwrap();
+    }
+    draft.insert_simplex(new_keys).unwrap();
+    draft.finish().unwrap().validate().unwrap();
+    builder.finish().unwrap().validate().unwrap();
+}
+
+#[test]
+fn copied_vertices_drop_foreign_incidence_before_publication() {
+    check_copied_vertices::<2>();
+    check_copied_vertices::<3>();
+    check_copied_vertices::<4>();
+    check_copied_vertices::<5>();
 }
 
 fn duplicate_coordinates(error: DelaunayIncrementalBuilderError) -> CoordinateValues {

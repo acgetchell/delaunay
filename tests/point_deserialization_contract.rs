@@ -162,6 +162,19 @@ fn point_numeric_deserialization_contract_low_dimensions() {
 }
 
 #[test]
+fn point_json_preserves_integer_coordinates_exactly() {
+    for input in ["[0,9007199254740993]", "[0,-9007199254740993]"] {
+        let error = serde_json::from_str::<Point<2>>(input).unwrap_err();
+        assert!(error.to_string().contains("index 1"), "{error}");
+    }
+    let point: Point<2> = serde_json::from_str("[9007199254740994,-9007199254740994]").unwrap();
+    assert_eq!(
+        point.to_array().map(f64::to_bits),
+        [9_007_199_254_740_994.0, -9_007_199_254_740_994.0].map(f64::to_bits)
+    );
+}
+
+#[test]
 fn point_json_rejects_non_numeric_and_wrong_arity_values() {
     for json in [
         "[]",

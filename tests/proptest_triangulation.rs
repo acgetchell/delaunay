@@ -44,8 +44,8 @@ use delaunay::prelude::construction::{
 };
 use delaunay::prelude::geometry::*;
 use delaunay::prelude::tds::SimplexKey;
-use delaunay::try_vertices_from_points;
 use delaunay::vertex;
+use delaunay::vertices_from_points;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
 use proptest_config::with_default_cases;
@@ -250,7 +250,7 @@ where
     AdaptiveKernel<f64>: ExactPredicates<D>,
 {
     let points = well_conditioned_simplex::<D>([0.0; D], [1.0; D], 0.0);
-    let vertices = try_vertices_from_points(&points).expect("finite fixture vertices");
+    let vertices = vertices_from_points(&points);
     let dt = DelaunayTriangulationBuilder::new(&vertices)
         .build()
         .expect("unit simplex fixture should build");
@@ -463,7 +463,7 @@ macro_rules! test_quality_properties {
                     vertices in prop::collection::vec(
                         prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
                         $min_vertices..=$max_vertices
-                    ).prop_map(|v| try_vertices_from_points(&v).expect("finite point coordinates"))
+                    ).prop_map(|v| vertices_from_points(&v))
                 ) {
                     let dt = DelaunayTriangulationBuilder::new(&vertices)
                         .topology_guarantee(TopologyGuarantee::PLManifold)
@@ -497,7 +497,7 @@ macro_rules! test_quality_properties {
                     vertices in prop::collection::vec(
                         prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
                         $min_vertices..=$max_vertices
-                    ).prop_map(|v| try_vertices_from_points(&v).expect("finite point coordinates")),
+                    ).prop_map(|v| vertices_from_points(&v)),
                     translation in prop::array::[<uniform $dim>](finite_coordinate())
                 ) {
                     let dt = DelaunayTriangulationBuilder::new(&vertices)
@@ -520,8 +520,7 @@ macro_rules! test_quality_properties {
                             })
                             .collect::<Vec<_>>();
 
-                        let translated_vertices = try_vertices_from_points(&translated_vertices)
-                            .expect("finite point coordinates");
+                        let translated_vertices = vertices_from_points(&translated_vertices);
 
                         let dt_translated = DelaunayTriangulationBuilder::new(&translated_vertices)
                             .topology_guarantee(TopologyGuarantee::PLManifold)
@@ -581,7 +580,7 @@ macro_rules! test_quality_properties {
                     vertices in prop::collection::vec(
                         prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
                         $min_vertices..=$max_vertices
-                    ).prop_map(|v| try_vertices_from_points(&v).expect("finite point coordinates")),
+                    ).prop_map(|v| vertices_from_points(&v)),
                     translation in prop::array::[<uniform $dim>](finite_coordinate())
                 ) {
                     let dt = DelaunayTriangulationBuilder::new(&vertices)
@@ -604,8 +603,7 @@ macro_rules! test_quality_properties {
                             })
                             .collect::<Vec<_>>();
 
-                        let translated_vertices = try_vertices_from_points(&translated_vertices)
-                            .expect("finite point coordinates");
+                        let translated_vertices = vertices_from_points(&translated_vertices);
 
                         let dt_translated = DelaunayTriangulationBuilder::new(&translated_vertices)
                             .topology_guarantee(TopologyGuarantee::PLManifold)
@@ -665,7 +663,7 @@ macro_rules! test_quality_properties {
                     vertices in prop::collection::vec(
                         prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
                         $min_vertices..=$max_vertices
-                    ).prop_map(|v| try_vertices_from_points(&v).expect("finite point coordinates")),
+                    ).prop_map(|v| vertices_from_points(&v)),
                     scale in 0.1f64..10.0f64
                 ) {
                     let dt = DelaunayTriangulationBuilder::new(&vertices)
@@ -688,8 +686,7 @@ macro_rules! test_quality_properties {
                             })
                             .collect::<Vec<_>>();
 
-                        let scaled_vertices = try_vertices_from_points(&scaled_vertices)
-                            .expect("finite point coordinates");
+                        let scaled_vertices = vertices_from_points(&scaled_vertices);
 
                         let dt_scaled = DelaunayTriangulationBuilder::new(&scaled_vertices)
                             .topology_guarantee(TopologyGuarantee::PLManifold)
@@ -749,7 +746,7 @@ macro_rules! test_quality_properties {
                     vertices in prop::collection::vec(
                         prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
                         $min_vertices..=$max_vertices
-                    ).prop_map(|v| try_vertices_from_points(&v).expect("finite point coordinates"))
+                    ).prop_map(|v| vertices_from_points(&v))
                 ) {
                     let dt = DelaunayTriangulationBuilder::new(&vertices)
                         .topology_guarantee(TopologyGuarantee::PLManifold)

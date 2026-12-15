@@ -49,7 +49,6 @@ pub struct DelaunayRollbackTransaction<'dt, K, U, V, const D: usize> {
     global_topology_snapshot: GlobalTopology<D>,
     validation_policy_snapshot: ValidationPolicy,
     spatial_index_rollback: DelaunaySpatialIndexRollback,
-    finished: bool,
 }
 
 impl<'dt, K, U, V, const D: usize> DelaunayRollbackTransaction<'dt, K, U, V, D> {
@@ -79,7 +78,6 @@ impl<'dt, K, U, V, const D: usize> DelaunayRollbackTransaction<'dt, K, U, V, D> 
             global_topology_snapshot,
             validation_policy_snapshot,
             spatial_index_rollback,
-            finished: false,
         }
     }
 
@@ -107,20 +105,18 @@ impl<'dt, K, U, V, const D: usize> DelaunayRollbackTransaction<'dt, K, U, V, D> 
     /// Commits the mutation, preventing the drop guard from restoring the snapshot.
     pub(super) fn commit(mut self) {
         self.tds_transaction.commit_in_place();
-        self.finished = true;
     }
 
     /// Restores the snapshot and closes the transaction.
     pub(super) fn rollback(mut self) {
         self.restore();
         self.tds_transaction.commit_in_place();
-        self.finished = true;
     }
 }
 
 impl<K, U, V, const D: usize> Drop for DelaunayRollbackTransaction<'_, K, U, V, D> {
     fn drop(&mut self) {
-        if !self.finished {
+        if !self.tds_transaction.is_finished() {
             self.restore();
             self.tds_transaction.commit_in_place();
         }

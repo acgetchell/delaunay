@@ -11,13 +11,20 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
+def test_rejects_duplicate_status_before_validation(tmp_path: Path) -> None:
+    path = tmp_path / "demo.json"
+    path.write_text('{"cases":[{"status":"passed","status":"failed_as_expected"}]}', encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate JSON field 'status'"):
+        load_validation_demo(path)
+
+
 def validation_case(level: int) -> dict[str, Any]:
     """Return one minimal valid case for parser tests."""
     return {
         "level": level,
         "layer": f"Level {level}",
         "title": f"case {level}",
-        "status": "invalid",
+        "status": "passed" if level == 0 else "failed_as_expected",
         "public_check": "validate",
         "public_reference": "docs/construction_and_validation.md",
         "input_summary": "fixture",
@@ -50,6 +57,20 @@ def write_artifact(path: Path) -> None:
         "cases": [validation_case(level) for level in range(1, 6)],
     }
     path.write_text(json.dumps(artifact), encoding="utf-8")
+
+
+@pytest.mark.parametrize("baseline", [True, False])
+def test_swapped_case_outcomes_are_rejected(tmp_path: Path, *, baseline: bool) -> None:
+    path = tmp_path / "validation.json"
+    write_artifact(path)
+    artifact = json.loads(path.read_text(encoding="utf-8"))
+    if baseline:
+        artifact["valid_baseline"]["status"] = "failed_as_expected"
+    else:
+        artifact["cases"][0]["status"] = "passed"
+    path.write_text(json.dumps(artifact), encoding="utf-8")
+    with pytest.raises(ValueError, match="status must be"):
+        load_validation_demo(path)
 
 
 def test_load_validation_demo_returns_proof_bearing_records(tmp_path: Path) -> None:

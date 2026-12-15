@@ -1479,13 +1479,13 @@ mod tests {
         ($dim:literal) => {
             pastey::paste! {
                 #[test]
-                fn [<find_simplex_containing_simplex_rejects_stale_incidence_key_ $dim d>]() {
+                fn [<find_surviving_coface_rejects_stale_incidence_key_ $dim d>]() {
                     let mut tds: Tds<(), (), $dim> = Tds::empty();
                     let vertices = insert_standard_simplex_vertices(&mut tds);
                     let stale_simplex = insert_plain_simplex(&mut tds, vertices.clone());
                     tds.remove_simplex_storage_only_for_test(stale_simplex);
 
-                    let err = find_simplex_containing_simplex(
+                    let err = find_surviving_coface(
                         &tds,
                         &vertices[..2],
                         &SimplexKeyBuffer::new(),

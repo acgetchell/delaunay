@@ -12,7 +12,7 @@ remains the architecture hub.
 | File | Owns |
 |-----|-----|
 | [`commands.md`](commands.md) | Validation command selection, local CodeRabbit review, `just` recipes, benchmark profiles, and CI expectations |
-| [`ci_validation.md`](ci_validation.md) | Hosted portable/native ownership, measured CI costs and exact-commit release evidence |
+| [`ci_validation.md`](ci_validation.md) | Hosted validator ownership, native platforms, cache boundaries and exact-commit release evidence |
 | [`git.md`](git.md) | Git safety, GitHub CLI usage, issue dependencies, branch names, and commit-message rules |
 | [`rust.md`](rust.md) | Rust guidance index; read its focused links before touching Rust code |
 | [`testing.md`](testing.md) | Unit, integration, property, doctest, slow-test, and dimension-coverage expectations |
@@ -21,7 +21,7 @@ remains the architecture hub.
 | [`notebooks.md`](notebooks.md) | Notebook cell IDs, source hygiene, deliberate execution, and tracked artifacts |
 | [`python.md`](python.md) | Python support-script typing, subprocess mocks, exceptions, and parser contracts |
 | [`debug_env_vars.md`](debug_env_vars.md) | `DELAUNAY_*` diagnostic and debugging environment variables |
-| [`tooling_adoption.md`](tooling_adoption.md) | Shared-package ownership, migrated regression coverage, and platform adoption evidence |
+| [`upstream_integration.md`](upstream_integration.md) | la-stack and RRT ownership, upgrades, upstream issues and retiring workarounds |
 
 ## Maintenance
 

@@ -11,7 +11,7 @@ use delaunay::prelude::construction::{
 };
 use delaunay::prelude::generators::generate_random_points_in_range_seeded;
 use delaunay::prelude::geometry::{AdaptiveKernel, CoordinateRange, ExactPredicates, Point};
-use delaunay::try_vertices_from_points;
+pub use delaunay::vertices_from_points;
 use std::{env, num::NonZeroUsize, sync::OnceLock, time::Duration};
 #[cfg(feature = "bench-logging")]
 use tracing_subscriber::EnvFilter;
@@ -19,15 +19,7 @@ use tracing_subscriber::EnvFilter;
 pub const DEFAULT_SEED: u64 = 42;
 /// Builds a benchmark point from hard-coded finite coordinates.
 pub fn finite_point<const D: usize>(coords: [f64; D]) -> Point<D> {
-    Point::try_new(coords).unwrap_or_else(|_| std::process::abort())
-}
-
-/// Parses a non-zero retry count used by fixed benchmark policies.
-pub fn retry_attempts(value: usize) -> NonZeroUsize {
-    let Some(attempts) = NonZeroUsize::new(value) else {
-        unreachable!("hard-coded retry attempt count must be non-zero");
-    };
-    attempts
+    Point::try_new(coords).or_abort()
 }
 
 /// Parses benchmark coordinate bounds and aborts if the fixture is invalid.
@@ -151,11 +143,6 @@ where
     assert_eq!(dt.number_of_vertices(), count);
     dt.validate().or_abort();
     dt
-}
-
-/// Converts generated point fixtures into benchmark vertices without attaching data.
-pub fn vertices_from_points<const D: usize>(points: &[Point<D>]) -> Vec<Vertex<(), D>> {
-    try_vertices_from_points(points).or_abort()
 }
 
 /// Generates deterministic benchmark points inside validated bounds.

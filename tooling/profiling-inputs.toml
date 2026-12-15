@@ -6,3 +6,4 @@ harness = [ "benches/construction_scaling.rs", "benches/circumsphere_queries.rs"
 [probes]
 cargo = [ "cargo", "--version" ]
 rustc = [ "rustc", "--version", "--verbose" ]
+build-policy = [ "research-repo-tools", "performance", "cargo-fingerprint" ]

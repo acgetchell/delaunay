@@ -56,7 +56,7 @@ rustdoc-args = [ "--cfg", "docsrs" ]
 allocation-counter = { version = "0.8.1", optional = true } # for memory profiling
 ciborium = { version = "0.2.2", default-features = false }
 clap = { version = "4.6.10", features = [ "derive" ], optional = true }
-la-stack = { version = "0.5.4", default-features = false, features = [ "exact" ] }
+la-stack = { version = "0.6.0", default-features = false, features = [ "exact" ] }
 tracing = { version = "0.1.44", default-features = false, features = [ "std" ] }
 rustc-hash = "2.1.4" # Fast non-cryptographic hashing for performance
 smallvec = { version = "1.16.6", features = [ "serde" ] } # Stack allocation for small collections
@@ -88,7 +88,9 @@ default = [  ]
 
 # Dependency-backed feature gates.
 cli = [ "dep:clap", "dep:same-file", "dep:serde_json", "dep:tempfile" ] # Build the optional artifact and diagnostic binaries.
-count-allocations = [ "dep:allocation-counter" ] # Enable allocation counting through the optional profiler dependency.
+# Installs a process-wide global allocator. Applications with their own
+# global allocator cannot enable this profiling feature.
+count-allocations = [ "dep:allocation-counter" ]
 
 # cfg-only feature gates.
 #
@@ -112,6 +114,7 @@ debug = "line-tables-only"
 [[bench]]
 name = "allocation_hot_paths"
 path = "benches/allocation_hot_paths.rs"
+required-features = [ "count-allocations" ]
 harness = false
 
 [[bench]]

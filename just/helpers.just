@@ -3,7 +3,7 @@ _bench-pachner-stress samples:
     #!/usr/bin/env bash
     set -euo pipefail
 
-    samples="{{ samples }}"
+    samples={{ quote(samples) }}
 
     require_positive_integer() {
         local name="$1"

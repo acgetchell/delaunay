@@ -32,6 +32,7 @@ pub use crate::core::algorithms::flips::{
 };
 pub use crate::tds::{EdgeKey, FacetHandle, SimplexKey, VertexKey};
 
+use crate::TopologyGuarantee;
 use crate::core::algorithms::flips::{
     apply_bistellar_flip_dynamic_raw, apply_bistellar_flip_k1_inverse_raw,
     apply_bistellar_flip_k1_raw, apply_bistellar_flip_raw, build_k2_flip_context,
@@ -43,6 +44,7 @@ use crate::core::operations::{SuspicionFlags, TopologicalOperation};
 use crate::core::traits::data_type::DataType;
 use crate::core::vertex::Vertex;
 use crate::geometry::kernel::Kernel;
+use crate::topology::traits::GlobalTopology;
 use crate::triangulation::Triangulation;
 use crate::triangulation::rollback::TriangulationRollbackTransaction;
 
@@ -207,6 +209,33 @@ pub(crate) fn validate_flip_topology<K, U, V, const D: usize>(
 pub trait BistellarFlips<const D: usize> {
     /// User data type stored on vertices inserted through k=1 flips.
     type VertexData;
+
+    /// Returns the topology assumptions used by immutable flip checks.
+    ///
+    /// Implementations whose owner and generation fully identify those
+    /// assumptions can keep the default. Owners that can be reinterpreted
+    /// without changing storage must expose their current context.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::flips::BistellarFlips;
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// # fn main() -> DelaunayResult<()> {
+    /// # let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// assert_eq!(
+    ///     tri.flip_topology_context(),
+    ///     Some((tri.topology_guarantee(), tri.global_topology()))
+    /// );
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn flip_topology_context(&self) -> Option<(TopologyGuarantee, GlobalTopology<D>)> {
+        None
+    }
 
     /// Apply a forward k=1 move (simplex split) by inserting a vertex into a simplex.
     ///
@@ -726,6 +755,10 @@ where
 {
     type VertexData = U;
 
+    fn flip_topology_context(&self) -> Option<(TopologyGuarantee, GlobalTopology<D>)> {
+        Some((self.topology_guarantee, self.global_topology))
+    }
+
     fn flip_k1_insert(
         &mut self,
         simplex_key: SimplexKey,
@@ -864,7 +897,6 @@ mod tests {
     use crate::vertex;
     use std::assert_matches;
 
-    use crate::TopologyGuarantee;
     use crate::core::collections::{SimplexKeyBuffer, SmallBuffer};
     use crate::geometry::kernel::{AdaptiveKernel, FastKernel};
     use slotmap::KeyData;

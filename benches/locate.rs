@@ -28,7 +28,6 @@ use delaunay::prelude::construction::{
 use delaunay::prelude::generators::generate_random_points_in_range_seeded;
 use delaunay::prelude::geometry::{AdaptiveKernel, CoordinateRange, ExactPredicates, Point};
 use delaunay::prelude::tds::SimplexKey;
-use delaunay::try_vertices_from_points;
 use std::hint::black_box;
 use std::time::Duration;
 
@@ -80,7 +79,11 @@ where
     let points =
         generate_random_points_in_range_seeded::<D>(requested_vertices, point_bounds(), seed)
             .or_abort();
-    let vertices: Vec<Vertex<(), D>> = try_vertices_from_points(&points).or_abort();
+    // The same harness runs on v0.8.5, before the point-slice helper was renamed.
+    let vertices: Vec<Vertex<(), D>> = points
+        .iter()
+        .map(|point| Vertex::try_new(*point.coords()).or_abort())
+        .collect();
     let triangulation = DelaunayTriangulationBuilder::new(&vertices)
         .build()
         .unwrap_or_else(|error| {
@@ -118,6 +121,11 @@ where
                 "{D}D locate fixture seed {seed:#x}, query {query_index} must be interior"
             ));
         };
+        if triangulation.locate(&query, Some(simplex_key)).or_abort() != located {
+            abort_benchmark(format_args!(
+                "{D}D locate fixture seed {seed:#x}, exact hint changed query {query_index}"
+            ));
+        }
         hinted_queries.push((query, simplex_key));
     }
 

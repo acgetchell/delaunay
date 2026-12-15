@@ -46,12 +46,10 @@ use core::{array::from_fn, cmp::Ordering, fmt};
 use std::{
     env,
     hash::{Hash, Hasher},
-    iter::once,
     num::NonZeroUsize,
     time::{Duration, Instant},
 };
 
-use num_traits::ToPrimitive;
 use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 use thiserror::Error;
 use uuid::Uuid;
@@ -71,7 +69,7 @@ use crate::core::algorithms::insertion::{
 use crate::core::algorithms::locate::{ConflictError, LocateError};
 use crate::core::collections::spatial_hash_grid::HashGridIndex;
 use crate::core::collections::{
-    FastHashSet, FastHasher, MAX_PRACTICAL_DIMENSION_SIZE, SecureHashMap, SimplexKeyBuffer,
+    FastHashSet, FastHasher, MAX_PRACTICAL_DIMENSION_SIZE, SecureHashSet, SimplexKeyBuffer,
     SmallBuffer,
 };
 use crate::core::edge::EdgeKeyError;
@@ -107,6 +105,7 @@ use crate::geometry::util::{
 use crate::incremental_builder::DelaunayIncrementalBuilderError;
 use crate::io::visualization::{VisualizationDataValidationError, VisualizationExportError};
 use crate::query::{QueryError, SimplexBarycenterError, SimplexDataFillError};
+use crate::refinement::RefinementError;
 use crate::repair::DelaunayRepairPolicy;
 use crate::topology::manifold::ManifoldError;
 use crate::topology::traits::{
@@ -1598,6 +1597,7 @@ fn is_geometric_flip_error(error: &FlipError) -> bool {
         ),
         FlipError::WrongTopologyOwner { .. }
         | FlipError::StaleTopologyProposal { .. }
+        | FlipError::StaleTopologyContext
         | FlipError::UnsupportedDimension { .. }
         | FlipError::FlipTopologyNotAdmissible { .. }
         | FlipError::BoundaryFacet { .. }
@@ -2587,9 +2587,6 @@ fn order_vertices_lexicographic<U, const D: usize>(
     keyed.into_iter().map(|(v, _, _)| v).collect()
 }
 
-const BATCH_DEDUP_BUCKET_INLINE_CAPACITY: usize = 8;
-const BATCH_DEDUP_MAX_DIMENSION: usize = 5;
-
 /// Centralizes insertion-order dispatch so preprocessing applies dedup and
 /// ordering in a consistent sequence.
 fn order_vertices_by_strategy<U, const D: usize>(
@@ -2679,36 +2676,20 @@ fn hash_grid_usable_for_vertices<U, const D: usize>(
         .all(|v| grid.can_key_coords(v.point().coords()))
 }
 
-/// Keeps exact dedup deterministic when the hash grid cannot safely key the
-/// input coordinates.
-fn dedup_vertices_exact_sorted<U, const D: usize>(
-    vertices: Vec<Vertex<U, D>>,
-) -> Vec<Vertex<U, D>> {
-    let ordered = order_vertices_lexicographic(vertices);
-    let mut unique: Vec<Vertex<U, D>> = Vec::with_capacity(ordered.len());
-
-    for v in ordered {
-        if let Some(last) = unique.last()
-            && coords_equal_exact(v.point().coords(), last.point().coords())
-        {
-            record_duplicate_detection_metrics(false, 0, true);
-            continue;
-        }
-        record_duplicate_detection_metrics(false, 0, true);
-        unique.push(v);
-    }
-
-    unique
-}
-
-/// Uses the spatial grid for exact duplicate removal while falling back to the
-/// sorted path if coordinate keying is unavailable.
+/// Retain the first instance in input order even when the grid cannot key an outlier.
 fn dedup_vertices_exact_hash_grid<U, const D: usize>(
     vertices: Vec<Vertex<U, D>>,
     grid: &mut HashGridIndex<D, usize>,
 ) -> Vec<Vertex<U, D>> {
     if !hash_grid_usable_for_vertices(grid, &vertices) {
-        return dedup_vertices_exact_sorted(vertices);
+        let mut seen = SecureHashSet::default();
+        return vertices
+            .into_iter()
+            .filter(|vertex| {
+                record_duplicate_detection_metrics(false, 0, true);
+                seen.insert(*vertex.point())
+            })
+            .collect();
     }
     grid.clear();
     let mut unique: Vec<Vertex<U, D>> = Vec::with_capacity(vertices.len());
@@ -2739,56 +2720,6 @@ fn dedup_vertices_exact_hash_grid<U, const D: usize>(
     unique
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct QuantizedKey<const D: usize>([i64; D]);
-
-/// Quantizes coordinates for epsilon buckets only when finite values can be
-/// represented without losing the bucket invariant.
-fn quantize_coords<const D: usize>(coords: &[f64; D], inv_cell: f64) -> Option<[i64; D]> {
-    let mut key = [0_i64; D];
-    for (axis, coord) in coords.iter().enumerate() {
-        let c = *coord;
-        if !c.is_finite() {
-            return None;
-        }
-        let scaled = c * inv_cell;
-        if !scaled.is_finite() {
-            return None;
-        }
-        let quantized = scaled.floor();
-        let q = quantized.to_i64()?;
-        key[axis] = q;
-    }
-    Some(key)
-}
-
-/// Visits adjacent epsilon buckets recursively so near-duplicate checks cover
-/// boundary-straddling points.
-fn visit_quantized_neighbors<const D: usize, F>(
-    axis: usize,
-    base: &[i64; D],
-    current: &mut [i64; D],
-    f: &mut F,
-) -> bool
-where
-    F: FnMut([i64; D]) -> bool,
-{
-    if axis == D {
-        return f(*current);
-    }
-
-    let offsets = [-1_i64, 0, 1];
-    for offset in offsets {
-        if let Some(value) = base[axis].checked_add(offset) {
-            current[axis] = value;
-            if !visit_quantized_neighbors(axis + 1, base, current, f) {
-                return false;
-            }
-        }
-    }
-    true
-}
-
 /// Provides the correctness fallback for epsilon dedup when bucket or grid
 /// assumptions fail.
 fn dedup_vertices_epsilon_n2<U, const D: usize>(
@@ -2812,68 +2743,6 @@ fn dedup_vertices_epsilon_n2<U, const D: usize>(
     unique
 }
 
-/// Uses bounded quantized buckets for epsilon dedup in practical dimensions
-/// while preserving an exact fallback for unsupported cases.
-fn dedup_vertices_epsilon_quantized<U, const D: usize>(
-    vertices: Vec<Vertex<U, D>>,
-    epsilon: f64,
-) -> Vec<Vertex<U, D>> {
-    if D > BATCH_DEDUP_MAX_DIMENSION {
-        return dedup_vertices_epsilon_n2(vertices, epsilon);
-    }
-
-    let eps_f64 = epsilon;
-    if !eps_f64.is_finite() || eps_f64 <= 0.0 {
-        return dedup_vertices_epsilon_n2(vertices, epsilon);
-    }
-
-    let inv_cell = 1.0 / eps_f64;
-    // Quantized keys are derived directly from public coordinate input, so use
-    // randomized hashing instead of `FastHashMap`.
-    let mut buckets: SecureHashMap<
-        QuantizedKey<D>,
-        SmallBuffer<usize, BATCH_DEDUP_BUCKET_INLINE_CAPACITY>,
-    > = SecureHashMap::default();
-    let mut unique: Vec<Vertex<U, D>> = Vec::with_capacity(vertices.len());
-    let mut iter = vertices.into_iter();
-    while let Some(v) = iter.next() {
-        let coords = v.point().coords();
-        let Some(base_key) = quantize_coords(coords, inv_cell) else {
-            return dedup_vertices_epsilon_n2(
-                unique.into_iter().chain(once(v)).chain(iter).collect(),
-                epsilon,
-            );
-        };
-
-        let mut duplicate = false;
-        let mut candidate_count = 0usize;
-        let mut current = base_key;
-        visit_quantized_neighbors(0, &base_key, &mut current, &mut |neighbor| {
-            if let Some(bucket) = buckets.get(&QuantizedKey(neighbor)) {
-                for &idx in bucket {
-                    candidate_count = candidate_count.saturating_add(1);
-                    let existing_coords = unique[idx].point().coords();
-                    if coords_within_epsilon(coords, existing_coords, epsilon) {
-                        duplicate = true;
-                        return false;
-                    }
-                }
-            }
-            true
-        });
-
-        record_duplicate_detection_metrics(false, 0, true);
-
-        if !duplicate {
-            let idx = unique.len();
-            unique.push(v);
-            buckets.entry(QuantizedKey(base_key)).or_default().push(idx);
-        }
-    }
-
-    unique
-}
-
 /// Prefers the reusable hash grid for epsilon dedup when its coordinate model is
 /// valid for every input vertex.
 fn dedup_vertices_epsilon_hash_grid<U, const D: usize>(
@@ -2882,7 +2751,7 @@ fn dedup_vertices_epsilon_hash_grid<U, const D: usize>(
     grid: &mut HashGridIndex<D, usize>,
 ) -> Vec<Vertex<U, D>> {
     if !hash_grid_usable_for_vertices(grid, &vertices) {
-        return dedup_vertices_epsilon_quantized(vertices, epsilon);
+        return dedup_vertices_epsilon_n2(vertices, epsilon);
     }
     grid.clear();
     let mut unique: Vec<Vertex<U, D>> = Vec::with_capacity(vertices.len());
@@ -3377,7 +3246,8 @@ fn order_vertices_hilbert<U, const D: usize>(
 
     if min.total_cmp(&max).is_eq() {
         return if dedup_quantized {
-            dedup_vertices_exact_sorted(vertices)
+            // A zero-width Hilbert domain has only one distinct point.
+            vertices.into_iter().take(1).collect()
         } else {
             order_vertices_lexicographic(vertices)
         };
@@ -3560,7 +3430,7 @@ where
         );
         draft
             .try_into_delaunay_with_certificate(delaunay_certificate.as_ref())
-            .map_err(crate::refinement::RefinementError::into_reason)
+            .map_err(RefinementError::into_reason)
     }
 
     /// Consumes the workspace into its proof-bearing Levels 1–4 owner.
@@ -3647,7 +3517,7 @@ pub(crate) mod test_support {
                 GlobalTopology::DEFAULT,
             )
             .finish()
-            .map_err(crate::refinement::RefinementError::into_reason)
+            .map_err(RefinementError::into_reason)
             .expect("the empty Delaunay complex is valid")
         }
 
@@ -3663,7 +3533,7 @@ pub(crate) mod test_support {
                 GlobalTopology::DEFAULT,
             )
             .finish()
-            .map_err(crate::refinement::RefinementError::into_reason)
+            .map_err(RefinementError::into_reason)
             .expect("the empty Delaunay complex is valid")
         }
     }
@@ -3961,7 +3831,7 @@ where
         clippy::too_many_arguments,
         reason = "statistics retries mirror the explicit policy inputs of ordinary retries"
     )]
-    fn build_with_shuffled_retries_with_construction_statistics(
+    fn build_shuffled_with_statistics(
         kernel: &K,
         vertices: &[Vertex<U, D>],
         topology_guarantee: TopologyGuarantee,
@@ -3986,7 +3856,7 @@ where
                 base_seed,
                 attempts = attempts.get(),
                 vertex_count = vertices.len(),
-                "build_with_shuffled_retries_with_construction_statistics: starting"
+                "build_shuffled_with_statistics: starting"
             );
         }
 
@@ -3995,18 +3865,30 @@ where
 
         // Attempt 0: original order, no extra perturbation salt.
         log_construction_retry_result(0, None, 0_u64, "started", None, None);
-        let mut last_failure =
-            match Self::build_with_kernel_inner_seeded_with_construction_statistics(
-                <K as Clone>::clone(kernel),
-                vertices,
-                topology_guarantee,
-                0_u64,
-                grid_cell_size,
-                final_delaunay,
-                insertion_policy,
-            ) {
-                Ok((mut workspace, mut stats)) => {
-                    if !enforce_final_delaunay {
+        let mut last_failure = match Self::build_seeded_with_statistics(
+            <K as Clone>::clone(kernel),
+            vertices,
+            topology_guarantee,
+            0_u64,
+            grid_cell_size,
+            final_delaunay,
+            insertion_policy,
+        ) {
+            Ok((mut workspace, mut stats)) => {
+                if !enforce_final_delaunay {
+                    aggregate_stats.merge_from(&stats);
+                    log_construction_retry_result(0, None, 0_u64, "succeeded", None, Some(&stats));
+                    return Ok((workspace, aggregate_stats));
+                }
+                let delaunay_started = Instant::now();
+                let delaunay_result = workspace.certify_for_publication();
+                stats
+                    .telemetry
+                    .record_construction_final_delaunay_validation_timing(
+                        duration_nanos_saturating(delaunay_started.elapsed()),
+                    );
+                match delaunay_result {
+                    Ok(()) => {
                         aggregate_stats.merge_from(&stats);
                         log_construction_retry_result(
                             0,
@@ -4018,76 +3900,56 @@ where
                         );
                         return Ok((workspace, aggregate_stats));
                     }
-                    let delaunay_started = Instant::now();
-                    let delaunay_result = workspace.certify_for_publication();
-                    stats
-                        .telemetry
-                        .record_construction_final_delaunay_validation_timing(
-                            duration_nanos_saturating(delaunay_started.elapsed()),
-                        );
-                    match delaunay_result {
-                        Ok(()) => {
-                            aggregate_stats.merge_from(&stats);
+                    Err(err) => {
+                        aggregate_stats.merge_from(&stats);
+                        last_stats.replace(stats);
+                        if is_non_retryable_delaunay_certification_error(&err) {
+                            let error = Self::map_final_delaunay_validation_error(err);
+                            let last_error = error.to_string();
                             log_construction_retry_result(
                                 0,
                                 None,
                                 0_u64,
-                                "succeeded",
-                                None,
-                                Some(&stats),
+                                "failed",
+                                Some(&last_error),
+                                last_stats.as_ref(),
                             );
-                            return Ok((workspace, aggregate_stats));
+                            return Err(DelaunayTriangulationConstructionErrorWithStatistics {
+                                error,
+                                statistics: aggregate_stats,
+                            });
                         }
-                        Err(err) => {
-                            aggregate_stats.merge_from(&stats);
-                            last_stats.replace(stats);
-                            if is_non_retryable_delaunay_certification_error(&err) {
-                                let error = Self::map_final_delaunay_validation_error(err);
-                                let last_error = error.to_string();
-                                log_construction_retry_result(
-                                    0,
-                                    None,
-                                    0_u64,
-                                    "failed",
-                                    Some(&last_error),
-                                    last_stats.as_ref(),
-                                );
-                                return Err(DelaunayTriangulationConstructionErrorWithStatistics {
-                                    error,
-                                    statistics: aggregate_stats,
-                                });
-                            }
-                            DelaunayConstructionRetryFailure::DelaunayValidation {
-                                source: Box::new(err),
-                            }
+                        DelaunayConstructionRetryFailure::DelaunayValidation {
+                            source: Box::new(err),
                         }
                     }
                 }
-                Err(err) => {
-                    let DelaunayTriangulationConstructionErrorWithStatistics { error, statistics } =
-                        err;
-                    aggregate_stats.merge_from(&statistics);
-                    if Self::is_non_retryable_construction_error(&error) {
-                        let last_error = error.to_string();
-                        log_construction_retry_result(
-                            0,
-                            None,
-                            0_u64,
-                            "failed",
-                            Some(&last_error),
-                            Some(&statistics),
-                        );
-                        return Err(DelaunayTriangulationConstructionErrorWithStatistics {
-                            error,
-                            statistics: aggregate_stats,
-                        });
-                    }
-                    last_stats.replace(statistics);
-                    DelaunayConstructionRetryFailure::Construction {
-                        source: Box::new(error),
-                    }
+            }
+            Err(err) => {
+                let DelaunayTriangulationConstructionErrorWithStatistics { error, statistics } =
+                    err;
+                aggregate_stats.merge_from(&statistics);
+                if Self::is_non_retryable_construction_error(&error) {
+                    let last_error = error.to_string();
+                    log_construction_retry_result(
+                        0,
+                        None,
+                        0_u64,
+                        "failed",
+                        Some(&last_error),
+                        Some(&statistics),
+                    );
+                    return Err(DelaunayTriangulationConstructionErrorWithStatistics {
+                        error,
+                        statistics: aggregate_stats,
+                    });
                 }
-            };
+                last_stats.replace(statistics);
+                DelaunayConstructionRetryFailure::Construction {
+                    source: Box::new(error),
+                }
+            }
+        };
         let mut last_error = last_failure.to_string();
 
         #[cfg(debug_assertions)]
@@ -4096,7 +3958,7 @@ where
                 attempt = 0,
                 perturbation_seed = 0_u64,
                 last_error = %last_error,
-                "build_with_shuffled_retries_with_construction_statistics: initial attempt failed: {last_error}"
+                "build_shuffled_with_statistics: initial attempt failed: {last_error}"
             );
         }
         log_construction_retry_result(
@@ -4129,12 +3991,12 @@ where
                     attempt,
                     attempt_seed,
                     perturbation_seed,
-                    "build_with_shuffled_retries_with_construction_statistics: shuffled attempt starting"
+                    "build_shuffled_with_statistics: shuffled attempt starting"
                 );
             }
             log_construction_retry_start(attempt, attempt_seed, perturbation_seed);
 
-            match Self::build_with_kernel_inner_seeded_with_construction_statistics(
+            match Self::build_seeded_with_statistics(
                 <K as Clone>::clone(kernel),
                 &shuffled,
                 topology_guarantee,
@@ -4236,7 +4098,7 @@ where
                     attempt_seed,
                     perturbation_seed,
                     last_error = %last_error,
-                    "build_with_shuffled_retries_with_construction_statistics: attempt failed: {last_error}"
+                    "build_shuffled_with_statistics: attempt failed: {last_error}"
                 );
             }
             log_construction_retry_result(
@@ -4289,7 +4151,7 @@ where
         clippy::result_large_err,
         reason = "Internal helper propagates public by-value construction-statistics error type"
     )]
-    fn build_with_kernel_inner_with_construction_statistics(
+    fn build_batch_with_statistics(
         kernel: K,
         vertices: &[Vertex<U, D>],
         topology_guarantee: TopologyGuarantee,
@@ -4300,7 +4162,7 @@ where
         (DelaunayBatchWorkspace<K, U, V, D>, ConstructionStatistics),
         DelaunayTriangulationConstructionErrorWithStatistics,
     > {
-        Self::build_with_kernel_inner_seeded_with_construction_statistics(
+        Self::build_seeded_with_statistics(
             kernel,
             vertices,
             topology_guarantee,
@@ -4317,7 +4179,7 @@ where
         clippy::result_large_err,
         reason = "Internal helper propagates public by-value construction-statistics error type"
     )]
-    fn build_with_kernel_inner_seeded_with_construction_statistics(
+    fn build_seeded_with_statistics(
         kernel: K,
         vertices: &[Vertex<U, D>],
         topology_guarantee: TopologyGuarantee,
@@ -5623,7 +5485,7 @@ where
                     base_seed,
                 } => {
                     if Self::should_retry_construction(vertices) {
-                        return Self::build_with_shuffled_retries_with_construction_statistics(
+                        return Self::build_shuffled_with_statistics(
                             kernel,
                             vertices,
                             topology_guarantee,
@@ -5642,7 +5504,7 @@ where
                     if cfg!(any(test, debug_assertions))
                         && Self::should_retry_construction(vertices)
                     {
-                        return Self::build_with_shuffled_retries_with_construction_statistics(
+                        return Self::build_shuffled_with_statistics(
                             kernel,
                             vertices,
                             topology_guarantee,
@@ -5656,7 +5518,7 @@ where
                 }
             }
 
-            Self::build_with_kernel_inner_with_construction_statistics(
+            Self::build_batch_with_statistics(
                 <K as Clone>::clone(kernel),
                 vertices,
                 topology_guarantee,
@@ -5701,24 +5563,13 @@ where
         let mut owned_vertices: Option<Vec<Vertex<U, D>>> = match dedup_policy {
             DedupPolicy::Off => None,
             DedupPolicy::Exact => {
-                let vertices = vertices.to_vec();
-                if hash_grid_usable_for_vertices(&grid, &vertices) {
-                    Some(dedup_vertices_exact_hash_grid(vertices, &mut grid))
-                } else {
-                    Some(dedup_vertices_exact_sorted(vertices))
-                }
+                Some(dedup_vertices_exact_hash_grid(vertices.to_vec(), &mut grid))
             }
-            DedupPolicy::Epsilon { .. } => {
-                let epsilon = dedup_parameters.epsilon;
-                let vertices = vertices.to_vec();
-                if hash_grid_usable_for_vertices(&grid, &vertices) {
-                    Some(dedup_vertices_epsilon_hash_grid(
-                        vertices, epsilon, &mut grid,
-                    ))
-                } else {
-                    Some(dedup_vertices_epsilon_quantized(vertices, epsilon))
-                }
-            }
+            DedupPolicy::Epsilon { .. } => Some(dedup_vertices_epsilon_hash_grid(
+                vertices.to_vec(),
+                dedup_parameters.epsilon,
+                &mut grid,
+            )),
         };
 
         owned_vertices = match insertion_order {
@@ -6242,39 +6093,18 @@ mod tests {
         DelaunayRepairPostconditionFailure, DelaunayRepairVerificationContext, FlipContextError,
         FlipPredicateError, FlipPredicateOperation, RepairQueueOrder,
     };
-    use crate::core::algorithms::insertion::{
-        DelaunayRepairFailureContext, HullExtensionReason, NeighborWiringError,
-        SpatialIndexConstructionFailure,
-    };
-    use crate::core::algorithms::locate::{ConflictError, LocateError};
-    use crate::core::tds::{
-        EntityKind, GeometricError, SimplexKey, TriangulationConstructionState, VertexKey,
-    };
+    use crate::core::tds::{EntityKind, GeometricError, TriangulationConstructionState, VertexKey};
     use crate::delaunay_test_support::init_tracing;
-    use crate::diagnostics::BatchLocalRepairTrigger;
     use crate::geometry::coordinate_range::{CoordinateRangeError, CoordinateRangeOrdering};
-    use crate::geometry::kernel::{AdaptiveKernel, FastKernel, RobustKernel};
-    use crate::geometry::point::Point;
-    use crate::geometry::traits::coordinate::{
-        CoordinateConversionError, CoordinateConversionValue, CoordinateValues,
-        InvalidCoordinateValue,
-    };
-    use crate::geometry::util::{RandomPointCountError, RandomPointGenerationError};
-    use crate::repair::DelaunayRepairPolicy;
+    use crate::geometry::kernel::{FastKernel, RobustKernel};
+    use crate::geometry::traits::coordinate::{CoordinateConversionValue, InvalidCoordinateValue};
+    use crate::geometry::util::RandomPointCountError;
     use crate::topology::characteristics::euler::TopologyClassification;
-    use crate::topology::traits::topological_space::{GlobalTopology, TopologyKind};
+    use crate::topology::traits::topological_space::GlobalTopology;
     use crate::triangulation::realization::TriangulationRealizationSimplexDetail;
-    use crate::triangulation::validation::{
-        TopologyGuarantee, TriangulationValidationError, ValidationPolicy,
-    };
-    use crate::validation::{DelaunayTriangulationValidationError, DelaunayVerificationError};
-    use crate::validation_report::InvariantError;
     use crate::vertex;
     use slotmap::KeyData;
     use std::assert_matches;
-    use std::num::NonZeroUsize;
-    use std::time::Instant;
-    use uuid::Uuid;
 
     type TestDelaunay<const D: usize> = DelaunayTriangulation<AdaptiveKernel<f64>, (), (), D>;
 
@@ -6820,6 +6650,66 @@ mod tests {
             } => assert_eq!(uuid, dup_uuid),
             other => panic!("Expected DuplicateUuid error, got {other:?}"),
         }
+
+        // The statistics path must also stop at the original error. Only
+        // the initial simplex was inserted, even with retries available.
+        let options = ConstructionOptions::default()
+            .with_insertion_order(InsertionOrderStrategy::Input)
+            .with_initial_simplex_strategy(InitialSimplexStrategy::First)
+            .with_retry_policy(RetryPolicy::Shuffled {
+                attempts: NonZeroUsize::MIN,
+                base_seed: Some(7),
+            });
+        let err = DelaunayTriangulation::builder(&vertices)
+            .construction_options(options)
+            .build_with_statistics()
+            .unwrap_err();
+        assert_matches!(
+            err.error,
+            DelaunayTriangulationConstructionError::Triangulation {
+                source: DelaunayConstructionFailure::Tds {
+                    reason: TdsConstructionFailure::DuplicateUuid { uuid, .. },
+                },
+            } if uuid == dup_uuid
+        );
+        assert_eq!(err.statistics.inserted, 3);
+    }
+
+    #[test]
+    fn shuffled_statistics_preserve_degeneracy_after_retry_exhaustion() {
+        // No permutation of this input can form an initial triangle.
+        let vertices = [0.0, 1.0, 2.0, 3.0].map(|x| vertex![x, 0.0].unwrap());
+        let options = ConstructionOptions::default()
+            .with_insertion_order(InsertionOrderStrategy::Input)
+            .with_initial_simplex_strategy(InitialSimplexStrategy::First)
+            .with_retry_policy(RetryPolicy::DebugOnlyShuffled {
+                attempts: NonZeroUsize::MIN,
+                base_seed: Some(7),
+            });
+        let err = DelaunayTriangulation::builder(&vertices)
+            .construction_options(options)
+            .build_with_statistics()
+            .unwrap_err();
+        let DelaunayTriangulationConstructionError::Triangulation {
+            source:
+                DelaunayConstructionFailure::ShuffledRetryExhausted {
+                    attempt_count,
+                    source,
+                },
+        } = err.error
+        else {
+            panic!("expected shuffled retry exhaustion, got {:?}", err.error);
+        };
+        assert_eq!(attempt_count, 2);
+        assert_matches!(
+            *source,
+            DelaunayConstructionRetryFailure::Construction { source }
+                if matches!(*source, DelaunayTriangulationConstructionError::Triangulation {
+                    source: DelaunayConstructionFailure::GeometricDegeneracy { .. },
+                })
+        );
+        assert_eq!(err.statistics.inserted, 0);
+        assert_eq!(err.statistics.total_attempts, 0);
     }
 
     #[test]
@@ -7195,7 +7085,7 @@ mod tests {
     }
 
     #[test]
-    fn dedup_exact_sorted_without_grid() {
+    fn dedup_exact_without_grid() {
         init_tracing();
         let vertices = vec![
             vertex!([1.0, 0.0]).unwrap(),
@@ -7204,12 +7094,67 @@ mod tests {
             vertex!([0.0, 1.0]).unwrap(),
         ];
 
-        let unique = dedup_vertices_exact_sorted(vertices);
+        let mut grid = HashGridIndex::try_new(1e-10).unwrap();
+        grid.remove_vertex(&0, &[f64::NAN; 2]);
+        let unique = dedup_vertices_exact_hash_grid(vertices, &mut grid);
 
         assert_eq!(
             coord_sequence_2d(&unique),
-            vec![[0.0, 0.0], [0.0, 1.0], [1.0, 0.0]]
+            vec![[1.0, 0.0], [0.0, 0.0], [0.0, 1.0]]
         );
+    }
+
+    #[test]
+    fn dedup_grid_fallback_preserves_first_vertex_and_order() {
+        let vertices: Vec<_> = [[1e6, 0.0], [0.0, 0.0], [0.0, 1.0], [0.0, 2.0], [1e6, 0.0]]
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| vertex!(p; data = i).unwrap())
+            .collect();
+        let mut grid = HashGridIndex::try_new(1e-12).unwrap();
+        assert!(!hash_grid_usable_for_vertices(&grid, &vertices));
+        let kept = dedup_vertices_exact_hash_grid(vertices.clone(), &mut grid);
+        assert_eq!(kept.len(), 4);
+        for (actual, expected) in kept.iter().zip(&vertices) {
+            assert_eq!(actual.uuid(), expected.uuid());
+            assert_eq!(actual.point(), expected.point());
+            assert_eq!(actual.data(), expected.data());
+        }
+    }
+
+    #[test]
+    fn dedup_grid_fallback_matches_distance_scan() {
+        fn check<const D: usize>() {
+            let epsilon = 0.055_f64;
+            let vertices: Vec<_> = [
+                (-2.0_f64.powi(-65), 0.0),
+                (epsilon.next_down(), 0.0),
+                (0.0, 1.0),
+                (1e15, 0.0),
+            ]
+            .into_iter()
+            .map(|(x, y)| {
+                let mut coords = [0.0; D];
+                coords[0] = x;
+                coords[1] = y;
+                vertex!(coords).unwrap()
+            })
+            .collect();
+            let mut grid = HashGridIndex::try_new(epsilon).unwrap();
+            assert!(!hash_grid_usable_for_vertices(&grid, &vertices));
+            let expected = dedup_vertices_epsilon_n2(vertices.clone(), epsilon);
+            assert_eq!(expected.len(), 3);
+            let kept = dedup_vertices_epsilon_hash_grid(vertices, epsilon, &mut grid);
+            assert!(
+                kept.iter()
+                    .map(Vertex::uuid)
+                    .eq(expected.iter().map(Vertex::uuid))
+            );
+        }
+        check::<2>();
+        check::<3>();
+        check::<4>();
+        check::<5>();
     }
 
     #[test]
@@ -7238,7 +7183,7 @@ mod tests {
     }
 
     #[test]
-    fn epsilon_dedup_quantized_paths() {
+    fn epsilon_dedup_distance_scan_paths() {
         init_tracing();
         let vertices = vec![
             vertex!([0.0, 0.0]).unwrap(),
@@ -7246,13 +7191,13 @@ mod tests {
             vertex!([0.25, 0.0]).unwrap(),
         ];
 
-        let unique = dedup_vertices_epsilon_quantized(vertices, 0.1);
+        let unique = dedup_vertices_epsilon_n2(vertices, 0.1);
 
         assert_eq!(coord_sequence_2d(&unique), vec![[0.0, 0.0], [0.25, 0.0]]);
 
         let zero_epsilon_vertices =
             vec![vertex!([0.0, 0.0]).unwrap(), vertex!([0.0, 0.0]).unwrap()];
-        let zero_epsilon_unique = dedup_vertices_epsilon_quantized(zero_epsilon_vertices, 0.0);
+        let zero_epsilon_unique = dedup_vertices_epsilon_n2(zero_epsilon_vertices, 0.0);
         assert_eq!(zero_epsilon_unique.len(), 2);
 
         assert!(Point::<2>::try_new([f64::NAN, 0.0]).is_err());
@@ -7261,7 +7206,7 @@ mod tests {
             vertex!([0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).unwrap(),
             vertex!([0.01, 0.0, 0.0, 0.0, 0.0, 0.0]).unwrap(),
         ];
-        let fallback_unique = dedup_vertices_epsilon_quantized(vertices_6d, 0.1);
+        let fallback_unique = dedup_vertices_epsilon_n2(vertices_6d, 0.1);
         assert_eq!(fallback_unique.len(), 1);
     }
 
@@ -7377,24 +7322,6 @@ mod tests {
                 }
              } if value == CoordinateConversionValue::from_f64(0.0)
         );
-    }
-
-    #[test]
-    fn quantize_and_neighbor_edges() {
-        init_tracing();
-        assert_eq!(quantize_coords(&[0.25, -0.25], 10.0), Some([2, -3]));
-        assert_eq!(quantize_coords(&[f64::NAN, 0.0], 10.0), None);
-        assert_eq!(quantize_coords(&[1.0e308, 0.0], 1.0e308), None);
-
-        let mut visited = Vec::new();
-        let mut current = [0_i64, 0_i64];
-        let completed = visit_quantized_neighbors(0, &[4, 7], &mut current, &mut |neighbor| {
-            visited.push(neighbor);
-            visited.len() < 4
-        });
-
-        assert!(!completed);
-        assert_eq!(visited.len(), 4);
     }
 
     #[test]

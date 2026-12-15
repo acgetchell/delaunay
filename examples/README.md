@@ -76,8 +76,8 @@ remain in [`docs/USING_TRIANGULATIONS.md`](../docs/USING_TRIANGULATIONS.md),
 [`docs/topology.md`](../docs/topology.md), and
 [`docs/numerical_robustness_guide.md`](../docs/numerical_robustness_guide.md).
 
-`docs/code_organization.md` and `docs/property_testing_summary.md` remain
-contributor/testing references rather than user-facing workflow guides.
+Contributors can find the [code layout](../docs/code_organization.md) and
+[property test inventory](../tests/README.md#property-tests) in their respective guides.
 
 ## Example Index
 

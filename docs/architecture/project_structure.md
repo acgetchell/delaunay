@@ -17,29 +17,33 @@ delaunay/
 ├── .config/
 │   └── nextest.toml
 ├── .github/
+│   ├── actions/
 │   ├── ISSUE_TEMPLATE/
-│   ├── instructions/
+│   ├── settings/
 │   └── workflows/
 ├── benches/
 │   ├── common/
 │   ├── allocation_hot_paths.rs
+│   ├── checkpoint_serialization.rs
 │   ├── ci_performance_suite.rs
 │   ├── circumsphere_containment.rs
+│   ├── circumsphere_queries.rs
 │   ├── cold_path_predicates.rs
+│   ├── construction_scaling.rs
 │   ├── delaunay_repair.rs
 │   ├── delete_vertex.rs
+│   ├── hull_queries.rs
+│   ├── insertion_rollback.rs
 │   ├── locate.rs
+│   ├── math_kernels.rs
+│   ├── memory_footprint.rs
 │   ├── pachner_stress.rs
 │   ├── pl_manifold_repair.rs
-│   ├── construction_scaling.rs
-│   ├── circumsphere_queries.rs
-│   ├── hull_queries.rs
-│   ├── memory_footprint.rs
-│   ├── traversal.rs
-│   ├── validation_components.rs
 │   ├── realization_validation.rs
 │   ├── tds_clone.rs
-│   └── topology_guarantee_construction.rs
+│   ├── topology_guarantee_construction.rs
+│   ├── traversal.rs
+│   └── validation_components.rs
 ├── docs/
 │   ├── assets/
 │   ├── architecture/
@@ -49,12 +53,21 @@ delaunay/
 │   │   ├── prelude_reference.md
 │   │   └── project_structure.md
 │   ├── archive/
+│   │   ├── la_stack_adoption.md
+│   │   ├── tooling_adoption.md
 │   │   └── performance/
-│   │       └── data/
+│   │       ├── data/
+│   │       ├── insertion_rollback_performance.md
+│   │       └── kernel_comparisons.md
 │   ├── archives/
 │   │   └── changelog/
 │   ├── dev/
+│   │   ├── README.md
+│   │   └── upstream_integration.md
+│   ├── performance-runs/
 │   ├── templates/
+│   ├── MIGRATING.md
+│   ├── RECOVERING_RELEASES.md
 │   ├── RELEASING.md
 │   ├── USING_TRIANGULATIONS.md
 │   ├── api_design.md
@@ -67,6 +80,7 @@ delaunay/
 │   ├── numerical_robustness_guide.md
 │   ├── orientation_spec.md
 │   ├── performance.md
+│   ├── performance_current.md
 │   ├── property_testing_summary.md
 │   ├── scientific_basis.md
 │   └── topology.md
@@ -150,9 +164,9 @@ find . -type f \( -name "*.rs" -o -name "*.md" -o -name "*.toml" -o -name "*.yml
 
 ## Top-Level Areas
 
-- `tooling/` declares shared command workflows. `tooling/python/` owns retained
-  scientific modules and legacy evidence adapters; consumer policy tests live in
-  `tests/tooling/`.
+- [`tooling/`](../../tooling/README.md) contains workflow configuration.
+  See [upstream integration](../dev/upstream_integration.md) for the roles of
+  la-stack, RRT and the modules in `tooling/python/`.
 - `src/` contains the Rust library plus feature-gated artifact and diagnostic binaries.
   See [`module_map.md`](module_map.md) for ownership and layering.
 - `tests/` contains integration tests, property tests, regression tests, and
@@ -173,9 +187,6 @@ find . -type f \( -name "*.rs" -o -name "*.md" -o -name "*.toml" -o -name "*.yml
 - `docs/dev/` contains operational rules for agents and contributors, indexed
   by [`../dev/README.md`](../dev/README.md).
 - `docs/architecture/` contains focused architecture references.
-- `tooling/python/benchmark_history.py` reads released benchmark archives and verifies historical release identities.
-- `tooling/release-workflow.toml` selects RRT’s benchmark verification and publication workflows. RRT owns the release handoff,
-  draft and registry operations. Delaunay declares the required signed Cargo and benchmark evidence.
 - `.github/` contains issue templates, workflow definitions, and
   repository-integrated automation.
 
@@ -193,8 +204,6 @@ find . -type f \( -name "*.rs" -o -name "*.md" -o -name "*.toml" -o -name "*.yml
   uv/Cargo tool declarations, and consumer validation/release configuration.
   The root environment and lockfile support software tooling and notebooks;
   manuscript dependencies and TeX tools are declared in acgetchell/Papers.
-  The pinned PyPI package owns common maintenance implementations and regression
-  tests; local recipes retain the consumer command surface.
 - `justfile` is the command entry point. Architecture docs should link to
   [`../dev/README.md`](../dev/README.md) or
   [`../dev/commands.md`](../dev/commands.md) rather than repeating command

@@ -15,6 +15,7 @@ use super::{
 use crate::core::edge::EdgeKeyError;
 use crate::topology::spaces::toroidal::LiftedVertexId;
 use crate::validation_report::InvariantError;
+use uuid::Uuid;
 
 /// Predicate operation being evaluated by flip logic.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
@@ -402,7 +403,7 @@ pub enum FlipFailureKind {
     #[error("wrong topology owner")]
     WrongTopologyOwner,
     /// [`PachnerProposal`](crate::pachner::PachnerProposal) was minted before
-    /// the current topology generation.
+    /// the current topology generation or with different topology assumptions.
     #[error("stale topology proposal")]
     StaleTopologyProposal,
     /// Flips are not supported for this dimension.
@@ -924,7 +925,7 @@ pub enum FlipNeighborWiringError {
         /// Entity kind.
         entity: EntityKind,
         /// Duplicated UUID.
-        uuid: uuid::Uuid,
+        uuid: Uuid,
     },
     /// Level 3 topology validation failed while preparing flip neighbor wiring.
     #[error("topology validation error reached flip neighbor wiring: {context}: {source}")]
@@ -1268,6 +1269,9 @@ pub enum FlipError {
         /// Current structural generation of the target triangulation.
         current_generation: u64,
     },
+    /// The storage was reinterpreted under a different guarantee or global topology.
+    #[error("Topology context changed since proposal validation. Re-parse the Pachner request.")]
+    StaleTopologyContext,
     /// Flips are not supported for this dimension.
     #[error("Bistellar flip not supported for D={dimension}")]
     UnsupportedDimension {
@@ -1604,7 +1608,9 @@ impl From<&FlipError> for FlipFailureKind {
     fn from(source: &FlipError) -> Self {
         match source {
             FlipError::WrongTopologyOwner { .. } => Self::WrongTopologyOwner,
-            FlipError::StaleTopologyProposal { .. } => Self::StaleTopologyProposal,
+            FlipError::StaleTopologyProposal { .. } | FlipError::StaleTopologyContext => {
+                Self::StaleTopologyProposal
+            }
             FlipError::UnsupportedDimension { .. } => Self::UnsupportedDimension,
             FlipError::FlipTopologyNotAdmissible { .. } => Self::FlipTopologyNotAdmissible,
             FlipError::BoundaryFacet { .. } => Self::BoundaryFacet,
@@ -1945,7 +1951,7 @@ pub struct DelaunayRepairHeuristicVertexContext {
     /// Position of the vertex in the shuffled rebuild order.
     pub index: usize,
     /// Stable vertex UUID.
-    pub vertex_uuid: uuid::Uuid,
+    pub vertex_uuid: Uuid,
     /// Vertex coordinates at the rebuild boundary.
     pub coordinates: CoordinateValues,
 }
@@ -2315,13 +2321,12 @@ mod tests {
     use super::*;
     use crate::core::algorithms::insertion::DelaunayRepairFailureContext;
     use crate::core::algorithms::locate::LocateResult;
-    use crate::core::collections::{SimplexVertexKeyBuffer, SimplexVertexUuidBuffer, Uuid};
+    use crate::core::collections::{SimplexVertexKeyBuffer, SimplexVertexUuidBuffer};
     use crate::core::tds::TdsError;
     use crate::geometry::traits::coordinate::CoordinateConversionValue;
     use crate::repair::DelaunayRepairOperation;
     use crate::topology::traits::topological_space::TopologyKind;
     use crate::triangulation::realization::TriangulationRealizationSimplexDetail;
-    use crate::triangulation::validation::TopologyGuarantee;
     use slotmap::KeyData;
     use std::assert_matches;
     use std::{
@@ -3128,7 +3133,7 @@ mod tests {
     #[test]
     fn test_delaunay_repair_error_boxes_large_flip_sources() {
         assert!(
-            std::mem::size_of::<DelaunayRepairError>() <= std::mem::size_of::<FlipError>(),
+            size_of::<DelaunayRepairError>() <= size_of::<FlipError>(),
             "DelaunayRepairError should box FlipError payloads without exceeding FlipError size"
         );
 

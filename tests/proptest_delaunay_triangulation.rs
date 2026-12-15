@@ -42,14 +42,14 @@ use delaunay::prelude::construction::{
 use delaunay::prelude::geometry::*;
 use delaunay::prelude::insertion::InsertionOutcome;
 use delaunay::prelude::validation::ValidationPolicy;
-use delaunay::try_vertices_from_points;
 use delaunay::vertex;
+use delaunay::vertices_from_points;
 use la_stack::{BigInt, BigRational};
 use num_traits::{One, Zero};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
 use proptest_config::{repository_default, with_default_cases};
-use rand::{SeedableRng, seq::SliceRandom};
+use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 use std::{array, cell::RefCell, collections::HashSet, time::Instant};
 
 /// Captures the exact serialized TDS plus its runtime topology generation.
@@ -462,7 +462,7 @@ fn cuboid_corners_3d(origin: [i32; 3], side_lengths: [i32; 3]) -> Vec<Point<3>> 
 
 /// Shuffle points with a deterministic seed supplied by proptest.
 fn shuffle_points<const D: usize>(mut points: Vec<Point<D>>, seed: u64) -> Vec<Point<D>> {
-    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+    let mut rng = StdRng::seed_from_u64(seed);
     points.shuffle(&mut rng);
     points
 }
@@ -529,7 +529,7 @@ fn unit_simplex_vertices<const D: usize>() -> Vec<Vertex<(), D>> {
         points.push(Point::try_new(coords).expect("finite point coordinates"));
     }
 
-    try_vertices_from_points(&points).expect("finite point coordinates")
+    vertices_from_points(&points)
 }
 
 /// Build coordinate input with one non-finite coordinate and finite filler elsewhere.
@@ -697,7 +697,7 @@ fn regression_insertion_order_3d_case_001() {
         ])
         .expect("finite point coordinates"),
     ];
-    let vertices = try_vertices_from_points(&points).expect("finite point coordinates");
+    let vertices = vertices_from_points(&points);
     let mut dt: DelaunayIncrementalBuilder<_, (), (), 3> =
         DelaunayIncrementalBuilder::with_topology_guarantee(TopologyGuarantee::PLManifold);
 
@@ -736,8 +736,7 @@ macro_rules! gen_incremental_insertion_validity {
                     // Dedup exact duplicates to avoid pathological degeneracies during shrinking.
                     let initial_vertices =
                         dedup_vertices_by_coords::<$dim>(
-                            try_vertices_from_points(&initial_points)
-                                .expect("finite point coordinates"),
+                            vertices_from_points(&initial_points),
                         );
 
                     // Require at least D+1 distinct vertices for valid simplices.
@@ -829,7 +828,7 @@ repo_proptest! {
         // Dedup exact duplicates to avoid pathological degeneracies during shrinking.
         let initial_vertices =
             dedup_vertices_by_coords::<3>(
-                try_vertices_from_points(&initial_points).expect("finite point coordinates"),
+                vertices_from_points(&initial_points),
             );
 
         // Require at least D+1 distinct vertices for valid simplices.
@@ -976,7 +975,7 @@ macro_rules! gen_duplicate_coords_test {
                     vertices in prop::collection::vec(
                         prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
                         $min..=$max
-                    ).prop_map(|v| try_vertices_from_points(&v).expect("finite point coordinates"))
+                    ).prop_map(|v| vertices_from_points(&v))
                 ) {
                     // Exact duplicates can leave fewer than D+1 vertices, outside the
                     // construction domain exercised by this property.
@@ -1004,7 +1003,7 @@ macro_rules! gen_duplicate_coords_test {
                     let (_, existing_vertex) = dt.vertices().next()
                         .expect("builder construction returned Ok but has no vertices");
                     let p = *existing_vertex.point();
-                    let dup = try_vertices_from_points(&[p]).expect("finite point coordinates")[0];
+                    let dup = vertices_from_points(&[p])[0];
                     let result = dt.insert_vertex(dup);
                     prop_assert!(
                         result.is_err(),
@@ -1051,7 +1050,7 @@ macro_rules! empty_circumsphere_vertices {
             prop::collection::vec([<vertex_ $dim d>](), $min_vertices..=max_vertices)
                 .prop_map(|pts| {
                     dedup_vertices_by_coords::<$dim>(
-                        try_vertices_from_points(&pts).expect("finite point coordinates"),
+                        vertices_from_points(&pts),
                     )
                 })
         }}
@@ -1153,7 +1152,7 @@ macro_rules! gen_high_dim_delaunay_smoke {
                 )
                 .prop_map(|pts| {
                     dedup_vertices_by_coords::<$dim>(
-                        try_vertices_from_points(&pts).expect("finite point coordinates"),
+                        vertices_from_points(&pts),
                     )
                 });
                 let stats = RefCell::new(SmokeStats::default());
@@ -1203,8 +1202,7 @@ macro_rules! gen_high_dim_delaunay_smoke {
                         .vertices()
                         .next()
                         .expect("successfully constructed triangulation should contain vertices");
-                    let duplicate = try_vertices_from_points(&[*existing_vertex.point()])
-                        .expect("finite point coordinates")[0];
+                    let duplicate = vertices_from_points(&[*existing_vertex.point()])[0];
                     let duplicate_result = dt.insert_vertex(duplicate);
                     prop_assert!(
                         duplicate_result.is_err(),
@@ -1224,7 +1222,7 @@ macro_rules! gen_high_dim_delaunay_smoke {
                     }
 
                     let cloud_vertices =
-                        try_vertices_from_points(&cloud_points).expect("finite point coordinates");
+                        vertices_from_points(&cloud_points);
                     let options = ConstructionOptions::default()
                         .with_dedup_policy(DedupPolicy::try_epsilon(1e-6).unwrap());
                     let cloud_dt = match DelaunayTriangulation::builder(&cloud_vertices).construction_options(options).build() {
@@ -1330,7 +1328,7 @@ macro_rules! gen_insertion_order_robustness_test {
                         $min_vertices..=$max_vertices
                     ).prop_map(|pts| {
                         dedup_vertices_by_coords::<$dim>(
-                            try_vertices_from_points(&pts).expect("finite point coordinates"),
+                            vertices_from_points(&pts),
                         )
                     })
                 ) {
@@ -1359,7 +1357,7 @@ macro_rules! gen_insertion_order_robustness_test {
                     );
 
                     // Build second triangulation with shuffled order
-                    let mut rng = rand::rngs::StdRng::seed_from_u64(0x00DE_C0DE);
+                    let mut rng = StdRng::seed_from_u64(0x00DE_C0DE);
                     let mut points_shuffled = points;
                     points_shuffled.shuffle(&mut rng);
 
@@ -1463,11 +1461,7 @@ fn prop_insertion_order_robustness_3d() {
             .prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
         6..=10,
     )
-    .prop_map(|pts| {
-        dedup_vertices_by_coords::<3>(
-            try_vertices_from_points(&pts).expect("finite point coordinates"),
-        )
-    });
+    .prop_map(|pts| dedup_vertices_by_coords::<3>(vertices_from_points(&pts)));
 
     // `TestRunner::run` takes an `Fn` (not `FnMut`) closure, so use interior mutability to
     // track rejection rates.
@@ -1515,7 +1509,7 @@ fn prop_insertion_order_robustness_3d() {
         })?;
 
         // Build triangulation B with shuffled order under the same clean-run requirement.
-        let mut rng = rand::rngs::StdRng::seed_from_u64(0x00DE_C0DE);
+        let mut rng = StdRng::seed_from_u64(0x00DE_C0DE);
         let mut points_shuffled = points.clone();
         points_shuffled.shuffle(&mut rng);
 
@@ -1675,7 +1669,7 @@ macro_rules! gen_insertion_order_robustness_high_dim_impl {
                 )
                 .prop_map(|pts| {
                     dedup_vertices_by_coords::<$dim>(
-                        try_vertices_from_points(&pts).expect("finite point coordinates"),
+                        vertices_from_points(&pts),
                     )
                 });
 
@@ -1719,7 +1713,7 @@ macro_rules! gen_insertion_order_robustness_high_dim_impl {
                         ))
                     })?;
 
-                    let mut rng = rand::rngs::StdRng::seed_from_u64(0x00DE_C0DE);
+                    let mut rng = StdRng::seed_from_u64(0x00DE_C0DE);
                     let mut points_shuffled = points;
                     points_shuffled.shuffle(&mut rng);
 
@@ -1887,7 +1881,7 @@ macro_rules! gen_duplicate_cloud_test {
                     prop_assume!(unique > $min_vertices);
 
                     let vertices: Vec<Vertex<(), $dim>> =
-                        try_vertices_from_points(&points).expect("finite point coordinates");
+                        vertices_from_points(&points);
 
                     let build_start = Instant::now();
                     let options = ConstructionOptions::default()
@@ -1977,7 +1971,7 @@ fn duplicate_cloud_4d_ignores_geometrically_unavailable_inverse_flips() {
         [1.1e-6, -9e-7, 32.624_409_167_227_114, -91.061_617_950_876_5],
     ]
     .map(|coords| Point::try_new(coords).expect("finite point coordinates"));
-    let vertices = try_vertices_from_points(&points).expect("finite point coordinates");
+    let vertices = vertices_from_points(&points);
     let options =
         ConstructionOptions::default().with_dedup_policy(DedupPolicy::try_epsilon(1e-6).unwrap());
 

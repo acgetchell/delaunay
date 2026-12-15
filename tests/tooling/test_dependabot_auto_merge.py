@@ -74,6 +74,18 @@ def test_reviewed_trigger_exception_is_narrow_in_uploaded_sarif(tmp_path: Path, 
     unreviewed = directory / "unreviewed.yml"
     for path in (reviewed, unreviewed):
         path.write_text(WORKFLOW.read_text(encoding="utf-8"), encoding="utf-8")
+    rejected = [unreviewed]
+    for name, trigger in {
+        "scalar": "on: pull_request_target",
+        "flow": "on: [push, 'pull_request_target']",
+        "block": "on:\n  - push\n  - pull_request_target",
+        "mapping": "'on': { 'pull_request_target': {branches: [main]} }",
+    }.items():
+        path = directory / f"{name}.yml"
+        path.write_text(trigger + "\njobs: {}\n", encoding="utf-8")
+        rejected.append(path)
+    allowed = directory / "allowed.yml"
+    allowed.write_text("on: [push, pull_request]\nenv:\n  EXAMPLE: pull_request_target\n", encoding="utf-8")
     monkeypatch.setenv("SEMGREP_SETTINGS_FILE", str(tmp_path / "semgrep-settings.yml"))
     result = run_safe_command(
         "semgrep",
@@ -88,14 +100,15 @@ def test_reviewed_trigger_exception_is_narrow_in_uploaded_sarif(tmp_path: Path, 
             "--disable-version-check",
             "--no-git-ignore",
             str(reviewed),
-            str(unreviewed),
+            str(allowed),
+            *map(str, rejected),
         ],
         cwd=tmp_path,
         check=False,
     )
     assert result.returncode == 1, result.stderr
     findings = [finding for run in json.loads(result.stdout)["runs"] for finding in run["results"]]
-    assert len(findings) == 1
-    assert findings[0]["ruleId"] == "delaunay.github-actions.no-pull-request-target"
-    uri = findings[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
-    assert (tmp_path / uri).resolve() == unreviewed.resolve()
+    assert all(finding["ruleId"] == "delaunay.github-actions.no-pull-request-target" for finding in findings)
+    uris = [finding["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] for finding in findings]
+    assert sorted(Path(uri).name for uri in uris) == sorted(path.name for path in rejected)
+    assert {(tmp_path / uri).resolve() for uri in uris} == {path.resolve() for path in rejected}

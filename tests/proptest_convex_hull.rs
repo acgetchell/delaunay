@@ -19,7 +19,7 @@ mod proptest_config;
 use delaunay::assert_jaccard_gte;
 use delaunay::prelude::construction::{DelaunayTriangulation, TopologyGuarantee};
 use delaunay::prelude::query::*;
-use delaunay::try_vertices_from_points;
+use delaunay::vertices_from_points;
 use full_dimensional_vertices::full_dimensional_vertices;
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
@@ -70,7 +70,7 @@ macro_rules! test_minimal_simplex_hull {
                     }
 
                     let vertices =
-                        try_vertices_from_points(&points).expect("finite point coordinates");
+                        vertices_from_points(&points);
 
                     let dt_result = DelaunayTriangulation::builder(&vertices).topology_guarantee(TopologyGuarantee::PLManifold).build();
                     prop_assert!(
@@ -224,7 +224,7 @@ macro_rules! test_convex_hull_properties {
 
                     // Modify the triangulation by inserting a new vertex
                     let new_vertex =
-                        try_vertices_from_points(&[new_point]).expect("finite point coordinates");
+                        vertices_from_points(&[new_point]);
                     dt.insert_vertex(new_vertex[0])
                         .map_err(|error| TestCaseError::fail(format!(
                             "{}D insertion failed for {initial_vertices:?}, point {new_point:?}: {error:?}", $dim

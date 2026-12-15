@@ -23,20 +23,18 @@ import sys
 import tempfile
 import tomllib
 from collections.abc import Mapping
-from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import partial
 from itertools import product
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, TypeIs, cast
+from typing import Literal, cast
 
 from research_repo_tools.archives import extract_archive as _safe_extract_tar
-from research_repo_tools.complete_runs import CompleteCase, CompletePolicy, collect_complete_sample, parse_policy, render_run, serialize_policy
+from research_repo_tools.complete_runs import CompleteCase, CompletePolicy, PerCaseCounts, collect_complete_sample, parse_policy, render_run, serialize_policy
 from research_repo_tools.criterion import (
     SAMPLE_SCHEMA,
     Comparison,
-    ConfidenceInterval,
     Estimate,
     Sample,
     compare_samples,
@@ -45,16 +43,24 @@ from research_repo_tools.criterion import (
     serialize_sample,
 )
 from research_repo_tools.criterion_baselines import SavedSamplePlan, validate_saved_sample
-from research_repo_tools.criterion_inventory import DiscoveryCommand, DiscoveryPlan, discover_inventory, parse_inventory, serialize_inventory
-from research_repo_tools.evidence import Evidence, load_evidence, serialize_evidence
+from research_repo_tools.criterion_inventory import (
+    CriterionInventory,
+    DiscoveryCommand,
+    DiscoveryPlan,
+    discover_inventory,
+    parse_inventory,
+    serialize_inventory,
+)
+from research_repo_tools.evidence import Evidence, load_evidence, serialize_evidence, sha256
 from research_repo_tools.files import publish_directory, replace_many
 from research_repo_tools.host_metadata import capture_host, parse_host
-from research_repo_tools.measurement import MeasurementConfig, capture_provenance, measure_checkout
+from research_repo_tools.measurement import MeasurementConfig, capture_provenance, measure_checkout, resolve_revision
 from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics, run_command as run_safe_command, run_command_live
 from research_repo_tools.release_assets import download_release_asset
-from research_repo_tools.release_pairs import PairMode, resolve_pair
+from research_repo_tools.release_metadata import read_package_info
+from research_repo_tools.release_pairs import ExplicitPair, PairMode, parse_pair_selection, resolve_pair
+from research_repo_tools.release_validation import parse_release_json
 from research_repo_tools.releases import published_releases
-from research_repo_tools.worktrees import capture_snapshot
 
 from benchmark_history import read_published_archive
 from benchmark_models import (
@@ -72,19 +78,15 @@ from performance_artifacts import (
     PerformanceRow,
     ReleasePair,
     SourceState,
-    TimingEstimate,
     ToolchainState,
     ensure_distinct_paths,
     load_bundle_bytes,
+    require_release_tag,
     serialize_bundle,
+    validate_suite_ownership,
 )
 
-if TYPE_CHECKING:
-    from collections.abc import Generator
-
 logger = logging.getLogger(__name__)
-
-TIME_UNIT_TO_MICROSECONDS = {"ns": 1e-3, "µs": 1.0, "μs": 1.0, "us": 1.0, "ms": 1e3, "s": 1e6}
 
 
 type ExceptionFamily = tuple[type[BaseException], ...]
@@ -115,11 +117,6 @@ def find_project_root() -> Path:
     raise ProjectRootNotFoundError(message)
 
 
-def get_git_commit_hash(cwd: Path | None = None) -> str:
-    """Read the measured checkout's source identity."""
-    return run_git_command(["rev-parse", "HEAD"], cwd=cwd).stdout.strip()
-
-
 _RECOVERABLE_CLI_ERRORS: ExceptionFamily = (
     ExecutableNotFoundError,
     ProjectRootNotFoundError,
@@ -131,9 +128,6 @@ _RECOVERABLE_CLI_ERRORS: ExceptionFamily = (
     subprocess.SubprocessError,
 )
 _CI_PERFORMANCE_METRIC_PARSE_ERRORS: ExceptionFamily = (KeyError, ValueError)
-_CI_PERFORMANCE_SIDECAR_LOAD_ERRORS: ExceptionFamily = (OSError, json.JSONDecodeError)
-_CARGO_MANIFEST_LOAD_ERRORS: ExceptionFamily = (OSError, tomllib.TOMLDecodeError)
-_LOCAL_RUSTC_VERSION_ERRORS: ExceptionFamily = (ExecutableNotFoundError, OSError, subprocess.SubprocessError)
 _BENCHMARK_TIMEOUT_PARSE_ERRORS: ExceptionFamily = (ValueError, TypeError)
 _CRITERION_ESTIMATE_LOAD_ERRORS: ExceptionFamily = (OSError, ValueError)
 _CRITERION_METADATA_LOAD_ERRORS: ExceptionFamily = (OSError, TypeError, ValueError)
@@ -227,9 +221,6 @@ RELEASE_SIGNAL_MEASUREMENT_PLAN = (
     ),
 )
 RELEASE_SIGNAL_BENCH_TARGETS = RELEASE_SIGNAL_TARGETS
-RELEASE_SIGNAL_GROUP_PREFIXES = tuple(
-    dict.fromkeys(prefix for measurement in RELEASE_SIGNAL_MEASUREMENT_PLAN for prefix in measurement.required_group_prefixes)
-)
 RELEASE_ASSET_METADATA_SCHEMA_VERSION = 2
 RELEASE_ASSET_MEASUREMENT_COMMANDS = tuple(measurement.command for measurement in RELEASE_SIGNAL_MEASUREMENT_PLAN)
 BENCH_TARGET_SUITES = {
@@ -248,23 +239,12 @@ BENCH_COMPARE_GROUP_PREFIXES_BY_SUITE = {
     "topology": ("topology_guarantee_construction",),
 }
 BENCH_COMPARE_SUITE_CHOICES = tuple(BENCH_TARGET_SUITES)
+MISSING_MEASUREMENT = "Strict summary generation requires retained measurement evidence (delaunay-evidence.json)."
 PERFORMANCE_REPORT_SOURCE = Path("target") / "bench-reports" / "performance.md"
 GITHUB_ASSETS_PERFORMANCE_REPORT = Path("target") / "bench-reports" / "github-assets-performance.md"
-DOCS_PERFORMANCE_REPORT = Path("docs") / "performance.md"
-PERFORMANCE_ARCHIVE_DIR = Path("docs") / "archive" / "performance"
 RELEASE_BENCH_TIMEOUT_SECONDS = 7200
 RELEASE_PREFLIGHT_TIMEOUT_SECONDS = 600
 RELEASE_COMMAND_TIMEOUT_SECONDS = 600
-DELAUNAY_REPORT_VERSION_RE = re.compile(r"^\*\*delaunay\*\* v(?P<version>[^\s`]+)", re.MULTILINE)
-DELAUNAY_REPORT_BASELINE_RE = re.compile(r"^Comparison against baseline \*\*(?P<baseline>[^*]+)\*\*:", re.MULTILINE)
-SEMVER_IDENTIFIER_RE = r"(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)"
-SEMVER_TAG_RE = re.compile(
-    rf"^v?(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
-    rf"(?:-{SEMVER_IDENTIFIER_RE}(?:\.{SEMVER_IDENTIFIER_RE})*)?"
-    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
-)
-STABLE_SEMVER_TAG_RE = re.compile(r"^v?(?P<major>0|[1-9][0-9]*)\.(?P<minor>0|[1-9][0-9]*)\.(?P<patch>0|[1-9][0-9]*)$")
-HOW_TO_UPDATE_RE = re.compile(r"(?ms)^## How to Update\n.*\Z")
 
 
 @dataclass(frozen=True)
@@ -275,6 +255,7 @@ class CriterionReportSettings:
     stat: str
     suite: str
     scope: str
+    criterion_dir: Path = Path("target/criterion")
 
 
 @dataclass(frozen=True)
@@ -315,12 +296,7 @@ class ReleaseReportConfig:
 
     def __post_init__(self) -> None:
         """Reject unsupported artifact settings before any workflow effects."""
-        if self.suite not in BENCH_COMPARE_SUITE_CHOICES:
-            msg = f"unsupported benchmark suite: {self.suite!r}"
-            raise ValueError(msg)
-        if self.scope not in ("release-signal", "all-benches"):
-            msg = f"unsupported benchmark scope: {self.scope!r}"
-            raise ValueError(msg)
+        _validate_comparison_scope(self.suite, self.scope)
         if self.stat != "median":
             msg = f"release artifact workflows require the median statistic, got {self.stat!r}"
             raise ValueError(msg)
@@ -344,16 +320,6 @@ class SamplingOptions:
     cargo_profile: str
     bench_timeout: int
     save_baseline: str | None
-
-
-@dataclass(frozen=True)
-class CriterionSample:
-    """One Criterion sample path with identity recovered from benchmark.json."""
-
-    benchmark_id: str
-    group: str
-    benchmark: str
-    estimates: Path
 
 
 @dataclass(frozen=True)
@@ -407,16 +373,6 @@ class PerformanceRequestOptions:
 
 
 @dataclass(frozen=True)
-class CriterionEstimate:
-    """Validated Criterion timing estimate in nanoseconds."""
-
-    mean_ns: float
-    low_ns: float
-    high_ns: float
-    confidence_level: float | None
-
-
-@dataclass(frozen=True)
 class CiPerformanceMetric:
     """Validated construction metric emitted by ci_performance_suite."""
 
@@ -448,11 +404,11 @@ def _load_ci_performance_metrics(criterion_dir: Path) -> dict[str, CiPerformance
     if not metrics_path.exists():
         return {}
     try:
-        data = json.loads(metrics_path.read_text(encoding="utf-8"))
+        data = parse_release_json(metrics_path.read_bytes())
     except OSError as error:
         msg = f"failed to read ci_performance_suite metrics sidecar {metrics_path}: {error}"
         raise OSError(msg) from error
-    except json.JSONDecodeError as error:
+    except ValueError as error:
         msg = f"malformed ci_performance_suite metrics sidecar {metrics_path}: {error}"
         raise ValueError(msg) from error
     if not isinstance(data, dict):
@@ -468,37 +424,6 @@ def _load_ci_performance_metrics(criterion_dir: Path) -> dict[str, CiPerformance
         if metric is not None:
             metrics[benchmark_id] = metric
     return metrics
-
-
-def _load_ci_performance_run_metadata(criterion_dir: Path) -> dict[str, str]:
-    """Load metadata for the latest ci_performance_suite run when present."""
-    metadata_path = _ci_performance_run_metadata_path(criterion_dir)
-    if not metadata_path.exists():
-        return {}
-    try:
-        data = json.loads(metadata_path.read_text(encoding="utf-8"))
-    except _CI_PERFORMANCE_SIDECAR_LOAD_ERRORS:
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    return {key: value for key, value in data.items() if isinstance(key, str) and isinstance(value, str)}
-
-
-def _ci_performance_sidecar_timestamp(criterion_dir: Path) -> str | None:
-    """Return a best-effort timestamp from ci_performance_suite sidecar mtimes."""
-    sidecars = [
-        _ci_performance_manifest_ids_path(criterion_dir),
-        _ci_performance_metrics_path(criterion_dir),
-    ]
-    timestamps = [path.stat().st_mtime for path in sidecars if path.exists()]
-    if not timestamps:
-        return None
-    return datetime.fromtimestamp(max(timestamps), UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
-
-
-def _is_object_mapping(value: object) -> TypeIs[Mapping[object, object]]:
-    """Return whether a raw value can be treated as an object-keyed mapping."""
-    return isinstance(value, Mapping)
 
 
 def ci_suite_group_key(first_path_part: str) -> str | None:
@@ -537,12 +462,25 @@ def _parse_ci_performance_manifest_ids(stdout: str) -> set[str]:
     for line in stdout.splitlines():
         if not line.startswith("api_benchmark "):
             continue
-        fields = dict(token.split("=", 1) for token in line.split()[1:] if "=" in token)
-        benchmark_ids = fields.get("benchmark_ids", "")
+        declarations = {token.removeprefix("benchmark_ids=") for token in line.split()[1:] if token.startswith("benchmark_ids=")}
+        if len(declarations) > 1:
+            msg = "conflicting benchmark_ids in CI performance manifest"
+            raise ValueError(msg)
+        benchmark_ids = next(iter(declarations), "")
         for pattern in benchmark_ids.split(";"):
             if pattern:
                 manifest_ids.update(_expand_ci_benchmark_id_pattern(pattern))
     return manifest_ids
+
+
+def _construction_fields(line: str) -> dict[str, str]:
+    """Reject conflicting values before a later token can overwrite a count."""
+    fields: dict[str, str] = {}
+    for token in line.split()[1:]:
+        key, separator, value = token.partition("=")
+        if separator and key in {"benchmark_id", "vertices", "simplices"} and fields.setdefault(key, value) != value:
+            raise ValueError(f"Conflicting construction metrics for field {key}")
+    return fields
 
 
 def _parse_ci_performance_metrics(stdout: str) -> dict[str, dict[str, int]]:
@@ -551,7 +489,7 @@ def _parse_ci_performance_metrics(stdout: str) -> dict[str, dict[str, int]]:
     for line in stdout.splitlines():
         if not line.startswith("api_benchmark_metric "):
             continue
-        fields = dict(token.split("=", 1) for token in line.split()[1:] if "=" in token)
+        fields = _construction_fields(line)
         benchmark_id = fields.get("benchmark_id", "")
         if not benchmark_id:
             continue
@@ -564,10 +502,10 @@ def _parse_ci_performance_metrics(stdout: str) -> dict[str, dict[str, int]]:
         if vertices <= 0 or simplices <= 0:
             logger.debug("Skipping non-positive ci_performance_suite metric line: %s", line)
             continue
-        metrics[benchmark_id] = {
-            "vertices": vertices,
-            "simplices": simplices,
-        }
+        observation = {"vertices": vertices, "simplices": simplices}
+        if metrics.setdefault(benchmark_id, observation) != observation:
+            msg = f"Conflicting construction metrics for {benchmark_id}"
+            raise ValueError(msg)
     return metrics
 
 
@@ -673,24 +611,22 @@ def _require_positive_int_field(name: str, value: object) -> None:
         raise ValueError(msg)
 
 
-def _load_criterion_estimate(estimates_path: Path) -> CriterionEstimate | None:
+def _load_criterion_estimate(source: Path | CompleteCase) -> Estimate | None:
     """Load shared Criterion data with the summary's required interval bounds."""
     try:
-        estimate = read_estimate(estimates_path, statistic="mean")
+        estimate = source.estimate("mean") if isinstance(source, CompleteCase) else read_estimate(source, statistic="mean")
     except _CRITERION_ESTIMATE_LOAD_ERRORS:
         return None
-    if estimate.lower is None or estimate.upper is None:
-        return None
-    return CriterionEstimate(mean_ns=estimate.point, low_ns=estimate.lower, high_ns=estimate.upper, confidence_level=estimate.confidence_level)
+    return estimate if estimate.interval is not None else None
 
 
-def _collect_ci_suite_estimates(criterion_dir: Path, sample_name: str | None = None) -> list[tuple[tuple[str, ...], Path]]:
-    """Collect the selected sample, or prefer new over base for exploratory rows."""
+def _collect_ci_suite_estimates(criterion_dir: Path) -> list[tuple[tuple[str, ...], Path]]:
+    """Prefer new over base when exploring a tree without retained evidence."""
     manifest_ids = _load_ci_performance_manifest_ids(criterion_dir)
     estimates_by_id: dict[tuple[str, ...], tuple[str, Path]] = {}
 
     for estimates_path in sorted(criterion_dir.glob("**/estimates.json")):
-        if estimates_path.parent.name not in ({sample_name} if sample_name is not None else {"base", "new"}):
+        if estimates_path.parent.name not in {"base", "new"}:
             continue
 
         try:
@@ -710,24 +646,6 @@ def _collect_ci_suite_estimates(criterion_dir: Path, sample_name: str | None = N
             estimates_by_id[path_parts] = (estimates_path.parent.name, estimates_path)
 
     return [(path_parts, estimates_path) for path_parts, (_, estimates_path) in estimates_by_id.items()]
-
-
-# Development mode arguments - centralized to keep baseline generation and comparison in sync
-# Reduces samples for faster iteration during development (10x faster than full benchmarks)
-#
-# Note: These are Criterion CLI arguments. Some benchmarks can also be configured via
-# environment variables documented in benches/README.md:
-#   CRIT_SAMPLE_SIZE=10 CRIT_MEASUREMENT_MS=2000 CRIT_WARMUP_MS=1000
-# The CLI arguments take precedence over env vars when both are present.
-DEV_MODE_BENCH_ARGS = [
-    "--sample-size",
-    "10",
-    "--measurement-time",
-    "2",
-    "--warm-up-time",
-    "1",
-    "--noplot",
-]
 
 
 @dataclass(frozen=True)
@@ -794,15 +712,15 @@ class BenchmarkPlanSectionEvidence:
         return bool(self.result_ids) and not self.missing_group_prefixes
 
 
-def _criterion_result_ids(criterion_dir: Path, sample_name: str | None = None) -> tuple[str, ...]:
-    """Return coverage for the selected sample, or exploratory new/base results."""
+def _criterion_result_ids(criterion_dir: Path) -> tuple[str, ...]:
+    """Return coverage for exploratory new/base results."""
     # Directory names escape slashes in group/function IDs. Reuse the canonical
     # metadata reader so report coverage and release comparisons agree.
     # Stale samples without usable identity metadata cannot contribute coverage.
-    samples: dict[str, CriterionSample] = {}
-    for name in ("base", "new") if sample_name is None else (sample_name,):
+    samples: dict[str, CompleteCase] = {}
+    for name in ("base", "new"):
         samples.update(_criterion_estimates_by_id(criterion_dir, name, skip_invalid_metadata=True))
-    return tuple(sorted(result_id for result_id, sample in samples.items() if _load_criterion_estimate(sample.estimates) is not None))
+    return tuple(sorted(result_id for result_id, sample in samples.items() if _load_criterion_estimate(sample) is not None))
 
 
 def _criterion_group_matches(result_id: str, group_prefix: str) -> bool:
@@ -818,10 +736,13 @@ class PerformanceSummaryEvidence:
     ci_performance: CiPerformanceSummaryEvidence
     circumsphere: CircumsphereSummaryEvidence
     release_signal_sections: tuple[BenchmarkPlanSectionEvidence, ...]
+    retained: Evidence | None = None
 
     def validation_errors(self) -> tuple[str, ...]:
         """Return actionable reasons this evidence is not release-complete."""
         errors = []
+        if self.retained is None:
+            errors.append(MISSING_MEASUREMENT)
         if not self.ci_performance.is_complete:
             missing = ", ".join(self.ci_performance.missing_result_ids)
             errors.append(f"ci_performance_suite is incomplete ({self.ci_performance.completeness_basis}; missing: {missing})")
@@ -872,7 +793,7 @@ def _sampling_policy(expected: tuple[str, ...]) -> CompletePolicy:
         else:
             count = {"boundary_facets": 25, "convex_hull": 20, "convex_hull_queries": 20, "validation": 15, "incremental_insert": 15}.get(group, 100)
         counts.append((full_id, count))
-    return CompletePolicy(expected, sample_count=None, sample_counts=tuple(counts))
+    return CompletePolicy(expected, sampling=PerCaseCounts(tuple(counts)))
 
 
 def _preserve_saved_sample(sample: Path, replacement: str | None) -> bool:
@@ -885,13 +806,23 @@ def _preserve_saved_sample(sample: Path, replacement: str | None) -> bool:
     return True
 
 
+def _sample_estimate_paths(criterion: Path) -> list[Path]:
+    """Include partial sample directories so missing estimates fail preflight."""
+    return sorted({path.with_name("estimates.json") for name in ("estimates.json", "sample.json", "benchmark.json") for path in criterion.rglob(name)})
+
+
 def _saved_baseline_names(criterion: Path, replacement: str | None) -> tuple[str, ...]:
     """Validate preserved samples and portable baseline names before native work."""
     policy = CompletePolicy(("name-validation",))
     if replacement is not None:
         SavedSamplePlan("target/criterion", replacement, policy)
+    # rglob normally omits symlinked directories, including a lone saved
+    # baseline. Reject links before replacing any part of this tree.
+    for path in criterion.rglob("*"):
+        if path.is_symlink() or path.is_junction():
+            raise ValueError(f"Criterion sample must not be a link: {path}")
     preserved_names: set[str] = set()
-    for path in sorted(criterion.rglob("estimates.json")):
+    for path in _sample_estimate_paths(criterion):
         if not _preserve_saved_sample(path.parent, replacement):
             continue
         try:
@@ -934,6 +865,17 @@ def _measure_suite(
     return outputs
 
 
+def _validate_sampling_request(targets: tuple[str, ...], options: SamplingOptions) -> None:
+    """Check parent and standalone child arguments before any native command."""
+    _require_positive_int_field("bench_timeout", options.bench_timeout)
+    if not targets or len(set(targets)) != len(targets):
+        msg = "measurement requires at least one benchmark target and targets must be unique; refusing empty or duplicate sampling"
+        raise ValueError(msg)
+    # Validate the saved name before any native command, using the shared contract.
+    if options.save_baseline is not None:
+        SavedSamplePlan("target/criterion", options.save_baseline, CompletePolicy(("name-validation",)))
+
+
 def _measure_suite_into(
     project_root: Path,
     criterion: Path,
@@ -947,13 +889,7 @@ def _measure_suite_into(
     Shared common-harness execution deliberately replaces the baseline harness;
     that is a different experiment from these independent release measurements.
     """
-    _require_positive_int_field("bench_timeout", options.bench_timeout)
-    if not targets or len(set(targets)) != len(targets):
-        msg = "measurement requires at least one benchmark target and targets must be unique; refusing empty or duplicate sampling"
-        raise ValueError(msg)
-    # Validate the saved name before any native command, using the shared contract.
-    if options.save_baseline is not None:
-        SavedSamplePlan("target/criterion", options.save_baseline, CompletePolicy(("name-validation",)))
+    _validate_sampling_request(targets, options)
     controller = Path(__file__).resolve()
     controller_digest = _sha256_file(controller)
     configuration_digest = _benchmark_configuration_digest(project_root)
@@ -979,7 +915,7 @@ def _measure_suite_into(
         sources=MEASUREMENT_SOURCE_PATTERNS,
         harness=harness,
         timeout=options.bench_timeout * len(targets),
-        probes=(("rustc", ("rustc", "--version")),),
+        probes=(("rustc", ("rustc", "--version")), ("build-policy", ("research-repo-tools", "performance", "cargo-fingerprint"))),
         dependencies=(("criterion", "Cargo.lock"),),
         context=(
             ("delaunay.controller-sha256", controller_digest),
@@ -997,9 +933,8 @@ def _measure_suite_into(
     )
     try:
         inventory = discover_inventory(project_root, discovery, env=_benchmark_env(project_root))
-    except subprocess.SubprocessError as error:
-        _print_benchmark_message(format_exception_diagnostics(error), error=True)
-        raise
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(format_exception_diagnostics(error)) from error
     policy = _sampling_policy(inventory.expected)
     plan_digest = _sampling_plan_digest(targets, cargo_profile=options.cargo_profile, policy=policy)
     for target in targets:
@@ -1034,6 +969,10 @@ def _measure_suite_into(
     if options.save_baseline is not None:
         validate_saved_sample(criterion, options.save_baseline, policy, raw_files=("benchmark.json", "estimates.json", "sample.json", "tukey.json"))
     # Keep the shared file-fingerprint framing and full discovery/count policy.
+    ci_cases = dict(inventory.suites).get("ci_performance_suite")
+    if ci_cases is not None and _load_ci_performance_manifest_ids(criterion) != set(ci_cases):
+        msg = "CI runtime manifest must match the discovered benchmark IDs before publication"
+        raise ValueError(msg)
     # Raw sample bytes remain in the archived Criterion tree; no historical run
     # is relabeled as a common-harness CompleteRun.
     provenance = replace(
@@ -1046,6 +985,7 @@ def _measure_suite_into(
             ("delaunay.scientific-preflight", "passed"),
             ("delaunay.completed-at", datetime.now(UTC).isoformat()),
             ("delaunay.sample", options.save_baseline or "new"),
+            ("delaunay.construction-metrics", _construction_metrics_json(criterion, inventory)),
             ("delaunay.raw-sample-sha256", _criterion_sample_digest(criterion, options.save_baseline or "new")),
         ),
     )
@@ -1068,13 +1008,43 @@ def _measure_suite_into(
     return cast("dict[str, str]", outputs)
 
 
-def _load_fresh_measurement(criterion: Path) -> Evidence:
+def _construction_metrics_json(criterion: Path, inventory: CriterionInventory) -> str:
+    """Bind the native construction counts to their exact discovered IDs."""
+    metrics = _load_ci_performance_metrics(criterion)
+    cases = dict(inventory.suites).get("ci_performance_suite", ())
+    expected = {name for name in cases if name.startswith("tds_new_")}
+    if set(metrics) != expected or any(str(metric.vertices) != name.rsplit("/", 1)[-1] for name, metric in metrics.items()):
+        msg = "Construction metrics must match the measured benchmark IDs and input vertex counts"
+        raise ValueError(msg)
+    return json.dumps({name: [metric.vertices, metric.simplices] for name, metric in metrics.items()}, sort_keys=True)
+
+
+def _measurement_completed_at(context: Mapping[str, str]) -> datetime:
+    """Require an unambiguous measurement time representable in UTC."""
+    completed_at = datetime.fromisoformat(context["delaunay.completed-at"])
+    if completed_at.tzinfo is None:
+        msg = "Measurement completion time must include a timezone."
+        raise ValueError(msg)
+    try:
+        return completed_at.astimezone(UTC)
+    except OverflowError as error:
+        msg = "Measurement completion time falls outside the UTC date range."
+        raise ValueError(msg) from error
+
+
+def _load_fresh_measurement(criterion: Path) -> tuple[Evidence, Sample]:
     """Bind fresh Delaunay eligibility evidence to its unchanged raw observations."""
     evidence = load_evidence(criterion / "delaunay-sample.json", criterion / "delaunay-evidence.json")
     if evidence.payload_schema != SAMPLE_SCHEMA or len(evidence.sources) != 1 or evidence.sources[0][0] != "measurement":
         msg = "fresh Delaunay evidence requires one shared measurement sample"
         raise ValueError(msg)
-    metadata = dict(evidence.sources[0][1].context)
+    source = evidence.sources[0][1]
+    if source.source_sha256 is None or source.harness_sha256 is None:
+        msg = "fresh Delaunay evidence requires source and harness SHA-256 digests"
+        raise ValueError(msg)
+    metadata = dict(source.context)
+    require_release_tag("release", metadata.get("release", ""))
+    _measurement_completed_at(metadata)
     inventory = parse_inventory((criterion / MEASUREMENT_INVENTORY_FILE).read_bytes())
     policy = parse_policy((criterion / MEASUREMENT_POLICY_FILE).read_bytes())
     if (
@@ -1085,13 +1055,23 @@ def _load_fresh_measurement(criterion: Path) -> Evidence:
     ):
         msg = "fresh measurement differs from the preflighted Delaunay workload policy"
         raise ValueError(msg)
+    measured_counts = metadata.get("delaunay.construction-metrics")
+    cases = dict(inventory.suites).get("ci_performance_suite", ())
+    if measured_counts is None and any(name.startswith("tds_new_") for name in cases):
+        msg = "Construction metrics missing from the retained measurement"
+        raise ValueError(msg)
+    if measured_counts is not None and measured_counts != _construction_metrics_json(criterion, inventory):
+        msg = "Construction metrics differ from the retained measurement"
+        raise ValueError(msg)
     sample_name = metadata["delaunay.sample"]
     complete = collect_complete_sample(criterion, sample_name, policy)
     sample = Sample(tuple((case.full_id, case.estimate("median")) for case in complete.cases))
     if parse_sample(evidence.payload) != sample or metadata.get("delaunay.raw-sample-sha256") != _criterion_sample_digest(criterion, sample_name):
         msg = "raw Criterion observations differ from the retained measurement"
         raise ValueError(msg)
-    return evidence
+    # Use only the bytes RRT validated, keyed by the producer's canonical IDs.
+    means = Sample(tuple((case.full_id, case.estimate("mean")) for case in complete.cases), statistic="mean", unit=policy.unit)
+    return evidence, means
 
 
 def _benchmark_harness_files_for_targets(project_root: Path, targets: tuple[str, ...]) -> tuple[Path, ...]:
@@ -1130,6 +1110,7 @@ def _sample_delaunay_targets(project_root: Path, criterion: Path, targets: tuple
     This child command is called by the shared measurement engine; discovery,
     preflight, provenance checks and completeness are owned by its caller.
     """
+    _validate_sampling_request(targets, options)
     outputs: dict[str, str] = {}
     for target in targets:
         cargo_args = ["bench", "--profile", options.cargo_profile, "--bench", target]
@@ -1217,7 +1198,10 @@ class PerformanceSummaryGenerator:
                 benchmark requests enforce the same completeness contract.
 
         Returns:
-            True if successful, False otherwise
+            True on success, False on collection or publication failure.
+
+        Raises:
+            ValueError: If bench_timeout is not a positive integer.
         """
         _require_positive_int_field("bench_timeout", bench_timeout)
         try:
@@ -1265,9 +1249,9 @@ class PerformanceSummaryGenerator:
             _print_benchmark_message(f"❌ Failed to generate performance summary: {format_exception_diagnostics(e)}", error=True)
             return False
 
-    def _collect_ci_performance_summary_evidence(self, sample_name: str | None = None) -> CiPerformanceSummaryEvidence:
+    def _collect_ci_performance_summary_evidence(self, means: Sample | None = None) -> CiPerformanceSummaryEvidence:
         """Collect parsed CI-suite rows and structural completeness evidence."""
-        results = tuple(self._parse_ci_performance_suite_results(sample_name))
+        results = tuple(self._parse_ci_performance_suite_results(means))
         manifest_ids = _load_ci_performance_manifest_ids(self.circumsphere_results_dir)
         if manifest_ids is not None:
             parsed_ids = {result.benchmark_id for result in results}
@@ -1283,29 +1267,27 @@ class PerformanceSummaryGenerator:
             completeness_basis=completeness_basis,
         )
 
-    def _circumsphere_expected_results(self) -> dict[tuple[str, str, str], str]:
-        """Return the fixed circumsphere case/method contract keyed by rendered identity."""
-        benchmark_mappings, edge_case_mappings, method_mappings, edge_method_mappings = self._get_benchmark_mappings()
-        expected = {
-            (test_name, dimension, method_name): f"{bench_key}_{method_suffix}"
-            for bench_key, (test_name, dimension) in benchmark_mappings.items()
-            for method_suffix, method_name in method_mappings.items()
-        }
-        expected.update(
-            {
-                (test_name, dimension, method_name): f"{bench_key}_{method_suffix}"
-                for bench_key, (test_name, dimension) in edge_case_mappings.items()
-                for method_suffix, method_name in edge_method_mappings.items()
-            },
-        )
+    @staticmethod
+    def _circumsphere_expected_results() -> dict[tuple[str, str, str], str]:
+        """Map rendered cases to the IDs emitted by circumsphere_containment.rs."""
+        expected = {}
+        for dimension in range(2, 6):
+            label = f"{dimension}D"
+            for method in ("insphere", "insphere_distance", "insphere_lifted"):
+                expected[f"Basic {label}", label, method] = f"{dimension}d/{method}"
+            for position, case in (("boundary_point", "Boundary vertex"), ("far_point", "Far vertex")):
+                for suffix, method in (("insphere", "insphere"), ("distance", "insphere_distance"), ("lifted", "insphere_lifted")):
+                    expected[case, label, method] = f"edge_cases_{dimension}d/{position}_{suffix}"
         return expected
 
-    def _collect_circumsphere_summary_evidence(self, sample_name: str | None = None) -> CircumsphereSummaryEvidence:
+    def _collect_circumsphere_summary_evidence(self, means: Sample | None = None) -> CircumsphereSummaryEvidence:
         """Collect measured circumsphere rows or an explicitly identified fallback."""
-        parsed_cases = tuple(self._parse_circumsphere_benchmark_results(sample_name))
+        parsed_cases = tuple(self._parse_circumsphere_benchmark_results(means))
         expected = self._circumsphere_expected_results()
         parsed_keys = {(test_case.test_name, test_case.dimension, method_name) for test_case in parsed_cases for method_name in test_case.methods}
-        missing_result_ids = tuple(sorted(result_id for result_key, result_id in expected.items() if result_key not in parsed_keys))
+        missing_result_ids = tuple(
+            sorted(result_id if means is not None else result_id.replace("/", "_") for key, result_id in expected.items() if key not in parsed_keys)
+        )
         if parsed_cases:
             return CircumsphereSummaryEvidence(
                 test_cases=parsed_cases,
@@ -1318,9 +1300,9 @@ class PerformanceSummaryGenerator:
             missing_result_ids=missing_result_ids,
         )
 
-    def _collect_release_signal_section_evidence(self, sample_name: str | None = None) -> tuple[BenchmarkPlanSectionEvidence, ...]:
+    def _collect_release_signal_section_evidence(self, means: Sample | None = None) -> tuple[BenchmarkPlanSectionEvidence, ...]:
         """Collect report coverage directly from the executable release plan."""
-        result_ids = _criterion_result_ids(self.circumsphere_results_dir, sample_name)
+        result_ids = _criterion_result_ids(self.circumsphere_results_dir) if means is None else tuple(name for name, _ in means.estimates)
         sections = []
         for measurement in RELEASE_SIGNAL_MEASUREMENT_PLAN:
             matching_ids = tuple(
@@ -1341,16 +1323,45 @@ class PerformanceSummaryGenerator:
 
     def _collect_summary_evidence(self, *, require_measurement_evidence: bool = False) -> PerformanceSummaryEvidence:
         """Collect every dynamic result exactly once for validation and rendering."""
-        sample_name = None
-        if require_measurement_evidence and (self.circumsphere_results_dir / "delaunay-evidence.json").exists():
-            measurement = _load_fresh_measurement(self.circumsphere_results_dir).sources[0][1]
-            sample_name = dict(measurement.context)["delaunay.sample"]
-        # Without a retained envelope, preserve structural diagnostics first;
-        # required provenance still fails closed before publication below.
+        retained = None
+        means = None
+        if (self.circumsphere_results_dir / "delaunay-evidence.json").exists():
+            try:
+                retained, means = _load_fresh_measurement(self.circumsphere_results_dir)
+            except _RECOVERABLE_CLI_ERRORS as error:
+                if require_measurement_evidence:
+                    raise
+                logger.warning("Retained measurement evidence is stale or unreadable: %s", format_exception_diagnostics(error))
+        context = dict(retained.sources[0][1].context) if retained is not None else {}
+        ci = self._collect_ci_performance_summary_evidence(means)
+        if retained is not None:
+            inventory = parse_inventory(context["delaunay.inventory"].encode())
+            if require_measurement_evidence:
+                if tuple(target for target, _ in inventory.suites) != RELEASE_SIGNAL_BENCH_TARGETS:
+                    msg = "Retained measurement uses a different benchmark plan; run just bench-latest before just bench-perf-summary."
+                    raise ValueError(msg)
+                validate_suite_ownership(inventory.suites)
+            expected = set(dict(inventory.suites).get("ci_performance_suite", ()))
+            manifest = _load_ci_performance_manifest_ids(self.circumsphere_results_dir)
+            if require_measurement_evidence and (
+                {row.benchmark_id for row in ci.results} != expected
+                or (_ci_performance_manifest_ids_path(self.circumsphere_results_dir).exists() and manifest != expected)
+            ):
+                msg = "CI summary rows and runtime manifest must match the retained measurement inventory"
+                raise ValueError(msg)
+            counts = parse_release_json(context.get("delaunay.construction-metrics", "{}"))
+            ci = replace(
+                ci,
+                results=tuple(
+                    replace(row, input_size=f"{counts[row.benchmark_id][0]}v/{counts[row.benchmark_id][1]}s") if row.benchmark_id in counts else row
+                    for row in ci.results
+                ),
+            )
         return PerformanceSummaryEvidence(
-            ci_performance=self._collect_ci_performance_summary_evidence(sample_name),
-            circumsphere=self._collect_circumsphere_summary_evidence(sample_name),
-            release_signal_sections=self._collect_release_signal_section_evidence(sample_name),
+            retained=retained,
+            ci_performance=ci,
+            circumsphere=self._collect_circumsphere_summary_evidence(means),
+            release_signal_sections=self._collect_release_signal_section_evidence(means),
         )
 
     @staticmethod
@@ -1379,27 +1390,16 @@ class PerformanceSummaryGenerator:
         )
         return lines
 
-    def _measurement_provenance_lines(self, *, required: bool) -> list[str]:
+    def _measurement_provenance_lines(self, retained: Evidence | None, *, required: bool) -> list[str]:
         """Render verified retained provenance, or mark it unavailable when optional."""
-        if not (self.circumsphere_results_dir / "delaunay-evidence.json").exists():
+        if retained is None:
             if required:
-                msg = "Strict summary generation requires retained measurement evidence (delaunay-evidence.json)."
-                raise ValueError(msg)
+                raise ValueError(MISSING_MEASUREMENT)
+            if (self.circumsphere_results_dir / "delaunay-evidence.json").exists():
+                return ["- **Measurement provenance**: unavailable; retained evidence is stale or unreadable."]
             return []
-        try:
-            measurement = _load_fresh_measurement(self.circumsphere_results_dir).sources[0][1]
-        except _RECOVERABLE_CLI_ERRORS as error:
-            if required:
-                raise
-            logger.warning("Retained measurement evidence is stale or unreadable: %s", format_exception_diagnostics(error))
-            return ["- **Measurement provenance**: unavailable; retained evidence is stale or unreadable."]
-
+        measurement = retained.sources[0][1]
         context = dict(measurement.context)
-        if required:
-            inventory = parse_inventory(context["delaunay.inventory"].encode())
-            if tuple(target for target, _ids in inventory.suites) != RELEASE_SIGNAL_BENCH_TARGETS:
-                msg = "Retained measurement uses a different benchmark plan; run just bench-latest before just bench-perf-summary."
-                raise ValueError(msg)
         return [
             f"- **Measured base commit**: {measurement.revision}",
             f"- **Measured source SHA-256**: {measurement.source_sha256}",
@@ -1435,20 +1435,18 @@ class PerformanceSummaryGenerator:
         if generator_name is None:
             generator_name = "benchmark_utils.py"
 
-        provenance_lines = self._measurement_provenance_lines(required=require_measurement_evidence)
+        provenance_lines = self._measurement_provenance_lines(evidence.retained, required=require_measurement_evidence)
         # Strict reports describe the measured checkout and host, never the
         # machine or wall-clock time used to render the same evidence again.
-        measurement = _load_fresh_measurement(self.circumsphere_results_dir).sources[0][1] if require_measurement_evidence else None
+        measurement = evidence.retained.sources[0][1] if evidence.retained is not None else None
         context = dict(measurement.context) if measurement is not None else {}
         if measurement is not None:
-            completed_at = datetime.fromisoformat(context["delaunay.completed-at"])
-            if completed_at.tzinfo is None:
-                msg = "Measurement completion time must include a timezone."
-                raise ValueError(msg)
-            self.current_version = context["release"].removeprefix("v")
-            self.current_date = completed_at.astimezone(UTC).strftime("%Y-%m-%d")
-            updated_at = completed_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+            completed_at = _measurement_completed_at(context)
+            version = context["release"].removeprefix("v")
+            date = completed_at.strftime("%Y-%m-%d")
+            updated_at = completed_at.strftime("%Y-%m-%d %H:%M:%S UTC")
         else:
+            version, date = self.current_version, self.current_date
             updated_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
 
         lines = [
@@ -1459,12 +1457,12 @@ class PerformanceSummaryGenerator:
             "",
             f"- **Last Updated**: {updated_at}",
             f"- **Generated By**: {generator_name}",
-            f"- **Package Version**: {self.current_version}",
+            f"- **Package Version**: {version}",
         ]
 
         # Add git information
         try:
-            commit_hash = measurement.revision if measurement is not None else get_git_commit_hash(cwd=self.project_root)
+            commit_hash = measurement.revision if measurement is not None else resolve_revision(self.project_root, "HEAD")
             if commit_hash and commit_hash != "unknown":
                 lines.append(f"- **Git Commit**: {commit_hash}")
         except _RECOVERABLE_CLI_ERRORS as e:
@@ -1510,7 +1508,7 @@ class PerformanceSummaryGenerator:
 
         # Add circumsphere predicate results as a focused subsection. These
         # remain important because they exercise la-stack-backed predicates.
-        lines.extend(self._get_circumsphere_performance_results(evidence.circumsphere))
+        lines.extend(self._get_circumsphere_performance_results(evidence.circumsphere, heading=f"#### Version {version} Results ({date})"))
 
         # Add circumsphere-specific implementation notes next to the data they
         # explain.
@@ -1531,9 +1529,10 @@ class PerformanceSummaryGenerator:
         Returns:
             Current version string (e.g., "0.4.3") or "unknown" if not found
         """
-        package_version = self._get_package_version()
-        if package_version is not None:
-            return package_version
+        try:
+            return read_package_info(self.project_root, kind="cargo").version.strip()
+        except (OSError, ValueError) as error:
+            logger.debug("Could not read Cargo package metadata: %s", error)
 
         try:
             # Get the latest tag that matches version pattern
@@ -1556,24 +1555,6 @@ class PerformanceSummaryGenerator:
             except _RECOVERABLE_CLI_ERRORS:
                 return "unknown"
 
-    def _get_package_version(self) -> str | None:
-        """Return the root Cargo package version when Cargo.toml is available."""
-        cargo_toml = self.project_root / "Cargo.toml"
-        try:
-            with cargo_toml.open("rb") as f:
-                manifest = tomllib.load(f)
-        except _CARGO_MANIFEST_LOAD_ERRORS:
-            return None
-
-        package = manifest.get("package")
-        if not isinstance(package, dict):
-            return None
-
-        version = package.get("version")
-        if isinstance(version, str) and version.strip():
-            return cast("str", version).strip()
-        return None
-
     def _get_version_date(self) -> str:
         """
         Get the date of the current version tag.
@@ -1595,168 +1576,31 @@ class PerformanceSummaryGenerator:
         except _RECOVERABLE_CLI_ERRORS:
             return datetime.now(UTC).strftime("%Y-%m-%d")
 
-    def _parse_circumsphere_benchmark_results(self, sample_name: str | None = None) -> list[CircumsphereTestCase]:
-        """
-        Parse circumsphere benchmark results from Criterion output.
+    def _parse_circumsphere_benchmark_results(self, means: Sample | None = None) -> list[CircumsphereTestCase]:
+        """Use verified IDs for retained runs and legacy paths for estimates-only exploration."""
+        estimates = dict(means.estimates) if means is not None else None
+        cases: dict[tuple[str, str], dict[str, CircumspherePerformanceData]] = {}
+        for (name, dimension, method), full_id in self._circumsphere_expected_results().items():
+            if estimates is None:
+                result = self._parse_single_method_result(self.circumsphere_results_dir / full_id.replace("/", "_"), method)
+            else:
+                estimate = estimates.get(full_id)
+                result = CircumspherePerformanceData(method=method, time_ns=estimate.point) if estimate is not None else None
+            if result is not None:
+                cases.setdefault((name, dimension), {})[method] = result
+        return [
+            CircumsphereTestCase(test_name=name, dimension=dimension, methods=methods, is_boundary_case=name == "Boundary vertex")
+            for (name, dimension), methods in cases.items()
+        ]
 
-        Returns:
-            List of CircumsphereTestCase objects with parsed performance data
-        """
-        if not self.circumsphere_results_dir.exists():
-            _print_benchmark_message(f"⚠️ No criterion results found at {self.circumsphere_results_dir}")
-            return []
-
-        benchmark_mappings, edge_case_mappings, method_mappings, edge_method_mappings = self._get_benchmark_mappings()
-
-        test_cases = []
-        test_cases.extend(self._parse_regular_benchmarks(benchmark_mappings, method_mappings, sample_name))
-        test_cases.extend(self._parse_edge_case_benchmarks(edge_case_mappings, edge_method_mappings, sample_name))
-
-        if not test_cases:
-            _print_benchmark_message("⚠️ No circumsphere benchmark results parsed")
-
-        return test_cases
-
-    def _get_benchmark_mappings(self) -> tuple[dict[str, tuple[str, str]], dict[str, tuple[str, str]], dict[str, str], dict[str, str]]:
-        """
-        Get the mapping configurations for parsing benchmark results.
-
-        Returns:
-            Tuple of (benchmark_mappings, edge_case_mappings, method_mappings, edge_method_mappings)
-        """
-        benchmark_mappings = {
-            "2d": ("Basic 2D", "2D"),
-            "3d": ("Basic 3D", "3D"),
-            "4d": ("Basic 4D", "4D"),
-            "5d": ("Basic 5D", "5D"),
-        }
-
-        edge_case_mappings = {
-            "edge_cases_2d_boundary_point": ("Boundary vertex", "2D"),
-            "edge_cases_2d_far_point": ("Far vertex", "2D"),
-            "edge_cases_3d_boundary_point": ("Boundary vertex", "3D"),
-            "edge_cases_3d_far_point": ("Far vertex", "3D"),
-            "edge_cases_4d_boundary_point": ("Boundary vertex", "4D"),
-            "edge_cases_4d_far_point": ("Far vertex", "4D"),
-            "edge_cases_5d_boundary_point": ("Boundary vertex", "5D"),
-            "edge_cases_5d_far_point": ("Far vertex", "5D"),
-        }
-
-        method_mappings = {
-            "insphere": "insphere",
-            "insphere_distance": "insphere_distance",
-            "insphere_lifted": "insphere_lifted",
-        }
-
-        edge_method_mappings = {
-            "insphere": "insphere",
-            "distance": "insphere_distance",
-            "lifted": "insphere_lifted",
-        }
-
-        return benchmark_mappings, edge_case_mappings, method_mappings, edge_method_mappings
-
-    def _parse_regular_benchmarks(
-        self,
-        benchmark_mappings: dict[str, tuple[str, str]],
-        method_mappings: dict[str, str],
-        sample_name: str | None = None,
-    ) -> list[CircumsphereTestCase]:
-        """
-        Parse regular benchmark results.
-
-        Args:
-            benchmark_mappings: Mapping of benchmark keys to (test_name, dimension)
-            method_mappings: Mapping of method suffixes to method names
-
-        Returns:
-            List of parsed CircumsphereTestCase objects
-        """
-        test_cases = []
-
-        for bench_key, (test_name, dimension) in benchmark_mappings.items():
-            methods = self._parse_benchmark_methods(bench_key, method_mappings, sample_name)
-
-            if methods:
-                test_case = CircumsphereTestCase(test_name=test_name, dimension=dimension, methods=methods)
-                test_cases.append(test_case)
-
-        return test_cases
-
-    def _parse_edge_case_benchmarks(
-        self,
-        edge_case_mappings: dict[str, tuple[str, str]],
-        edge_method_mappings: dict[str, str],
-        sample_name: str | None = None,
-    ) -> list[CircumsphereTestCase]:
-        """
-        Parse edge case benchmark results.
-
-        Args:
-            edge_case_mappings: Mapping of edge case keys to (test_name, dimension)
-            edge_method_mappings: Mapping of edge case method suffixes to method names
-
-        Returns:
-            List of parsed CircumsphereTestCase objects
-        """
-        test_cases = []
-
-        for edge_key, (test_name, dimension) in edge_case_mappings.items():
-            methods = self._parse_benchmark_methods(edge_key, edge_method_mappings, sample_name)
-
-            if methods:
-                # Mark boundary cases: "Boundary vertex" tests have early-exit optimizations
-                is_boundary = "boundary" in edge_key.lower()
-                test_case = CircumsphereTestCase(test_name=test_name, dimension=dimension, methods=methods, is_boundary_case=is_boundary)
-                test_cases.append(test_case)
-
-        return test_cases
-
-    def _parse_benchmark_methods(
-        self, bench_key: str, method_mappings: dict[str, str], sample_name: str | None = None
-    ) -> dict[str, CircumspherePerformanceData]:
-        """
-        Parse methods for a single benchmark.
-
-        Args:
-            bench_key: The benchmark key (e.g., "2d" or "edge_cases_2d_boundary_point")
-            method_mappings: Mapping of method suffixes to method names
-
-        Returns:
-            Dictionary mapping method names to CircumspherePerformanceData
-        """
-        methods = {}
-
-        for method_suffix, method_name in method_mappings.items():
-            criterion_path = self.circumsphere_results_dir / f"{bench_key}_{method_suffix}"
-            performance_data = self._parse_single_method_result(criterion_path, method_name, sample_name)
-
-            if performance_data:
-                methods[method_name] = performance_data
-
-        return methods
-
-    def _parse_single_method_result(self, criterion_path: Path, method_name: str, sample_name: str | None = None) -> CircumspherePerformanceData | None:
-        """
-        Parse a single method result from Criterion output.
-
-        Args:
-            criterion_path: Path to the Criterion benchmark directory
-            method_name: Name of the method being benchmarked
-
-        Returns:
-            CircumspherePerformanceData object or None if parsing failed
-        """
-        estimates_file = criterion_path / (sample_name or "new") / "estimates.json"
-        if sample_name is None and not estimates_file.exists():
-            estimates_file = criterion_path / "base" / "estimates.json"
-
-        if estimates_file.exists():
-            estimate = _load_criterion_estimate(estimates_file)
-            if estimate is not None:
-                return CircumspherePerformanceData(method=method_name, time_ns=estimate.mean_ns)
-
-        return None
+    @staticmethod
+    def _parse_single_method_result(criterion_path: Path, method_name: str) -> CircumspherePerformanceData | None:
+        """Read exploratory Criterion output without a retained sample."""
+        estimates = criterion_path / "new" / "estimates.json"
+        if not estimates.exists():
+            estimates = criterion_path / "base" / "estimates.json"
+        estimate = _load_criterion_estimate(estimates)
+        return None if estimate is None else CircumspherePerformanceData(method=method_name, time_ns=estimate.point)
 
     def _get_fallback_circumsphere_data(self) -> list[CircumsphereTestCase]:
         """
@@ -1809,7 +1653,7 @@ class PerformanceSummaryGenerator:
         """Extract a human-readable input size from Criterion benchmark path parts."""
         return path_parts[-1] if len(path_parts) > 2 else "fixed fixture"
 
-    def _parse_ci_performance_suite_results(self, sample_name: str | None = None) -> list[CiPerformanceResult]:
+    def _parse_ci_performance_suite_results(self, means: Sample | None = None) -> list[CiPerformanceResult]:
         """
         Parse Criterion data for the versioned ci_performance_suite benchmark IDs.
 
@@ -1821,13 +1665,16 @@ class PerformanceSummaryGenerator:
         if not criterion_dir.exists():
             return []
 
+        rows = (
+            means.estimates
+            if means is not None
+            else (("/".join(parts), _load_criterion_estimate(path)) for parts, path in _collect_ci_suite_estimates(criterion_dir))
+        )
         results = []
-        for path_parts, estimates_path in _collect_ci_suite_estimates(criterion_dir, sample_name):
-            estimates = _load_criterion_estimate(estimates_path)
-            if estimates is None:
+        for benchmark_id, estimates in rows:
+            if estimates is None or estimates.interval is None:
                 continue
-
-            benchmark_id = "/".join(path_parts)
+            path_parts = tuple(benchmark_id.split("/"))
             group_key = ci_suite_group_key(path_parts[0])
             if group_key is None:
                 continue
@@ -1838,9 +1685,9 @@ class PerformanceSummaryGenerator:
                     benchmark_id=benchmark_id,
                     dimension=ci_suite_dimension(benchmark_id),
                     input_size=self._ci_suite_input_size(path_parts),
-                    mean_ns=estimates.mean_ns,
-                    low_ns=estimates.low_ns,
-                    high_ns=estimates.high_ns,
+                    mean_ns=estimates.point,
+                    low_ns=estimates.interval.lower,
+                    high_ns=estimates.interval.upper,
                     confidence_level=estimates.confidence_level,
                 ),
             )
@@ -1938,6 +1785,8 @@ class PerformanceSummaryGenerator:
     def _get_circumsphere_performance_results(
         self,
         evidence: CircumsphereSummaryEvidence | None = None,
+        *,
+        heading: str | None = None,
     ) -> list[str]:
         """
         Generate circumsphere containment performance results section with dynamic data.
@@ -1948,12 +1797,14 @@ class PerformanceSummaryGenerator:
         if evidence is None:
             evidence = self._collect_circumsphere_summary_evidence()
         test_cases = evidence.test_cases
+        if heading is None:
+            heading = f"#### Version {self.current_version} Results ({self.current_date})"
 
         if not test_cases:
             return [
                 "### Circumsphere Predicate Performance",
                 "",
-                f"#### Version {self.current_version} Results ({self.current_date})",
+                heading,
                 "",
                 "⚠️ No benchmark results available. Run benchmarks first:",
                 "```bash",
@@ -1969,7 +1820,7 @@ class PerformanceSummaryGenerator:
             "insphere query performance independently from full triangulation workflows.",
             "",
         ]
-        lines.extend(self._circumsphere_evidence_header(evidence))
+        lines.extend(self._circumsphere_evidence_header(evidence, heading))
 
         # Group test cases by dimension for better organization
         cases_by_dimension: dict[str, list[CircumsphereTestCase]] = {}
@@ -2001,7 +1852,7 @@ class PerformanceSummaryGenerator:
 
             # Add single query performance data from parsed results
             for test_case in dim_cases:
-                lowest_methods = self._lowest_mean_methods(test_case)
+                lowest_methods = test_case.lowest_mean_methods()
                 winner_text = f"**{', '.join(lowest_methods)}**" if lowest_methods else "N/A"
 
                 # Convert nanoseconds to a more readable format
@@ -2026,7 +1877,8 @@ class PerformanceSummaryGenerator:
 
         return lines
 
-    def _circumsphere_evidence_header(self, evidence: CircumsphereSummaryEvidence) -> list[str]:
+    @staticmethod
+    def _circumsphere_evidence_header(evidence: CircumsphereSummaryEvidence, heading: str) -> list[str]:
         """Render an honest heading for measured, partial, or fallback evidence."""
         if evidence.provenance == "reference-fallback":
             return [
@@ -2044,19 +1896,8 @@ class PerformanceSummaryGenerator:
                     "",
                 ],
             )
-        lines.extend(
-            [
-                f"#### Version {self.current_version} Results ({self.current_date})",
-                "",
-            ],
-        )
+        lines.extend([heading, ""])
         return lines
-
-    @staticmethod
-    def _lowest_mean_methods(test_case: CircumsphereTestCase) -> tuple[str, ...]:
-        """Identify all minima using unrounded means, without a significance claim."""
-        minimum = min((method.time_ns for method in test_case.methods.values()), default=None)
-        return tuple(sorted(name for name, method in test_case.methods.items() if method.time_ns == minimum))
 
     @staticmethod
     def _get_implementation_notes(evidence: CircumsphereSummaryEvidence) -> list[str]:
@@ -2088,7 +1929,7 @@ class PerformanceSummaryGenerator:
         )
         for dimension in sorted({case.dimension for case in evidence.test_cases}, key=lambda dimension: int(dimension.removesuffix("D"))):
             cases = [case for case in evidence.test_cases if case.dimension == dimension]
-            minima = [PerformanceSummaryGenerator._lowest_mean_methods(case) for case in cases]
+            minima = [case.lowest_mean_methods() for case in cases]
             counts = [sum(method in methods for methods in minima) for method in ("insphere", "insphere_distance", "insphere_lifted")]
             lines.append(f"| {dimension} | {len(cases)} | {counts[0]} | {counts[1]} | {counts[2]} |")
         lines.extend(
@@ -2156,7 +1997,7 @@ class PerformanceSummaryGenerator:
             "# Run the fresh perf-profile release-signal plan",
             f"uv run --locked benchmark-utils generate-summary --run-benchmarks --profile {BENCHMARK_BUILD_FLAVOR}",
             "",
-            "# Measure each revision with its own harness and retain shared JSON evidence",
+            "# Measure both revisions with the current release-signal harness and retain shared JSON evidence",
             "just performance-local",
             "```",
             "",
@@ -2181,9 +2022,7 @@ def normalize_release_tag(tag: str) -> str:
         raise ValueError(msg)
     if not normalized.startswith("v"):
         normalized = f"v{normalized}"
-    if SEMVER_TAG_RE.fullmatch(normalized) is None:
-        msg = f"expected a semver tag like v0.8.0, got {tag!r}"
-        raise ValueError(msg)
+    require_release_tag("release", normalized)
     return normalized
 
 
@@ -2197,24 +2036,9 @@ def _write_text_atomic(path: Path, text: str) -> None:
     replace_many({path: text.encode("utf-8")})
 
 
-def _read_cargo_package_version(repo_root: Path) -> str:
-    """Return the package version from Cargo.toml."""
-    cargo_toml = repo_root / "Cargo.toml"
-    data = tomllib.loads(_read_text(cargo_toml))
-    package = data.get("package")
-    if not isinstance(package, dict):
-        msg = f"could not find [package] in {cargo_toml}"
-        raise TypeError(msg)
-    version = package.get("version")
-    if not isinstance(version, str):
-        msg = f"could not find package.version in {cargo_toml}"
-        raise TypeError(msg)
-    return version
-
-
 def _current_package_tag(repo_root: Path) -> str:
     """Return the current Cargo package version as a release tag."""
-    return normalize_release_tag(_read_cargo_package_version(repo_root))
+    return normalize_release_tag(read_package_info(repo_root, kind="cargo").version)
 
 
 def _get_git_info(repo_root: Path) -> tuple[str, str]:
@@ -2234,13 +2058,13 @@ def _get_git_info(repo_root: Path) -> tuple[str, str]:
     return short_hash, branch
 
 
-def _benchmark_report_environment_lines(repo_root: Path) -> list[str]:
+def _benchmark_report_environment_lines(repo_root: Path, criterion_dir: Path) -> list[str]:
     """Return compact environment metadata for benchmark report reproducibility."""
     lines = [
         "## Environment",
         "",
-        f"- **Cargo profile**: `{BENCHMARK_BUILD_FLAVOR}`",
-        "- **Raw Criterion data**: `target/criterion/`",
+        "- **Cargo profile**: unverified",
+        f"- **Raw Criterion data**: `{criterion_dir.as_posix()}/`",
     ]
     try:
         host = capture_host(repo_root, probes=(("rustc", ("rustc", "--version")),))
@@ -2278,28 +2102,18 @@ def _format_pct_change(percent: float) -> str:
     return f"{percent:+.1f}%"
 
 
-def _read_criterion_timing_estimate(estimates_json: Path, stat: str) -> TimingEstimate:
-    """Read shared Criterion data and require the consumer's complete interval."""
-    if stat not in {"mean", "median"}:
-        raise ValueError(f"unsupported Criterion statistic: {stat!r}")
-    estimate = read_estimate(estimates_json, statistic=stat)
-    if estimate.lower is None or estimate.upper is None or estimate.confidence_level is None:
-        raise ValueError(f"Criterion estimate requires confidence bounds and confidence_level: {estimates_json}")
-    return TimingEstimate(estimate.point, estimate.lower, estimate.upper, estimate.confidence_level)
-
-
-def _criterion_sample(estimates_json: Path, criterion_dir: Path) -> CriterionSample | None:
+def _criterion_sample(estimates_json: Path, criterion_dir: Path) -> CompleteCase | None:
     """Recover a Criterion benchmark identity from its sample metadata."""
     if estimates_json.name != "estimates.json":
         return None
     sample_dir = estimates_json.parent
     benchmark_dir = sample_dir.parent
     try:
-        benchmark_dir.relative_to(criterion_dir)
+        storage_path = benchmark_dir.relative_to(criterion_dir).as_posix()
     except ValueError:
         return None
     case = CompleteCase(
-        benchmark_dir.relative_to(criterion_dir).as_posix(),
+        storage_path,
         (sample_dir / "benchmark.json").read_bytes(),
         estimates_json.read_bytes(),
         (sample_dir / "sample.json").read_bytes(),
@@ -2308,21 +2122,15 @@ def _criterion_sample(estimates_json: Path, criterion_dir: Path) -> CriterionSam
     if "/" not in full_id:
         msg = f"Criterion full_id must contain a group and benchmark: {full_id!r} in {sample_dir}"
         raise ValueError(msg)
-    # Group labels are Delaunay presentation policy; canonical identity is shared.
-    group = json.loads(case.benchmark).get("group_id")
-    if isinstance(group, str) and group and full_id.startswith(f"{group}/"):
-        benchmark = full_id.removeprefix(f"{group}/")
-    else:
-        group, benchmark = full_id.split("/", maxsplit=1)
-    return CriterionSample(benchmark_id=full_id, group=group, benchmark=benchmark, estimates=estimates_json)
+    return case
 
 
-def _criterion_estimates_by_id(criterion_dir: Path, sample: str, *, skip_invalid_metadata: bool = False) -> dict[str, CriterionSample]:
+def _criterion_estimates_by_id(criterion_dir: Path, sample: str, *, skip_invalid_metadata: bool = False) -> dict[str, CompleteCase]:
     """Map sample IDs to estimates, optionally skipping unusable identity metadata."""
-    results: dict[str, CriterionSample] = {}
+    results: dict[str, CompleteCase] = {}
     if not criterion_dir.is_dir():
         return results
-    for estimates_json in sorted(criterion_dir.rglob("estimates.json")):
+    for estimates_json in _sample_estimate_paths(criterion_dir):
         if estimates_json.parent.name != sample:
             continue
         try:
@@ -2332,11 +2140,11 @@ def _criterion_estimates_by_id(criterion_dir: Path, sample: str, *, skip_invalid
                 raise
             continue
         if criterion_sample is not None:
-            prior = results.get(criterion_sample.benchmark_id)
-            if prior is not None and prior.estimates != criterion_sample.estimates:
-                msg = f"duplicate Criterion full_id {criterion_sample.benchmark_id!r} under {criterion_dir}"
+            full_id = criterion_sample.full_id
+            if full_id in results:
+                msg = f"duplicate Criterion full_id {full_id!r} under {criterion_dir}"
                 raise ValueError(msg)
-            results[criterion_sample.benchmark_id] = criterion_sample
+            results[full_id] = criterion_sample
     return results
 
 
@@ -2345,13 +2153,32 @@ def _criterion_scope_prefix(benchmark_id: str) -> str:
     return benchmark_id.split("/", maxsplit=1)[0]
 
 
+def _validate_comparison_scope(suite: str, scope: str) -> None:
+    """Reject unsupported selectors even when no benchmarks have been collected."""
+    if suite not in BENCH_COMPARE_SUITE_CHOICES:
+        msg = f"unsupported benchmark suite: {suite!r}"
+        raise ValueError(msg)
+    if scope not in ("release-signal", "all-benches"):
+        msg = f"unsupported benchmark scope: {scope!r}"
+        raise ValueError(msg)
+
+
 def _benchmark_in_compare_scope(benchmark_id: str, suite: str, scope: str) -> bool:
     """Return whether a Criterion benchmark belongs in the requested comparison."""
     if scope == "all-benches":
         return True
-    prefixes = BENCH_COMPARE_GROUP_PREFIXES_BY_SUITE.get(suite, RELEASE_SIGNAL_GROUP_PREFIXES)
-    group = _criterion_scope_prefix(benchmark_id)
-    return any(group.startswith(prefix) for prefix in prefixes)
+    prefixes = BENCH_COMPARE_GROUP_PREFIXES_BY_SUITE[suite]
+    if re.match(r"^validation/\d+[Dd]/\d+v/", benchmark_id):
+        return False  # Manual validation_components diagnostics.
+    return any(_criterion_group_matches(benchmark_id, prefix) for prefix in prefixes)
+
+
+def _require_saved_baseline(baseline_name: str) -> None:
+    """Exclude the current sample from both local and retained comparisons."""
+    if baseline_name.casefold() == "new":
+        msg = "'new' is the current Criterion sample; choose a saved baseline to compare against it"
+        raise ValueError(msg)
+    SavedSamplePlan("target/criterion", baseline_name, CompletePolicy(("name-validation",)))
 
 
 def collect_criterion_comparisons(
@@ -2363,24 +2190,25 @@ def collect_criterion_comparisons(
     scope: str = "release-signal",
 ) -> list[Comparison]:
     """Collect Criterion comparisons between ``new`` and a named saved baseline."""
-    if baseline_name.casefold() == "new":
-        msg = "'new' is the current Criterion sample; choose a saved baseline to compare against it"
-        raise ValueError(msg)
+    _require_saved_baseline(baseline_name)
+    _validate_comparison_scope(suite, scope)
     current = _criterion_estimates_by_id(criterion_dir, "new")
     baseline = _criterion_estimates_by_id(criterion_dir, baseline_name)
     if stat not in {"mean", "median"}:
         raise ValueError(f"unsupported Criterion statistic: {stat!r}")
 
-    def selected_sample(inventory: dict[str, CriterionSample]) -> Sample:
+    def selected_sample(inventory: dict[str, CompleteCase]) -> Sample:
         """Apply scientific scope while the shared package owns pairing and ratios."""
         estimates = []
         for benchmark_id, identity in inventory.items():
             if not _benchmark_in_compare_scope(benchmark_id, suite, scope):
                 continue
             # Historical tables require complete intervals on both sides.
-            estimate = _read_criterion_timing_estimate(identity.estimates, stat)
-            interval = ConfidenceInterval(estimate.ci_lower_ns, estimate.ci_upper_ns, estimate.confidence_level)
-            estimates.append((benchmark_id, Estimate(estimate.median_ns, interval)))
+            estimate = identity.estimate(stat)
+            if estimate.confidence_level is None:
+                msg = f"Criterion estimate requires confidence bounds and confidence_level: {benchmark_id}"
+                raise ValueError(msg)
+            estimates.append((benchmark_id, estimate))
         return Sample(tuple(estimates), statistic=stat, unit="ns")
 
     return list(compare_samples(selected_sample(baseline), selected_sample(current)).comparisons)
@@ -2394,7 +2222,14 @@ def collect_performance_rows(
     scope: str = "release-signal",
     comparison_note: str = "",
 ) -> tuple[PerformanceRow, ...]:
-    """Collect comparable and one-sided Criterion rows for retained artifacts."""
+    """Collect comparable and one-sided Criterion rows for a local saved sample."""
+    _require_saved_baseline(baseline_name)
+    return _collect_performance_rows(criterion_dir, baseline_name, suite=suite, scope=scope, comparison_note=comparison_note)
+
+
+def _collect_performance_rows(criterion_dir: Path, baseline_name: str, *, suite: str, scope: str, comparison_note: str) -> tuple[PerformanceRow, ...]:
+    """Read a checked local sample or normalized historical tag, including SemVer build metadata."""
+    _validate_comparison_scope(suite, scope)
     current = _criterion_estimates_by_id(criterion_dir, "new")
     baseline = _criterion_estimates_by_id(criterion_dir, baseline_name)
     rows: list[PerformanceRow] = []
@@ -2402,10 +2237,14 @@ def collect_performance_rows(
         if not _benchmark_in_compare_scope(benchmark_id, suite, scope):
             continue
         identity = current.get(benchmark_id) or baseline[benchmark_id]
-        group = identity.group
-        benchmark = identity.benchmark
-        current_estimate = _read_criterion_timing_estimate(current[benchmark_id].estimates, "median") if benchmark_id in current else None
-        baseline_estimate = _read_criterion_timing_estimate(baseline[benchmark_id].estimates, "median") if benchmark_id in baseline else None
+        # Criterion permits slashes in group names, so prefer the recorded label.
+        group = parse_release_json(identity.benchmark).get("group_id")
+        if isinstance(group, str) and group and benchmark_id.startswith(f"{group}/"):
+            benchmark = benchmark_id.removeprefix(f"{group}/")
+        else:
+            group, benchmark = benchmark_id.split("/", maxsplit=1)
+        current_estimate = current[benchmark_id].estimate("median") if benchmark_id in current else None
+        baseline_estimate = baseline[benchmark_id].estimate("median") if benchmark_id in baseline else None
         if current_estimate is not None and baseline_estimate is not None:
             if comparison_note:
                 coverage_status = "not-comparable"
@@ -2519,7 +2358,7 @@ def render_criterion_comparison_report(
     settings: CriterionReportSettings,
 ) -> str:
     """Render a Markdown report for Criterion saved-baseline comparisons."""
-    version = _read_cargo_package_version(repo_root)
+    version = read_package_info(repo_root, kind="cargo").version
     short_hash, branch = _get_git_info(repo_root)
     now = datetime.now(tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
     table = _criterion_comparison_table(comparisons, settings.baseline_name)
@@ -2532,7 +2371,7 @@ def render_criterion_comparison_report(
         f"**Suite**: {settings.suite}",
         f"**Scope**: {settings.scope}",
         "",
-        *_benchmark_report_environment_lines(repo_root),
+        *_benchmark_report_environment_lines(repo_root, settings.criterion_dir),
         "",
         "## Benchmark Results",
         "",
@@ -2571,12 +2410,18 @@ def write_criterion_comparison_report(repo_root: Path, request: CriterionReportR
         scope=request.scope,
     )
     if not comparisons:
-        _print_benchmark_message(
-            f"No comparison data found for baseline {request.baseline_name!r}.\n"
-            f"Save a baseline first:\n  just bench-save-baseline {request.baseline_name}\n"
-            "Then run benchmarks:\n  just bench-latest\n",
-            error=True,
-        )
+        # A scope mismatch is not evidence that a saved sample is missing.
+        saved = any(path.parent.name == request.baseline_name for path in _sample_estimate_paths(criterion_dir))
+        if saved:
+            hint = "Check the suite, scope and Criterion directory before replacing the saved sample."
+        elif request.criterion_dir is not None:
+            hint = (
+                f"Check the selected Criterion directory {criterion_dir}. "
+                f"The default command just bench-save-baseline {request.baseline_name} writes to target/criterion."
+            )
+        else:
+            hint = f"Save a baseline first:\n  just bench-save-baseline {request.baseline_name}\nThen run benchmarks:\n  just bench-latest"
+        _print_benchmark_message(f"No comparison data found for baseline {request.baseline_name!r}.\n{hint}\n", error=True)
         return False
 
     output_path = request.output if request.output.is_absolute() else repo_root / request.output
@@ -2588,6 +2433,7 @@ def write_criterion_comparison_report(repo_root: Path, request: CriterionReportR
             stat=request.stat,
             suite=request.suite,
             scope=request.scope,
+            criterion_dir=request.criterion_dir or Path("target/criterion"),
         ),
     )
     _write_text_atomic(output_path, report)
@@ -2595,12 +2441,15 @@ def write_criterion_comparison_report(repo_root: Path, request: CriterionReportR
     return True
 
 
-def _format_artifact_estimate(estimate: TimingEstimate | None) -> str:
+def _format_artifact_estimate(estimate: Estimate | None) -> str:
     """Format one retained timing estimate and confidence interval."""
     if estimate is None:
         return "—"
+    if estimate.interval is None or estimate.confidence_level is None:
+        msg = "Delaunay performance evidence requires complete confidence intervals"
+        raise ValueError(msg)
     confidence = estimate.confidence_level * 100.0
-    return f"{_format_ns(estimate.median_ns)} [{_format_ns(estimate.ci_lower_ns)}, {_format_ns(estimate.ci_upper_ns)}] ({confidence:g}% CI)"
+    return f"{_format_ns(estimate.point)} [{_format_ns(estimate.interval.lower)}, {_format_ns(estimate.interval.upper)}] ({confidence:g}% CI)"
 
 
 def _artifact_comparison_table(bundle: PerformanceBundle) -> str:
@@ -2620,9 +2469,9 @@ def _artifact_comparison_table(bundle: PerformanceBundle) -> str:
         ]
         for row in by_group[group]:
             if row.coverage_status == "comparable" and row.baseline is not None and row.current is not None:
-                percent_change = ((row.current.median_ns - row.baseline.median_ns) / row.baseline.median_ns) * 100.0
-                change = _format_pct_change(percent_change)
-                speedup = f"{row.baseline.median_ns / row.current.median_ns:.2f}x"
+                comparison = Comparison(row.benchmark_id, row.baseline, row.current)
+                change = _format_pct_change(-comparison.percent_reduction)
+                speedup = f"{comparison.speedup:.2f}x"
                 coverage = "Comparable"
             else:
                 change = "—"
@@ -2753,10 +2602,12 @@ def render_performance_bundle(
     payload_sha256 = bundle.payload_sha256
     if payload_sha256 is None:
         payload, _ = serialize_bundle(bundle)
-        payload_sha256 = hashlib.sha256(payload).hexdigest()
+        payload_sha256 = sha256(payload)
     if evidence_state not in ("scratch", "promoted"):
         msg = f"unsupported evidence state: {evidence_state!r}"
         raise ValueError(msg)
+    if evidence_state == "promoted":
+        bundle.require_promotable()
     evidence_label = "Retained scratch evidence" if evidence_state == "scratch" else "Promoted evidence"
     evidence_payload = _artifact_evidence_path(evidence_paths.payload)
     evidence_provenance = _artifact_evidence_path(evidence_paths.provenance)
@@ -2825,14 +2676,16 @@ def resolve_performance_request(options: PerformanceRequestOptions) -> ResolvedP
         if options.current_vs_latest
         else "explicit"
     )
-    pair = resolve_pair(
-        mode,
-        package_tag=_current_package_tag(options.repo_root) if requested_modes else options.current_tag or "v0.0.0",
-        releases=published_releases(options.repo_root) if requested_modes else (),
-        order="version" if options.infer_release else "published",
-        current=options.current_tag,
-        baseline=options.baseline_tag,
-    )
+    selection = parse_pair_selection(mode, current=options.current_tag, baseline=options.baseline_tag)
+    if isinstance(selection, ExplicitPair):
+        pair = resolve_pair(selection)
+    else:
+        pair = resolve_pair(
+            selection,
+            package_tag=_current_package_tag(options.repo_root),
+            releases=published_releases(options.repo_root),
+            order="version" if options.infer_release else "published",
+        )
     return ResolvedPerformanceRequest(
         current_tag=pair.current,
         baseline_tag=pair.baseline,
@@ -2888,7 +2741,7 @@ def _run_tool_output(
 def _sha256_file(path: Path) -> str:
     """Return the SHA-256 digest of one required file."""
     try:
-        return hashlib.sha256(path.read_bytes()).hexdigest()
+        return sha256(path.read_bytes())
     except OSError as exc:
         msg = f"could not hash required performance input {path}: {exc}"
         raise OSError(msg) from exc
@@ -2899,34 +2752,26 @@ def _directory_digest(directory: Path) -> str:
     if not directory.is_dir():
         msg = f"could not hash required performance directory {directory}"
         raise FileNotFoundError(msg)
-    digest = hashlib.sha256()
-    files = tuple(path for path in sorted(directory.rglob("*")) if path.is_file())
+    files = tuple(path for path in sorted(directory.rglob("*"), key=lambda item: item.relative_to(directory).parts) if path.is_file())
     if not files:
         msg = f"performance directory contains no files: {directory}"
         raise ValueError(msg)
-    for path in files:
-        digest.update(path.relative_to(directory).as_posix().encode("utf-8"))
-        digest.update(b"\0")
-        digest.update(path.read_bytes())
-        digest.update(b"\0")
-    return digest.hexdigest()
+    return _path_content_digest(directory, files).hex()
 
 
 def _criterion_sample_digest(criterion_dir: Path, sample_name: str) -> str:
     """Hash one named sample across a Criterion tree."""
-    digest = hashlib.sha256()
     files: list[Path] = []
-    for sample_dir in sorted(path for path in criterion_dir.rglob(sample_name) if path.is_dir() and path.name == sample_name):
-        files.extend(path for path in sorted(sample_dir.rglob("*")) if path.is_file())
+    # A baseline may share its name with a group (for example, validation).
+    # Only directories with Criterion records identify sample roots.
+    directories = {path.parent for path in _sample_estimate_paths(criterion_dir) if path.parent.name == sample_name}
+    for sample_dir in sorted(directories, key=lambda item: item.relative_to(criterion_dir).parts):
+        children = sorted(sample_dir.rglob("*"), key=lambda item: item.relative_to(sample_dir).parts)
+        files.extend(path for path in children if path.is_file())
     if not files:
         msg = f"Criterion sample {sample_name!r} contains no files under {criterion_dir}"
         raise FileNotFoundError(msg)
-    for path in files:
-        digest.update(path.relative_to(criterion_dir).as_posix().encode("utf-8"))
-        digest.update(b"\0")
-        digest.update(path.read_bytes())
-        digest.update(b"\0")
-    return digest.hexdigest()
+    return _path_content_digest(criterion_dir, tuple(files)).hex()
 
 
 def _path_content_digest(checkout: Path, paths: tuple[Path, ...]) -> bytes:
@@ -3034,29 +2879,7 @@ def _sampling_plan_digest(
     if policy is not None:
         payload["sampling_policy"] = json.loads(serialize_policy(policy))
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def _source_state(checkout: Path, *, version: str, ref: str) -> SourceState:
-    """Bind source identity to the shared snapshot, including new unignored files."""
-    snapshot = capture_snapshot(checkout)
-    revision_timestamp = run_git_command(
-        ["show", "-s", "--format=%cI", snapshot.revision],
-        cwd=checkout,
-        timeout=RELEASE_COMMAND_TIMEOUT_SECONDS,
-    ).stdout.strip()
-    # Preserve the clean-tag identity used by release archives; bind any new files too.
-    digest = hashlib.sha256(f"commit {snapshot.revision}\n".encode("ascii") + snapshot.patch)
-    if snapshot.untracked:
-        digest.update(json.dumps([(name, payload.hex(), mode) for name, payload, mode in snapshot.untracked], separators=(",", ":")).encode("utf-8"))
-    return SourceState(
-        version=normalize_release_tag(version),
-        commit=snapshot.revision,
-        ref=ref,
-        revision_timestamp=revision_timestamp,
-        git_clean=not (snapshot.patch or snapshot.untracked),
-        source_state_sha256=digest.hexdigest(),
-    )
+    return sha256(encoded)
 
 
 def _recorded_host_identity(repo_root: Path) -> HostIdentity:
@@ -3139,22 +2962,22 @@ def _release_metadata_commands(value: object, *, source: Path) -> tuple[tuple[st
     return tuple(commands)
 
 
-def _resolve_worktree_revision(repo_root: Path, ref: str) -> str:
-    """Resolve a caller-selected ref to the shared worktree API's commit identity."""
+def _expected_tag_commit(repo_root: Path, tag: str) -> str:
+    """Resolve a release tag without accepting an identically named branch."""
+    normalized = normalize_release_tag(tag)
+    if "-" not in normalized and "+" not in normalized:
+        return resolve_revision(repo_root, normalized)
+    # RRT 0.3.7 restricts measurement references to HEAD and stable tags.
+    # Historical archives also admit SemVer prereleases and build metadata.
     commit = run_git_command(
-        ["rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"],
+        ["--no-replace-objects", "rev-parse", "--verify", "--end-of-options", f"refs/tags/{normalized}^{{commit}}"],
         cwd=repo_root,
         timeout=RELEASE_COMMAND_TIMEOUT_SECONDS,
     ).stdout.strip()
     if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit) is None:
-        msg = f"could not resolve Git ref {ref!r} to a full commit ID"
+        msg = f"could not resolve tag {normalized!r} to a full commit ID"
         raise ValueError(msg)
     return commit
-
-
-def _expected_tag_commit(repo_root: Path, tag: str) -> str:
-    """Resolve one requested release tag to its peeled commit object."""
-    return _resolve_worktree_revision(repo_root, normalize_release_tag(tag))
 
 
 def _legacy_release_asset_evidence(
@@ -3287,7 +3110,7 @@ def _versioned_release_source(
     if source.git_clean is not True:
         msg = f"release benchmark metadata for {normalized_tag} does not identify a clean checkout"
         raise ValueError(msg)
-    clean_source_digest = hashlib.sha256(f"commit {expected_commit}\n".encode()).hexdigest()
+    clean_source_digest = sha256(f"commit {expected_commit}\n".encode())
     if source.source_state_sha256 != clean_source_digest:
         msg = f"release benchmark source-state digest is inconsistent with clean tag {normalized_tag}"
         raise ValueError(msg)
@@ -3374,8 +3197,8 @@ def _load_release_asset_evidence(
     """Load and verify measurement provenance from one extracted release archive."""
     metadata_path = extracted_root / "metadata.json"
     try:
-        raw = json.loads(_read_text(metadata_path))
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = parse_release_json(metadata_path.read_bytes())
+    except (OSError, ValueError) as exc:
         msg = f"release benchmark asset lacks valid versioned metadata: {metadata_path}: {exc}"
         raise ValueError(msg) from exc
     if not isinstance(raw, Mapping):
@@ -3406,7 +3229,7 @@ def _load_release_asset_evidence(
         source=metadata_path,
     )
     schema_version = data.get("schema_version")
-    if isinstance(schema_version, bool) or schema_version != RELEASE_ASSET_METADATA_SCHEMA_VERSION:
+    if not isinstance(schema_version, int) or isinstance(schema_version, bool) or schema_version != RELEASE_ASSET_METADATA_SCHEMA_VERSION:
         msg = f"unsupported release benchmark metadata schema: {schema_version!r}"
         raise ValueError(msg)
 
@@ -3466,15 +3289,14 @@ def _download_release_baseline(*, tag: str, download_dir: Path, repo_root: Path)
 def _copy_criterion_sample(*, source_criterion: Path, target_criterion: Path, source_sample: str, target_sample: str) -> int:
     """Copy one Criterion sample name into a target Criterion tree."""
     copied = 0
-    for estimates_json in sorted(source_criterion.rglob("estimates.json")):
+    for estimates_json in _sample_estimate_paths(source_criterion):
         if estimates_json.parent.name != source_sample:
             continue
         criterion_sample = _criterion_sample(estimates_json, source_criterion)
         if criterion_sample is None:
             continue
         source_dir = estimates_json.parent
-        relative_benchmark_dir = source_dir.parent.relative_to(source_criterion)
-        target_dir = target_criterion / relative_benchmark_dir / target_sample
+        target_dir = target_criterion / criterion_sample.storage_path / target_sample
         if target_dir.exists():
             shutil.rmtree(target_dir)
         shutil.copytree(source_dir, target_dir)
@@ -3495,18 +3317,14 @@ def _prepare_github_release_assets(
     *,
     config: ReleaseReportConfig,
     target_worktree: Path,
-    tmp_dir: Path,
-    current_download: DownloadedReleaseAsset | None = None,
+    current_download: DownloadedReleaseAsset,
+    current_extract: Path,
 ) -> tuple[ReleaseAssetEvidence, ReleaseAssetEvidence]:
     """Prepare release-asset samples and return current/baseline measurement evidence."""
+    tmp_dir = current_extract.parent
     baseline_download = _download_release_baseline(tag=config.baseline_tag, download_dir=tmp_dir, repo_root=config.repo_root)
-    if current_download is None:
-        current_download = _download_release_baseline(tag=config.current_tag, download_dir=tmp_dir, repo_root=config.repo_root)
-    tmp_dir.mkdir(parents=True, exist_ok=True)
     baseline_extract = tmp_dir / "baseline-asset"
-    current_extract = tmp_dir / "current-asset"
     _safe_extract_tar(baseline_download.archive, baseline_extract)
-    _safe_extract_tar(current_download.archive, current_extract)
     baseline_commit = _expected_tag_commit(config.repo_root, config.baseline_tag)
     current_commit = _expected_tag_commit(config.repo_root, config.current_tag)
 
@@ -3548,74 +3366,60 @@ def _prepare_github_release_assets(
     return current_evidence, baseline_evidence
 
 
-@contextmanager
-def _performance_workspace() -> Generator[Path]:
-    """Retain the containing workspace when Git cannot remove either checkout."""
-    directory = Path(tempfile.mkdtemp(prefix="delaunay-performance-")).resolve()
-    try:
-        yield directory
-    finally:
-        if any((directory / name).exists() for name in ("worktree", "baseline-worktree")):
-            _progress(f"retained performance workspace for recovery: {directory}")
-        else:
-            shutil.rmtree(directory)
-
-
-def _build_historical_asset_bundle(*, config: ReleaseReportConfig, current_download: DownloadedReleaseAsset | None = None) -> PerformanceBundle:
+def _build_historical_asset_bundle(*, config: ReleaseReportConfig, current_download: DownloadedReleaseAsset, current_extract: Path) -> PerformanceBundle:
     """Inspect historical Delaunay scientific count, coverage and host metadata.
 
     These legacy assets predate complete acquisition declarations. Keep their
     interpretation separate; they cannot pass complete-run release promotion.
     """
-    with _performance_workspace() as tmp_dir:
-        worktree = tmp_dir / "asset-view"
-        worktree.mkdir()
-        current_asset_evidence, baseline_asset_evidence = _prepare_github_release_assets(
-            config=config,
-            target_worktree=worktree,
-            tmp_dir=tmp_dir,
-            current_download=current_download,
-        )
-        current_evidence = current_asset_evidence.revision
-        baseline_evidence = baseline_asset_evidence.revision
-        current_host = current_asset_evidence.measurement_host
-        baseline_host = baseline_asset_evidence.measurement_host
-        current_artifact = current_asset_evidence.artifact
-        baseline_artifact = baseline_asset_evidence.artifact
-        current_acquisition_commands = current_asset_evidence.acquisition_commands
-        baseline_acquisition_commands = baseline_asset_evidence.acquisition_commands
-        _progress("collecting and validating performance artifacts")
-        context = ArtifactContext(
-            release=ReleasePair(current=config.current_tag, baseline=config.baseline_tag),
-            statistic="median",
-            suite=config.suite,
-            scope=config.scope,
-            measurement_mode="github-assets",
-            current_source=current_evidence.source,
-            baseline_source=baseline_evidence.source,
-            current_commands=current_evidence.commands,
-            baseline_commands=baseline_evidence.commands,
-            current_completed_targets=current_evidence.completed_targets,
-            baseline_completed_targets=baseline_evidence.completed_targets,
-            current_acquisition_commands=current_acquisition_commands,
-            baseline_acquisition_commands=baseline_acquisition_commands,
-            current_toolchain=current_evidence.toolchain,
-            baseline_toolchain=baseline_evidence.toolchain,
-            current_measurement_host=current_host,
-            baseline_measurement_host=baseline_host,
-            current_artifact=current_artifact,
-            baseline_artifact=baseline_artifact,
-            publication_host=_recorded_host_identity(config.repo_root),
-        )
-        comparison_note = "; ".join(context.comparison_blockers)
-        rows = collect_performance_rows(
-            worktree / "target" / "criterion",
-            config.baseline_tag,
-            suite=config.suite,
-            scope=config.scope,
-            comparison_note=comparison_note,
-        )
-        return PerformanceBundle(context=context, rows=rows, measurements=())
+    worktree = current_extract.parent / "asset-view"
+    worktree.mkdir()
+    current_asset_evidence, baseline_asset_evidence = _prepare_github_release_assets(
+        config=config,
+        target_worktree=worktree,
+        current_extract=current_extract,
+        current_download=current_download,
+    )
+    current_evidence = current_asset_evidence.revision
+    baseline_evidence = baseline_asset_evidence.revision
+    current_host = current_asset_evidence.measurement_host
+    baseline_host = baseline_asset_evidence.measurement_host
+    current_artifact = current_asset_evidence.artifact
+    baseline_artifact = baseline_asset_evidence.artifact
+    current_acquisition_commands = current_asset_evidence.acquisition_commands
+    baseline_acquisition_commands = baseline_asset_evidence.acquisition_commands
+    _progress("collecting and validating performance artifacts")
+    context = ArtifactContext(
+        release=ReleasePair(current=config.current_tag, baseline=config.baseline_tag),
+        statistic="median",
+        suite=config.suite,
+        scope=config.scope,
+        measurement_mode="github-assets",
+        current_source=current_evidence.source,
+        baseline_source=baseline_evidence.source,
+        current_commands=current_evidence.commands,
+        baseline_commands=baseline_evidence.commands,
+        current_completed_targets=current_evidence.completed_targets,
+        baseline_completed_targets=baseline_evidence.completed_targets,
+        current_acquisition_commands=current_acquisition_commands,
+        baseline_acquisition_commands=baseline_acquisition_commands,
+        current_toolchain=current_evidence.toolchain,
+        baseline_toolchain=baseline_evidence.toolchain,
+        current_measurement_host=current_host,
+        baseline_measurement_host=baseline_host,
+        current_artifact=current_artifact,
+        baseline_artifact=baseline_artifact,
+        publication_host=_recorded_host_identity(config.repo_root),
+    )
+    comparison_note = "; ".join(context.comparison_blockers)
+    rows = _collect_performance_rows(
+        worktree / "target" / "criterion",
+        config.baseline_tag,
+        suite=config.suite,
+        scope=config.scope,
+        comparison_note=comparison_note,
+    )
+    return PerformanceBundle(context=context, rows=rows, measurements=())
 
 
 def _artifact_paths_for_output(output: Path) -> ArtifactPaths:
@@ -3644,6 +3448,9 @@ def generate_historical_asset_report(*, output: Path, config: ReleaseReportConfi
     """Generate and retain a validated non-promoting comparison bundle."""
     current_tag = normalize_release_tag(config.current_tag)
     baseline_tag = normalize_release_tag(config.baseline_tag)
+    if current_tag == baseline_tag:
+        msg = "current and baseline releases must differ"
+        raise ValueError(msg)
     normalized = ReleaseReportConfig(
         repo_root=config.repo_root,
         current_tag=current_tag,
@@ -3671,7 +3478,7 @@ def generate_historical_asset_report(*, output: Path, config: ReleaseReportConfi
             report = render_run(evidence, report_path=output.name, payload_path=paths.payload.name, manifest_path=paths.provenance.name)
             replace_many({output: report, paths.payload: payload, paths.provenance: manifest})
             return PerformanceReportId(current_tag=current_tag, baseline_tag=baseline_tag)
-        bundle = _build_historical_asset_bundle(config=normalized, current_download=downloaded)
+        bundle = _build_historical_asset_bundle(config=normalized, current_download=downloaded, current_extract=extracted)
     return _publish_performance_bundle(bundle=bundle, output=output)
 
 
@@ -3734,7 +3541,7 @@ def _add_bench_compare_subcommand(subparsers: argparse._SubParsersAction[argpars
         choices=("release-signal", "all-benches"),
         help="Comparison scope (default: release-signal)",
     )
-    bench_compare_parser.add_argument("--criterion-dir", type=Path, default=Path("target") / "criterion", help="Criterion output directory")
+    bench_compare_parser.add_argument("--criterion-dir", type=Path, help="Criterion output directory (default: target/criterion)")
     bench_compare_parser.add_argument("--output", type=Path, default=PERFORMANCE_REPORT_SOURCE, help="Output Markdown report path")
     _add_project_root_arg(bench_compare_parser)
 
@@ -3837,6 +3644,7 @@ def configure_logging(*, verbose: bool) -> None:
 
 
 def _cmd_bench_compare(args: argparse.Namespace, project_root: Path) -> None:
+    """Write a root-relative comparison. Exit 2 for no matches and 1 on failure."""
     try:
         output = args.output if args.output.is_absolute() else project_root / args.output
         success = write_criterion_comparison_report(
@@ -3857,6 +3665,7 @@ def _cmd_bench_compare(args: argparse.Namespace, project_root: Path) -> None:
 
 
 def _cmd_generate_summary(args: argparse.Namespace, project_root: Path) -> None:
+    """Publish the requested summary and exit 1 if collection or rendering fails."""
     generator = PerformanceSummaryGenerator(project_root)
     success = generator.generate_summary(
         output_path=args.output,
@@ -3901,51 +3710,29 @@ def _path_from_root(project_root: Path, path: Path) -> Path:
     return path if path.is_absolute() else project_root / path
 
 
-def _release_config_from_args(
-    args: argparse.Namespace,
-    project_root: Path,
-    request: ResolvedPerformanceRequest,
-) -> ReleaseReportConfig:
-    """Build release report generation config from parsed arguments."""
-    return ReleaseReportConfig(
-        repo_root=project_root,
-        current_tag=request.current_tag,
-        baseline_tag=request.baseline_tag,
-        suite=getattr(args, "suite", "release-signal"),
-        scope=getattr(args, "scope", "release-signal"),
-        stat=getattr(args, "stat", "median"),
-    )
-
-
-def _performance_request_options(
-    *,
-    args: argparse.Namespace,
-    project_root: Path,
-    published_latest: bool = False,
-    infer_release: bool = False,
-    current_vs_latest: bool = False,
-) -> PerformanceRequestOptions:
-    """Construct tag-resolution options from a performance subcommand."""
-    return PerformanceRequestOptions(
-        current_tag=getattr(args, "current_tag", None),
-        baseline_tag=getattr(args, "baseline_tag", None),
-        published_latest=published_latest,
-        infer_release=infer_release,
-        current_vs_latest=current_vs_latest,
-        repo_root=project_root,
-    )
-
-
 def _cmd_performance_github_assets(args: argparse.Namespace, project_root: Path) -> None:
+    """Report the explicit release pair or latest published pair under the project root."""
     explicit_pair = args.current_tag is not None or args.baseline_tag is not None
     try:
-        request = resolve_performance_request(_performance_request_options(args=args, project_root=project_root, published_latest=not explicit_pair))
-        if request.current_tag == request.baseline_tag:
-            msg = "performance-github-assets requires distinct current and baseline tags"
-            raise ValueError(msg)
+        options = PerformanceRequestOptions(
+            current_tag=args.current_tag,
+            baseline_tag=args.baseline_tag,
+            published_latest=not explicit_pair,
+            infer_release=False,
+            current_vs_latest=False,
+            repo_root=project_root,
+        )
+        request = resolve_performance_request(options)
         output = _path_from_root(project_root, args.output)
         _preflight_performance_destinations(output)
-        config = _release_config_from_args(args, project_root, request)
+        config = ReleaseReportConfig(
+            repo_root=project_root,
+            current_tag=request.current_tag,
+            baseline_tag=request.baseline_tag,
+            suite=getattr(args, "suite", ReleaseReportConfig.suite),
+            scope=getattr(args, "scope", ReleaseReportConfig.scope),
+            stat=getattr(args, "stat", ReleaseReportConfig.stat),
+        )
         report_id = generate_historical_asset_report(output=output, config=config)
     except _RECOVERABLE_CLI_ERRORS as exc:
         _print_benchmark_message(f"performance-github-assets: {format_exception_diagnostics(exc)}", error=True)
@@ -3955,19 +3742,6 @@ def _cmd_performance_github_assets(args: argparse.Namespace, project_root: Path)
     _print_benchmark_message(f"Retained artifact bundle: {_artifact_paths_for_output(output).payload} and {_artifact_paths_for_output(output).provenance}")
     _print_benchmark_message(f"Current performance report: {report_id.current_tag} vs {report_id.baseline_tag}")
     sys.exit(0)
-
-
-def execute_performance_summary_commands(args: argparse.Namespace, project_root: Path) -> None:
-    """Execute performance summary commands."""
-    handlers = {
-        "generate-summary": _cmd_generate_summary,
-        "run-release-signal": _cmd_run_release_signal,
-    }
-    handler = handlers.get(args.command)
-    if handler is None:
-        msg = f"Unknown performance summary command: {args.command}"
-        raise ValueError(msg)
-    handler(args, project_root)
 
 
 def execute_command(args: argparse.Namespace, project_root: Path) -> None:
@@ -3982,8 +3756,8 @@ def execute_command(args: argparse.Namespace, project_root: Path) -> None:
         return
     handlers = {
         "bench-compare": _cmd_bench_compare,
-        "generate-summary": execute_performance_summary_commands,
-        "run-release-signal": execute_performance_summary_commands,
+        "generate-summary": _cmd_generate_summary,
+        "run-release-signal": _cmd_run_release_signal,
         "performance-github-assets": _cmd_performance_github_assets,
     }
     handler = handlers.get(args.command)
@@ -4007,17 +3781,21 @@ def main() -> None:
         project_root: Path
         if hasattr(args, "project_root") and args.project_root is not None:
             project_root = cast("Path", args.project_root).resolve()
-            if not (project_root / "Cargo.toml").exists():
+            if not (project_root / "Cargo.toml").is_file():
                 parser.error(f"--project-root must contain Cargo.toml (got: {project_root})")
         else:
             project_root = find_project_root()
-    except ProjectRootNotFoundError as e:
+    except (ProjectRootNotFoundError, OSError, RuntimeError) as e:
         _print_benchmark_message(f"error: {e}", error=True)
         sys.exit(2)
 
     try:
         execute_command(args, project_root)
-    except ExceptionGroup as error:
+    except subprocess.TimeoutExpired as error:
+        # The child has already emitted the captured streams.
+        _print_benchmark_message(f"benchmark-utils: {error}", error=True)
+        sys.exit(1)
+    except (*_RECOVERABLE_CLI_ERRORS, ExceptionGroup) as error:
         _print_benchmark_message(f"benchmark-utils: {format_exception_diagnostics(error)}", error=True)
         sys.exit(1)
 

@@ -127,9 +127,16 @@ configuration, feature flags, or profile isolation.
 
 ### Property Tests
 
-Property tests are strongly preferred for geometric structures.
+Use **proptest** for geometric properties. Name the contract from the
+[invariants](../invariants.md), [validation guide](../construction_and_validation.md)
+or a focused issue. Generate inputs that meet its preconditions and cover
+[2D–5D](#dimension-coverage-2d5d) where feasible. Use the
+[property test guide](../../tests/README.md#property-tests) to find a suite,
+set its case count or reproduce a failure.
 
-The project uses the **proptest** crate.
+Keep noisy or expensive debugging behind tracing and the `diagnostics` feature.
+When a minimized failure demonstrates a bug, preserve the generated case and
+add a named regression in `tests/regressions.rs` if it clarifies the contract.
 
 Example pattern:
 
@@ -143,8 +150,6 @@ proptest! {
 }
 ```
 
-Property tests should validate invariants rather than specific outputs.
-
 Typical invariants include:
 
 - Euler characteristic
@@ -152,6 +157,9 @@ Typical invariants include:
 - vertex-star topology
 - manifold link conditions
 - orientation predicate correctness
+- agreement between predicate implementations on their shared domain
+- rollback after failed insertion or repair
+- serialization round trips
 
 #### Fail-closed admission and production errors
 
@@ -494,12 +502,17 @@ hosted-runner boundary. The matching 5D nonzero property receives 60 seconds
 on Windows, where its single expansion per case can also exceed the default
 budget. Both retain the coverage profile's five-minute instrumented budget.
 
+The [nextest profiles](../../.config/nextest.toml) set the LLVM coverage
+watchdog to 300 seconds. For compact `T^3` quotient construction, the topology
+and Delaunay validation case allows 1,800 seconds under coverage. The reversed
+input and orientation-reversing map cases each allow 1,200 seconds.
+
 For test-only changes, run only the matching focused recipe. If multiple test
 target classes changed, compose those focused recipes once each. Use
 `just test` when you intentionally want the full default test suite;
 `just test-rust` composes the four default Rust target classes plus the
 feature-only library, doctest, and allocation integration lanes once each. Feature-only test additions must be
-included in the maintained filters described in [`commands.md`](commands.md).
+included in the maintained [test selection filters](commands.md#test-selection).
 During iteration, prefer the targeted changed-test commands in
 [`commands.md`](commands.md); reserve full focused recipes such as
 `just test-doc`, `just test-unit`, and `just test-integration` for final bucket

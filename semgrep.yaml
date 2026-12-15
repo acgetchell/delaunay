@@ -2967,25 +2967,6 @@ rules:
     patterns:
       - pattern-regex: '(?m)^[ \t]*(?:-[ \t]+)?uses:[ \t]*["'']?(?!\./)(?!docker://)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*@[a-fA-F0-9]{40}["'']?[ \t]*$' # yamllint disable-line rule:line-length
 
-  - id: delaunay.github-actions.checkout-persist-credentials-false
-    languages:
-      - regex
-    severity: WARNING
-    message: "Set persist-credentials: false on actions/checkout steps."
-    metadata:
-      category: security
-      rationale: >-
-        Checkout credentials should not remain available to later workflow steps
-        unless a job explicitly needs them.
-    paths:
-      include:
-        - "/.github/workflows/**/*.yml"
-        - "/.github/workflows/**/*.yaml"
-        - "/tests/semgrep/.github/workflows/**/*.yml"
-        - "/tests/semgrep/.github/workflows/**/*.yaml"
-    patterns:
-      - pattern-regex: '(?m)^[ \t]*(?:-[ \t]*)?uses:[ \t]*actions/checkout@[a-fA-F0-9]{40}[^\n]*\n(?!(?:[ \t]*with:\n)?(?:[ \t]{10,}\S[^\n]*\n){0,8}[ \t]{10,}persist-credentials:[ \t]*false\b)' # yamllint disable-line rule:line-length
-
   - id: delaunay.github-actions.zizmor-tool-version-pinned
     languages:
       - yaml
@@ -3039,6 +3020,9 @@ rules:
       include:
         - "/.github/workflows/release-*.yml"
         - "/.github/workflows/release-*.yaml"
+        - "/.github/workflows/prepare-release.yml"
+        - "/.github/workflows/publish-crates.yml"
+        - "/.github/workflows/verify-release.yml"
         - "/tests/semgrep/.github/workflows/release-*.yml"
         - "/tests/semgrep/.github/workflows/release-*.yaml"
     patterns:
@@ -3064,7 +3048,7 @@ rules:
 
   - id: delaunay.github-actions.no-pull-request-target
     languages:
-      - regex
+      - yaml
     severity: WARNING
     message: "Avoid pull_request_target; use pull_request unless a workflow has a documented security review."
     metadata:
@@ -3082,43 +3066,16 @@ rules:
         # Reviewed trusted-base caller; consumer tests forbid PR code or secrets.
         # SARIF retains nosemgrep results, so use an exact reviewed-path exception.
         - "/.github/workflows/dependabot-auto-merge.yml"
-    pattern-regex: '(?m)^\s*pull_request_target\s*:'
-
-  - id: delaunay.github-actions.github-script-no-expression-interpolation
-    languages:
-      - regex
-    severity: WARNING
-    message: "Pass GitHub expression values to actions/github-script through env instead of interpolating inside script blocks."
-    metadata:
-      category: security
-      rationale: >-
-        Interpolating ${{ ... }} directly into JavaScript can turn workflow
-        context strings into executable code.
-    paths:
-      include:
-        - "/.github/workflows/**/*.yml"
-        - "/.github/workflows/**/*.yaml"
-        - "/tests/semgrep/.github/workflows/**/*.yml"
-        - "/tests/semgrep/.github/workflows/**/*.yaml"
-    patterns:
-      - pattern-regex: '(?ms)^\s*script:\s*\|\n(?:(?!^\s*-\s+(?:name|uses):).)*\$\{\{' # yamllint disable-line rule:line-length
-
-  - id: delaunay.github-actions.uv-sync-locked-in-workflows
-    languages:
-      - regex
-    severity: WARNING
-    message: "Use uv sync --locked in GitHub Actions workflows."
-    metadata:
-      category: reproducibility
-      rationale: "Workflow dependency installs should fail on lockfile drift instead of silently resolving new versions."
-    paths:
-      include:
-        - "/.github/workflows/**/*.yml"
-        - "/.github/workflows/**/*.yaml"
-        - "/tests/semgrep/.github/workflows/**/*.yml"
-        - "/tests/semgrep/.github/workflows/**/*.yaml"
-    patterns:
-      - pattern-regex: '(?m)^\s*(?:run:\s*)?uv\s+sync\b(?![^\n]*\s--locked\b)[^\n]*$' # yamllint disable-line rule:line-length
+    pattern-either:
+      - pattern: |
+          on: pull_request_target
+          ...
+      - pattern: |
+          on: [..., pull_request_target, ...]
+          ...
+      - pattern: |
+          pull_request_target: $CONFIG
+          ...
 
   - id: delaunay.github-actions.uv-run-locked-in-workflows
     languages:

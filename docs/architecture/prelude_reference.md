@@ -80,6 +80,9 @@ numerical singularity errors instead of treating them as proof of a zero determi
 ## Policy
 
 - Focused preludes should remain small, orthogonal, and purpose-specific.
+- Import `jaccard_index`, `jaccard_distance`, `format_jaccard_report` and
+  `JaccardComputationError` from `delaunay::prelude::query`. See the
+  [v0.8.6 migration guide](../MIGRATING.md#jaccard-comparisons) for earlier `tds` imports.
 - Do not use one focused prelude as a compatibility bucket for adjacent
   workflows.
 - If a focused prelude becomes too broad or ambiguous, fix the taxonomy rather

@@ -9,6 +9,21 @@ from research_repo_tools.process import run_command
 
 ROOT = Path(__file__).resolve().parents[2]
 PROFILING = ROOT / ".github/workflows/profiling-benchmarks.yml"
+SAMPLE_STUB = r"""
+case "$INPUT_SUITE" in
+    timing) id=construction/3D/1000v/construct ;;
+    allocations) id=memory_profiling/memory_usage_2d/1000 ;;
+    traversal) id=queries/neighbors/2D/1000v/find_neighbors_all_simplices ;;
+    validation_components) id=validation_components_2d_seed_abc/validate ;;
+    circumsphere_queries) id=query_latency/circumsphere/1000 ;;
+    hull_queries) id=algorithmic_bottlenecks/boundary_facets_3d/1000 ;;
+    memory_footprint) id=memory/2D/1000v/construction_memory_delta ;;
+esac
+out="$CRITERION_HOME/case/new"
+mkdir -p "$out"
+printf '{"full_id":"%s"}' "${STUB_ID-$id}" > "$out/benchmark.json"
+printf '{"times":[%s],"iters":[1]}' "${STUB_TIME-42}" > "$out/sample.json"
+"""
 
 
 @pytest.mark.parametrize(
@@ -45,6 +60,8 @@ def test_analysis_pipeline_status(
     for tool in ("cargo", "clippy-sarif", "sarif-fmt"):
         program = executables / tool
         body = "printf 'analysis output\\n'\n" if tool == "cargo" else "cat\n"
+        if tool == "cargo" and job_id == "comprehensive-profiling":
+            body += SAMPLE_STUB
         program.write_text(f"#!/usr/bin/env bash\n{body}exit {exit_code if tool == failed_tool else 0}\n", encoding="utf-8", newline="\n")
         program.chmod(0o755)
     (tmp_path / "profiling-results").mkdir()
@@ -76,7 +93,7 @@ def test_diagnostic_profiling_is_manual_with_one_measurement_owner() -> None:
     assert len(measurements) == 1
     uploads = [step for step in steps if step.get("uses", "").startswith("actions/upload-artifact@")]
     assert len(uploads) == 1
-    assert set(uploads[0]["with"]["path"].splitlines()) == {"profiling-results/", "target/criterion/"}
+    assert set(uploads[0]["with"]["path"].splitlines()) == {"profiling-results/"}
 
 
 def test_public_api_comparisons_are_not_repeated_on_main_push() -> None:
@@ -123,7 +140,7 @@ def test_profiling_executes_selected_suite_once(
     assert ("PROFILING_DEV_MODE" in settings) is (mode == "development")
     arguments = tmp_path / "arguments"
     cargo = tmp_path / "cargo"
-    cargo.write_text('#!/usr/bin/env bash\nprintf "%s\\n" CALL "$@" >> "$ARGUMENTS"\n', encoding="utf-8", newline="\n")
+    cargo.write_text('#!/usr/bin/env bash\nprintf "%s\\n" CALL "$@" >> "$ARGUMENTS"\n' + SAMPLE_STUB, encoding="utf-8", newline="\n")
     cargo.chmod(0o755)
     environment.update(settings)
     environment.update({"PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "ARGUMENTS": str(arguments)})
@@ -168,3 +185,59 @@ def test_profiling_rejects_incompatible_or_multiline_filters(tmp_path: Path, sui
     )
     assert result.returncode == 2
     assert not output.exists()
+
+
+@pytest.mark.parametrize("output_kind", ["missing", "empty", "wrong-case", "wrong-suite"])
+def test_profiling_requires_new_matching_samples(tmp_path: Path, output_kind: str) -> None:
+    """Stale output, unmatched allocation IDs and empty samples cannot certify a run."""
+    workflow = yaml.safe_load(PROFILING.read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["comprehensive-profiling"]["steps"]
+    measure = next(step for step in steps if step.get("name") == "Measure selected diagnostic suite once")
+    exact = "memory_profiling/memory_usage_5d/10000"
+    stale = tmp_path / "target/criterion/case/new"
+    stale.mkdir(parents=True)
+    (stale / "benchmark.json").write_text(f'{{"full_id":"{exact}"}}', encoding="utf-8")
+    (stale / "sample.json").write_text('{"times":[42],"iters":[1]}', encoding="utf-8")
+    cargo = tmp_path / "cargo"
+    body = "exit 0" if output_kind == "missing" else SAMPLE_STUB
+    cargo.write_text("#!/usr/bin/env bash\n" + body, encoding="utf-8", newline="\n")
+    cargo.chmod(0o755)
+    environment = os.environ | {
+        "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+        "INPUT_SUITE": "allocations",
+        "BENCH_FILTER_VALUE": "memory_profiling" if output_kind == "wrong-suite" else exact,
+    }
+    if output_kind == "empty":
+        environment.update(STUB_ID=exact, STUB_TIME="")
+    elif output_kind == "wrong-suite":
+        environment["STUB_ID"] = "memory/2D/1000v/construction_memory_delta"
+    result = run_command("bash", ["-euo", "pipefail", "-c", measure["run"]], cwd=tmp_path, env=environment, timeout=30, check=False)
+    assert result.returncode == 1
+    assert "No new Criterion samples" in result.stderr
+
+
+@pytest.mark.parametrize("detached", [False, True])
+def test_profile_resolves_launcher_before_changing_checkout(tmp_path: Path, *, detached: bool) -> None:
+    """The prepared checkout owns the launcher even when Cargo runs at another ref."""
+    recipe = (ROOT / "justfile").read_text(encoding="utf-8")
+    start = recipe.index('    CARGO_TARGET_DIR="$run_dir/target"')
+    command = recipe[start:].split("\n\n", 1)[0].replace("{{ managed }}", "managed")
+    rustup = tmp_path / "rustup"
+    rustup.write_text('#!/usr/bin/env bash\npwd -P\nprintf "%s\\n" "$@"\n', encoding="utf-8", newline="\n")
+    rustup.chmod(0o755)
+    setup = """
+    managed() { pwd -P; "$@"; }
+    run_dir="$PWD"
+    requested_toolchain=selected
+    workdir="$PWD"
+    if [[ "$DETACHED" == yes ]]; then
+        mkdir "other checkout"
+        workdir="$PWD/other checkout"
+    fi
+    """
+    env = os.environ | {"DETACHED": "yes" if detached else "no", "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
+    result = run_command("bash", ["-euo", "pipefail", "-c", setup + command], cwd=tmp_path, env=env, timeout=30)
+    launcher, cargo_dir, *args = result.stdout.splitlines()
+    assert launcher.endswith(tmp_path.name)
+    assert cargo_dir == (f"{launcher}/other checkout" if detached else launcher)
+    assert args == ["run", "selected", "cargo", "bench", "--profile", "perf", "--bench", "ci_performance_suite"]

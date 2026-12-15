@@ -34,7 +34,7 @@ from research_repo_tools import (
 )
 from research_repo_tools.cli import main
 from research_repo_tools.common_measurement import CompleteMeasurementPlan, DiscoveryPolicy, measure_prepared_pair, parse_plan, validate_run_policy
-from research_repo_tools.complete_runs import ratio_incompatibilities, render_run
+from research_repo_tools.complete_runs import PerCaseCounts, ratio_incompatibilities, render_run
 from research_repo_tools.config import load as load_config
 from research_repo_tools.evidence import deterministic_json, load_evidence, publish_evidence
 from research_repo_tools.files import replace_many
@@ -134,6 +134,18 @@ def test_retained_report_migration_preserves_frozen_history() -> None:
     assert {path: path.read_bytes() for path in before} == before
 
 
+def test_release_signal_counts_match_retained_observations() -> None:
+    """Check both phases against the frozen v0.8.5 comparison, without rerunning benchmarks."""
+    archive = ROOT / "docs/performance-runs/runs/4045fd56b9eeb632ab730c4e1700eed87c897425fc4c5579c204a97c2ea0024d"
+    evidence = load_evidence(archive / "run.json", archive / "evidence.json")
+    observations = parse_suite_run(select_trial(evidence, 1)).observations
+    assert {phase for _, phase, _, _ in observations} == {"baseline", "current"}
+    for _, _, sample, _ in observations:
+        policy = benchmark_utils._sampling_policy(sample.policy.expected)
+        assert len(sample.cases) == 173
+        assert all(case.sample_count == policy.count_for(case.full_id) for case in sample.cases)
+
+
 def test_actual_declarations_preserve_scientific_counts_and_release_membership() -> None:
     plan = load_measurement(ROOT, "tooling/measurement-release-signal.toml")
     assert isinstance(plan, SuiteMeasurementPlan)
@@ -145,31 +157,56 @@ def test_actual_declarations_preserve_scientific_counts_and_release_membership()
     assert (plan.harness_mode, plan.backend, plan.saved_sample, plan.raw_files) == ("common", "export", "retained", ("tukey.json",))
     for phase in (plan.baseline, plan.current):
         assert isinstance(phase.policy, DiscoveryPolicy)
-        counts = dict(phase.policy.sample_counts)
+        assert isinstance(phase.policy.sampling, PerCaseCounts)
+        counts = dict(phase.policy.sampling.assignments)
         assert len(counts) == 173
         assert set(counts.values()) == {10, 15, 20, 25, 100}
-        assert dict(benchmark_utils._sampling_policy(tuple(counts)).sample_counts) == counts
+        assert benchmark_utils._sampling_policy(tuple(counts)).sampling == phase.policy.sampling
         assert tuple(suite.name for suite in phase.policy.discovery.suites) == benchmark_utils.RELEASE_SIGNAL_BENCH_TARGETS
         assert set(phase.policy.discovery.required) == set(counts)
         assert all(target not in phase.command for target in ("memory_footprint", "traversal", "validation_components", "hull_queries", "construction_scaling"))
     topology = load_measurement(ROOT, "tooling/measurement-topology.toml")
     assert isinstance(topology, CompleteMeasurementPlan)
-    counts = dict(topology.current.policy.sample_counts)
+    assert isinstance(topology.current.policy.sampling, PerCaseCounts)
+    counts = dict(topology.current.policy.sampling.assignments)
     assert {count for name, count in counts.items() if "/4d/" in name} == {12}
-    assert dict(benchmark_utils._sampling_policy(tuple(counts)).sample_counts) == counts
-    probe = dict(plan.measurement.probes)["build-policy"]
-    assert dict(topology.measurement.probes)["build-policy"] == probe
-    observed = run_command(
-        probe[0],
-        probe[1:],
-        cwd=ROOT,
-        env={**os.environ, "RUSTFLAGS": "-Cdebug-assertions=off", "CARGO_PROFILE_PERF_LTO": "thin", "CARGO_REGISTRY_TOKEN": "fixture-credential"},
-    ).stdout
-    environment = json.loads(observed)["environment"]
-    assert environment["RUSTFLAGS"] == "-Cdebug-assertions=off"
-    assert environment["CARGO_PROFILE_PERF_LTO"] == "thin"
-    assert "CARGO_REGISTRY_TOKEN" not in environment
-    assert "fixture-credential" not in observed
+    assert benchmark_utils._sampling_policy(tuple(counts)).sampling == topology.current.policy.sampling
+    profiling = load_measurement(ROOT, "tooling/profiling-inputs.toml")
+    assert isinstance(profiling, measurement.MeasurementConfig)
+    for config in (plan.measurement, topology.measurement, profiling):
+        assert dict(config.probes)["build-policy"] == ("research-repo-tools", "performance", "cargo-fingerprint")
+
+
+def test_cargo_fingerprint_tracks_build_overrides_but_excludes_credentials(tmp_path: Path) -> None:
+    """Use the declared probe and check sensitivity without persisting raw flags."""
+    plan = load_measurement(ROOT, "tooling/measurement-release-signal.toml")
+    assert isinstance(plan, SuiteMeasurementPlan)
+    probe = dict(plan.suites[0].measurement.measurement.probes)["build-policy"]
+
+    def fingerprint(settings: dict[str, str]) -> str:
+        observed = run_command(probe[0], probe[1:], cwd=ROOT, env=os.environ | settings).stdout
+        assert "fixture-credential" not in observed
+        assert "CARGO_REGISTRY_TOKEN" not in observed
+        assert "-Cdebug-assertions" not in observed
+        return observed
+
+    linker = tmp_path / "fixture linker"
+    linker.write_bytes(b"first linker")
+    flags = {
+        "RUSTFLAGS": "-Cdebug-assertions=off",
+        "CARGO_PROFILE_PERF_LTO": "thin",
+        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER": str(linker),
+        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER": "runner --token=fixture-credential",
+    }
+    baseline = fingerprint(flags)
+    record = json.loads(baseline)
+    assert set(record) == {"schema", "manifest_sha256", "configuration_sha256", "environment_sha256"}
+    assert record["schema"] == "research-repo-tools/cargo-build-fingerprint/v1"
+    assert fingerprint(flags | {"CARGO_REGISTRY_TOKEN": "fixture-credential"}) == baseline
+    for changed in ({"RUSTFLAGS": "-Cdebug-assertions=on"}, {"CARGO_PROFILE_PERF_LTO": "fat"}):
+        assert json.loads(fingerprint(flags | changed))["environment_sha256"] != record["environment_sha256"]
+    linker.write_bytes(b"second linker")
+    assert json.loads(fingerprint(flags))["environment_sha256"] != record["environment_sha256"]
 
 
 @pytest.mark.parametrize("suite", ["release-signal", "topology"])
@@ -200,10 +237,11 @@ def test_release_harness_unifies_changed_fixtures_before_measurement(
     retained = measure_prepared_pair(tmp_path / "baseline", tmp_path / "current", plan, ReleasePair("v0.8.4", "v0.8.3"))
     run = validate_run_policy(retained, plan, release=True)
     assert not ratio_incompatibilities(retained)
+    assert isinstance(fixture.current.policy.sampling, PerCaseCounts)
     for phase, sample in run.phases:
         assert (tmp_path / phase / "src/lib.rs").read_bytes() == original_sources[phase]
         assert (tmp_path / phase / "benches/native.py").read_bytes() == current_harness
-        assert {case.full_id for case in sample.cases} == set(dict(fixture.current.policy.sample_counts))
+        assert {case.full_id: case.sample_count for case in sample.cases} == dict(fixture.current.policy.sampling.assignments)
     assert not (tmp_path / "baseline/benches/baseline_only.py").exists()
     assert (tmp_path / "events.log").read_text(encoding="utf-8").splitlines() == [
         "current:list",
@@ -234,7 +272,7 @@ def test_installed_independent_pair_preserves_native_harnesses_and_union_after_c
     for phase, sample in run.phases:
         assert (tmp_path / phase / "benches/native.py").read_bytes() == harness[phase]
         for case in sample.cases:
-            assert len(json.loads(case.sample)["times"]) == dict(sample.policy.sample_counts)[case.full_id]
+            assert len(json.loads(case.sample)["times"]) == sample.policy.count_for(case.full_id)
             assert dict(case.raw_files)["tukey.json"] == b"[1,2,3,4]\r\n"
     events = (tmp_path / "events.log").read_text(encoding="utf-8").splitlines()
     assert events == ["baseline:list", "current:list", "baseline:gate", "current:gate", "baseline:measure", "current:measure"]
@@ -280,8 +318,18 @@ def test_installed_independent_pair_preserves_native_harnesses_and_union_after_c
     assert {path: path.read_bytes() for path in prior} == prior
 
 
-@pytest.mark.parametrize("damage", ["gate", "count", "saved", "missing", "unexpected", "changed-input"])
-def test_invalid_acquisition_never_replaces_previous_evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str) -> None:
+@pytest.mark.parametrize(
+    ("damage", "stage", "reason"),
+    [
+        ("gate", "gate", "current preflight gate failed"),
+        ("count", "measure", "expected .* raw samples"),
+        ("saved", "measure", "saved baseline differs from fresh measurement"),
+        ("missing", "list", "missing|omits required"),
+        ("unexpected", "measure", "unexpected"),
+        ("changed-input", "measure", "current .*inputs.*changed"),
+    ],
+)
+def test_invalid_acquisition_never_replaces_previous_evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str, stage: str, reason: str) -> None:
     plan = fixture_plan(tmp_path, monkeypatch)
     script = tmp_path / "current/benches/native.py"
     source = script.read_text(encoding="utf-8")
@@ -307,8 +355,15 @@ def test_invalid_acquisition_never_replaces_previous_evidence(tmp_path: Path, mo
     script.write_text(source, encoding="utf-8")
     prior = {tmp_path / "run.json": b"previous payload", tmp_path / "evidence.json": b"previous evidence"}
     replace_many(prior)
-    with pytest.raises((ValueError, RuntimeError, subprocess.SubprocessError)):
-        measure_prepared_pair(tmp_path / "baseline", tmp_path / "current", plan, ReleasePair("v0.8.3", "v0.8.2"))
+
+    def measure_and_publish() -> None:
+        retained = measure_prepared_pair(tmp_path / "baseline", tmp_path / "current", plan, ReleasePair("v0.8.3", "v0.8.2"))
+        publish_evidence(retained, tmp_path / "run.json", tmp_path / "evidence.json")
+
+    with pytest.raises(ValueError, match=reason):
+        measure_and_publish()
+    events = (tmp_path / "events.log").read_text(encoding="utf-8").splitlines()
+    assert events[-1] == f"current:{stage}"
     assert {path: path.read_bytes() for path in prior} == prior
 
 
@@ -342,7 +397,7 @@ def publication_fixture(tmp_path: Path) -> SuiteMeasurementPlan:
         'sources = ["src/*.rs"]\nharness = ["benches/*.py"]\nworkloads = ["benches/*.py"]\n'
         'saved-sample = "retained"\nraw-files = ["tukey.json"]\n'
         '[context]\nrepository = "acgetchell/delaunay"\nacquisition-owner = "local"\n'
-        "[probes]\npython = " + json.dumps([sys.executable, "--version"]) + "\n",
+        "[probes]\npython = " + json.dumps([sys.executable, "--version"], ensure_ascii=False) + "\n",
     ]
     for phase in ("baseline", "current"):
         checkout = tmp_path / phase
@@ -352,14 +407,14 @@ def publication_fixture(tmp_path: Path) -> SuiteMeasurementPlan:
         (checkout / "benches/native.py").write_text(NATIVE.format(marker="baseline", cases=cases), encoding="utf-8")
         (checkout / "benches/baseline_only.py").write_bytes(b"# original baseline-only harness\n")
         sections.append(
-            f"[phases.{phase}]\ncommand = {json.dumps([sys.executable, 'benches/native.py', 'measure'])}\n"
-            f"gate = {json.dumps([sys.executable, 'benches/native.py', 'gate'])}\n"
-            f"environment = {{ EVENTS = {json.dumps(str(tmp_path / 'events.log'))}, CRITERION_HOME = 'target/criterion' }}\n"
+            f"[phases.{phase}]\ncommand = {json.dumps([sys.executable, 'benches/native.py', 'measure'], ensure_ascii=False)}\n"
+            f"gate = {json.dumps([sys.executable, 'benches/native.py', 'gate'], ensure_ascii=False)}\n"
+            f"environment = {{ EVENTS = {json.dumps(str(tmp_path / 'events.log'), ensure_ascii=False)}, CRITERION_HOME = 'target/criterion' }}\n"
             f"[phases.{phase}.sample-counts]\n"
             + "\n".join(f"{json.dumps(name)} = {count}" for name, count in cases.items())
             + f"\n[phases.{phase}.discovery]\nrequired = {json.dumps(list(cases))}\n"
             f"[[phases.{phase}.discovery.suites]]\nname = 'native'\n"
-            f"command = {json.dumps([sys.executable, 'benches/native.py', 'list'])}\n",
+            f"command = {json.dumps([sys.executable, 'benches/native.py', 'list'], ensure_ascii=False)}\n",
         )
     sections.extend(f'[[series]]\nname = "{phase}"\nphase = "{phase}"\nselect = {{ include = ["*"] }}\n' for phase in ("baseline", "current"))
     leaf = "\n".join(sections)
@@ -566,12 +621,15 @@ def assert_final_candidate_binding(root: Path, owner: Path, revisions: dict[str,
     workflow = tomllib.loads((root / "tooling/release-workflow.toml").read_text(encoding="utf-8"))
     artifact = root / "delaunay-v0.8.3-criterion-baseline.tar.gz"
     accepted_policy = (state / "policy.json").read_bytes()
+    staged: list[bytes] = []
     for _attempt in range(2):
         files = release_workflow._benchmark_files(config, state, workflow["benchmark-asset"], "v0.8.3")
         assert files.keys() == {"policy.json", "acceptance.json", artifact.name}
         assert files["policy.json"] == accepted_policy
         assert files["acceptance.json"] == selected
+        staged.append(files[artifact.name])
         artifact.write_bytes(files[artifact.name])
+    assert staged[0] == staged[1]
     original = artifact.read_bytes()
     for legacy in (False, True):
         assert_published_candidate_reader(owner, accepted, artifact, monkeypatch, legacy=legacy)
@@ -775,13 +833,15 @@ def test_consumer_preparation_strict_promotion_and_readme_publication(tmp_path: 
 
 
 def assert_stale_publication_rejected(tmp_path: Path) -> None:
-    """Keep the reviewed README intact if scientific source changes after planning."""
+    """Keep the reviewed README and CSV intact if scientific source changes after planning."""
     settings = load_performance_release(tmp_path, "tooling/performance-release.toml")
     stale = load_readme_plan(tmp_path, settings)
-    previous = (tmp_path / "README.md").read_bytes()
+    outputs = (tmp_path / "README.md", tmp_path / "docs/assets/bench/release-performance.csv")
+    previous = [path.read_bytes() for path in outputs]
     (tmp_path / "src/lib.rs").write_text("// changed after measurement\n", encoding="utf-8")
     with pytest.raises(ValueError, match="differs from measured inputs"):
         load_readme_plan(tmp_path, settings)
+    assert [path.read_bytes() for path in outputs] == previous
     with pytest.raises(ValueError, match="changed after planning"):
         publish_publication(stale)
-    assert (tmp_path / "README.md").read_bytes() == previous
+    assert [path.read_bytes() for path in outputs] == previous

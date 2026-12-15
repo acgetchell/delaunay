@@ -225,7 +225,6 @@ pub fn safe_usize_to_scalar(value: usize) -> Result<f64, CoordinateConversionErr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geometry::traits::coordinate::CoordinateConversionError;
     use approx::assert_relative_eq;
     use num_traits::cast;
     use std::assert_matches;

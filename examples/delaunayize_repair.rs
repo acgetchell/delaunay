@@ -21,11 +21,7 @@
 //! cargo run --example delaunayize_repair
 //! ```
 
-use delaunay::RefinementError;
-use delaunay::prelude::construction::{
-    DelaunayTriangulation, DelaunayTriangulationBuilder, DelaunayTriangulationConstructionError,
-    vertex,
-};
+use delaunay::prelude::construction::vertex;
 use delaunay::prelude::delaunayize::*;
 use delaunay::prelude::geometry::CoordinateConversionError;
 use delaunay::prelude::pachner::{FacetError, FlipError, PachnerMove, PachnerMoves};

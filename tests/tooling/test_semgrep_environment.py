@@ -4,28 +4,37 @@ import json
 import os
 import sys
 import sysconfig
+import tomllib
 from importlib.metadata import version
 from pathlib import Path
 
 import pytest
 from research_repo_tools import semgrep_tool
-from research_repo_tools.cli import main
 from research_repo_tools.process import run_command
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_scanner_setup_uses_standard_environment(capsys: pytest.CaptureFixture[str]) -> None:
-    """The shared setup path cannot acquire a scanner in another environment."""
-    previous_setup, previous_version, previous_path = semgrep_tool.setup, version("semgrep"), os.environ.get("PATH")
+def test_scanner_verification_uses_standard_environment() -> None:
+    """The shared verifier must select the scanner from the locked environment."""
+    previous_version, previous_path = version("semgrep"), os.environ.get("PATH")
     assert sys.version_info[:2] == (3, 15)
-    assert main(["--root", str(ROOT), "semgrep", "setup"]) == 0
+    scanner = semgrep_tool.verify(ROOT)
     expected = Path(sysconfig.get_path("scripts")) / ("semgrep.exe" if os.name == "nt" else "semgrep")
-    output = capsys.readouterr().out
-    assert f"Semgrep {version('semgrep')}: {expected}" in output
-    assert semgrep_tool.setup is previous_setup
-    assert previous_version == version("semgrep")
+    assert scanner.path.samefile(expected)
+    assert scanner.version == previous_version == version("semgrep")
     assert os.environ.get("PATH") == previous_path
+
+
+def test_semgrep_policy_uses_shared_constraints_and_keeps_the_reviewed_trigger_exception() -> None:
+    manifest = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert set(manifest["tool"]["uv"]["override-dependencies"]) == set(semgrep_tool.constraints())
+    selected = manifest["tool"]["research-repo-tools"]["semgrep"]["shared-rules"]
+    assert set(selected) == {
+        "rrt.github-actions.checkout-persist-credentials-false",
+        "rrt.github-actions.github-script-no-expression-interpolation",
+        "rrt.github-actions.uv-sync-locked-in-workflows",
+    }
 
 
 @pytest.mark.parametrize(

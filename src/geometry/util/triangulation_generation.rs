@@ -311,18 +311,6 @@ fn validate_random_triangulation<K, U, V, const D: usize>(
     Ok(dt)
 }
 
-/// Checks whether a successfully validated random triangulation retained enough vertices.
-///
-/// Batch construction may skip duplicate or retry-exhausted degenerate inputs;
-/// this predicate prevents severely depleted random point sets from being
-/// accepted as successful fixtures.
-fn random_triangulation_is_acceptable<K, U, V, const D: usize>(
-    dt: &DelaunayTriangulation<K, U, V, D>,
-    min_vertices: usize,
-) -> bool {
-    dt.number_of_vertices() >= min_vertices
-}
-
 /// Attempts one deterministic random-triangulation build from a fixed vertex order.
 ///
 /// This isolates the single-attempt contract used by the shuffled fallback
@@ -333,7 +321,7 @@ fn random_triangulation_try_build<K, U, V, const D: usize>(
     vertices: &[Vertex<U, D>],
     min_vertices: usize,
     topology_guarantee: TopologyGuarantee,
-) -> Result<Option<DelaunayTriangulation<K, U, V, D>>, DelaunayTriangulationConstructionError>
+) -> Result<DelaunayTriangulation<K, U, V, D>, DelaunayTriangulationConstructionError>
 where
     K: ExactPredicates<D>,
     U: DataType,
@@ -352,7 +340,18 @@ where
         .build_with_kernel(kernel)?;
     let dt = validate_random_triangulation(dt)?;
 
-    Ok(random_triangulation_is_acceptable(&dt, min_vertices).then_some(dt))
+    // Deduplication or exhausted insertion retries can deplete an otherwise
+    // valid fixture. Retain the actual count and the caller's acceptance floor.
+    let actual = dt.number_of_vertices();
+    if actual < min_vertices {
+        return Err(RandomPointCountError::InsufficientPoints {
+            actual,
+            expected: min_vertices,
+            dimension: D,
+        }
+        .into());
+    }
+    Ok(dt)
 }
 
 /// Converts generated points into vertices while preserving optional shared vertex data.
@@ -391,7 +390,7 @@ fn random_triangulation_try_with_vertices<U, V, const D: usize>(
     shuffle_seed: Option<u64>,
     topology_guarantee: TopologyGuarantee,
 ) -> Result<
-    Option<DelaunayTriangulation<AdaptiveKernel<f64>, U, V, D>>,
+    DelaunayTriangulation<AdaptiveKernel<f64>, U, V, D>,
     DelaunayTriangulationConstructionError,
 >
 where
@@ -400,18 +399,15 @@ where
     AdaptiveKernel<f64>: ExactPredicates<D>,
 {
     let adaptive_kernel = make_adaptive_kernel();
-    let mut last_error = None;
-
-    match random_triangulation_try_build(
+    let mut last_error = match random_triangulation_try_build(
         &adaptive_kernel,
         vertices,
         min_vertices,
         topology_guarantee,
     ) {
-        Ok(Some(dt)) => return Ok(Some(dt)),
-        Ok(None) => {}
-        Err(error) => last_error = Some(error),
-    }
+        Ok(dt) => return Ok(dt),
+        Err(error) => error,
+    };
 
     for attempt in 0..RANDOM_TRIANGULATION_MAX_SHUFFLE_ATTEMPTS {
         let mut shuffled = vertices.to_vec();
@@ -430,13 +426,12 @@ where
             min_vertices,
             topology_guarantee,
         ) {
-            Ok(Some(dt)) => return Ok(Some(dt)),
-            Ok(None) => {}
-            Err(error) => last_error = Some(error),
+            Ok(dt) => return Ok(dt),
+            Err(error) => last_error = error,
         }
     }
 
-    last_error.map_or_else(|| Ok(None), Err)
+    Err(last_error)
 }
 
 /// This utility function combines random point generation and triangulation creation.
@@ -478,8 +473,11 @@ where
 ///   decreasing, or incomparable
 ///
 /// **Insufficient vertices** (`InsufficientVertices`):
-/// - When `n_points < D + 1` (need at least D+1 points for a D-dimensional simplex)
-/// - Example: 1-2 points in 2D, 1-3 points in 3D
+/// A request needs at least `D + 1` points. Each construction must retain
+/// at least `max(D + 1, floor(n_points / 6))` vertices. Either shortfall can
+/// produce `InsufficientVertices`. Point generation errors propagate immediately.
+/// Construction and validation try up to six point sets, each in its original
+/// order and up to six shuffles. Exhaustion returns the last typed cause.
 ///
 /// **Geometric degeneracy** (`GeometricDegeneracy`):
 /// - Points form a degenerate configuration (all collinear, coplanar, etc.)
@@ -504,15 +502,15 @@ where
 /// use std::num::NonZeroUsize;
 ///
 /// # fn main() -> DelaunayResult<()> {
-/// # let Some(three) = NonZeroUsize::new(3) else {
-/// #     return Ok(());
-/// # };
-/// # let Some(four) = NonZeroUsize::new(4) else {
-/// #     return Ok(());
-/// # };
-/// # let Some(five) = NonZeroUsize::new(5) else {
-/// #     return Ok(());
-/// # };
+/// let Some(three) = NonZeroUsize::new(3) else {
+///     return Ok(());
+/// };
+/// let Some(four) = NonZeroUsize::new(4) else {
+///     return Ok(());
+/// };
+/// let Some(five) = NonZeroUsize::new(5) else {
+///     return Ok(());
+/// };
 /// // Generate a reproducible minimal 2D triangulation.
 /// let triangulation_2d = try_generate_random_triangulation::<(), (), 2>(
 ///     three,
@@ -626,8 +624,13 @@ where
 /// - Coordinate range parsing fails for invalid bounds.
 /// - Triangulation construction fails due to geometric degeneracy, insertion errors, or the
 ///   requested topology guarantee not being satisfiable.
-/// - Validation fails after the robust fallback attempts.
-/// - Internal point-set bookkeeping is inconsistent (initial point set unexpectedly consumed).
+/// - Validation fails after the bounded retries.
+///
+/// A request needs at least `D + 1` points. Each construction must retain
+/// at least `max(D + 1, floor(n_points / 6))` vertices. Either shortfall can
+/// produce `InsufficientVertices`. Point generation errors propagate immediately.
+/// Construction and validation try up to six point sets, each in its original
+/// order and up to six shuffles. Exhaustion returns the last typed cause.
 ///
 /// # Examples
 ///
@@ -638,9 +641,9 @@ where
 /// use std::num::NonZeroUsize;
 ///
 /// # fn main() -> DelaunayResult<()> {
-/// # let Some(four) = NonZeroUsize::new(4) else {
-/// #     return Ok(());
-/// # };
+/// let Some(four) = NonZeroUsize::new(4) else {
+///     return Ok(());
+/// };
 /// let dt = try_generate_random_triangulation_with_topology::<(), (), 3>(
 ///     four,
 ///     (-1.0, 1.0),
@@ -699,10 +702,12 @@ where
 ///
 /// # Errors
 ///
-/// Returns `Err(DelaunayTriangulationConstructionError)` if there are too few
-/// requested points, triangulation construction fails, or validation fails
-/// after robust fallback attempts. Invalid coordinate bounds cannot occur here
-/// because callers provide a validated [`CoordinateRange`].
+/// A request needs at least `D + 1` points. Each construction must retain
+/// at least `max(D + 1, floor(n_points / 6))` vertices. Either shortfall can
+/// produce `InsufficientVertices`. Point generation errors propagate immediately.
+/// Construction and validation try up to six point sets, each in its original
+/// order and up to six shuffles. Exhaustion returns the last typed cause.
+/// Bounds are already validated by [`CoordinateRange`].
 ///
 /// # Examples
 ///
@@ -716,13 +721,13 @@ where
 /// };
 /// use std::num::NonZeroUsize;
 ///
-/// # fn make_range() -> Result<CoordinateRange<f64>, CoordinateRangeError> {
-/// #     CoordinateRange::try_new(-1.0_f64, 1.0)
-/// # }
+/// fn make_range() -> Result<CoordinateRange<f64>, CoordinateRangeError> {
+///     CoordinateRange::try_new(-1.0_f64, 1.0)
+/// }
 /// # fn main() -> DelaunayResult<()> {
-/// # let Some(four) = NonZeroUsize::new(4) else {
-/// #     return Ok(());
-/// # };
+/// let Some(four) = NonZeroUsize::new(4) else {
+///     return Ok(());
+/// };
 /// let range = make_range().map_err(|source| {
 ///     DelaunayTriangulationConstructionError::Triangulation {
 ///         source: DelaunayConstructionFailure::RandomPointGeneration {
@@ -782,10 +787,12 @@ where
 ///
 /// # Errors
 ///
-/// Returns `Err(DelaunayTriangulationConstructionError)` if there are too few
-/// requested points, triangulation construction fails, or validation fails
-/// after robust fallback attempts. Invalid coordinate bounds cannot occur here
-/// because callers provide a validated [`CoordinateRange`].
+/// A request needs at least `D + 1` points. Each construction must retain
+/// at least `max(D + 1, floor(n_points / 6))` vertices. Either shortfall can
+/// produce `InsufficientVertices`. Point generation errors propagate immediately.
+/// Construction and validation try up to six point sets, each in its original
+/// order and up to six shuffles. Exhaustion returns the last typed cause.
+/// Bounds are already validated by [`CoordinateRange`].
 ///
 /// # Examples
 ///
@@ -801,13 +808,13 @@ where
 /// use delaunay::prelude::TopologyGuarantee;
 /// use std::num::NonZeroUsize;
 ///
-/// # fn make_range() -> Result<CoordinateRange<f64>, CoordinateRangeError> {
-/// #     CoordinateRange::try_new(-1.0_f64, 1.0)
-/// # }
+/// fn make_range() -> Result<CoordinateRange<f64>, CoordinateRangeError> {
+///     CoordinateRange::try_new(-1.0_f64, 1.0)
+/// }
 /// # fn main() -> DelaunayResult<()> {
-/// # let Some(four) = NonZeroUsize::new(4) else {
-/// #     return Ok(());
-/// # };
+/// let Some(four) = NonZeroUsize::new(4) else {
+///     return Ok(());
+/// };
 /// let range = make_range().map_err(|source| {
 ///     DelaunayTriangulationConstructionError::Triangulation {
 ///         source: DelaunayConstructionFailure::RandomPointGeneration {
@@ -843,15 +850,10 @@ where
 {
     let n_points = RandomPointCount::<D>::try_new(n_points)?.get();
 
-    let points: Vec<Point<D>> =
-        random_points_with_seed(n_points, bounds, seed).map_err(random_point_generation_error)?;
-
     let min_vertices = (n_points / 6).max(D + 1);
 
-    let mut initial_points = Some(points);
-    let mut last_error = None;
-
-    for attempt in 0..RANDOM_TRIANGULATION_MAX_POINTSET_ATTEMPTS {
+    let mut attempt = 0;
+    loop {
         #[cfg(debug_assertions)]
         if std::env::var_os("DELAUNAY_DEBUG_RANDOM_POINTSET_RETRIES").is_some() {
             tracing::debug!(
@@ -868,18 +870,8 @@ where
             }
         });
 
-        let points = if attempt == 0 {
-            initial_points.take().ok_or_else(|| {
-                DelaunayTriangulationConstructionError::from(
-                    TriangulationConstructionError::InternalInconsistency {
-                        message: "initial points already consumed".to_owned(),
-                    },
-                )
-            })?
-        } else {
-            random_points_with_seed(n_points, bounds, point_seed)
-                .map_err(random_point_generation_error)?
-        };
+        let points = random_points_with_seed(n_points, bounds, point_seed)
+            .map_err(random_point_generation_error)?;
 
         let vertices = random_triangulation_build_vertices(points, vertex_data);
         match random_triangulation_try_with_vertices(
@@ -888,20 +880,13 @@ where
             point_seed,
             topology_guarantee,
         ) {
-            Ok(Some(dt)) => return Ok(dt),
-            Ok(None) => {}
-            Err(error) => last_error = Some(error),
+            Ok(dt) => return Ok(dt),
+            Err(error) if attempt + 1 >= RANDOM_TRIANGULATION_MAX_POINTSET_ATTEMPTS => {
+                return Err(error);
+            }
+            Err(_) => attempt += 1,
         }
     }
-
-    if let Some(error) = last_error {
-        return Err(error);
-    }
-
-    Err(TriangulationConstructionError::GeometricDegeneracy {
-        message: "Random triangulation failed validation after robust fallback".to_string(),
-    }
-    .into())
 }
 
 /// Builder for generating random Delaunay triangulations with flexible construction options.
@@ -925,12 +910,12 @@ where
 /// use std::num::NonZeroUsize;
 ///
 /// # fn main() -> DelaunayResult<()> {
-/// # let Some(twenty) = NonZeroUsize::new(20) else {
-/// #     return Ok(());
-/// # };
-/// # let Some(one_hundred) = NonZeroUsize::new(100) else {
-/// #     return Ok(());
-/// # };
+/// let Some(twenty) = NonZeroUsize::new(20) else {
+///     return Ok(());
+/// };
+/// let Some(one_hundred) = NonZeroUsize::new(100) else {
+///     return Ok(());
+/// };
 /// // Override the default `Hilbert` ordering with `Input` ordering.
 /// let dt: DelaunayTriangulation<_, (), (), 3> =
 ///     RandomTriangulationBuilder::try_new(twenty, (-3.0, 3.0))?
@@ -993,9 +978,9 @@ impl<const D: usize> RandomTriangulationBuilder<D> {
     /// use std::num::NonZeroUsize;
     ///
     /// # fn main() -> DelaunayResult<()> {
-    /// # let Some(ten) = NonZeroUsize::new(10) else {
-    /// #     return Ok(());
-    /// # };
+    /// let Some(ten) = NonZeroUsize::new(10) else {
+    ///     return Ok(());
+    /// };
     /// let builder = RandomTriangulationBuilder::<2>::try_new(ten, (-1.0, 1.0))?.seed(42);
     /// let _ = builder;
     /// # Ok(())
@@ -1044,9 +1029,9 @@ impl<const D: usize> RandomTriangulationBuilder<D> {
     /// #     Range(#[from] CoordinateRangeError),
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
-    /// # let Some(ten) = NonZeroUsize::new(10) else {
-    /// #     return Ok(());
-    /// # };
+    /// let Some(ten) = NonZeroUsize::new(10) else {
+    ///     return Ok(());
+    /// };
     /// let range = CoordinateRange::try_new(-1.0_f64, 1.0)?;
     /// let count = RandomPointCount::<2>::try_new(ten)?;
     /// let builder = RandomTriangulationBuilder::<2>::new_in_range(count, range).seed(42);
@@ -1078,9 +1063,9 @@ impl<const D: usize, U, V> RandomTriangulationBuilder<D, U, V> {
     /// use std::num::NonZeroUsize;
     ///
     /// # fn main() -> DelaunayResult<()> {
-    /// # let Some(ten) = NonZeroUsize::new(10) else {
-    /// #     return Ok(());
-    /// # };
+    /// let Some(ten) = NonZeroUsize::new(10) else {
+    ///     return Ok(());
+    /// };
     /// let builder = RandomTriangulationBuilder::<2>::try_new(ten, (-1.0, 1.0))?
     ///     .seed(42);
     /// let _ = builder;
@@ -1105,9 +1090,9 @@ impl<const D: usize, U, V> RandomTriangulationBuilder<D, U, V> {
     /// use std::num::NonZeroUsize;
     ///
     /// # fn main() -> DelaunayResult<()> {
-    /// # let Some(ten) = NonZeroUsize::new(10) else {
-    /// #     return Ok(());
-    /// # };
+    /// let Some(ten) = NonZeroUsize::new(10) else {
+    ///     return Ok(());
+    /// };
     /// let builder = RandomTriangulationBuilder::<2>::try_new(ten, (-1.0, 1.0))?
     ///     .topology_guarantee(TopologyGuarantee::Pseudomanifold);
     /// let _ = builder;
@@ -1136,15 +1121,16 @@ impl<const D: usize, U, V> RandomTriangulationBuilder<D, U, V> {
     /// use std::num::NonZeroUsize;
     ///
     /// # fn main() -> DelaunayResult<()> {
-    /// # let Some(twenty) = NonZeroUsize::new(20) else {
-    /// #     return Ok(());
-    /// # };
+    /// let Some(twenty) = NonZeroUsize::new(20) else {
+    ///     return Ok(());
+    /// };
     /// // Override the default `Hilbert` ordering with `Input` ordering.
     /// let dt: DelaunayTriangulation<_, (), (), 3> =
     ///     RandomTriangulationBuilder::try_new(twenty, (-3.0, 3.0))?
     ///         .seed(666)
     ///         .insertion_order(InsertionOrderStrategy::Input)
     ///         .build()?;
+    /// dt.validate()?;
     /// # Ok(())
     /// # }
     /// ```
@@ -1168,9 +1154,9 @@ impl<const D: usize, U, V> RandomTriangulationBuilder<D, U, V> {
     /// use std::num::NonZeroUsize;
     ///
     /// # fn main() -> DelaunayResult<()> {
-    /// # let Some(ten) = NonZeroUsize::new(10) else {
-    /// #     return Ok(());
-    /// # };
+    /// let Some(ten) = NonZeroUsize::new(10) else {
+    ///     return Ok(());
+    /// };
     /// let builder = RandomTriangulationBuilder::<2>::try_new(ten, (-1.0, 1.0))?
     ///     .construction_options(ConstructionOptions::default());
     /// let _ = builder;
@@ -1198,9 +1184,9 @@ impl<const D: usize, U, V> RandomTriangulationBuilder<D, U, V> {
     /// use std::num::NonZeroUsize;
     ///
     /// # fn main() -> DelaunayResult<()> {
-    /// # let Some(twelve) = NonZeroUsize::new(12) else {
-    /// #     return Ok(());
-    /// # };
+    /// let Some(twelve) = NonZeroUsize::new(12) else {
+    ///     return Ok(());
+    /// };
     /// let dt: DelaunayTriangulation<_, u32, (), 3> =
     ///     RandomTriangulationBuilder::try_new(twelve, (-2.0, 2.0))?
     ///         .seed(7)
@@ -1250,9 +1236,9 @@ impl<const D: usize, U, V> RandomTriangulationBuilder<D, U, V> {
     /// use std::num::NonZeroUsize;
     ///
     /// # fn main() -> DelaunayResult<()> {
-    /// # let Some(twelve) = NonZeroUsize::new(12) else {
-    /// #     return Ok(());
-    /// # };
+    /// let Some(twelve) = NonZeroUsize::new(12) else {
+    ///     return Ok(());
+    /// };
     /// let dt: DelaunayTriangulation<_, u32, (), 2> =
     ///     RandomTriangulationBuilder::try_new(twelve, (-1.0, 1.0))?
     ///         .vertex_data_type::<u32>()
@@ -1298,9 +1284,9 @@ impl<const D: usize, U, V> RandomTriangulationBuilder<D, U, V> {
     /// use std::num::NonZeroUsize;
     ///
     /// # fn main() -> DelaunayResult<()> {
-    /// # let Some(twelve) = NonZeroUsize::new(12) else {
-    /// #     return Ok(());
-    /// # };
+    /// let Some(twelve) = NonZeroUsize::new(12) else {
+    ///     return Ok(());
+    /// };
     /// let mut dt: DelaunayTriangulation<_, (), usize, 2> =
     ///     RandomTriangulationBuilder::try_new(twelve, (-1.0, 1.0))?
     ///         .simplex_data_type::<usize>()
@@ -1357,9 +1343,9 @@ impl<const D: usize, U, V> RandomTriangulationBuilder<D, U, V> {
     /// use std::num::NonZeroUsize;
     ///
     /// # fn main() -> DelaunayResult<()> {
-    /// # let Some(twelve) = NonZeroUsize::new(12) else {
-    /// #     return Ok(());
-    /// # };
+    /// let Some(twelve) = NonZeroUsize::new(12) else {
+    ///     return Ok(());
+    /// };
     /// let dt: DelaunayTriangulation<_, (), (), 3> =
     ///     RandomTriangulationBuilder::try_new(twelve, (-2.0, 2.0))?
     ///         .seed(7)
@@ -1900,7 +1886,19 @@ mod tests {
             TopologyGuarantee::PLManifold,
         );
 
-        assert!(result.unwrap().is_none());
+        assert_matches!(
+            result,
+            Err(DelaunayTriangulationConstructionError::Triangulation {
+                source: DelaunayConstructionFailure::InsufficientVertices {
+                    dimension: 2,
+                    source: SimplexValidationError::VertexCountMismatch {
+                        actual: 3,
+                        expected: 4,
+                        dimension: 2,
+                    },
+                },
+            })
+        );
     }
 
     #[test]

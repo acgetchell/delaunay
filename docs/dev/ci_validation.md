@@ -11,79 +11,22 @@ The separate signer job authenticates the package producer's immutable
 artifact by ID, digest, run and attempt, signs its original manifest, and retains
 the crate, manifest and Sigstore bundle together. It executes no checkout code.
 
-## Timing before parallel native stages
+<!-- markdownlint-disable-next-line MD033 -->
+<a id="timing-before-parallel-native-stages"></a>
+<!-- markdownlint-disable-next-line MD033 -->
+<a id="earlier-portable-native-split-baseline"></a>
 
-The successful macOS job in [run 42962632632](https://github.com/acgetchell/delaunay/actions/runs/42962632632/job/130333440017)
-validated PR #697 head `1feadb9c52a9ff3e5403e7f8fff3e8bfe49ea903` through
-merge checkout `46573f3cd242377e807d4b197ccbf8bcbd1814a9` on November 11, 2026
-(UTC). It restored both managed-tool and consumer compilation caches. The job
-lasted about 70 minutes, including about 68 minutes in `ci-native`.
-
-| Sequential work | Observed interval |
-|-----|-----|
-| Python tests | 5m 03s |
-| Debug and release unit tests | 10m 21s |
-| Release integrations | 16m 55s, including 15m 49s compilation |
-| CLI, doctests, feature-only and allocation tests | 14m 56s |
-| Benchmark compilation | 13m 09s |
-| Examples through job cleanup | About 3m |
-| Earlier checks, figures and packaged docs | About 4m 17s |
-
-These command-to-command intervals include compilation and transition overhead.
-They exclude time queued before the job started and do not establish a matched
-cold/warm speedup. Splitting Python alone leaves most of the Rust critical path.
-The four hosted stages overlap substantial independent compilation and testing,
-but duplicate setup and some dependency compilation on separate runners.
-
-Record after-change native timings, queue time and total runner usage for the
-final commit in [release tracker #696](https://github.com/acgetchell/delaunay/issues/696),
-which owns the validation transferred from [#694](https://github.com/acgetchell/delaunay/issues/694).
-Measure cold and warm caches separately with equivalent validator/test coverage.
-Local graph tests prove ordering and coverage; they do not establish hosted speed.
-
-## Earlier portable/native split baseline
-
-The successful [main run 41002070260](https://github.com/acgetchell/delaunay/actions/runs/41002070260),
-attempt 1, validated commit `3444210e4f53d57efbd674be5c66283d82ea1a3b`
-on October 30, 2026 (UTC). GitHub job/step timestamps give:
-
-| Job | Setup | Validators/package verification | Total job |
-|-----|-------|---------------------------------|-----------|
-| Linux build | 48s | 57m 30s | 58m 43s |
-| macOS build | 11m 46s | 38m | 50m 26s |
-| Windows build | 5m 21s | 1h 51m 30s | 2h 3m 20s |
-| Clean package | 23m 46s | 54s | 24m 57s |
-
-The workflow elapsed about 2h 28m. This inventory is observed before-change
-evidence, not a prediction of savings. The existing
-[Windows log](https://github.com/acgetchell/delaunay/actions/runs/41002070260/job/123888535866)
-also provides these command-to-command intervals, including compilation and
-transition overhead:
-
-| Validator | Observed Windows interval |
-|-----------|---------------------------|
-| Production Semgrep | 10m 22s, ending at its successful report marker |
-| Semgrep fixtures | About 1m 30s, through the next correctness command |
-| Debug library units | About 7m 28s |
-| Release library units | About 9m 21s |
-| Release integrations | About 32m 05s |
-| CLI tests | About 3m 15s |
-| Feature-only debug/release units | About 11m 23s combined |
-| Python consumer tests | About 5m 41s |
-| Benchmark compilation | About 19m 18s |
-| Examples | About 5m 43s, through completion of the CI step |
-
-The production scan/fixtures move to their single owners; scientific test inputs
-and native compilation remain intact. After-change hosted timings require a run
-of the final merged commit; local checks do not establish that result. Clean
-package setup is still intentionally uncached; reducing its tool inventory is
-separate work.
+The [archived CI timings](../archive/tooling_adoption.md#timing-before-parallel-native-stages)
+cover the sequential native stages and the earlier portable/native split.
+For a new comparison, measure hosted runs with equivalent validator and test
+coverage. Record total runner usage and follow the
+[timing requirements](upstream_integration.md#release-workflow-validation).
 
 ## Validator ownership
 
 | Owner | Checks |
 |-------|--------|
-| `ci-portable`, Linux once | Configuration/Actions policy; Markdown, spelling and versions; shell/Rust formatting; shell lint; Semgrep fixtures |
+| `ci-portable`, Linux once | Config and Actions policy, Markdown, spelling, versions, shell/Rust format, shell lint, Semgrep validation and fixtures |
 | `ci-python-docs`, Linux/macOS/Windows | Python checks and tests; notebook lint/advice; packaged public Rustdoc with default/all features |
 | `ci-python-docs`, macOS | Canonical notebook CLI build, execution and tracked-figure byte comparison, in that order |
 | `ci-rust-builds`, Linux/macOS/Windows | Cargo lock/dependencies; Clippy; workspace Rustdoc; benchmark compilation and examples |
@@ -95,9 +38,11 @@ separate work.
 | Main package signer | Same-attempt producer authentication and signed Cargo manifest; no checkout or package execution |
 | Explicit `test-slow` / `ci-slow` | Existing bounded slow correctness bucket, unchanged |
 
-Every native stage runs on Linux, macOS and Windows, verifies its compiler host,
-and executes its canonical recipe. No platform-sensitive selection moves to
-portable CI. Python consumer tests start independently of the Rust stages.
+Every native stage verifies the compiler host before running its recipe.
+Linux uses `x86_64-unknown-linux-gnu`, macOS uses `aarch64-apple-darwin` and
+Windows uses `x86_64-pc-windows-msvc`. Installing a target alone cannot prove
+native execution. The matrix has no separate Intel macOS job.
+Python consumer tests start independently of the Rust stages.
 Release recipe fixtures install
 isolated console entry points, including Windows `.exe`
 launchers; extensionless shell scripts do not intercept Windows executable
@@ -122,6 +67,11 @@ installation. Figure generation stays before this overlap because it builds the
 checkout's perf-profile CLI. Packaged docs use the shared isolated build helper.
 `just --jobs 1 ci` runs the same graph serially. `just ci-native` remains a
 sequential composition of the four hosted stage recipes after normal setup.
+
+The [setup action](../../.github/actions/setup-just/action.yml) installs the
+pinned uv and locked tooling package, provisions native libraries, synchronizes
+managed tools and exports verified paths. Installed tool directories and Cargo
+shims stay outside the compilation caches.
 
 The hosted `portable` job loads the locked `dev` group and installs the selected
 managed tools for its checks: Cargo with rustfmt from the pinned Rust toolchain,
@@ -159,8 +109,9 @@ requires every actual native stage, required step and native runner label.
 RRT requires trusted main-push CI and a complete attempt for the signed Cargo archive. The package producer and signer bind the
 archive to its commit, tools and native checks. A release using this policy needs a signed main-push run from the migration commit or later.
 
-Candidate acceptance additionally binds the independent local Step 1 acquisition
-and exact generated outputs. The benchmark workflow authenticates the staged inputs from the original dispatch attempt. Maintainer review binds that
-run and the staged inventory to publication. The original published-event receipt and reviewed transfer cross the registry approval boundary.
-The protected job rechecks the reproduced crate before requesting a token. Native adoption
-and real handoff evidence remain gates in [release tracker #696](https://github.com/acgetchell/delaunay/issues/696).
+Follow [release workflow validation](upstream_integration.md#release-workflow-validation)
+for the candidate handoff. Maintainer review binds both verification jobs and
+any authenticated read retries to publication. Registry approval requires the
+reviewed transfer and the original published-event receipt or its
+[authenticated recovery](../RECOVERING_RELEASES.md#214-verify-the-immutable-github-release).
+The protected job rechecks the reproduced crate before requesting a token.

@@ -103,8 +103,9 @@ Swapping any two vertices flips the orientation sign. Even permutations preserve
 the sign; odd permutations reverse it.
 
 The implementation uses [`robust_orientation`](../src/geometry/robust_predicates.rs)
-for orientation canonicalization and validation. This is intentional:
-`AdaptiveKernel::orientation()` applies Simulation of Simplicity (SoS) and may
+for orientation canonicalization and validation.
+`AdaptiveKernel::orientation()` applies Simulation of Simplicity
+([Edelsbrunner and Mücke, [7]](../REFERENCES.md#inline-citation-keys)) and may
 return a deterministic ±1 for degenerate finite inputs. Simplex orientation
 maintenance needs the true geometric sign, including `DEGENERATE`, so it uses
 the robust predicate directly and bypasses SoS.

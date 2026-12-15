@@ -6,12 +6,11 @@ from dataclasses import asdict, dataclass, field as dataclass_field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal, cast
 
-from research_repo_tools.complete_runs import CompletePolicy, parse_policy
+from research_repo_tools.complete_runs import CompletePolicy, PerCaseCounts, parse_policy
 from research_repo_tools.criterion import (
     COMPARISON_SCHEMA,
     SAMPLE_SCHEMA,
     ComparisonSet,
-    ConfidenceInterval,
     Estimate,
     Sample,
     compare_samples,
@@ -22,6 +21,7 @@ from research_repo_tools.criterion import (
 from research_repo_tools.criterion_inventory import parse_inventory
 from research_repo_tools.evidence import Evidence, Provenance, parse_evidence, publish_evidence, serialize_evidence, sha256
 from research_repo_tools.host_metadata import parse_host
+from research_repo_tools.release_validation import parse_release_json
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -80,6 +80,16 @@ def _benchmark_target(group: str) -> str | None:
     return owners[0] if len(owners) == 1 else None
 
 
+def validate_suite_ownership(suites: tuple[tuple[str, tuple[str, ...]], ...]) -> None:
+    """Check known Criterion groups against the suite that produced each sample."""
+    for target, identifiers in suites:
+        for identifier in identifiers:
+            owner = _benchmark_target(identifier)
+            if owner is not None and target != owner:
+                msg = f"benchmark {identifier!r} belongs to {owner}, not {target}"
+                raise ValueError(msg)
+
+
 type CoverageState = Literal["comparable", "not-comparable", "current-only", "baseline-only"]
 type MeasurementMode = Literal["local-worktrees", "github-assets"]
 type HostStatus = Literal["recorded", "unavailable"]
@@ -111,7 +121,7 @@ def _require_markdown_text(field: str, value: str) -> None:
         raise ValueError(msg)
 
 
-def _require_release_tag(field: str, value: str) -> None:
+def require_release_tag(field: str, value: str) -> None:
     """Require one normalized semver release tag."""
     if _SEMVER_TAG_RE.fullmatch(value) is None:
         msg = f"{field} must be a normalized semver tag beginning with 'v': {value!r}"
@@ -142,20 +152,6 @@ def _require_sha256(field: str, value: str) -> None:
 
 
 @dataclass(frozen=True, slots=True)
-class TimingEstimate:
-    """A finite positive median and its complete confidence interval."""
-
-    median_ns: float
-    ci_lower_ns: float
-    ci_upper_ns: float
-    confidence_level: float
-
-    def __post_init__(self) -> None:
-        """Reject non-finite, non-positive, or reversed timings."""
-        Estimate(self.median_ns, ConfidenceInterval(self.ci_lower_ns, self.ci_upper_ns, self.confidence_level))
-
-
-@dataclass(frozen=True, slots=True)
 class PerformanceRow:
     """One validated row in a performance comparison dataset."""
 
@@ -166,8 +162,8 @@ class PerformanceRow:
     benchmark: str
     coverage_status: CoverageState
     coverage_note: str
-    baseline: TimingEstimate | None
-    current: TimingEstimate | None
+    baseline: Estimate | None
+    current: Estimate | None
 
     def __post_init__(self) -> None:
         """Preserve benchmark identity and coverage-state invariants."""
@@ -193,12 +189,15 @@ class PerformanceRow:
 def _validate_row_coverage(
     coverage_status: CoverageState,
     coverage_note: str,
-    baseline: TimingEstimate | None,
-    current: TimingEstimate | None,
+    baseline: Estimate | None,
+    current: Estimate | None,
 ) -> None:
     """Validate timing presence, notes, and confidence-level compatibility."""
     if coverage_status not in COVERAGE_STATES:
         msg = f"unsupported coverage status: {coverage_status!r}"
+        raise ValueError(msg)
+    if any(timing is not None and timing.confidence_level is None for timing in (baseline, current)):
+        msg = "Delaunay performance evidence requires complete confidence intervals"
         raise ValueError(msg)
     expected_presence = {
         "comparable": (True, True),
@@ -232,8 +231,8 @@ class ReleasePair:
 
     def __post_init__(self) -> None:
         """Require valid SemVer tags while allowing local same-version runs."""
-        _require_release_tag("current release", self.current)
-        _require_release_tag("baseline release", self.baseline)
+        require_release_tag("current release", self.current)
+        require_release_tag("baseline release", self.baseline)
 
     @property
     def benchmark_contract_blockers(self) -> tuple[str, ...]:
@@ -253,7 +252,7 @@ class ReleasePair:
             (
                 f"the corrected benchmark contract starts with {BENCHMARK_CONTRACT_START}; "
                 f"{self.current} and {self.baseline} cannot be compared across that boundary. "
-                "Use `just bench-perf-summary` for absolute measurements; release comparisons require two releases under the same contract"
+                "Use just bench-perf-summary for absolute measurements. Release comparisons require two releases under the same contract"
             ),
         )
 
@@ -272,7 +271,7 @@ class SourceState:
 
     def __post_init__(self) -> None:
         """Reject incomplete or weakly identified source state."""
-        _require_release_tag("source version", self.version)
+        require_release_tag("source version", self.version)
         if _GIT_OBJECT_ID_RE.fullmatch(self.commit) is None:
             msg = f"source commit must be a full lowercase Git object ID: {self.commit!r}"
             raise ValueError(msg)
@@ -415,12 +414,7 @@ def _validate_commands(label: str, commands: tuple[tuple[str, ...], ...]) -> Non
     if not commands:
         msg = f"{label} commands must not be empty"
         raise ValueError(msg)
-    for command in commands:
-        if not command or any(not part for part in command):
-            msg = f"{label} commands must contain non-empty argument vectors"
-            raise ValueError(msg)
-        for part in command:
-            _require_markdown_text(f"{label} command argument", part)
+    _validate_optional_commands(label, commands)
 
 
 def _validate_optional_commands(label: str, commands: tuple[tuple[str, ...], ...]) -> None:
@@ -467,8 +461,9 @@ class ArtifactContext:
         if self.baseline_source.version != self.release.baseline:
             msg = "baseline source version does not match release.baseline"
             raise ValueError(msg)
-        _validate_optional_commands("current", self.current_commands)
-        _validate_optional_commands("baseline", self.baseline_commands)
+        validate_commands = _validate_commands if self.measurement_mode == "local-worktrees" else _validate_optional_commands
+        validate_commands("current", self.current_commands)
+        validate_commands("baseline", self.baseline_commands)
         for label, targets in (
             ("current", self.current_completed_targets),
             ("baseline", self.baseline_completed_targets),
@@ -582,8 +577,6 @@ def _validate_context_mode(context: ArtifactContext) -> None:
         if context.current_toolchain.limitation or context.baseline_toolchain.limitation:
             msg = "local-worktree measurements require complete toolchain evidence"
             raise ValueError(msg)
-        _validate_commands("current", context.current_commands)
-        _validate_commands("baseline", context.baseline_commands)
     else:
         if not context.current_acquisition_commands or not context.baseline_acquisition_commands:
             msg = "GitHub asset measurements require acquisition commands for both revisions"
@@ -714,8 +707,7 @@ def comparison_for_bundle(bundle: PerformanceBundle) -> ComparisonSet:
         for row in bundle.rows:
             timing = row.baseline if side == "baseline" else row.current
             if timing is not None:
-                interval = ConfidenceInterval(timing.ci_lower_ns, timing.ci_upper_ns, timing.confidence_level)
-                estimates.append((row.benchmark_id, Estimate(timing.median_ns, interval)))
+                estimates.append((row.benchmark_id, timing))
         return Sample(tuple(estimates), "median", "ns")
 
     return compare_samples(sample("baseline"), sample("current"))
@@ -724,10 +716,13 @@ def comparison_for_bundle(bundle: PerformanceBundle) -> ComparisonSet:
 def _validate_measurement_toolchain(metadata: Mapping[str, str], toolchain: ToolchainState) -> None:
     """Require captured compiler and Criterion identities to match report policy."""
     try:
-        rustc = json.loads(metadata.get("tool.rustc", "null"))
-    except json.JSONDecodeError as error:
+        rustc = parse_release_json(metadata.get("tool.rustc", "null"))
+    except ValueError as error:
         msg = "retained measurement rustc must be a JSON-encoded compiler identity"
         raise ValueError(msg) from error
+    if metadata.get("delaunay.cargo-profile", toolchain.cargo_profile) != toolchain.cargo_profile:
+        msg = "retained measurement Cargo profile does not match report toolchain"
+        raise ValueError(msg)
     if toolchain.rustc is None or rustc != toolchain.rustc:
         msg = "retained measurement rustc does not match report toolchain"
         raise ValueError(msg)
@@ -768,6 +763,7 @@ def _measurement_timings(context: ArtifactContext, side: str, evidence: Evidence
     if {name for name, _ in inventory.suites} != set(completed_targets):
         msg = "retained measurement inventory targets do not match completed targets"
         raise ValueError(msg)
+    validate_suite_ownership(inventory.suites)
     sample = parse_sample(evidence.payload)
     timings = dict(sample.estimates)
     if (
@@ -782,11 +778,10 @@ def _measurement_timings(context: ArtifactContext, side: str, evidence: Evidence
         raise ValueError(msg)
     shared_targets = set(context.current_completed_targets) & set(context.baseline_completed_targets)
     shared_ids = tuple(name for target, names in inventory.suites if target in shared_targets for name in names if name in timings)
-    shared_policy = (
-        replace(policy, expected=shared_ids, sample_count=None, sample_counts=tuple((name, policy.count_for(name)) for name in shared_ids))
-        if shared_ids
-        else None
-    )
+    shared_policy = None
+    if shared_ids:
+        sampling = PerCaseCounts(tuple((name, policy.count_for(name)) for name in shared_ids))
+        shared_policy = replace(policy, expected=shared_ids, sampling=sampling)
     return timings, shared_policy
 
 
@@ -802,7 +797,7 @@ def _validate_measurements(bundle: PerformanceBundle) -> None:
         measured_ids.update(timings)
         for row in bundle.rows:
             timing = row.current if side == "current" else row.baseline
-            if timing != _complete_timing(timings.get(row.benchmark_id)):
+            if timing != timings.get(row.benchmark_id):
                 msg = "report timing differs from retained measurement"
                 raise ValueError(msg)
     if measured_ids != {row.benchmark_id for row in bundle.rows}:
@@ -1147,16 +1142,6 @@ def _parse_context(data: Mapping[str, object], *, source: str) -> ArtifactContex
     )
 
 
-def _complete_timing(estimate: Estimate | None) -> TimingEstimate | None:
-    """Require recorded marginal intervals for Delaunay timing reports."""
-    if estimate is None:
-        return None
-    if estimate.lower is None or estimate.upper is None or estimate.confidence_level is None:
-        msg = "Delaunay performance evidence requires complete confidence intervals"
-        raise ValueError(msg)
-    return TimingEstimate(estimate.point, estimate.lower, estimate.upper, estimate.confidence_level)
-
-
 def _load_policy(evidence: Evidence, *, source: str) -> Mapping[str, object]:
     """Read the consumer policy stored in shared provenance context."""
     sources = dict(evidence.sources)
@@ -1167,7 +1152,7 @@ def _load_policy(evidence: Evidence, *, source: str) -> Mapping[str, object]:
     if policy_text is None:
         msg = "shared evidence is missing the Delaunay performance policy"
         raise ValueError(msg)
-    policy = json.loads(policy_text)
+    policy = parse_release_json(policy_text)
     if not isinstance(policy, dict):
         msg = "Delaunay performance policy must be an object"
         raise TypeError(msg)
@@ -1196,7 +1181,7 @@ def _load_measurements(evidence: Evidence) -> tuple[tuple[str, Evidence], ...]:
     records_text = dict(dict(evidence.sources)["current"].context).get(MEASUREMENTS_CONTEXT)
     measurements = []
     if records_text is not None:
-        records = json.loads(records_text)
+        records = parse_release_json(records_text)
         if not isinstance(records, dict) or set(records) != {"baseline", "current"}:
             msg = "retained measurement records require both revisions"
             raise ValueError(msg)
@@ -1247,8 +1232,8 @@ def load_bundle_bytes(payload: bytes, provenance_payload: bytes, *, source: str)
                 benchmark=_required_string(raw, "benchmark", source=source),
                 coverage_status=coverage,
                 coverage_note=raw["coverage_note"],
-                baseline=_complete_timing(baseline.get(name)),
-                current=_complete_timing(current.get(name)),
+                baseline=baseline.get(name),
+                current=current.get(name),
             )
         )
     if {row.benchmark_id for row in rows} != baseline.keys() | current.keys():

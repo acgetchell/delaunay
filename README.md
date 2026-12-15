@@ -1,22 +1,20 @@
 # delaunay
 
-<!-- Keep the three compact badge rows; allow their explicit line breaks. -->
-<!-- markdownlint-disable MD033 -->
 [![DOI](https://badgen.net/badge/DOI/10.5281%2Fzenodo.16931097/blue)](https://doi.org/10.5281/zenodo.16931097)
 [![Crates.io](https://badgen.net/crates/v/delaunay)](https://crates.io/crates/delaunay)
 [![Downloads](https://badgen.net/crates/d/delaunay)](https://crates.io/crates/delaunay)
 [![License](https://badgen.net/github/license/acgetchell/delaunay)](https://github.com/acgetchell/delaunay/blob/main/LICENSE)
-[![Docs.rs](https://docs.rs/delaunay/badge.svg)](https://docs.rs/delaunay)<br>
+[![Docs.rs](https://docs.rs/delaunay/badge.svg)](https://docs.rs/delaunay)
 [![CI][ci-badge]][ci-workflow]
-[![Clippy][clippy-badge]][clippy-workflow]
 [![codecov](https://codecov.io/gh/acgetchell/delaunay/graph/badge.svg?token=WT7qZGT9bO)](https://codecov.io/gh/acgetchell/delaunay)
-[![Codacy Code Quality][codacy-badge]][codacy-dashboard]<br>
+[![Codacy Code Quality][codacy-badge]][codacy-dashboard]
+[![Clippy][clippy-badge]][clippy-workflow]
 [![CodeQL][codeql-badge]][codeql-workflow]
+[![Semgrep][semgrep-badge]][semgrep-workflow]
 [![Audit dependencies][audit-badge]][audit-workflow]
 [![OSV-Scanner][osv-badge]][osv-workflow]
 [![Gitleaks][gitleaks-badge]][gitleaks-workflow]
 [![zizmor][zizmor-badge]][zizmor-workflow]
-<!-- markdownlint-enable MD033 -->
 
 D-dimensional [Delaunay triangulations] and [convex hulls][Convex hulls] in [Rust], with exact predicates,
 deterministic degeneracy handling, explicit topology validation, and bistellar flips for finite point sets.
@@ -32,13 +30,14 @@ See [SECURITY.md][security-policy] for supported versions and private vulnerabil
 - [Use this crate for](#use-this-crate-for)
 - [API at a glance](#api-at-a-glance)
 - [Quickstart](#-quickstart)
+  - [Migrating from earlier versions][migration-guide]
 - [Features](#-features)
 - [Scientific Basis](#-scientific-basis)
 - [Validation Model](#-validation-model)
 - [Documentation Map](#readme-documentation-map)
 - [Ecosystem](#-ecosystem)
 - [Benchmarking](#-benchmarking)
-- [Limitations and Roadmap](#readme-limitations-and-roadmap)
+- [Limitations and Open Issues](#readme-limitations-and-open-issues)
 - [Project History](#-project-history)
 - [Contributing](#-contributing)
 - [Citation](#-citation)
@@ -60,8 +59,8 @@ model, and geometric predicates such as Delaunay. Allows for the complete set of
 using bistellar flips, vertex insertion and deletion, and the conversion of non-Delaunay
 triangulations into Delaunay triangulations via bounded flip/rebuilds. Auxiliary data may be stored
 directly in vertices and simplices with external [secondary maps][Secondary maps] provided for
-vertex- and simplex-keyed algorithm use, and the entire data structure is
-serializable/deserializable. Written in safe Rust with no unsafe code.
+vertex- and simplex-keyed algorithm use. Versioned snapshots support persistence with validation
+on load. Written in safe Rust with no unsafe code.
 
 <!-- Keep this compatibility anchor stable. -->
 <!-- markdownlint-disable-next-line MD033 -->
@@ -120,6 +119,8 @@ and general vertex editing have geometry-specific restrictions; see
 [scope and limitations][limitations-guide] before choosing a model or operation.
 
 ## 🚀 Quickstart
+
+Upgrading an existing project? Follow the [version-by-version migration guide][migration-guide].
 
 Choose the path that matches your use case:
 
@@ -250,13 +251,12 @@ written to stdout and progress CSV output continue to stream directly.
   Level 3 Intrinsic PL Topology, spherical Level 4 realization checks, and spherical Level 5
   empty-cap predicate checks.
 - [x] Safe Rust: `#![forbid(unsafe_code)]`.
-- [x] Serialization/deserialization through [JSON].
+- [x] Versioned [JSON] snapshots with [payload and restoration limits][restoration-guide].
 - [x] Topology-aware simplex barycenters for local-editing workflows, including periodic image-point
   lifting and canonicalization.
 - [x] Vertex/simplex payloads plus secondary maps for caller-owned algorithm state.
 
-See [CHANGELOG.md][changelog] for release history and [`docs/roadmap.md`][roadmap] for
-current direction, near-term candidates, and non-goals.
+See the [changelog][changelog] for released changes and [GitHub issues][issues] for planned work.
 
 ## 🧪 Scientific Basis
 
@@ -317,15 +317,15 @@ exposition, see the [manuscript source][validation-paper-source] and
 - [Construction and Validation Paper][validation-paper] - Reviewer-facing architecture paper.
 - [Diagnostics][diagnostics-guide] - Structured reports, telemetry, and debug switches.
 - [Examples and Notebooks][examples-guide] - Coverage map for runnable Rust workflows and visual computational artifacts.
+- [GitHub Issues][issues] - Feature requests, bug reports, and release tracking.
 - [Invariants][invariants-guide] - Topological and geometric invariants enforced by the crate.
 - [Limitations][limitations-guide] - Supported dimensions, predicate limits, toroidal modes, and feature gaps.
 - [Mesh Export][mesh-export-guide] - Stable UUID-based simplicial-complex export for notebooks and downstream tools.
 - [Numerical Robustness Guide][exact predicates] - Predicate kernels, SoS, retry, and repair behavior.
 - [Orientation Spec][orientation-spec] - Coherent combinatorial and geometric orientation rules.
 - [Performance Report][performance-report] - Legacy release-to-release benchmark evidence without a retained artifact bundle.
-- [Property Testing Summary][property-testing-guide] - Property-test layout and coverage summary.
+- [Property Testing][property-testing-guide] - Tested invariants, configuration, and failure reproduction.
 - [Releasing][releasing-guide] - Changelog, benchmark, and publish workflow.
-- [Roadmap][roadmap] - Current release preparation, ongoing work, and future candidates.
 - [Scientific Basis][scientific-basis-guide] - API selection, scientific scope, assumptions, methods, and supporting sources.
 - [Topology][topology-guide] - Level 3 Intrinsic PL Topology validation, orientability, and global topology models.
 - [Workflows][workflows-guide] - Practical recipes for construction, repair, toroidal domains, payloads, and flips.
@@ -371,8 +371,8 @@ for benchmark selection, fixture sizes, baseline workflows, and large-scale
 profiling guidance.
 
 Release PRs publish a compact per-case snapshot from the validated retained
-`.comparison.json`/`.evidence.json` bundle. The per-case ratios are descriptive summaries;
-the generated full report retains every benchmark result represented in that
+`run.json` and `evidence.json` files. The per-case ratios are descriptive summaries.
+The generated full report retains every benchmark result represented in that
 bundle. The version labels below identify the measured revisions. During release
 preparation, the previous snapshot remains in place until the candidate's
 evidence is acquired and promoted.
@@ -420,8 +420,10 @@ Selection coverage:
 <!-- Keep this explicit anchor stable across GitHub and rustdoc rendering. -->
 <!-- markdownlint-disable-next-line MD033 -->
 <a id="readme-limitations-and-roadmap"></a>
+<!-- markdownlint-disable-next-line MD033 -->
+<a id="readme-limitations-and-open-issues"></a>
 
-## 🛣️ Limitations and Roadmap
+## 🛣️ Limitations and Open Issues
 
 | Model | Current construction scope | Important limits |
 |---|---|---|
@@ -444,8 +446,8 @@ extraction, concurrent topology mutation, GPU/out-of-core construction, full sph
 and hyperbolic triangulation semantics remain future work. Notebook visualization and JSON export
 are available; a native Rust plotting or viewer layer is not provided.
 
-See [`docs/limitations.md`][limitations-guide] for operational limits and [`docs/roadmap.md`][roadmap]
-for current follow-up work and later feature tracks.
+See [operational limits][limitations-guide] for the supported scope and
+[GitHub issues][issues] for work on these gaps.
 
 ## 🚧 Project History
 
@@ -480,7 +482,8 @@ include the software metadata from [CITATION.cff][citation-metadata].
 }
 ```
 
-For release-specific fields such as version, release date, and ORCID, prefer [CITATION.cff][citation-metadata].
+For version, release date, and ORCID, use `CITATION.cff` in the installed crate or the matching `vX.Y.Z` tag.
+The [current project metadata][citation-metadata] tracks the main branch.
 
 ## 🔎 References
 
@@ -518,6 +521,8 @@ This project is licensed under the [BSD 3-Clause License](https://github.com/acg
 [clippy-workflow]: https://github.com/acgetchell/delaunay/actions/workflows/rust-clippy.yml
 [codacy-badge]: https://app.codacy.com/project/badge/Grade/3cad94f994f5434d877ae77f0daee692
 [codacy-dashboard]: https://app.codacy.com/gh/acgetchell/delaunay/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_grade
+[semgrep-badge]: https://github.com/acgetchell/delaunay/actions/workflows/semgrep-sarif.yml/badge.svg?branch=main
+[semgrep-workflow]: https://github.com/acgetchell/delaunay/actions/workflows/semgrep-sarif.yml
 [codeql-badge]: https://github.com/acgetchell/delaunay/actions/workflows/codeql.yml/badge.svg?branch=main
 [codeql-workflow]: https://github.com/acgetchell/delaunay/actions/workflows/codeql.yml
 [gitleaks-badge]: https://github.com/acgetchell/delaunay/actions/workflows/gitleaks.yml/badge.svg?branch=main
@@ -563,18 +568,20 @@ This project is licensed under the [BSD 3-Clause License](https://github.com/acg
 [hull-example]: https://github.com/acgetchell/delaunay/blob/main/examples/triangulation_and_hull.rs
 [import-selector]: https://docs.rs/delaunay/latest/delaunay/#which-import-do-i-need
 [invariants-guide]: https://github.com/acgetchell/delaunay/blob/main/docs/invariants.md
+[issues]: https://github.com/acgetchell/delaunay/issues
 [limitations-guide]: https://github.com/acgetchell/delaunay/blob/main/docs/limitations.md
 [lifecycle-example]: https://github.com/acgetchell/delaunay/blob/main/examples/dynamic_lifecycle.rs
 [mesh-export-guide]: https://github.com/acgetchell/delaunay/blob/main/docs/mesh_export.md
+[restoration-guide]: https://github.com/acgetchell/delaunay/blob/main/docs/construction_and_validation.md#level-4-adapter-workflows
+[migration-guide]: https://github.com/acgetchell/delaunay/blob/main/docs/MIGRATING.md
 [orientation-spec]: https://github.com/acgetchell/delaunay/blob/main/docs/orientation_spec.md
 [pachner-example]: https://github.com/acgetchell/delaunay/blob/main/examples/topology_editing.rs
 [performance-report]: https://github.com/acgetchell/delaunay/blob/main/docs/performance.md
-[property-testing-guide]: https://github.com/acgetchell/delaunay/blob/main/docs/property_testing_summary.md
+[property-testing-guide]: https://github.com/acgetchell/delaunay/blob/main/tests/README.md#property-tests
 [quickstart-notebook]: https://github.com/acgetchell/delaunay/blob/main/notebooks/00_quickstart.ipynb
 [references-guide]: https://github.com/acgetchell/delaunay/blob/main/REFERENCES.md
 [releasing-guide]: https://github.com/acgetchell/delaunay/blob/main/docs/RELEASING.md
 [repair-example]: https://github.com/acgetchell/delaunay/blob/main/examples/delaunayize_repair.rs
-[roadmap]: https://github.com/acgetchell/delaunay/blob/main/docs/roadmap.md
 [scientific-basis-guide]: https://github.com/acgetchell/delaunay/blob/main/docs/scientific_basis.md
 [security-policy]: https://github.com/acgetchell/delaunay/blob/main/SECURITY.md
 [spherical-example]: https://github.com/acgetchell/delaunay/blob/main/examples/spherical_construction.rs
