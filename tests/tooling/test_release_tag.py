@@ -199,7 +199,8 @@ def test_tag_replays_the_same_acceptance_and_managed_cache(
     assert commit in recipe("release-status")
     recipe("tag", "v0.0.0", success=False)
     recipe("tag", TAG, "--commit", "f" * 40, success=False)
-    recipe("tag", TAG, "--acceptance", str(state / "evidence/acceptance.json"), success=False)
+    rejected = recipe("tag", TAG, "--acceptance", str(state / "evidence/acceptance.json"), success=False)
+    assert "Restore the reviewed candidate acceptance at" in rejected
     assert not git("tag", "--list")
     options = ["--acceptance", str(acceptance), "--commit", commit] if named else []
     output = recipe("tag", TAG, *options)

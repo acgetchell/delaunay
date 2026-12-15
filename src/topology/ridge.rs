@@ -71,14 +71,16 @@ pub enum RidgeCandidateError {
 
     /// The supplied vertex count does not match the ridge arity `D - 1`.
     #[error(
-        "ridge candidate vertex count mismatch for {dimension}D: expected {expected}, got {actual}"
+        "ridge candidate vertex count mismatch for {dimension}D: expected {expected}, got {bound}{actual}",
+        bound = if .actual > .expected { "at least " } else { "" }
     )]
     WrongArity {
         /// Requested triangulation dimension.
         dimension: usize,
         /// Expected number of ridge vertices.
         expected: usize,
-        /// Actual number of supplied vertices.
+        /// Exact count for short or exact-size inputs. For other long
+        /// iterators this is a lower bound, since parsing stops at the first excess key.
         actual: usize,
     },
 
@@ -2677,6 +2679,9 @@ mod tests {
             v
         });
         assert!(RidgeCandidate::<3>::try_from_vertices(endless).is_err());
+        let filtered = [v0, v1, v2, v0, v1].into_iter().filter(|_| true);
+        let error = RidgeCandidate::<3>::try_from_vertices(filtered).unwrap_err();
+        assert!(error.to_string().contains("expected 2, got at least 3"));
         match RidgeCandidate::<3>::try_from_vertices([v0, v1, v2]) {
             Err(RidgeCandidateError::WrongArity {
                 expected, actual, ..

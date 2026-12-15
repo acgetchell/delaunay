@@ -994,6 +994,18 @@ def test_bench_compare_cli_reports_no_baseline(tmp_path: Path, capsys: pytest.Ca
     captured = capsys.readouterr()
     assert "No comparison data found for baseline 'last'" in captured.err
     assert "just bench-save-baseline last" in captured.err
+    assert "Check the selected Criterion directory" in captured.err
+
+
+def test_bench_compare_default_directory_explains_both_recovery_steps(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    write_named_estimate(tmp_path / "target", ("validation", "validate_3d", "750"), "new", 1_000_000.0)
+    args = create_argument_parser().parse_args(["bench-compare", "last"])
+    with pytest.raises(SystemExit) as failure:
+        execute_command(args, tmp_path)
+    assert failure.value.code == 2
+    message = capsys.readouterr().err
+    assert "just bench-save-baseline last" in message
+    assert "just bench-latest" in message
 
 
 def test_normalize_release_tag_accepts_bare_and_prefixed_semver() -> None:
@@ -2149,18 +2161,29 @@ class TestPerformanceSummaryGenerator:
         assert case.methods["insphere"].time_ns == 1_000.0
         assert case.methods["insphere_lifted"].time_ns == 2_000.0
 
-    @pytest.mark.parametrize("release", [None, "vnot-a-version", "0.8.3"])
-    def test_summary_rejects_invalid_measurement_release(self, tmp_path: Path, release: str | None) -> None:
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("release", None),
+            ("release", "vnot-a-version"),
+            ("release", "0.8.3"),
+            ("delaunay.completed-at", None),
+            ("delaunay.completed-at", "invalid"),
+            ("delaunay.completed-at", "2026-10-25T10:00:00"),
+            ("delaunay.completed-at", "0001-01-01T00:00:00+01:00"),
+        ],
+    )
+    def test_summary_rejects_invalid_measurement_metadata(self, tmp_path: Path, field: str, value: str | None) -> None:
         criterion = write_complete_summary_measurement(tmp_path)
         sample = criterion / "delaunay-sample.json"
         manifest = criterion / "delaunay-evidence.json"
         evidence = parse_evidence(sample.read_bytes(), manifest.read_bytes())
         source = evidence.sources[0][1]
         context = dict(source.context)
-        if release is None:
-            del context["release"]
+        if value is None:
+            del context[field]
         else:
-            context["release"] = release
+            context[field] = value
         invalid = replace(source, context=tuple(context.items()))
         _, metadata = serialize_evidence(replace(evidence, sources=(("measurement", invalid),)))
         manifest.write_bytes(metadata)
@@ -2170,6 +2193,8 @@ class TestPerformanceSummaryGenerator:
         assert not generator.generate_summary(output_path=output, strict=True)
         assert output.read_bytes() == b"previous"
         assert generator._collect_summary_evidence().retained is None
+        assert generator.generate_summary(output_path=output)
+        assert "Measurement provenance**: unavailable" in output.read_text(encoding=UTF8)
 
     def test_missing_construction_counts_preserve_prior_summary(self, tmp_path: Path) -> None:
         criterion = write_complete_summary_measurement(tmp_path)

@@ -1019,6 +1019,19 @@ def _construction_metrics_json(criterion: Path, inventory: CriterionInventory) -
     return json.dumps({name: [metric.vertices, metric.simplices] for name, metric in metrics.items()}, sort_keys=True)
 
 
+def _measurement_completed_at(context: Mapping[str, str]) -> datetime:
+    """Require an unambiguous measurement time representable in UTC."""
+    completed_at = datetime.fromisoformat(context["delaunay.completed-at"])
+    if completed_at.tzinfo is None:
+        msg = "Measurement completion time must include a timezone."
+        raise ValueError(msg)
+    try:
+        return completed_at.astimezone(UTC)
+    except OverflowError as error:
+        msg = "Measurement completion time falls outside the UTC date range."
+        raise ValueError(msg) from error
+
+
 def _load_fresh_measurement(criterion: Path) -> tuple[Evidence, Sample]:
     """Bind fresh Delaunay eligibility evidence to its unchanged raw observations."""
     evidence = load_evidence(criterion / "delaunay-sample.json", criterion / "delaunay-evidence.json")
@@ -1031,6 +1044,7 @@ def _load_fresh_measurement(criterion: Path) -> tuple[Evidence, Sample]:
         raise ValueError(msg)
     metadata = dict(source.context)
     require_release_tag("release", metadata.get("release", ""))
+    _measurement_completed_at(metadata)
     inventory = parse_inventory((criterion / MEASUREMENT_INVENTORY_FILE).read_bytes())
     policy = parse_policy((criterion / MEASUREMENT_POLICY_FILE).read_bytes())
     if (
@@ -1427,13 +1441,10 @@ class PerformanceSummaryGenerator:
         measurement = evidence.retained.sources[0][1] if evidence.retained is not None else None
         context = dict(measurement.context) if measurement is not None else {}
         if measurement is not None:
-            completed_at = datetime.fromisoformat(context["delaunay.completed-at"])
-            if completed_at.tzinfo is None:
-                msg = "Measurement completion time must include a timezone."
-                raise ValueError(msg)
+            completed_at = _measurement_completed_at(context)
             version = context["release"].removeprefix("v")
-            date = completed_at.astimezone(UTC).strftime("%Y-%m-%d")
-            updated_at = completed_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+            date = completed_at.strftime("%Y-%m-%d")
+            updated_at = completed_at.strftime("%Y-%m-%d %H:%M:%S UTC")
         else:
             version, date = self.current_version, self.current_date
             updated_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -3530,7 +3541,7 @@ def _add_bench_compare_subcommand(subparsers: argparse._SubParsersAction[argpars
         choices=("release-signal", "all-benches"),
         help="Comparison scope (default: release-signal)",
     )
-    bench_compare_parser.add_argument("--criterion-dir", type=Path, default=Path("target") / "criterion", help="Criterion output directory")
+    bench_compare_parser.add_argument("--criterion-dir", type=Path, help="Criterion output directory (default: target/criterion)")
     bench_compare_parser.add_argument("--output", type=Path, default=PERFORMANCE_REPORT_SOURCE, help="Output Markdown report path")
     _add_project_root_arg(bench_compare_parser)
 
