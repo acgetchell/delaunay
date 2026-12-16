@@ -2771,7 +2771,7 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
                     );
                 }
                 let hull_started = Self::start_insertion_timing(telemetry_mode);
-                let hull_result = extend_hull(&mut self.tds, &self.kernel, v_key, &point);
+                let hull_result = extend_hull(&mut self.tds, v_key, &point);
                 Self::record_hull_extension_telemetry(
                     telemetry,
                     hull_started.map(|started| Self::duration_nanos_saturating(started.elapsed())),

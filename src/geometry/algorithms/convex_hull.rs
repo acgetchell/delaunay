@@ -232,7 +232,7 @@ impl<U: Clone, const D: usize> From<&Vertex<U, D>> for ConvexHullVertex<U, D> {
 #[derive(Clone, Debug)]
 struct StoredConvexHullFacet<const D: usize> {
     key: u64,
-    vertex_indices: SmallBuffer<usize, MAX_PRACTICAL_DIMENSION_SIZE>,
+    vertex_indices: [usize; D],
     inside_side: Orientation,
     centroid: [f64; D],
 }
@@ -281,6 +281,9 @@ impl<'hull, U, const D: usize> ConvexHullFacetView<'hull, U, D> {
     }
 
     /// Tests whether this facet is visible from `point`.
+    ///
+    /// Visibility requires strictly opposite exact orientation signs for the
+    /// query and the hull interior. There is no distance tolerance.
     ///
     /// A point on the supporting hyperplane cannot see this facet, even
     /// beyond the facet itself. For example, (2, 0) is collinear with the
@@ -346,11 +349,7 @@ impl<'hull, U, const D: usize> ConvexHullFacetView<'hull, U, D> {
             }
         })?;
 
-        Ok(matches!(
-            (self.facet.inside_side, query_side),
-            (Orientation::NEGATIVE, Orientation::POSITIVE)
-                | (Orientation::POSITIVE, Orientation::NEGATIVE)
-        ))
+        Ok(self.facet.inside_side.is_opposite(query_side))
     }
 }
 
@@ -434,9 +433,9 @@ where
     ///
     /// # Performance
     ///
-    /// Construction copies the boundary and performs one orientation predicate
-    /// per source-vertex/facet pair. Later visibility queries inspect only the
-    /// owned hull and never rebuild a source-TDS lookup.
+    /// Each facet stores exactly `D` indices into the copied boundary vertices.
+    /// Certification checks each supporting plane against every source vertex
+    /// outside its facet. Later queries inspect only the owned hull.
     ///
     /// # Examples
     ///
@@ -501,7 +500,7 @@ where
         })?;
         let mut vertices: Vec<ConvexHullVertex<U, D>> = Vec::new();
         let mut vertex_indices = FastHashMap::<Uuid, usize>::default();
-        let mut facets = Vec::new();
+        let mut facets = Vec::with_capacity(boundary.len());
         let mut facet_keys = FastHashSet::default();
 
         for (facet_index, facet_result) in boundary.enumerate() {
@@ -512,8 +511,7 @@ where
                     }),
                 }
             })?;
-            let source_vertices: SmallBuffer<&Vertex<U, D>, MAX_PRACTICAL_DIMENSION_SIZE> =
-                facet.vertices().collect();
+            let source_vertices = facet.vertices();
             if source_vertices.len() != D {
                 return Err(ConvexHullConstructionError::InvalidFacet {
                     facet_index,
@@ -525,12 +523,13 @@ where
                 });
             }
 
-            let mut facet_vertex_uuids = FastHashSet::default();
-            let mut stored_indices: SmallBuffer<usize, MAX_PRACTICAL_DIMENSION_SIZE> =
-                SmallBuffer::with_capacity(D);
-            for vertex in source_vertices {
+            // The checked iterator fills exactly D slots. Only the initialized
+            // prefix participates in duplicate detection, even for a nil UUID.
+            let mut facet_vertex_uuids = [Uuid::nil(); D];
+            let mut stored_indices = [0; D];
+            for (slot, vertex) in source_vertices.enumerate() {
                 let vertex_uuid = vertex.uuid();
-                if !facet_vertex_uuids.insert(vertex_uuid) {
+                if facet_vertex_uuids[..slot].contains(&vertex_uuid) {
                     return Err(ConvexHullConstructionError::DuplicateFacetVertex {
                         facet_index,
                         vertex_uuid,
@@ -551,16 +550,11 @@ where
                     vertex_indices.insert(vertex_uuid, stored_index);
                     stored_index
                 };
-                stored_indices.push(stored_index);
+                facet_vertex_uuids[slot] = vertex_uuid;
+                stored_indices[slot] = stored_index;
             }
 
-            let facet_vertex_uuids: SmallBuffer<Uuid, MAX_PRACTICAL_DIMENSION_SIZE> =
-                stored_indices
-                    .iter()
-                    .map(|&index| vertices[index].uuid())
-                    .collect();
-            let facet_key =
-                stable_facet_identifier_from_vertex_uuids(facet_vertex_uuids.as_slice());
+            let facet_key = stable_facet_identifier_from_vertex_uuids(&facet_vertex_uuids);
             if !facet_keys.insert(facet_key) {
                 return Err(ConvexHullConstructionError::DuplicateFacet { facet_key });
             }
@@ -736,12 +730,10 @@ impl<U, const D: usize> ConvexHullDraft<U, D> {
         tri: &Triangulation<K, U, V, D>,
     ) -> Result<ConvexHull<U, D>, ConvexHullConstructionError> {
         for (facet_index, facet) in self.facets.iter().enumerate() {
-            let facet_uuids: FastHashSet<Uuid> = facet
+            let facet_uuids = facet
                 .vertex_indices
-                .iter()
-                .map(|&index| self.vertices[index].uuid())
-                .collect();
-            let facet_points: SmallBuffer<Point<D>, MAX_PRACTICAL_DIMENSION_SIZE> = facet
+                .map(|index| self.vertices[index].uuid());
+            let mut points: SmallBuffer<Point<D>, MAX_PRACTICAL_DIMENSION_SIZE> = facet
                 .vertex_indices
                 .iter()
                 .map(|&index| *self.vertices[index].point())
@@ -751,7 +743,6 @@ impl<U, const D: usize> ConvexHullDraft<U, D> {
                 if facet_uuids.contains(&source_vertex.uuid()) {
                     continue;
                 }
-                let mut points = facet_points.clone();
                 points.push(*source_vertex.point());
                 let vertex_side = simplex_orientation(&points).map_err(|source| {
                     ConvexHullConstructionError::FacetOrientation {
@@ -759,7 +750,8 @@ impl<U, const D: usize> ConvexHullDraft<U, D> {
                         source,
                     }
                 })?;
-                if vertex_side != Orientation::DEGENERATE && vertex_side != facet.inside_side {
+                points.pop();
+                if facet.inside_side.is_opposite(vertex_side) {
                     return Err(ConvexHullConstructionError::NonConvexBoundary {
                         facet_index,
                         vertex_uuid: source_vertex.uuid(),
@@ -830,6 +822,7 @@ mod tests {
     simplex_hull_test!(simplex_hull_3d, 3);
     simplex_hull_test!(simplex_hull_4d, 4);
     simplex_hull_test!(simplex_hull_5d, 5);
+    simplex_hull_test!(simplex_hull_6d, 6);
 
     fn tetrahedron() -> DelaunayTriangulation<AdaptiveKernel<f64>, (), (), 3> {
         let vertices: [Vertex<(), 3>; 4] = [

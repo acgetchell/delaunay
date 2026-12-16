@@ -1,8 +1,9 @@
-//! Boundary enumeration and convex hull extraction on large immutable 3D fixtures.
+//! Boundary enumeration on large 3D fixtures and hull snapshots in 2D through 6D.
 //! Manual diagnostics; excluded from the curated release-signal experiment.
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use delaunay::prelude::construction::DelaunayTriangulationBuilder;
+use delaunay::prelude::geometry::{AdaptiveKernel, ExactPredicates};
 use delaunay::prelude::query::ConvexHull;
 use std::{hint::black_box, sync::OnceLock};
 #[path = "common/bench_utils.rs"]
@@ -12,11 +13,45 @@ mod profiling_fixtures;
 use bench_utils::OrAbort;
 use profiling_fixtures::{
     DEFAULT_SEED, PointDistribution, bench_time, criterion_config, gen_points, is_dev_mode,
-    vertices_from_points,
+    validated_fixture, vertices_from_points,
 };
+
+/// Isolates the cost of copying and certifying all facets of a validated triangulation.
+fn bench_snapshot<const D: usize>(c: &mut Criterion, count: usize)
+where
+    AdaptiveKernel<f64>: ExactPredicates<D>,
+{
+    let mut group = c.benchmark_group("hull_snapshot");
+    group.measurement_time(bench_time(5));
+    let fixture = OnceLock::new();
+    let prepare = || {
+        let dt = validated_fixture::<D>(count, DEFAULT_SEED);
+        let expected = dt
+            .boundary_facets()
+            .or_abort()
+            .try_fold(0_usize, |n, facet| facet.map(|_| n + 1))
+            .or_abort();
+        let hull = ConvexHull::try_from_triangulation(dt.as_triangulation()).or_abort();
+        assert!(expected > D);
+        assert_eq!(hull.number_of_facets(), expected);
+        assert!(hull.facets().all(|facet| facet.vertices().len() == D));
+        dt
+    };
+    group.bench_function(BenchmarkId::new(format!("{D}d"), count), |b| {
+        let tri = fixture.get_or_init(prepare).as_triangulation();
+        b.iter(|| ConvexHull::try_from_triangulation(black_box(tri)).or_abort());
+    });
+    group.finish();
+}
 
 /// Shares validated immutable geometry across the selected read-only operations.
 fn bench_hull_queries(c: &mut Criterion) {
+    bench_snapshot::<2>(c, 100);
+    bench_snapshot::<3>(c, 40);
+    bench_snapshot::<4>(c, 20);
+    bench_snapshot::<5>(c, 12);
+    bench_snapshot::<6>(c, 9);
+
     let count = if is_dev_mode() { 3_000 } else { 10_000 };
     let fixture = OnceLock::new();
     let mut group = c.benchmark_group("algorithmic_bottlenecks");

@@ -360,6 +360,16 @@ pub enum Orientation {
     POSITIVE,
 }
 
+impl Orientation {
+    /// A facet separates two points strictly only when both signs are nonzero.
+    pub(crate) const fn is_opposite(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::NEGATIVE, Self::POSITIVE) | (Self::POSITIVE, Self::NEGATIVE)
+        )
+    }
+}
+
 impl fmt::Display for Orientation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
