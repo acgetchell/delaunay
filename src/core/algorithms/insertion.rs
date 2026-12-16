@@ -17,15 +17,13 @@
 //!
 //! When inserting a vertex outside the current convex hull, the algorithm finds
 //! *visible* boundary facets using orientation tests:
-//! - A facet is **strictly visible** if the new point and the opposite vertex
-//!   have opposite orientations relative to the facet's supporting hyperplane.
-//! - **Coplanar cases** for the *query point* are excluded using exact,
-//!   unperturbed orientation: coning them would create zero-volume simplices.
-//!   In **2D**, collinear cases are handled explicitly:
-//!   - on-segment points trigger a boundary-edge split
-//!   - off-segment collinearity is **not** treated as visible (avoids degenerate triangles)
-//!   This still treats degeneracies of the hull facet itself (orientation_with_opposite == 0)
-//!   as non-visible.
+//! - A facet is visible exactly when the new point and the opposite vertex
+//!   have opposite, nonzero, unperturbed orientation signs. This includes
+//!   exterior points arbitrarily close to the supporting hyperplane.
+//! - Symbolic tie-breaking cannot establish physical volume. A zero sign for
+//!   either point excludes the facet from coning.
+//! - In 2D, an exactly collinear point on a boundary edge splits the edge.
+//!   A point beyond an endpoint can see other edges.
 
 #![forbid(unsafe_code)]
 
@@ -46,13 +44,11 @@ use crate::core::tds::{
 };
 use crate::core::traits::data_type::DataType;
 use crate::core::vertex::VertexValidationError;
-use crate::geometry::kernel::{Kernel, RobustKernel};
+use crate::geometry::kernel::RobustKernel;
 use crate::geometry::point::Point;
 use crate::geometry::predicates::Orientation;
 use crate::geometry::quality::QualityError;
 use crate::geometry::robust_predicates::robust_orientation;
-#[cfg(debug_assertions)]
-use crate::geometry::traits::coordinate::DEFAULT_TOLERANCE_F64;
 use crate::geometry::traits::coordinate::{
     CoordinateConversionError, CoordinateConversionValue, CoordinateValidationError,
     CoordinateValues, InvalidCoordinateValue,
@@ -66,9 +62,6 @@ use crate::triangulation::validation::{
 };
 use crate::validation::{DelaunayTriangulationValidationError, DelaunayValidationErrorKind};
 use crate::validation_report::InvariantError;
-use slotmap::Key;
-#[cfg(debug_assertions)]
-use std::cmp::Ordering;
 #[cfg(debug_assertions)]
 use std::env::var_os;
 use std::fmt;
@@ -2198,9 +2191,8 @@ impl InsertionError {
             // facet-walking fails to make progress (cycle / step limit). Remaining location errors
             // are structural (invalid simplex references) or predicate failures.
             Self::HullExtension { reason } => {
-                // Hull extension can fail when the query point is nearly coplanar with the hull
-                // surface (no *strictly* visible facets). This is a geometric degeneracy that may
-                // be resolved by a perturbation retry.
+                // A symbolic exterior classification can leave no physical cone
+                // on the boundary. Callers that allow perturbation may retry.
                 matches!(
                     reason,
                     HullExtensionReason::NoVisibleFacets
@@ -3867,7 +3859,7 @@ where
     V: DataType,
 {
     let kernel = RobustKernel::<f64>::new();
-    let visible_facets = find_visible_boundary_facets(tds, &kernel, point)?;
+    let visible_facets = find_visible_boundary_facets(tds, point)?;
     let mut conflicts = SimplexKeyBuffer::new();
     let mut conflict_membership = FastHashSet::default();
     let mut seeds = FastHashSet::default();
@@ -3903,7 +3895,6 @@ where
     V: DataType,
 {
     let conflict_set: FastHashSet<_> = conflict_simplices.iter().copied().collect();
-    let kernel = RobustKernel::<f64>::new();
     let mut boundary = CavityBoundaryBuffer::new();
     for &simplex_key in conflict_simplices {
         let simplex = tds
@@ -3928,12 +3919,7 @@ where
                     })
             })
             .collect::<Result<_, _>>()?;
-        let original_orientation =
-            kernel
-                .orientation(&points)
-                .map_err(|source| InsertionError::HullExtension {
-                    reason: HullExtensionReason::PredicateFailed { source },
-                })?;
+        let original_orientation = hull_orientation(&points)?;
         for facet_index in 0..=D {
             let neighbor = simplex.neighbor_key(facet_index).flatten();
             if neighbor.is_some_and(|key| conflict_set.contains(&key)) {
@@ -3942,12 +3928,10 @@ where
             if neighbor.is_none() {
                 let mut cone_points = points.clone();
                 cone_points[facet_index] = *point;
-                let cone_orientation = kernel.orientation(&cone_points).map_err(|source| {
-                    InsertionError::HullExtension {
-                        reason: HullExtensionReason::PredicateFailed { source },
-                    }
-                })?;
-                if cone_orientation == 0 || cone_orientation != original_orientation {
+                let cone_orientation = hull_orientation(&cone_points)?;
+                if cone_orientation == Orientation::DEGENERATE
+                    || cone_orientation != original_orientation
+                {
                     continue;
                 }
             }
@@ -3960,7 +3944,7 @@ where
         }
     }
     boundary.extend(
-        find_visible_boundary_facets(tds, &kernel, point)?
+        find_visible_boundary_facets(tds, point)?
             .into_iter()
             .filter(|facet| !conflict_set.contains(&facet.simplex_key())),
     );
@@ -3974,7 +3958,6 @@ where
 ///
 /// # Arguments
 /// - `tds` - Mutable triangulation data structure
-/// - `kernel` - Geometric kernel for orientation tests
 /// - `new_vertex_key` - Key of the newly inserted vertex
 /// - `point` - Coordinates of the new vertex
 ///
@@ -3986,14 +3969,12 @@ where
 /// - Finding visible facets fails
 /// - Cavity filling or neighbor wiring fails
 ///
-pub(crate) fn extend_hull<K, U, V, const D: usize>(
+pub(crate) fn extend_hull<U, V, const D: usize>(
     tds: &mut Tds<U, V, D>,
-    kernel: &K,
     new_vertex_key: VertexKey,
     point: &Point<D>,
 ) -> Result<SimplexKeyBuffer, InsertionError>
 where
-    K: Kernel<D, Scalar = f64>,
     U: DataType,
     V: DataType,
 {
@@ -4002,7 +3983,7 @@ where
     }
 
     // Find visible boundary facets
-    let visible_facets = match find_visible_boundary_facets(tds, kernel, point) {
+    let visible_facets = match find_visible_boundary_facets(tds, point) {
         Ok(facets) => facets,
         Err(err) => {
             #[cfg(debug_assertions)]
@@ -4331,10 +4312,8 @@ const fn record_boundary_edge_split_match(
 
 /// Tests whether a boundary facet should be split by `point`.
 ///
-/// The test uses exact non-SoS orientation to distinguish true collinearity from
-/// symbolic tie-breaking, then applies exact segment bounds. Degenerate opposite
-/// simplices are ignored so the split only operates on a valid 2D boundary
-/// triangle.
+/// Check segment bounds before exact collinearity. A degenerate source
+/// triangle cannot support a boundary split.
 fn boundary_edge_split_facet_matches<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     point: &Point<D>,
@@ -4359,103 +4338,56 @@ fn boundary_edge_split_facet_matches<U, V, const D: usize>(
         }
     }
 
-    if edge_points.len() != 2 {
+    let [start, end] = edge_points.as_slice() else {
         return Ok(false);
-    }
+    };
 
     let opposite_point = opposite_point.ok_or_else(|| {
         invalid_boundary_facet_index(usize::from(facet_index), simplex.vertices().len())
     })?;
 
-    let p0 = edge_points[0].coords();
-    let p1 = edge_points[1].coords();
-    let p = point.coords();
-    let (min_x, max_x) = if p0[0] <= p1[0] {
-        (p0[0], p1[0])
-    } else {
-        (p1[0], p0[0])
-    };
-    let (min_y, max_y) = if p0[1] <= p1[1] {
-        (p0[1], p1[1])
-    } else {
-        (p1[1], p0[1])
-    };
-
-    // Segment bounds are a cheap necessary condition before exact orientation.
-    if p[0] < min_x || p[0] > max_x || p[1] < min_y || p[1] > max_y {
+    if !within_segment_bounds(start, end, point)
+        || hull_orientation(&[*start, *end, opposite_point])? == Orientation::DEGENERATE
+    {
         return Ok(false);
     }
 
-    let mut simplex_points = SmallBuffer::<Point<D>, MAX_PRACTICAL_DIMENSION_SIZE>::new();
-    simplex_points.extend(edge_points.iter().copied());
-    simplex_points.push(opposite_point);
-
-    // Use exact orientation (not kernel SoS) to detect true degeneracy.
-    // SoS-based kernels never return 0, which would mask the geometric
-    // property we need here: is the opposite simplex truly degenerate?
-    let opposite_degenerate = matches!(
-        robust_orientation(&simplex_points).map_err(|e| InsertionError::HullExtension {
-            reason: HullExtensionReason::PredicateFailed { source: e },
-        })?,
-        Orientation::DEGENERATE
-    );
-
-    if opposite_degenerate {
-        return Ok(false);
-    }
-
-    let mut edge_line = SmallBuffer::<Point<D>, MAX_PRACTICAL_DIMENSION_SIZE>::new();
-    edge_line.extend(edge_points.iter().copied());
-    edge_line.push(*point);
-
-    // Use exact orientation (not kernel SoS) to detect true collinearity.
-    // SoS-based kernels never return 0, which would mask the geometric
-    // property we need here: is the point truly on the line through the edge?
-    let is_collinear = matches!(
-        robust_orientation(&edge_line).map_err(|e| InsertionError::HullExtension {
-            reason: HullExtensionReason::PredicateFailed { source: e },
-        })?,
-        Orientation::DEGENERATE
-    );
-
-    Ok(is_collinear)
+    Ok(hull_orientation(&[*start, *end, *point])? == Orientation::DEGENERATE)
 }
 
-/// Find all boundary facets visible from a point.
-///
-/// A boundary facet is visible from a point if the point is on the positive side
-/// of the facet's supporting hyperplane (determined by orientation test).
-///
-/// **Visibility criterion:**
-/// - **Strictly visible**: Opposite orientations (orientation signs differ)
-/// - **Coplanar**: Exact unperturbed orientation excludes zero-volume cones,
-///   even when the kernel supplies a nonzero symbolic tie-break sign.
-/// - **Facet degeneracy** (opposite orientation == 0): Treated as non-visible.
-///
-/// # Arguments
-/// - `tds` - The triangulation data structure
-/// - `kernel` - Geometric kernel for orientation tests
-/// - `point` - The query point
-///
-/// # Returns
-/// Vector of facet handles representing visible boundary facets
-///
-/// # Errors
-/// Returns `HullExtension` error if:
-/// - Boundary facets cannot be retrieved
-/// - Orientation tests fail
-/// - Simplex/vertex lookups fail
+/// Distinguishes points on a line segment from collinear points beyond an endpoint.
+fn within_segment_bounds<const D: usize>(
+    start: &Point<D>,
+    end: &Point<D>,
+    point: &Point<D>,
+) -> bool {
+    (0..D).all(|axis| {
+        let a = start.coords()[axis];
+        let b = end.coords()[axis];
+        (a.min(b)..=a.max(b)).contains(&point.coords()[axis])
+    })
+}
+
+/// Hull extension needs the physical sign, including exact zero, even when
+/// point location used a kernel with symbolic tie-breaking.
+fn hull_orientation<const D: usize>(points: &[Point<D>]) -> Result<Orientation, InsertionError> {
+    robust_orientation(points).map_err(|source| InsertionError::HullExtension {
+        reason: HullExtensionReason::PredicateFailed { source },
+    })
+}
+
+/// Finds the connected patch of facets that support nonzero-volume cones.
+/// Opposite exact signs establish visibility at any separation. An apex on
+/// the supporting plane cannot form a cone, even beyond the facet itself.
 #[expect(
     clippy::too_many_lines,
     reason = "Visibility checks and diagnostic summaries are kept in a single routine"
 )]
-fn find_visible_boundary_facets<K, U, V, const D: usize>(
+fn find_visible_boundary_facets<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
-    kernel: &K,
     point: &Point<D>,
 ) -> Result<Vec<FacetHandle>, InsertionError>
 where
-    K: Kernel<D, Scalar = f64>,
     U: DataType,
     V: DataType,
 {
@@ -4482,10 +4414,6 @@ where
     #[cfg(debug_assertions)]
     let mut orientation_point_zero = 0usize;
     #[cfg(debug_assertions)]
-    let mut visible_facets_strict = 0usize;
-    #[cfg(debug_assertions)]
-    let mut visible_facets_weak = 0usize;
-    #[cfg(debug_assertions)]
     let mut degenerate_facets: Vec<FacetHandle> = Vec::new();
 
     // Get all boundary facets
@@ -4502,168 +4430,62 @@ where
         if track_orientations {
             boundary_facets_count += 1;
         }
-        let simplex_key = facet_view.simplex_key();
-        let facet_index = facet_view.facet_index();
-
-        // Get the simplex and its vertices
-        let simplex = tds.simplex(simplex_key).ok_or_else(|| {
-            missing_boundary_simplex(simplex_key, "visible boundary facet lookup")
-        })?;
-
-        // Collect facet identities first so SoS priority follows canonical
-        // VertexKey order rather than the simplex's stored orientation order.
-        let mut facet_vertex_keys = VertexKeyBuffer::with_capacity(D);
-        let mut opposite_point: Option<Point<D>> = None;
-
-        for (i, &vkey) in simplex.vertices().iter().enumerate() {
-            let vertex = tds.vertex(vkey).ok_or_else(|| {
-                missing_boundary_vertex(vkey, simplex_key, "visible boundary facet")
-            })?;
-            if i == usize::from(facet_index) {
-                opposite_point = Some(*vertex.point());
-            } else {
-                facet_vertex_keys.push(vkey);
-            }
-        }
-
-        let opposite_point = opposite_point.ok_or_else(|| {
-            invalid_boundary_facet_index(usize::from(facet_index), simplex.vertices().len())
-        })?;
-
-        facet_vertex_keys.sort_unstable_by_key(|key| key.data().as_ffi());
-        let mut simplex_points =
-            SmallBuffer::<Point<D>, MAX_PRACTICAL_DIMENSION_SIZE>::with_capacity(D + 1);
-        for vertex_key in facet_vertex_keys {
-            let vertex = tds.vertex(vertex_key).ok_or_else(|| {
-                missing_boundary_vertex(vertex_key, simplex_key, "visible boundary facet")
-            })?;
-            simplex_points.push(*vertex.point());
-        }
-        // The comparison vertex occupies the final perturbation position in
-        // both orientation calls.
-        simplex_points.push(opposite_point);
-
-        // Test orientation: if point is on same side as inside of hull, facet is visible.
-        // For a boundary facet, we want to know if the new point is on the "outside" side
-        // relative to the opposite vertex.
-        let orientation_with_opposite =
-            kernel
-                .orientation(&simplex_points)
-                .map_err(|e| InsertionError::HullExtension {
-                    reason: HullExtensionReason::PredicateFailed { source: e },
-                })?;
-
-        // Replace opposite vertex with query point (last entry in canonical order).
-        let last_index = simplex_points.len() - 1;
-        simplex_points[last_index] = *point;
-        let orientation_with_point =
-            kernel
-                .orientation(&simplex_points)
-                .map_err(|e| InsertionError::HullExtension {
-                    reason: HullExtensionReason::PredicateFailed { source: e },
-                })?;
+        // Use the same ordering for both signs. Permuting the facet vertices
+        // changes both by the same parity, so no canonical key sort is needed.
+        let mut points: SmallBuffer<Point<D>, MAX_PRACTICAL_DIMENSION_SIZE> = facet_view
+            .vertices()
+            .map(|vertex| *vertex.point())
+            .collect();
+        points.push(*facet_view.opposite_vertex().point());
+        let inside_side = hull_orientation(&points)?;
+        points[D] = *point;
+        let query_side = hull_orientation(&points)?;
+        let is_visible = inside_side.is_opposite(query_side);
 
         #[cfg(debug_assertions)]
-        if log_enabled && D == 2 && orientation_with_point == 0 {
-            let p0 = simplex_points[0].coords();
-            let p1 = simplex_points[1].coords();
-            let p = point.coords();
-            let tol = DEFAULT_TOLERANCE_F64;
-            let (min_x, max_x) = if p0[0] <= p1[0] {
-                (p0[0], p1[0])
-            } else {
-                (p1[0], p0[0])
-            };
-            let (min_y, max_y) = if p0[1] <= p1[1] {
-                (p0[1], p1[1])
-            } else {
-                (p1[1], p0[1])
-            };
-            let min_x = min_x - tol;
-            let max_x = max_x + tol;
-            let min_y = min_y - tol;
-            let max_y = max_y + tol;
-            let on_segment = p[0] >= min_x && p[0] <= max_x && p[1] >= min_y && p[1] <= max_y;
+        if log_enabled && D == 2 && query_side == Orientation::DEGENERATE {
+            let on_segment = within_segment_bounds(&points[0], &points[1], point);
             tracing::debug!(
-                simplex_key = ?simplex_key,
-                facet_index = usize::from(facet_index),
+                simplex_key = ?facet_view.simplex_key(),
+                facet_index = facet_view.facet_index(),
                 point = ?point,
-                edge_start = ?p0,
-                edge_end = ?p1,
+                edge_start = ?points[0].coords(),
+                edge_end = ?points[1].coords(),
                 on_segment,
                 "find_visible_boundary_facets: query point coplanar with boundary edge"
             );
         }
-
-        // Facet is visible if the point lies on the opposite side of the facet
-        // relative to the opposite vertex. This avoids assuming consistent facet
-        // orientations across the boundary.
-        //
-        // Weak visibility: treat query-point coplanarity as visible (orientation == 0).
-        // Hull-facet degeneracy (orientation_with_opposite == 0) is still treated as
-        // non-visible to avoid propagating degenerate facets.
-        //
-        // In 2D, collinear cases are handled via explicit boundary-edge splitting instead;
-        // do not treat coplanar edges as visible here to avoid zero-area triangles.
-        let is_strict_visible = orientation_with_opposite != 0
-            && orientation_with_point != 0
-            && orientation_with_opposite.signum() != orientation_with_point.signum();
-        let is_weak_visible = if D == 2 {
-            false
-        } else {
-            orientation_with_opposite != 0 && orientation_with_point == 0
-        };
-        let is_visible = is_strict_visible || is_weak_visible;
-
         #[cfg(debug_assertions)]
         if track_orientations {
-            match orientation_with_opposite.cmp(&0) {
-                Ordering::Greater => orientation_opposite_positive += 1,
-                Ordering::Less => orientation_opposite_negative += 1,
-                Ordering::Equal => orientation_opposite_zero += 1,
+            match inside_side {
+                Orientation::POSITIVE => orientation_opposite_positive += 1,
+                Orientation::NEGATIVE => orientation_opposite_negative += 1,
+                Orientation::DEGENERATE => orientation_opposite_zero += 1,
             }
-            match orientation_with_point.cmp(&0) {
-                Ordering::Greater => orientation_point_positive += 1,
-                Ordering::Less => orientation_point_negative += 1,
-                Ordering::Equal => orientation_point_zero += 1,
+            match query_side {
+                Orientation::POSITIVE => orientation_point_positive += 1,
+                Orientation::NEGATIVE => orientation_point_negative += 1,
+                Orientation::DEGENERATE => orientation_point_zero += 1,
             }
-            if is_strict_visible {
-                visible_facets_strict += 1;
+            if log_enabled && inside_side == Orientation::DEGENERATE && degenerate_facets.len() < 10
+            {
+                degenerate_facets.push(facet_view.handle());
             }
-            if is_weak_visible {
-                visible_facets_weak += 1;
-            }
-        }
-        #[cfg(debug_assertions)]
-        if log_enabled && orientation_with_opposite == 0 && degenerate_facets.len() < 10 {
-            degenerate_facets.push(FacetHandle::from_validated(simplex_key, facet_index));
         }
         #[cfg(debug_assertions)]
         if detail_enabled {
             tracing::trace!(
-                simplex_key = ?simplex_key,
-                facet_index = usize::from(facet_index),
-                orientation_with_opposite,
-                orientation_with_point,
-                is_strict_visible,
-                is_weak_visible,
+                simplex_key = ?facet_view.simplex_key(),
+                facet_index = facet_view.facet_index(),
+                orientation_with_opposite = ?inside_side,
+                orientation_with_point = ?query_side,
+                is_visible,
                 "find_visible_boundary_facets: facet orientation"
             );
         }
 
         if is_visible {
-            // Only facets supporting a nonzero-volume cone can be handed to
-            // hull-extension wiring. SoS ordering alone does not prove that
-            // the physical apex is outside the facet's supporting plane.
-            let orientation = robust_orientation(&simplex_points).map_err(|source| {
-                InsertionError::HullExtension {
-                    reason: HullExtensionReason::PredicateFailed { source },
-                }
-            })?;
-            if orientation == Orientation::DEGENERATE {
-                continue;
-            }
-            visible_facets.push(FacetHandle::from_validated(simplex_key, facet_index));
+            visible_facets.push(facet_view.handle());
         }
     }
 
@@ -4673,8 +4495,6 @@ where
             point = ?point,
             boundary_facets = boundary_facets_count,
             visible_facets = visible_facets.len(),
-            visible_facets_strict,
-            visible_facets_weak,
             orientation_opposite_positive,
             orientation_opposite_negative,
             orientation_opposite_zero,
@@ -4991,8 +4811,6 @@ where
         tracing::debug!(
             boundary_facets = boundary_facets_count,
             visible_facets = visible_facets.len(),
-            visible_facets_strict,
-            visible_facets_weak,
             orientation_opposite_positive,
             orientation_opposite_negative,
             orientation_opposite_zero,
@@ -5001,19 +4819,6 @@ where
             orientation_point_zero,
             mixed_orientation,
             "find_visible_boundary_facets: boundary facet orientation consistency"
-        );
-        tracing::debug!(
-            boundary_facets = boundary_facets_count,
-            visible_facets = visible_facets.len(),
-            visible_facets_strict,
-            visible_facets_weak,
-            orientation_opposite_positive,
-            orientation_opposite_negative,
-            orientation_opposite_zero,
-            orientation_point_positive,
-            orientation_point_negative,
-            orientation_point_zero,
-            "find_visible_boundary_facets: orientation summary"
         );
     }
 
@@ -5031,7 +4836,6 @@ mod tests {
     use crate::core::algorithms::locate::InternalInconsistencySite;
     use crate::core::test_support::{single_simplex_tds, tds_from_specs};
     use crate::core::vertex::Vertex;
-    use crate::geometry::kernel::{AdaptiveKernel, FastKernel};
     use crate::topology::characteristics::euler::TopologyClassification;
     use crate::topology::traits::topological_space::TopologyKind;
     use crate::triangulation::validation::TopologyGuarantee;
@@ -7359,18 +7163,14 @@ mod tests {
         exterior[D - 1] = -1.0;
         let point = Point::try_new(exterior).unwrap();
 
-        for visible in [
-            find_visible_boundary_facets(&tds, &FastKernel::<f64>::new(), &point).unwrap(),
-            find_visible_boundary_facets(&tds, &AdaptiveKernel::<f64>::new(), &point).unwrap(),
-        ] {
-            // Only the facet in x[D-1] = 0 faces the exterior point. The other
-            // coordinate-plane facets are coplanar, not full-dimensional cones.
-            assert_eq!(visible.len(), 1);
-            let facet = visible[0];
-            let simplex = tds.simplex(facet.simplex_key()).unwrap();
-            let opposite = simplex.vertices()[usize::from(facet.facet_index())];
-            assert_eq!(tds.vertex(opposite).unwrap().uuid(), vertices[D].uuid());
-        }
+        let visible = find_visible_boundary_facets(&tds, &point).unwrap();
+        // Only the facet in x[D-1] = 0 faces the exterior point. The other
+        // coordinate-plane facets cannot support full-dimensional cones.
+        assert_eq!(visible.len(), 1);
+        let facet = visible[0];
+        let simplex = tds.simplex(facet.simplex_key()).unwrap();
+        let opposite = simplex.vertices()[usize::from(facet.facet_index())];
+        assert_eq!(tds.vertex(opposite).unwrap().uuid(), vertices[D].uuid());
     }
 
     macro_rules! hull_visibility_coplanar_tests {
@@ -7388,6 +7188,20 @@ mod tests {
     hull_visibility_coplanar_tests!(3);
     hull_visibility_coplanar_tests!(4);
     hull_visibility_coplanar_tests!(5);
+    hull_visibility_coplanar_tests!(6);
+
+    #[test]
+    fn hull_visibility_excludes_degenerate_source_simplex() {
+        // A TDS alone does not certify a nonzero area for the source triangle.
+        let tds = single_simplex_tds(&[
+            vertex![0.0, 0.0].unwrap(),
+            vertex![1.0, 0.0].unwrap(),
+            vertex![2.0, 0.0].unwrap(),
+        ]);
+        let query = Point::try_new([0.5, 1.0]).unwrap();
+        let visible = find_visible_boundary_facets(&tds, &query).unwrap();
+        assert_eq!(visible.as_slice(), []);
+    }
 
     #[test]
     fn test_extend_hull_adds_simplices_for_exterior_vertex() {
@@ -7399,13 +7213,12 @@ mod tests {
         let mut dt = single_simplex_tds(&vertices);
         let tds = &mut dt;
 
-        let kernel = FastKernel::<f64>::new();
         let p = Point::try_new([2.0, 2.0]).expect("finite point coordinates");
         let new_vkey = tds
             .insert_vertex_with_mapping(vertex!([2.0, 2.0]).unwrap())
             .unwrap();
 
-        let new_simplices = extend_hull(tds, &kernel, new_vkey, &p).unwrap();
+        let new_simplices = extend_hull(tds, new_vkey, &p).unwrap();
         assert!(!new_simplices.is_empty());
         assert!(tds.is_valid().is_ok());
     }
@@ -7420,13 +7233,12 @@ mod tests {
         let mut dt = single_simplex_tds(&vertices);
         let tds = &mut dt;
 
-        let kernel = FastKernel::<f64>::new();
         let p = Point::try_new([0.25, 0.25]).expect("finite point coordinates"); // inside
         let new_vkey = tds
             .insert_vertex_with_mapping(vertex!([0.25, 0.25]).unwrap())
             .unwrap();
 
-        let err = extend_hull(tds, &kernel, new_vkey, &p).unwrap_err();
+        let err = extend_hull(tds, new_vkey, &p).unwrap_err();
         assert_matches!(
             err,
             InsertionError::HullExtension {
@@ -7556,10 +7368,9 @@ mod tests {
             vertex!([0.0, 1.0]).unwrap(),
         ];
         let dt = single_simplex_tds(&vertices);
-        let kernel = FastKernel::<f64>::new();
         let point = Point::try_new([0.2, 0.2]).expect("finite point coordinates"); // inside simplex
 
-        let visible = find_visible_boundary_facets(&dt, &kernel, &point).unwrap();
+        let visible = find_visible_boundary_facets(&dt, &point).unwrap();
         assert_eq!(visible.as_slice(), []);
     }
 
@@ -7571,10 +7382,9 @@ mod tests {
             vertex!([0.0, 1.0]).unwrap(),
         ];
         let dt = single_simplex_tds(&vertices);
-        let kernel = FastKernel::<f64>::new();
         let point = Point::try_new([3.0, 3.0]).expect("finite point coordinates"); // clearly outside
 
-        let visible = find_visible_boundary_facets(&dt, &kernel, &point).unwrap();
+        let visible = find_visible_boundary_facets(&dt, &point).unwrap();
         assert_ne!(visible.as_slice(), []);
         assert!(visible.len() <= 3);
     }

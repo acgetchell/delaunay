@@ -279,7 +279,7 @@ operations abort on error so a failed path cannot silently publish a fast result
 | `traversal.rs` | Neighbor and element traversal | Original profiling scales | Filter explicitly | Manual only |
 | `validation_components.rs` | Validation layer costs | Ordinary/adversarial 2D–5D | Filter explicitly | Manual only |
 | `circumsphere_queries.rs` | Batched circumsphere queries | 3D 1k/10k/30k | Filter explicitly | Manual only |
-| `hull_queries.rs` | Boundary and hull extraction | 3D 10k | Filter explicitly | Manual only |
+| `hull_queries.rs` | Boundary and hull extraction, snapshot certification | 3D 10k and small 2D–6D fixtures | Filter explicitly | Manual only |
 | `insertion_rollback.rs` | Rejected public insertion and rollback | 3D conflict predicate, 16 and 128 vertices | <1 min | Insertion rollback tuning |
 | `realization_validation.rs` | Level 4 validation and periodic Level 5 reports | Realistic/near-degenerate 2D-5D; periodic T^2 | ~1-5 min | Validation tuning |
 | `delete_vertex.rs` | Vertex deletion and rollback cost | 2D/3D seeded cases; 4D/5D inverse-k1; 2D-5D rollback | ~1-5 min | Vertex deletion |
@@ -642,12 +642,18 @@ construction, RSS, traversal and validation cover 2D–5D. Existing
 `realization_validation`, `allocation_hot_paths`, `locate` and
 `ci_performance_suite` keep their distinct smaller inputs and API contracts.
 
+The separate `hull_snapshot` group times copying and certifying the hull of a
+validated triangulation. Its seeded 2D–6D fixtures contain 100, 40, 20, 12 and
+9 vertices respectively. Setup checks boundary counts and facet sizes outside
+the timed loop. Use this group to compare facet storage across dimensions.
+
 ```bash
 cargo bench --profile perf --bench construction_scaling -- "construction/3D"
 cargo bench --profile perf --bench traversal -- "queries/neighbors/2D/1000v"
 cargo bench --profile perf --bench validation_components -- "validation_components_2d"
 cargo bench --profile perf --bench circumsphere_queries -- "query_latency"
 cargo bench --profile perf --bench hull_queries -- "boundary_facets"
+cargo bench --profile perf --bench hull_queries -- "hull_snapshot"
 cargo bench --profile perf --bench memory_footprint --features count-allocations -- "memory_profiling/memory_usage_2d/1000"
 ```
 

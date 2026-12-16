@@ -6,7 +6,7 @@
 
 use ciborium::Value as CborValue;
 use delaunay::flips::{BistellarFlips, FlipError, SimplexKey};
-use delaunay::geometry::kernel::{AdaptiveKernel, ExactPredicates};
+use delaunay::geometry::kernel::{AdaptiveKernel, ExactPredicates, FastKernel, Kernel};
 use delaunay::prelude::checkpoint::{
     DelaunayCheckpoint, DelaunayCheckpointLoadError, DelaunayCheckpointV1,
 };
@@ -598,6 +598,85 @@ coplanar_hull_regression_tests!(2);
 coplanar_hull_regression_tests!(3);
 coplanar_hull_regression_tests!(4);
 coplanar_hull_regression_tests!(5);
+
+/// Moving one coordinate of an interior facet point by one representable step
+/// changes the exact sign even when summing the coordinates rounds back to scale.
+fn assert_exact_hull_visibility<K: Kernel<D, Scalar = f64>, const D: usize>(kernel: &K) {
+    for scale in [2.0_f64.powi(-20), 1.0, 2.0_f64.powi(20)] {
+        let mut vertices = vec![vertex!([0.0; D]).unwrap()];
+        for axis in 0..D {
+            let mut coords = [0.0; D];
+            coords[axis] = scale;
+            vertices.push(vertex!(coords).unwrap());
+        }
+        let simplices = [(0..=D).collect::<Vec<_>>()];
+        let tds = TdsBuilder::new(&vertices, &simplices).build().unwrap();
+        let tri = TriangulationBuilder::new(tds, kernel.clone())
+            .canonicalizing()
+            .build()
+            .unwrap();
+        tri.validate_realization().unwrap();
+        let hull = ConvexHull::try_from_triangulation(&tri).unwrap();
+
+        // The sloping facet has equation sum(x_i) = scale. All terms are
+        // dyadic and positive, so none of the coordinate planes is visible.
+        let mut on = [scale / 8.0; D];
+        on[D - 1] = scale;
+        for _ in 1..D {
+            on[D - 1] -= scale / 8.0;
+        }
+        let mut inside = on;
+        inside[0] = on[0].next_down();
+        let mut outside = on;
+        outside[0] = on[0].next_up();
+        for coords in [inside, on] {
+            let point = Point::try_new(coords).unwrap();
+            assert!(hull.find_visible_facets(&point).unwrap().is_empty());
+            assert!(!hull.is_point_outside(&point).unwrap());
+        }
+
+        // Also exercise a coplanar horizon. Only the facet opposite the
+        // last basis vertex may be coned to this second exterior point.
+        let mut horizon = [0.0; D];
+        horizon[D - 1] = -scale;
+        for (coords, opposite) in [(outside, 0), (horizon, D)] {
+            let apex = vertex!(coords).unwrap();
+            let visible = hull.find_visible_facets(apex.point()).unwrap();
+            assert_eq!(visible.len(), 1);
+            assert_eq!(visible[0].vertices().len(), D);
+            let hidden = vertices[opposite].uuid();
+            assert!(visible[0].vertices().all(|v| v.uuid() != hidden));
+            let mut extended = tri.clone();
+            let key = extended.insert_vertex(apex).unwrap();
+            extended.validate_realization().unwrap();
+            assert_eq!(extended.number_of_simplices(), 2);
+            let inserted = extended.vertex(key).unwrap().point();
+            assert_eq!(
+                inserted.coords().map(f64::to_bits),
+                coords.map(f64::to_bits)
+            );
+        }
+    }
+}
+
+macro_rules! exact_hull_tests {
+    ($dim:literal) => {
+        pastey::paste! {
+            #[test]
+            fn [<regression_exact_hull_visibility_ $dim d>]() {
+                assert_exact_hull_visibility::<_, $dim>(&FastKernel::<f64>::new());
+                assert_exact_hull_visibility::<_, $dim>(&RobustKernel::<f64>::new());
+                assert_exact_hull_visibility::<_, $dim>(&AdaptiveKernel::<f64>::new());
+            }
+        }
+    };
+}
+
+exact_hull_tests!(2);
+exact_hull_tests!(3);
+exact_hull_tests!(4);
+exact_hull_tests!(5);
+exact_hull_tests!(6);
 
 /// Compares geometric connectivity to fixture indices without relying on UUID ordering.
 fn simplex_indices_4d(

@@ -482,12 +482,12 @@ fn exact_circumcenter_from_points<const D: usize>(
             BigRational::from_float(coordinate).expect("validated Point coordinates are finite")
         })
     });
-    let exact = exact_circumcenter_from_coordinates(&reference, others)?;
+    let (exact, offset) = exact_circumsphere_from_coordinates(&reference, others)?;
     let center = Point::try_new(exact.to_rounded_f64()?.into_array())?;
-    let coordinates = exact.into_array();
-    let offset =
-        RationalVector::<D>::try_from_fn(|i| &coordinates[i] - &reference[i])?.to_rounded_f64();
-    Ok(CircumsphereSolution { center, offset })
+    Ok(CircumsphereSolution {
+        center,
+        offset: offset.to_rounded_f64(),
+    })
 }
 
 /// Exact circumcenter shared by binary64 simplices and periodic covering charts.
@@ -496,6 +496,16 @@ pub(crate) fn exact_circumcenter_from_coordinates<const D: usize>(
     reference: &[BigRational; D],
     others: impl Iterator<Item = [BigRational; D]>,
 ) -> Result<RationalVector<D>, LaError> {
+    Ok(exact_circumsphere_from_coordinates(reference, others)?.0)
+}
+
+/// The system solves for twice the displacement from the reference vertex.
+/// Keep that displacement before translating the center so we avoid a second
+/// rational subtraction and preserve offsets lost when the center rounds.
+fn exact_circumsphere_from_coordinates<const D: usize>(
+    reference: &[BigRational; D],
+    others: impl Iterator<Item = [BigRational; D]>,
+) -> Result<(RationalVector<D>, [BigRational; D]), LaError> {
     let zero = BigRational::from_float(0.0_f64).expect("zero is finite");
     let half = BigRational::from_float(0.5_f64).expect("one half is finite");
     let mut matrix = RationalMatrix::<D>::zero();
@@ -509,11 +519,12 @@ pub(crate) fn exact_circumcenter_from_coordinates<const D: usize>(
         }
     }
 
-    let solution = matrix.solve(&RationalVector::try_new(rhs)?)?.into_array();
-    let center = RationalVector::<D>::try_from_fn(|index| {
-        reference[index].clone() + half.clone() * solution[index].clone()
-    })?;
-    Ok(center)
+    let mut offset = matrix.solve(&RationalVector::try_new(rhs)?)?.into_array();
+    for coordinate in &mut offset {
+        *coordinate *= &half;
+    }
+    let center = RationalVector::<D>::try_from_fn(|i| &reference[i] + &offset[i])?;
+    Ok((center, offset))
 }
 
 /// Calculate the circumradius of a set of points forming a simplex.
@@ -648,6 +659,49 @@ mod tests {
                 InSphere::INSIDE
             );
         }
+    }
+
+    #[test]
+    fn exact_fallback_preserves_offset_when_absolute_center_rounds() {
+        let origin = 2.0_f64.powi(53);
+        let point = |x, y| Point::try_new([origin + x, y]).unwrap();
+        // Squaring the short leg underflows. The exact center of this right
+        // triangle is the hypotenuse midpoint, 33 units from the origin in x.
+        let points = [point(0.0, 0.0), point(66.0, 0.0), point(0.0, 1.0e-200)];
+        assert_eq!(points[2].coords()[1].powi(2), 0.0);
+        assert_eq!(circumcenter(&points).unwrap(), point(32.0, 5.0e-201));
+        assert_relative_eq!(circumradius(&points).unwrap(), 33.0);
+        // Using the rounded center would put this point on the boundary.
+        assert_eq!(
+            insphere_distance(&points, point(64.0, 0.0)).unwrap(),
+            InSphere::INSIDE
+        );
+    }
+
+    #[test]
+    fn exact_center_can_be_finite_when_its_offset_is_unrepresentable() {
+        let x = 1.6e308;
+        let points = [
+            Point::try_new([-x, 0.0]).unwrap(),
+            Point::try_new([-x / 2.0, x]).unwrap(),
+            Point::try_new([-x / 2.0, -x]).unwrap(),
+        ];
+        // Symmetry gives y = 0. Equating squared distances gives x/4 for
+        // the center coordinate, so the first displacement is 5x/4.
+        assert_eq!(
+            circumcenter(&points).unwrap(),
+            Point::try_new([x / 4.0, 0.0]).unwrap()
+        );
+        assert_matches!(
+            circumradius(&points),
+            Err(CircumcenterError::LinearAlgebraFailure {
+                source: LaError::Unrepresentable {
+                    index: Some(0),
+                    reason: UnrepresentableReason::NotFinite,
+                    ..
+                },
+            })
+        );
     }
 
     /// Known lengths exercise the geometry boundary independently of the backend norm.
