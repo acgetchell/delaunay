@@ -318,33 +318,58 @@ def test_upload_requires_a_receipt_from_the_published_github_event() -> None:
 
 
 @pytest.mark.parametrize("case", ["uploaded", "retried", "lost-response", "different-receipt", "absent"])
-def test_original_event_receipt_retention(tmp_path: Path, case: str) -> None:
+def test_original_event_receipt_retention(tmp_path: Path, case: str, native_console_scripts: Callable[[Path, str, dict[str, str]], Path]) -> None:
     """Only a successful upload or identical bytes from the original run count as retained."""
     workflow = yaml.safe_load((WORKFLOW.parent / "verify-release.yml").read_bytes())
     step = workflow["jobs"]["published-release"]["steps"][-1]
-    original = tmp_path / "published-release.json"
+    directory = tmp_path / "runner temporary files"
+    directory.mkdir()
+    original = directory / "published-release.json"
     original.write_bytes(b'{"release_id":42,"attempt":"1"}\n')
-    if case in {"lost-response", "different-receipt"}:
-        retained = tmp_path / "retained-receipt"
-        retained.mkdir()
-        (retained / original.name).write_bytes(original.read_bytes() if case == "lost-response" else b"other")
-    provider = """gh() {
-        [[ "$CASE" != uploaded && "$CASE" != retried ]] || return 91
-        [[ "$*" == "run download 123 --repo acgetchell/delaunay --name published-release-123-1 --dir $RUNNER_TEMP/retained-receipt" ]] || return 92
-        [[ "$CASE" != absent ]] || return 93
-    }
-"""
+    retained = directory / "retained-receipt"
+    request = ["run", "download", "123", "--repo", "acgetchell/delaunay", "--name", "published-release-123-1", "--dir", retained.as_posix()]
+    scripts = native_console_scripts(
+        tmp_path / "tools",
+        """import json, os, sys
+from pathlib import Path
+
+def download() -> int:
+    args = sys.argv[1:]
+    Path("request.json").write_text(json.dumps(args), encoding="utf-8")
+    if args != json.loads(os.environ["EXPECTED_REQUEST"]):
+        return 92
+    if os.environ["CASE"] == "absent":
+        return 93
+    destination = Path(args[-1])
+    destination.mkdir()
+    original = Path(os.environ["RUNNER_TEMP"]) / "published-release.json"
+    (destination / original.name).write_bytes(original.read_bytes() if os.environ["CASE"] == "lost-response" else b"other")
+    return 0
+""",
+        {"gh": "download"},
+    )
     env = os.environ | {
+        "PATH": f"{scripts}{os.pathsep}{os.environ['PATH']}",
+        "EXPECTED_REQUEST": json.dumps(request),
         "CASE": case,
         "GITHUB_RUN_ID": "123",
         "GITHUB_RUN_ATTEMPT": "1",
         "GITHUB_REPOSITORY": "acgetchell/delaunay",
-        "RUNNER_TEMP": tmp_path.as_posix(),
+        "RUNNER_TEMP": directory.as_posix(),
         "UPLOAD": "success" if case == "uploaded" else "failure",
         "RETRY": {"uploaded": "skipped", "retried": "success"}.get(case, "failure"),
     }
-    result = run_command("bash", ["-euc", provider + step["run"]], cwd=tmp_path, env=env, check=False)
+    result = run_command("bash", ["-euc", step["run"]], cwd=tmp_path, env=env, check=False, timeout=30)
     assert result.returncode == {"different-receipt": 1, "absent": 93}.get(case, 0), result.stderr
+    log = tmp_path / "request.json"
+    if case in {"uploaded", "retried"}:
+        assert not log.exists()
+    else:
+        assert json.loads(log.read_text(encoding="utf-8")) == request
+    if case in {"lost-response", "different-receipt"}:
+        assert (retained / original.name).read_bytes() == (original.read_bytes() if case == "lost-response" else b"other")
+    else:
+        assert not retained.exists()
 
 
 @pytest.mark.parametrize("failure", ["none", "incomplete crate", "wrong checksum", "unpublished"])

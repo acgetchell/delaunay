@@ -73,6 +73,17 @@ def toolchain_state() -> ToolchainState:
     )
 
 
+@pytest.mark.parametrize("version", ["0.7.0-rc..1", "0.7.0-01", "0.7.0+build.", "v0.7.0"])
+def test_criterion_version_rejects_malformed_identifiers(version: str) -> None:
+    with pytest.raises(ValueError, match="criterion_version"):
+        replace(toolchain_state(), criterion_version=version)
+
+
+def test_criterion_version_combines_prerelease_and_build_metadata() -> None:
+    version = "0.7.0-rc.1+build.02"
+    assert replace(toolchain_state(), criterion_version=version).criterion_version == version
+
+
 def context(*, current: str = "v0.8.0", baseline: str = "v0.7.8") -> ArtifactContext:
     host = HostIdentity(status="recorded", cpu="Test CPU", operating_system="Test OS", architecture="test-arch")
     return ArtifactContext(

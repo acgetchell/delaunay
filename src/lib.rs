@@ -59,14 +59,14 @@
 //! | Build/validate/repair generic triangulations | `use delaunay::prelude::triangulation::*` |
 //! | Incremental insertion diagnostics and result types | `use delaunay::prelude::insertion::*` |
 //! | Post-construction vertex deletion errors and keys | `use delaunay::prelude::deletion::*` |
-//! | Topological operation outcomes, policies, and telemetry | `use delaunay::prelude::operations::*` |
+//! | Topological operation outcomes, repair decisions, and telemetry | `use delaunay::prelude::operations::*` |
 //! | Read-only queries, traversal, ridge views, simplex barycenters, convex hull | `use delaunay::prelude::query::*` |
 //! | Point location and conflict-region algorithms | `use delaunay::prelude::algorithms::*` |
 //! | Geometry helpers, simplex realizations, coordinate ranges, predicates, points | `use delaunay::prelude::geometry::*` |
 //! | Random points / triangulations for examples and tests | `use delaunay::prelude::generators::*` |
 //! | Hilbert ordering and quantization utilities | `use delaunay::prelude::ordering::*` |
 //! | Unified Pachner move workflow | `use delaunay::prelude::pachner::*` |
-//! | Delaunay repair and flip-based Level 5 validation | `use delaunay::prelude::repair::*` |
+//! | Delaunay repair, policies (`DelaunayRepairPolicy`), and flip-based Level 5 validation | `use delaunay::prelude::repair::*` |
 //! | Levels 1–4 to Level 5 Delaunay conversion | `use delaunay::prelude::delaunayize::*` |
 //! | Construction telemetry diagnostics | `use delaunay::prelude::diagnostics::*` |
 //! | Export stable mesh and visualization primitives | `use delaunay::prelude::export::*` |
@@ -446,11 +446,12 @@
 //! - **Transactional mutations**: Construction and incremental operations are designed to be
 //!   all-or-nothing. If an operation returns `Err(_)`, the triangulation is rolled back to its
 //!   previous state.
-//! - **Duplicate detection**: Near-duplicate coordinates are rejected using a scale-aware
-//!   Euclidean tolerance based on nearby geometry and floating-point resolution, returning
-//!   [`InsertionError::DuplicateCoordinates`].
-//!   Duplicate UUIDs return
-//!   [`InsertionError::DuplicateUuid`].
+//! - **Duplicate detection**: Strict incremental insertion reports
+//!   [`InsertionError::DuplicateCoordinates`] for near duplicates under a scale-aware
+//!   tolerance and [`InsertionError::DuplicateUuid`] for repeated vertex IDs.
+//!   Best-effort insertion and batch construction can skip inputs. Batch preprocessing
+//!   can also deduplicate coordinates. Compare input and output IDs when every
+//!   vertex and payload must be retained.
 //! - **Explicit verification**: Use `dt.validate()` for cumulative verification (Levels 1–5), or
 //!   `dt.is_valid_delaunay()` for Level 5 only.
 
@@ -619,7 +620,6 @@ mod core {
                 TdsRollbackTransaction, TdsRollbackWindow, TopologyOwnerId, VertexKey,
             };
             use crate::core::traits::data_type::DataType;
-            use crate::core::util::stable_hash_u64_slice;
             use crate::core::vertex::Vertex;
             use crate::geometry::kernel::{Kernel, RobustKernel};
             use crate::geometry::point::Point;
@@ -704,14 +704,13 @@ mod core {
                 should_emit_postcondition_facet_debug, should_emit_ridge_debug,
             };
             use self::support::{
-                EuclideanPointCache, align_periodic_offset, build_flip_topology_index,
-                collect_simplices_around_ridge, facet_vertices_from_simplex,
-                flip_would_create_nonmanifold_facets_any, flip_would_duplicate_simplex_any,
-                lift_vertex_point, matching_source_simplex, missing_opposite_for_simplex,
-                periodic_offset_lifted_into_simplex, periodic_offsets_or_zero_frame,
-                removed_simplex_frame, ridge_vertices_from_simplex, simplex_extras_for_ridge,
-                validate_periodic_offset_len, vertex_point, vertex_point_lifted_into_simplex,
-                vertices_to_points, vertices_to_points_with_optional_lift,
+                EuclideanPointCache, align_periodic_offset, collect_simplices_around_ridge,
+                facet_vertices_from_simplex, lift_vertex_point, matching_source_simplex,
+                missing_opposite_for_simplex, periodic_offset_lifted_into_simplex,
+                periodic_offsets_or_zero_frame, removed_simplex_frame, ridge_vertices_from_simplex,
+                simplex_extras_for_ridge, validate_periodic_offset_len, vertex_point,
+                vertex_point_lifted_into_simplex, vertices_to_points,
+                vertices_to_points_with_optional_lift,
             };
         }
         /// Shared cavity-based insertion primitives and failure types.
@@ -1918,7 +1917,9 @@ pub mod prelude {
         pub use crate::{DeleteVertexError, TriangulationRepairOperation};
     }
 
-    /// Topological operation outcomes, policies, and lightweight telemetry.
+    /// Topological operation outcomes, repair decisions, and lightweight telemetry.
+    ///
+    /// Import [`DelaunayRepairPolicy`] from `delaunay::prelude::repair`.
     ///
     /// This prelude intentionally overlaps [`prelude::insertion`](crate::prelude::insertion)
     /// for insertion result types: `insertion` groups the complete insertion

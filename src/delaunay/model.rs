@@ -47,8 +47,9 @@ impl EuclideanDelaunayReportDomain {
 ///
 /// The triangulation satisfies **structural validity** (all TDS invariants) and
 /// uses **flip-based repairs** to restore the local Delaunay property after insertion.
-/// By default, k=2/k=3 bistellar flip queues run automatically after each successful
-/// insertion (see [`DelaunayRepairPolicy`](crate::DelaunayRepairPolicy)).
+/// The insertion outcome and [`DelaunayRepairPolicy`](crate::DelaunayRepairPolicy)
+/// determine whether to run the flip queues. When repair is disabled,
+/// insertion still checks the Delaunay property.
 ///
 /// For applications requiring explicit verification, you can still call
 /// [`is_valid_delaunay`](Self::is_valid_delaunay) (Level 5) or [`validate`](Self::validate) (Levels 1–5).
@@ -62,7 +63,8 @@ impl EuclideanDelaunayReportDomain {
 ///
 /// Uses efficient incremental cavity-based insertion algorithm:
 /// - ✅ Point location (facet walking) - [`locate`]
-/// - ✅ Conflict region computation (full scan) - [`Self::find_conflict_region`]
+/// - ✅ Seeded conflict traversal for interior insertions. The separate
+///   [`Self::find_conflict_region`] query also scans for disconnected conflicts.
 /// - ✅ Owner-bound cavity extraction - [`ConflictRegion::boundary`](crate::query::ConflictRegion::boundary)
 /// - ✅ Local neighbor wiring after cavity replacement
 /// - ✅ Hull extension for outside points

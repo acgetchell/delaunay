@@ -73,6 +73,7 @@ _coverage_base_args := '''--ignore-filename-regex '(^|/)(benches|examples)/' \
 _feature_unit_filter := '''test(core::util::measurement::)
   | test(bench_fixtures::)
   | test(test_verify_conflict_region_completeness_)
+  | test(number_of_missed_simplices_counts_disconnected_conflict)
   | test(debug_print_first_delaunay_violation_handles_violations)
   | test(periodic_debug_report_preserves_the_periodic_image_witness)
   | test(tests::basic_alloc_counting)
@@ -394,7 +395,7 @@ github-actions-check: action-allowlist action-pin-check action-lint zizmor
 # Check JSON files parse cleanly.
 [group('validation')]
 json-check: _ensure-jq
-    {{ rrt }} files run --include '*.json' --batch-size 1 -- jq empty
+    {{ rrt }} files run --include '*.json' --batch-size 1 -- jq --slurp 'if length == 1 then empty else error("expected one JSON document") end'
 
 # Format the root and helper justfiles.
 [group('validation')]
@@ -1142,6 +1143,11 @@ test-cli: _ensure-nextest
 test-diagnostics: _ensure-nextest
     {{ managed }} cargo nextest run --profile ci --test circumsphere_debug_tools --features diagnostics -- --nocapture
 
+# Verify the opt-in diagnostics exports without repeating default integrations.
+[group('tests and coverage')]
+test-diagnostics-prelude: _ensure-nextest
+    {{ managed }} cargo nextest run --release --profile ci --test prelude_exports --features diagnostics -E 'test(=diagnostics_prelude_covers_opt_in_helpers)'
+
 # Run Rust doctests in the release profile.
 [group('tests and coverage')]
 test-doc:
@@ -1152,10 +1158,11 @@ test-doc:
 test-doc-features:
     {{ managed }} cargo test --doc --release --features diagnostics,count-allocations,bench measure_with_result
     {{ managed }} cargo test --doc --release --features diagnostics,count-allocations,bench debug_print_first_delaunay_violation
+    {{ managed }} cargo test --doc --release --features diagnostics,count-allocations,bench number_of_missed_simplices
 
-# Run feature-only library tests, doctests, and public allocation integrations.
+# Run feature-only library tests, doctests, and allocation and diagnostics integrations.
 [group('tests and coverage')]
-test-features: test-unit-features test-doc-features test-allocation
+test-features: test-unit-features test-doc-features test-allocation test-diagnostics-prelude
 
 # Run default integration tests in release mode under the normal 10-second budget.
 # Narrow test-specific overrides grant headroom to boundary-running cases.
@@ -1343,7 +1350,7 @@ validation-doc-figures-check: _ensure-uv notebook-cli
     set -euo pipefail
     check_root="target/docs/validation-figure-check"
     generated_dir="target/notebooks/01_validation/validation_figures"
-    rm -rf "$check_root"
+    rm -rf "$check_root" "$generated_dir"
     unset DELAUNAY_VALIDATION_DOC_FIGURE_DIR
     DELAUNAY_BINARY="{{ perf_delaunay_binary }}" just notebook-execute notebooks/01_validation.ipynb "$check_root/notebook"
     uv run --locked --group notebooks python -m notebook_validation_rendering "$generated_dir" docs/assets/validation

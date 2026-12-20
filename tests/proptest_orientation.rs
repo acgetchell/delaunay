@@ -21,7 +21,7 @@ use delaunay::prelude::construction::{
 };
 use delaunay::prelude::geometry::*;
 use delaunay::prelude::insertion::InsertionOutcome;
-use delaunay::prelude::tds::{Tds, TdsError};
+use delaunay::prelude::tds::Tds;
 use delaunay::vertices_from_points;
 use full_dimensional_vertices::full_dimensional_vertices;
 use proptest::prelude::*;
@@ -123,35 +123,15 @@ macro_rules! gen_orientation_construction_and_tamper_props {
                                 $dim,
                             ))
                         })?;
-                        match serde_json::from_str::<Tds<(), (), $dim>>(&tampered_json) {
-                            Ok(tampered_tds) => {
-                                prop_assert!(
-                                    !tampered_tds.is_coherently_oriented(),
-                                    "{}D: tampered triangulation should not remain coherently oriented",
-                                    $dim
-                                );
-                                prop_assert!(
-                                    matches!(
-                                        tampered_tds.is_valid(),
-                                        Err(
-                                            TdsError::OrientationViolation { .. }
-                                                | TdsError::InvalidNeighbors { .. }
-                                        )
-                                    ),
-                                    "{}D: tampered triangulation should fail structural TDS validation",
-                                    $dim
-                                );
-                            }
-                            Err(error) => {
-                                let message = error.to_string();
-                                prop_assert!(
-                                    message.contains("Orientation invariant violated")
-                                        || message.contains("Invalid neighbor relationships"),
-                                    "{}D: tampered triangulation should be rejected by structural TDS validation, got {error}",
-                                    $dim
-                                );
-                            }
-                        }
+                        let error = serde_json::from_str::<Tds<(), (), $dim>>(&tampered_json)
+                            .expect_err("deserialization must reject the tampered TDS");
+                        let message = error.to_string();
+                        prop_assert!(
+                            error.is_data() && (message.contains("Orientation invariant violated")
+                                || message.contains("Invalid neighbor relationships")),
+                            "{}D: expected structural rejection during restoration, got {error}",
+                            $dim
+                        );
                 }
             }
         }

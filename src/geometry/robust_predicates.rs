@@ -152,6 +152,9 @@ pub enum InsphereConsistencyError {
 /// arithmetic in D=4–6. Bareiss elimination takes O(D³) arithmetic operations,
 /// whose arbitrary-precision cost depends on the input values.
 ///
+/// For the filtered-exact strategy, see [Shewchuk, 1 in REFERENCES.md](https://github.com/acgetchell/delaunay/blob/main/REFERENCES.md#robust-geometric-predicates).
+/// For fraction-free elimination in the exact backend, see [Bareiss, 6 in REFERENCES.md](https://github.com/acgetchell/delaunay/blob/main/REFERENCES.md#exact-determinant-sign-computation).
+///
 /// # Examples
 ///
 /// ```rust
@@ -1431,10 +1434,13 @@ mod tests {
         let too_few_2d = vec![Point::try_new([0.0, 0.0]).expect("finite point coordinates")];
         let insphere_2d_err = robust_insphere(&too_few_2d, &test_2d);
         let orientation_2d_err = robust_orientation(&too_few_2d);
-        assert!(
-            insphere_2d_err.is_err() || orientation_2d_err.is_err(),
-            "2D should fail with 1 point"
-        );
+        let expected = CoordinateConversionError::InvalidSimplexPointCount {
+            actual: 1,
+            expected: 3,
+            dimension: 2,
+        };
+        assert_eq!(insphere_2d_err.unwrap_err(), expected);
+        assert_eq!(orientation_2d_err.unwrap_err(), expected);
 
         // 3D error case - too few points
         let too_few_3d = vec![
@@ -1443,10 +1449,13 @@ mod tests {
         ];
         let insphere_3d_err = robust_insphere(&too_few_3d, &test_3d);
         let orientation_3d_err = robust_orientation(&too_few_3d);
-        assert!(
-            insphere_3d_err.is_err() || orientation_3d_err.is_err(),
-            "3D should fail with 2 points"
-        );
+        let expected = CoordinateConversionError::InvalidSimplexPointCount {
+            actual: 2,
+            expected: 4,
+            dimension: 3,
+        };
+        assert_eq!(insphere_3d_err.unwrap_err(), expected);
+        assert_eq!(orientation_3d_err.unwrap_err(), expected);
 
         // 4D error case - too few points
         let too_few_4d = vec![

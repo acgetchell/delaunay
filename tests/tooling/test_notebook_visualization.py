@@ -498,6 +498,16 @@ def test_load_visualization_3d_accepts_nonperiodic_schema_versions(tmp_path: Pat
     assert len(artifact.boundary_faces) == 4
 
 
+@pytest.mark.parametrize("kind", ["toroidal", "unknown", 3, [], None])
+def test_load_visualization_rejects_invalid_topology(tmp_path: Path, kind: object) -> None:
+    path = tmp_path / "visualization.json"
+    data = visualization_artifact()
+    data["metadata"]["topology_kind"] = kind
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError if isinstance(kind, str) else TypeError, match="topology_kind"):
+        load_visualization_3d(path)
+
+
 @pytest.mark.parametrize("schema_version", [1, 2])
 @pytest.mark.parametrize("periodic_evidence", ["topology", "offsets", "both"])
 def test_load_visualization_3d_rejects_periodic_geometry(tmp_path: Path, schema_version: int, periodic_evidence: str) -> None:
@@ -671,11 +681,12 @@ def test_load_spherical_hero_rejects_malformed_nested_shape(tmp_path: Path, fiel
         load_spherical_hero(path, expected_vertex_count=6)
 
 
-def test_load_spherical_hero_rejects_non_unit_vertex(tmp_path: Path) -> None:
+@pytest.mark.parametrize("point", [[2.0, 0.0, 0.0], [1e154, 1e154, 0.0]])
+def test_load_spherical_hero_rejects_non_unit_vertex(tmp_path: Path, point: list[float]) -> None:
     """Parsed hero vertices must retain the spherical scientific invariant."""
     path = tmp_path / "spherical.json"
     artifact = spherical_hero_artifact()
-    artifact["vertices"][0] = [2.0, 0.0, 0.0]
+    artifact["vertices"][0] = point
     write_spherical_hero(path, artifact)
 
     with pytest.raises(ValueError, match=r"vertices\[0\] must lie on the unit sphere"):

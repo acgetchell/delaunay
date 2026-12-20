@@ -831,7 +831,7 @@ fn apply_order<Item>(
 /// Compute the Hilbert curve index for a point in D-dimensional space.
 ///
 /// Internally, coordinates are quantized to an integer grid and then mapped to a
-/// single index using an iterative Gray-code based algorithm.
+/// single index with [Skilling's algorithm, 9 in REFERENCES.md](https://github.com/acgetchell/delaunay/blob/main/REFERENCES.md#spatial-ordering-and-hilbert-curves).
 ///
 /// # Errors
 ///

@@ -445,6 +445,9 @@ impl PachnerStressArtifacts {
         }
 
         if let Some(summary) = &summary_json {
+            // Resolve missing/.. before inspecting the leaf. Keep the final
+            // component intact so a symlink is still rejected as a destination.
+            summary.create_parent()?;
             summary.json_destination_permissions()?;
         }
         Ok(Self {

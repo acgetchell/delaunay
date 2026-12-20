@@ -18,7 +18,9 @@ use slotmap::SparseSecondaryMap;
 /// # Performance Benefits
 ///
 /// - **Memory efficient**: Only allocates for simplices with data (vs dense array)
-/// - **Type safe**: Can only use valid `SimplexKey` from the primary `SlotMap`
+/// - **Key type**: Accepts `SimplexKey`. Callers must keep the map paired with
+///   its original TDS and check that each simplex is still live there. A key
+///   from a different owner can address the same slot and generation.
 /// - **Cache friendly**: Better locality than separate `HashMap<SimplexKey, V>`
 /// - **`SlotMap` integration**: Designed specifically for this use case
 ///
@@ -68,7 +70,9 @@ pub type SimplexSecondaryMap<V> = SparseSecondaryMap<SimplexKey, V>;
 /// # Performance Benefits
 ///
 /// - **Memory efficient**: Only allocates for vertices with data (vs dense array)
-/// - **Type safe**: Can only use valid `VertexKey` from the primary `SlotMap`
+/// - **Key type**: Accepts `VertexKey`. Callers must keep the map paired with
+///   its original TDS and check that each vertex is still live there. A key
+///   from a different owner can address the same slot and generation.
 /// - **Cache friendly**: Better locality than separate `HashMap<VertexKey, V>`
 /// - **`SlotMap` integration**: Designed specifically for this use case
 ///

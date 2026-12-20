@@ -116,6 +116,7 @@ def test_public_api_comparisons_are_not_repeated_on_main_push() -> None:
         ("validation_components", "validation_components_2d", "validation_components_2d"),
         ("circumsphere_queries", "", ""),
         ("hull_queries", "boundary_facets", "boundary_facets"),
+        ("hull_queries", "hull_snapshot", "hull_snapshot"),
         ("memory_footprint", "memory/2D", "memory/2D"),
     ],
 )
@@ -144,6 +145,8 @@ def test_profiling_executes_selected_suite_once(
     cargo.chmod(0o755)
     environment.update(settings)
     environment.update({"PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "ARGUMENTS": str(arguments)})
+    if selected_filter == "hull_snapshot":
+        environment["STUB_ID"] = "hull_snapshot/2d/100"
     run_command("bash", ["-euo", "pipefail", "-c", measure["run"]], cwd=tmp_path, env=environment, timeout=30)
     argv = arguments.read_text(encoding="utf-8").splitlines()
     assert argv.count("CALL") == 1

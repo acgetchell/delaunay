@@ -139,28 +139,28 @@ pub struct FlipRepairDelaunayRefinement {
 /// #     Delaunay(#[from] DelaunayTriangulationRefinementError<FastKernel<f64>, (), (), 2>),
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
-///     let vertices = [
-///         delaunay::vertex![0.0, 0.0]?,
-///         delaunay::vertex![1.0, 0.0]?,
-///         delaunay::vertex![0.0, 1.0]?,
-///     ];
-///     let tds = DelaunayTriangulationBuilder::new(&vertices)
-///         .build_triangulation()?
-///         .into_tds();
-///     let triangulation = TriangulationBuilder::new(tds, FastKernel::new())
-///         .topology_guarantee(TopologyGuarantee::PLManifold)
-///         .global_topology(GlobalTopology::Euclidean)
-///         .build()?;
-///     let reconstructed = DelaunayRefinementBuilder::new(triangulation)
-///         .build()?;
+/// let vertices = [
+///     delaunay::vertex![0.0, 0.0]?,
+///     delaunay::vertex![1.0, 0.0]?,
+///     delaunay::vertex![0.0, 1.0]?,
+/// ];
+/// let tds = DelaunayTriangulationBuilder::new(&vertices)
+///     .build_triangulation()?
+///     .into_tds();
+/// let triangulation = TriangulationBuilder::new(tds, FastKernel::new())
+///     .topology_guarantee(TopologyGuarantee::PLManifold)
+///     .global_topology(GlobalTopology::Euclidean)
+///     .build()?;
+/// let reconstructed = DelaunayRefinementBuilder::new(triangulation)
+///     .build()?;
 ///
-///     assert_eq!(
-///         reconstructed.topology_guarantee(),
-///         TopologyGuarantee::PLManifold
-///     );
-///     assert_eq!(reconstructed.global_topology(), GlobalTopology::Euclidean);
-///     Ok(())
-/// }
+/// assert_eq!(
+///     reconstructed.topology_guarantee(),
+///     TopologyGuarantee::PLManifold
+/// );
+/// assert_eq!(reconstructed.global_topology(), GlobalTopology::Euclidean);
+/// # Ok(())
+/// # }
 /// ```
 #[derive(Clone, Debug)]
 #[must_use = "call build to perform the selected refinement"]

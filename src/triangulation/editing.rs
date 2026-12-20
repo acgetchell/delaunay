@@ -312,6 +312,25 @@ mod tests {
     }
 
     #[test]
+    fn tiny_triangle_accepts_distinct_interior_vertex_without_a_hint() {
+        let s = 1.0e-30;
+        let vertices = [
+            vertex!([0.0, 0.0]).unwrap(),
+            vertex!([s, 0.0]).unwrap(),
+            vertex!([0.0, s]).unwrap(),
+        ];
+        let tds = TdsBuilder::new(&vertices, &[vec![0, 1, 2]])
+            .build()
+            .unwrap();
+        let mut tri = TriangulationBuilder::new(tds, RobustKernel::new())
+            .build()
+            .unwrap();
+        tri.insert_vertex(vertex!([s / 4.0; 2]).unwrap()).unwrap();
+        assert_eq!(tri.number_of_vertices(), 4);
+        tri.validate_realization().unwrap();
+    }
+
+    #[test]
     fn empty_owner_and_duplicate_insertion_fail_without_mutation() {
         let mut empty = TriangulationBuilder::new(Tds::<(), (), 2>::empty(), RobustKernel::new())
             .build()

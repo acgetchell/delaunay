@@ -1001,7 +1001,7 @@ where
             );
         }
     };
-    let applied = match apply_delaunay_flip_k3(tds, &context) {
+    let applied = match apply_delaunay_flip_k3(topology_model, tds, &context) {
         Ok(applied) => applied,
         Err(err) if let FlipError::InsertedSimplexAlreadyExists { .. } = &err => {
             diagnostics.record_inserted_simplex_skip(InsertedSimplexSkipSample {
@@ -1189,7 +1189,7 @@ where
             );
         }
     };
-    let applied = match apply_delaunay_flip_dynamic(tds, kind.k(), &context) {
+    let applied = match apply_delaunay_flip_dynamic(topology_model, tds, kind.k(), &context) {
         Ok(applied) => applied,
         Err(err) if let FlipError::InsertedSimplexAlreadyExists { .. } = &err => {
             diagnostics.record_inserted_simplex_skip(InsertedSimplexSkipSample {
@@ -1368,7 +1368,7 @@ where
             );
         }
     };
-    let applied = match apply_delaunay_flip_dynamic(tds, kind.k(), &context) {
+    let applied = match apply_delaunay_flip_dynamic(topology_model, tds, kind.k(), &context) {
         Ok(applied) => applied,
         Err(err) if let FlipError::InsertedSimplexAlreadyExists { .. } = &err => {
             diagnostics.record_inserted_simplex_skip(InsertedSimplexSkipSample {
@@ -1556,7 +1556,7 @@ where
             );
         }
     };
-    let applied = match apply_delaunay_flip_k2(tds, &context) {
+    let applied = match apply_delaunay_flip_k2(topology_model, tds, &context) {
         Ok(applied) => applied,
         Err(err) if let FlipError::InsertedSimplexAlreadyExists { .. } = &err => {
             diagnostics.record_inserted_simplex_skip(InsertedSimplexSkipSample {
@@ -2171,7 +2171,8 @@ mod tests {
 
         let facet = FacetHandle::from_validated(simplex_a, 4);
         let context = build_k2_flip_context(&tds, facet).unwrap();
-        let info = apply_bistellar_flip_raw(&mut tds, &context).unwrap();
+        let info = apply_bistellar_flip_raw(&GlobalTopology::Euclidean.model(), &mut tds, &context)
+            .unwrap();
 
         let kernel = AdaptiveKernel::<f64>::new();
         let seed_simplices: SimplexKeyBuffer = info.new_simplices.iter().copied().collect();
@@ -2234,7 +2235,8 @@ mod tests {
 
         let ridge = RidgeHandle::from_validated(c1, 4, 5);
         let context = build_k3_flip_context(&tds, ridge).unwrap();
-        let info = apply_bistellar_flip_raw(&mut tds, &context).unwrap();
+        let info = apply_bistellar_flip_raw(&GlobalTopology::Euclidean.model(), &mut tds, &context)
+            .unwrap();
 
         let kernel = AdaptiveKernel::<f64>::new();
         let seed_simplices: SimplexKeyBuffer = info.new_simplices.iter().copied().collect();

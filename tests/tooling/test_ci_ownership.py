@@ -24,8 +24,17 @@ NATIVE_STAGES = {
     "python-docs": {"python-check", "notebook-check", "python-fixture-lint", "_validation-doc-figures-check-if-canonical", "doc-package-check", "test-python"},
     "rust-builds": {"cargo-lock-check", "unused-deps", "clippy", "doc-check", "bench-compile", "examples"},
     "rust-integrations": {"test-integration"},
-    "rust-tests": {"test-unit", "test-cli", "test-doc", "test-unit-features", "test-doc-features", "test-allocation"},
+    "rust-tests": {"test-unit", "test-cli", "test-doc", "test-unit-features", "test-doc-features", "test-allocation", "test-diagnostics-prelude"},
 }
+
+
+@pytest.mark.parametrize("workflow", ["ci", "semgrep-sarif"])
+def test_release_evidence_runs_only_supersede_the_same_pull_request(workflow: str) -> None:
+    """Each main push keeps its own evidence run, including across manual dispatches."""
+    policy = yaml.safe_load((ROOT / f".github/workflows/{workflow}.yml").read_bytes())["concurrency"]
+    group = " ".join(policy["group"].split())
+    assert group.endswith("github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}")
+    assert policy["cancel-in-progress"] is True
 
 
 def test_remote_subsets_preserve_every_local_validator() -> None:

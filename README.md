@@ -433,7 +433,8 @@ Selection coverage:
 | Spherical | Bounded `S^2`/`S^3` construction through a separate builder. | Points must enclose the origin; general mutable integration is future work. |
 
 Caller-facing coordinates are finite `f64`. Built-in exact predicates and complete SoS tie-breaking
-support D ≤ 6; higher-dimensional robust fallbacks do not extend the `ExactPredicates` construction
+are available together for 1 ≤ D ≤ 6. In dimension zero, the in-sphere test has no coordinate to
+perturb. Higher-dimensional robust fallbacks do not extend the `ExactPredicates` construction
 contract. See the [Numerical Robustness Guide][exact predicates] for filter and fallback details.
 
 Point location currently requires Euclidean geometry. General `Triangulation` vertex insertion and

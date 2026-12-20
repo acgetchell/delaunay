@@ -392,30 +392,9 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// match `D + 1`, or if any vertex key referenced by `simplex` is not present
     /// in this TDS.
     ///
-    /// # Examples
-    ///
-    ///
-    /// See the unit tests for usage examples of this pub(crate) method.
+    /// Use keys obtained from this TDS. Matching slot numbers in another
+    /// owner cannot be distinguished from local keys.
     pub(crate) fn insert_simplex_with_mapping(
-        &mut self,
-        simplex: Simplex<V, D>,
-    ) -> Result<SimplexKey, TdsConstructionError> {
-        self.insert_simplex_with_mapping_impl(simplex, SimplexInsertionTopologyCheck::Checked)
-    }
-
-    /// Atomically inserts a simplex after checking vertex membership.
-    ///
-    /// Callers must obtain the keys from this TDS. Missing or stale keys fail
-    /// in every build mode, but matching slot numbers from another owner
-    /// cannot be distinguished from local keys.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TdsConstructionError::DuplicateUuid`] if a simplex with the same
-    /// UUID already exists, [`TdsConstructionError::ValidationError`] if the
-    /// arity is wrong, or [`TdsConstructionError::ValidationError`] if any
-    /// referenced vertex key is not present in this TDS.
-    pub(crate) fn insert_simplex_with_mapping_trusted_vertices(
         &mut self,
         simplex: Simplex<V, D>,
     ) -> Result<SimplexKey, TdsConstructionError> {
@@ -3995,29 +3974,6 @@ mod tests {
 
         let simplex = Simplex::try_new_with_data(vec![v0, v1, stale], None).unwrap();
         let err = tds.insert_simplex_with_mapping(simplex).unwrap_err();
-        assert_matches!(
-            err,
-            TdsConstructionError::ValidationError {
-                source: TdsError::VertexNotFound { .. }
-            }
-        );
-    }
-
-    #[test]
-    fn test_insert_simplex_with_mapping_trusted_vertices_rejects_missing_vertex() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let stale = VertexKey::from(KeyData::from_ffi(0xDEAD));
-
-        let simplex = Simplex::try_new_with_data(vec![v0, v1, stale], None).unwrap();
-        let err = tds
-            .insert_simplex_with_mapping_trusted_vertices(simplex)
-            .unwrap_err();
         assert_matches!(
             err,
             TdsConstructionError::ValidationError {

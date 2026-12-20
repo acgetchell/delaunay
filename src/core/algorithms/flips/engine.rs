@@ -5,17 +5,17 @@
 #[cfg(debug_assertions)]
 use super::FlipOrientationCheckStage;
 use super::{
-    AppliedFlip, BistellarFlipKind, DataType, EntityKind, FacetError, FacetHandle, FastHashMap,
-    FastHashSet, FlipContext, FlipContextDyn, FlipContextError, FlipDirection, FlipError, FlipInfo,
+    AppliedFlip, BistellarFlipKind, EntityKind, FacetError, FacetHandle, FastHashMap, FastHashSet,
+    FlipContext, FlipContextDyn, FlipContextError, FlipDirection, FlipError, FlipInfo,
     FlipMutationError, FlipNeighborWiringError, FlipPredicateError, FlipPredicateOperation,
-    MAX_PRACTICAL_DIMENSION_SIZE, NeighborSlot, NeighborValidationError, Orientation, PreparedFlip,
-    RemovedSimplexVertexSnapshot, ReplacementPeriodicOffsets, ReplacementSimplexVertices, Simplex,
-    SimplexKey, SimplexKeyBuffer, SmallBuffer, Tds, TdsValidationFailure, VertexKey, VertexKeyList,
-    build_flip_topology_index, env, external_facets_for_boundary, extract_cavity_boundary,
-    facet_order, flip_would_create_nonmanifold_facets_any, flip_would_duplicate_simplex_any,
+    GlobalTopologyModel, GlobalTopologyModelAdapter, MAX_PRACTICAL_DIMENSION_SIZE, NeighborSlot,
+    NeighborValidationError, Orientation, Point, PreparedFlip, RemovedSimplexVertexSnapshot,
+    ReplacementPeriodicOffsets, ReplacementSimplexVertices, Simplex, SimplexKey, SimplexKeyBuffer,
+    SmallBuffer, Tds, TdsValidationFailure, VertexKey, VertexKeyList, env,
+    external_facets_for_boundary, extract_cavity_boundary, facet_order, lift_vertex_point,
     normalized_facet_order_with_offsets, orient_replacement_simplices,
-    periodic_offsets_or_zero_frame, repair_trace_enabled, replacement_simplex_periodic_offsets,
-    robust_orientation, validate_replacement_orientation, vertices_to_points,
+    periodic_offsets_or_zero_frame, replacement_simplex_periodic_offsets, robust_orientation,
+    validate_periodic_offset_len, validate_replacement_orientation, vertices_to_points,
     wire_cavity_neighbors,
 };
 use crate::core::util::permutation::permutation_odd;
@@ -45,6 +45,7 @@ pub(super) fn snapshot_removed_simplex_vertices<U, V, const D: usize>(
     reason = "Raw flip mutation needs explicit move, cavity, policy, and validation inputs"
 )]
 pub(super) fn apply_bistellar_flip_with_k_raw<U, V, const D: usize>(
+    topology_model: &GlobalTopologyModelAdapter<D>,
     tds: &mut Tds<U, V, D>,
     k_move: usize,
     removed_face_vertices: &[VertexKey],
@@ -54,11 +55,7 @@ pub(super) fn apply_bistellar_flip_with_k_raw<U, V, const D: usize>(
     orientation_policy: ReplacementOrientationPolicy,
     validation_scope: FlipValidationScope,
     newly_inserted_vertex: Option<(VertexKey, [i8; D])>,
-) -> Result<AppliedFlip<D>, FlipError>
-where
-    U: DataType,
-    V: DataType,
-{
+) -> Result<AppliedFlip<D>, FlipError> {
     let PreparedFlip {
         kind,
         direction,
@@ -70,6 +67,7 @@ where
         external_facets,
         removed_simplex_vertices,
     } = prepare_bistellar_flip(
+        topology_model,
         tds,
         k_move,
         removed_face_vertices,
@@ -109,14 +107,12 @@ where
 /// The caller owns transaction rollback if this returns an error or if later
 /// postconditions fail.
 pub(crate) fn apply_bistellar_flip_raw<U, V, const D: usize, const K_MOVE: usize>(
+    topology_model: &GlobalTopologyModelAdapter<D>,
     tds: &mut Tds<U, V, D>,
     context: &FlipContext<D, K_MOVE>,
-) -> Result<FlipInfo<D>, FlipError>
-where
-    U: DataType,
-    V: DataType,
-{
+) -> Result<FlipInfo<D>, FlipError> {
     Ok(apply_bistellar_flip_with_k_raw(
+        topology_model,
         tds,
         K_MOVE,
         &context.removed_face_vertices,
@@ -135,15 +131,13 @@ where
 /// The caller owns transaction rollback if this returns an error or if later
 /// postconditions fail.
 pub(crate) fn apply_bistellar_flip_dynamic_raw<U, V, const D: usize>(
+    topology_model: &GlobalTopologyModelAdapter<D>,
     tds: &mut Tds<U, V, D>,
     k_move: usize,
     context: &FlipContextDyn<D>,
-) -> Result<FlipInfo<D>, FlipError>
-where
-    U: DataType,
-    V: DataType,
-{
+) -> Result<FlipInfo<D>, FlipError> {
     Ok(apply_bistellar_flip_with_k_raw(
+        topology_model,
         tds,
         k_move,
         &context.removed_face_vertices,
@@ -171,6 +165,7 @@ where
     reason = "Preparation carries the selected periodic image only for k=1 insertion"
 )]
 pub(super) fn prepare_bistellar_flip<U, V, const D: usize>(
+    topology_model: &GlobalTopologyModelAdapter<D>,
     tds: &Tds<U, V, D>,
     k_move: usize,
     removed_face_vertices: &[VertexKey],
@@ -232,30 +227,6 @@ pub(super) fn prepare_bistellar_flip<U, V, const D: usize>(
         }
     }
 
-    // Bistellar move legality: the inserted simplex must not already exist in the complex.
-    //
-    // If it does, applying the move can create non-manifold codimension>1 singularities
-    // (e.g., disconnected ridge links in 3D when a k=2 flip inserts an already-existing edge).
-    //
-    // For facets (k==D) and full simplices (k==D+1), this is already covered by the existing
-    // non-manifold facet / duplicate-simplex checks.
-    if k_move >= 2
-        && k_move < D
-        && let Some(existing_simplex) =
-            find_surviving_coface(tds, inserted_face_vertices, removed_simplices)?
-    {
-        if repair_trace_enabled() || env::var_os("DELAUNAY_REPAIR_DEBUG_FACETS").is_some() {
-            tracing::debug!(
-                "[repair] skip flip: inserted simplex already exists (k={k_move}, inserted_face={inserted_face_vertices:?}, existing_simplex={existing_simplex:?})"
-            );
-        }
-        return Err(FlipError::InsertedSimplexAlreadyExists {
-            k_move,
-            simplex_vertices: Box::new(inserted_face_vertices.iter().copied().collect()),
-            existing_simplex,
-        });
-    }
-
     let mut new_simplex_vertices =
         ReplacementSimplexVertices::with_capacity(removed_face_vertices.len());
 
@@ -279,28 +250,71 @@ pub(super) fn prepare_bistellar_flip<U, V, const D: usize>(
     let external_facets = external_facets_for_boundary(tds, removed_simplices, &boundary_facets)
         .map_err(FlipNeighborWiringError::from)?;
 
-    let topology_index = build_flip_topology_index(
+    if k_move == 1 && newly_inserted_vertex.is_none() {
+        for &simplex_key in removed_simplices {
+            if tds
+                .simplex(simplex_key)
+                .is_some_and(|simplex| simplex.periodic_vertex_offsets().is_some())
+            {
+                return Err(FlipContextError::MissingInsertedVertexPeriodicOffset {
+                    vertex_key: inserted_face_vertices[0],
+                    simplex_key,
+                }
+                .into());
+            }
+        }
+    }
+    let mut new_simplex_offsets = replacement_simplex_periodic_offsets(
         tds,
         &new_simplex_vertices,
         removed_simplices,
-        inserted_face_vertices,
-    );
+        &external_facets,
+        newly_inserted_vertex,
+    )?;
 
-    for vertices in &mut new_simplex_vertices {
-        if flip_would_duplicate_simplex_any(tds, vertices, &topology_index) {
+    // Every replacement and every new internal facet contains the inserted
+    // face. Its surviving star must be empty. In a periodic quotient compare
+    // the entire face modulo one common translation, never just vertex keys.
+    // The inserted vertices form the prefix of every replacement before orientation.
+    let face_offsets = new_simplex_offsets[0]
+        .as_deref()
+        .map(|offsets| &offsets[..k_move]);
+    if let Some(existing_simplex) =
+        find_surviving_coface(tds, inserted_face_vertices, face_offsets, removed_simplices)?
+    {
+        if k_move < D && k_move > 1 {
+            return Err(FlipError::InsertedSimplexAlreadyExists {
+                k_move,
+                simplex_vertices: Box::new(inserted_face_vertices.iter().copied().collect()),
+                existing_simplex,
+            });
+        }
+        if k_move > D
+            || new_simplex_vertices
+                .iter()
+                .zip(&new_simplex_offsets)
+                .any(|(vertices, offsets)| {
+                    tds.simplex(existing_simplex).is_some_and(|simplex| {
+                        contains_lifted_face(simplex, vertices, offsets.as_deref())
+                    })
+                })
+        {
             return Err(FlipError::DuplicateSimplex);
         }
-        if flip_would_create_nonmanifold_facets_any(vertices, &topology_index) {
-            return Err(FlipError::NonManifoldFacet);
-        }
+        return Err(FlipError::NonManifoldFacet);
+    }
 
+    for (vertices, offsets) in new_simplex_vertices
+        .iter_mut()
+        .zip(&mut new_simplex_offsets)
+    {
         // A periodic k=1 preflight already proved strict containment and all
         // replacement orientations in the selected lifted chart. Raw canonical
         // coordinates can be collinear even when those lifted simplices are not.
         if newly_inserted_vertex.is_some() {
             continue;
         }
-        let points = vertices_to_points(tds, vertices)?;
+        let points = replacement_points(tds, topology_model, vertices, offsets.as_deref())?;
 
         // Exact orientation: reject degenerate simplices and canonicalize to
         // positive orientation in one pass.  This function uses
@@ -330,32 +344,13 @@ pub(super) fn prepare_bistellar_flip<U, V, const D: usize>(
             Ok(Orientation::NEGATIVE) => {
                 // Canonicalize to positive orientation by swapping two vertices.
                 vertices.swap(0, 1);
+                if let Some(offsets) = offsets {
+                    offsets.swap(0, 1);
+                }
             }
             Ok(Orientation::POSITIVE) => {}
         }
     }
-
-    if k_move == 1 && newly_inserted_vertex.is_none() {
-        for &simplex_key in removed_simplices {
-            if tds
-                .simplex(simplex_key)
-                .is_some_and(|simplex| simplex.periodic_vertex_offsets().is_some())
-            {
-                return Err(FlipContextError::MissingInsertedVertexPeriodicOffset {
-                    vertex_key: inserted_face_vertices[0],
-                    simplex_key,
-                }
-                .into());
-            }
-        }
-    }
-    let mut new_simplex_offsets = replacement_simplex_periodic_offsets(
-        tds,
-        &new_simplex_vertices,
-        removed_simplices,
-        &external_facets,
-        newly_inserted_vertex,
-    )?;
 
     orient_replacement_simplices(
         tds,
@@ -367,7 +362,12 @@ pub(super) fn prepare_bistellar_flip<U, V, const D: usize>(
         orientation_policy,
         ReplacementOrientationPolicy::RequirePositive
     ) {
-        validate_replacement_orientation(tds, &new_simplex_vertices)?;
+        validate_replacement_orientation(
+            topology_model,
+            tds,
+            &new_simplex_vertices,
+            &new_simplex_offsets,
+        )?;
     }
 
     // Snapshot the removed simplices' vertex lists before any TDS mutation so an
@@ -409,11 +409,7 @@ pub(super) fn apply_prepared_flip_mutation<U, V, const D: usize>(
     k_move: usize,
     direction: FlipDirection,
     validation_scope: FlipValidationScope,
-) -> Result<SimplexKeyBuffer, FlipError>
-where
-    U: DataType,
-    V: DataType,
-{
+) -> Result<SimplexKeyBuffer, FlipError> {
     let mut new_simplices = SimplexKeyBuffer::new();
 
     for (vertices, periodic_offsets) in new_simplex_vertices.into_iter().zip(new_simplex_offsets) {
@@ -497,11 +493,7 @@ pub(super) fn validate_flip_trial_cavity<U, V, const D: usize>(
     new_simplices: &[SimplexKey],
     external_facets: &[FacetHandle],
     removed_simplices: &[SimplexKey],
-) -> Result<(), TdsValidationFailure>
-where
-    U: DataType,
-    V: DataType,
-{
+) -> Result<(), TdsValidationFailure> {
     for &simplex_key in removed_simplices {
         if tds.contains_simplex(simplex_key) {
             return Err(TdsValidationFailure::InconsistentDataStructure {
@@ -553,11 +545,7 @@ pub(super) fn push_unique_simplex_key(
 pub(super) fn validate_flip_trial_local_facet_sharing<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     affected_simplices: &[SimplexKey],
-) -> Result<(), TdsValidationFailure>
-where
-    U: DataType,
-    V: DataType,
-{
+) -> Result<(), TdsValidationFailure> {
     type FacetIncidents = SmallBuffer<(SimplexKey, u8), 2>;
     let mut facet_to_simplices: FastHashMap<u64, FacetIncidents> = FastHashMap::default();
 
@@ -625,11 +613,7 @@ pub(super) fn validate_flip_trial_simplex<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     simplex_key: SimplexKey,
     removed_simplices: &[SimplexKey],
-) -> Result<(), TdsValidationFailure>
-where
-    U: DataType,
-    V: DataType,
-{
+) -> Result<(), TdsValidationFailure> {
     let simplex =
         tds.simplex(simplex_key)
             .ok_or_else(|| TdsValidationFailure::SimplexNotFound {
@@ -662,11 +646,7 @@ pub(super) fn validate_flip_trial_simplex_vertices<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     simplex_key: SimplexKey,
     simplex: &Simplex<V, D>,
-) -> Result<(), TdsValidationFailure>
-where
-    U: DataType,
-    V: DataType,
-{
+) -> Result<(), TdsValidationFailure> {
     let mut seen_vertices: SmallBuffer<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE> =
         SmallBuffer::with_capacity(simplex.number_of_vertices());
     for &vertex_key in simplex.vertices() {
@@ -720,11 +700,7 @@ pub(super) fn validate_flip_trial_simplex_neighbors<U, V, const D: usize>(
     simplex_key: SimplexKey,
     simplex: &Simplex<V, D>,
     removed_simplices: &[SimplexKey],
-) -> Result<(), TdsValidationFailure>
-where
-    U: DataType,
-    V: DataType,
-{
+) -> Result<(), TdsValidationFailure> {
     let Some(neighbors) = simplex.neighbor_slots() else {
         return Ok(());
     };
@@ -821,11 +797,7 @@ pub(super) fn validate_flip_trial_mutual_facet_neighbors<U, V, const D: usize>(
     source_facet: usize,
     target_simplex_key: SimplexKey,
     target_facet: usize,
-) -> Result<(), TdsValidationFailure>
-where
-    U: DataType,
-    V: DataType,
-{
+) -> Result<(), TdsValidationFailure> {
     let source_simplex =
         tds.simplex(source_simplex_key)
             .ok_or_else(|| TdsValidationFailure::SimplexNotFound {
@@ -985,6 +957,61 @@ pub(super) fn flip_trial_neighbor_orientation_parity<V, const D: usize>(
     ))
 }
 
+/// Materialize points in exactly the chart whose offsets will be stored on the simplex.
+pub(super) fn replacement_points<U, V, const D: usize>(
+    tds: &Tds<U, V, D>,
+    topology_model: &GlobalTopologyModelAdapter<D>,
+    vertices: &[VertexKey],
+    offsets: Option<&[[i8; D]]>,
+) -> Result<SmallBuffer<Point<D>, MAX_PRACTICAL_DIMENSION_SIZE>, FlipError> {
+    if let Some(offsets) = offsets
+        && topology_model.supports_periodic_orientation_offsets()
+    {
+        return vertices
+            .iter()
+            .zip(offsets)
+            .map(|(&key, &offset)| lift_vertex_point(tds, topology_model, key, Some(offset)))
+            .collect();
+    }
+    vertices_to_points(tds, vertices)
+}
+
+/// A face is present if every vertex matches under the same lattice translation.
+/// Try each occurrence of the anchor because quotient vertices can repeat.
+fn contains_lifted_face<V, const D: usize>(
+    simplex: &Simplex<V, D>,
+    face: &[VertexKey],
+    offsets: Option<&[[i8; D]]>,
+) -> bool {
+    let Some(&anchor) = face.first() else {
+        return false;
+    };
+    let stored = simplex.periodic_vertex_offsets();
+    if offsets.is_none() && stored.is_none() {
+        return face.iter().all(|&key| simplex.contains_vertex(key));
+    }
+    let lift = |values: Option<&[[i8; D]]>, slot: usize| {
+        values.map_or([0; D], |values| values[slot].map(i16::from))
+    };
+    let origin = lift(offsets, 0);
+    simplex.vertices().iter().enumerate().any(|(start, &key)| {
+        if key != anchor {
+            return false;
+        }
+        let base = lift(stored, start);
+        face.iter().enumerate().all(|(i, &wanted)| {
+            simplex.vertices().iter().enumerate().any(|(j, &found)| {
+                if wanted != found {
+                    return false;
+                }
+                let a = lift(offsets, i);
+                let b = lift(stored, j);
+                (0..D).all(|axis| a[axis] - origin[axis] == b[axis] - base[axis])
+            })
+        })
+    })
+}
+
 /// Detects replacement simplices that already exist outside the flip cavity.
 ///
 /// This protects the bistellar link condition while also treating stale
@@ -999,6 +1026,7 @@ pub(super) fn flip_trial_neighbor_orientation_parity<V, const D: usize>(
 pub(super) fn find_surviving_coface<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     simplex_vertices: &[VertexKey],
+    offsets: Option<&[[i8; D]]>,
     removed_simplices: &[SimplexKey],
 ) -> Result<Option<SimplexKey>, FlipError> {
     let Some(&first) = simplex_vertices.first() else {
@@ -1017,11 +1045,10 @@ pub(super) fn find_surviving_coface<U, V, const D: usize>(
             continue;
         }
 
-        if simplex_vertices
-            .iter()
-            .copied()
-            .all(|vk| simplex.contains_vertex(vk))
-        {
+        if let Some(stored) = simplex.periodic_vertex_offsets() {
+            validate_periodic_offset_len(simplex_key, simplex, stored)?;
+        }
+        if contains_lifted_face(simplex, simplex_vertices, offsets) {
             return Ok(Some(simplex_key));
         }
     }
@@ -1621,7 +1648,8 @@ mod tests {
         )
         .unwrap();
 
-        let info = apply_bistellar_flip_raw(&mut tds, &ctx).unwrap();
+        let info =
+            apply_bistellar_flip_raw(&GlobalTopology::Euclidean.model(), &mut tds, &ctx).unwrap();
 
         assert!(!tds.contains_simplex(simplex_cavity_left));
         assert!(!tds.contains_simplex(simplex_cavity_right));
@@ -1739,6 +1767,7 @@ mod tests {
         let info = {
             let mut transaction = crate::core::tds::TdsRollbackTransaction::begin(&mut tds);
             let applied = apply_bistellar_flip_with_k_raw(
+                &GlobalTopology::Euclidean.model(),
                 transaction.tds_mut(),
                 2,
                 &ctx.removed_face_vertices,
@@ -1901,7 +1930,7 @@ mod tests {
         );
         let context = build_k2_flip_context(&tds, facet)
             .map_err(|err| TestCaseError::fail(format!("k=2 context build failed: {err:?}")))?;
-        let info = apply_bistellar_flip_raw(&mut tds, &context)
+        let info = apply_bistellar_flip_raw(&GlobalTopology::Euclidean.model(), &mut tds, &context)
             .map_err(|err| TestCaseError::fail(format!("k=2 flip failed: {err:?}")))?;
         tds.is_valid()
             .map_err(|err| TestCaseError::fail(format!("post k=2 TDS invalid: {err:?}")))?;
@@ -1935,7 +1964,7 @@ mod tests {
             let context_back = build_k2_flip_context(&tds, facet).map_err(|err| {
                 TestCaseError::fail(format!("inverse k=2 context build failed: {err:?}"))
             })?;
-            apply_bistellar_flip_raw(&mut tds, &context_back)
+            apply_bistellar_flip_raw(&GlobalTopology::Euclidean.model(), &mut tds, &context_back)
                 .map_err(|err| TestCaseError::fail(format!("inverse k=2 flip failed: {err:?}")))?;
         } else {
             let inserted = inserted_face_vertices(&info, 2)?;
@@ -1950,8 +1979,13 @@ mod tests {
             let context_back = build_k2_flip_context_from_edge(&tds, edge).map_err(|err| {
                 TestCaseError::fail(format!("inverse k=2 context build failed: {err:?}"))
             })?;
-            apply_bistellar_flip_dynamic_raw(&mut tds, D, &context_back)
-                .map_err(|err| TestCaseError::fail(format!("inverse k=2 flip failed: {err:?}")))?;
+            apply_bistellar_flip_dynamic_raw(
+                &GlobalTopology::Euclidean.model(),
+                &mut tds,
+                D,
+                &context_back,
+            )
+            .map_err(|err| TestCaseError::fail(format!("inverse k=2 flip failed: {err:?}")))?;
         }
 
         tds.is_valid()
@@ -2051,7 +2085,7 @@ mod tests {
         );
         let context = build_k3_flip_context(&tds, ridge)
             .map_err(|err| TestCaseError::fail(format!("k=3 context build failed: {err:?}")))?;
-        let info = apply_bistellar_flip_raw(&mut tds, &context)
+        let info = apply_bistellar_flip_raw(&GlobalTopology::Euclidean.model(), &mut tds, &context)
             .map_err(|err| TestCaseError::fail(format!("k=3 flip failed: {err:?}")))?;
         tds.is_valid()
             .map_err(|err| TestCaseError::fail(format!("post k=3 TDS invalid: {err:?}")))?;
@@ -2088,7 +2122,7 @@ mod tests {
             let context_back = build_k2_flip_context(&tds, facet).map_err(|err| {
                 TestCaseError::fail(format!("inverse k=3 context build failed: {err:?}"))
             })?;
-            apply_bistellar_flip_raw(&mut tds, &context_back)
+            apply_bistellar_flip_raw(&GlobalTopology::Euclidean.model(), &mut tds, &context_back)
                 .map_err(|err| TestCaseError::fail(format!("inverse k=3 flip failed: {err:?}")))?;
         } else {
             let inserted = inserted_face_vertices(&info, 3)?;
@@ -2106,8 +2140,13 @@ mod tests {
                 build_k3_flip_context_from_triangle(&tds, triangle).map_err(|err| {
                     TestCaseError::fail(format!("inverse k=3 context build failed: {err:?}"))
                 })?;
-            apply_bistellar_flip_dynamic_raw(&mut tds, ridge_vertex_count, &context_back)
-                .map_err(|err| TestCaseError::fail(format!("inverse k=3 flip failed: {err:?}")))?;
+            apply_bistellar_flip_dynamic_raw(
+                &GlobalTopology::Euclidean.model(),
+                &mut tds,
+                ridge_vertex_count,
+                &context_back,
+            )
+            .map_err(|err| TestCaseError::fail(format!("inverse k=3 flip failed: {err:?}")))?;
         }
 
         tds.is_valid()
@@ -2211,13 +2250,13 @@ mod tests {
 
                     let new_vertex = vertex!([0.1; $dim]).unwrap();
                     let new_uuid = new_vertex.uuid();
-                    let _info = apply_bistellar_flip_k1_raw(&mut tds, simplex_key, new_vertex, None)
+                    let _info = apply_bistellar_flip_k1_raw(&GlobalTopology::Euclidean.model(), &mut tds, simplex_key, new_vertex, None)
                         .unwrap();
                     assert!(tds.is_valid().is_ok());
 
                     let new_key = tds.vertex_key_from_uuid(&new_uuid).unwrap();
                     let _info_back =
-                        apply_bistellar_flip_k1_inverse_raw(&mut tds, new_key).unwrap();
+                        apply_bistellar_flip_k1_inverse_raw(&GlobalTopology::Euclidean.model(), &mut tds, new_key).unwrap();
                     assert!(tds.is_valid().is_ok());
 
                     assert_eq!(snapshot_topology(&tds), before);
@@ -2264,7 +2303,7 @@ mod tests {
 
                     let facet = FacetHandle::from_validated(simplex_a, u8::try_from($dim).unwrap());
                     let context = build_k2_flip_context(&tds, facet).unwrap();
-                    let info = apply_bistellar_flip_raw(&mut tds, &context).unwrap();
+                    let info = apply_bistellar_flip_raw(&GlobalTopology::Euclidean.model(), &mut tds, &context).unwrap();
                     assert!(tds.is_valid().is_ok());
 
                     if $dim == 2 {
@@ -2288,12 +2327,12 @@ mod tests {
                         let facet = inverse_facet.expect("inverse k=2 facet not found");
                         let context_back = build_k2_flip_context(&tds, facet).unwrap();
                         let _info_back =
-                            apply_bistellar_flip_raw(&mut tds, &context_back).unwrap();
+                            apply_bistellar_flip_raw(&GlobalTopology::Euclidean.model(), &mut tds, &context_back).unwrap();
                     } else {
                         let edge = EdgeKey::from_validated_endpoints(opposite_a, opposite_b);
                         let context_back = build_k2_flip_context_from_edge(&tds, edge).unwrap();
                         let _info_back =
-                            apply_bistellar_flip_dynamic_raw(&mut tds, $dim, &context_back)
+                            apply_bistellar_flip_dynamic_raw(&GlobalTopology::Euclidean.model(), &mut tds, $dim, &context_back)
                                 .unwrap();
                     }
 
@@ -2359,7 +2398,7 @@ mod tests {
                         u8::try_from($dim).unwrap(),
                     );
                     let context = build_k3_flip_context(&tds, ridge).unwrap();
-                    let info = apply_bistellar_flip_raw(&mut tds, &context).unwrap();
+                    let info = apply_bistellar_flip_raw(&GlobalTopology::Euclidean.model(), &mut tds, &context).unwrap();
                     assert!(tds.is_valid().is_ok());
 
                     if $dim == 3 {
@@ -2386,12 +2425,12 @@ mod tests {
                         let facet = inverse_facet.expect("inverse k=3 facet not found");
                         let context_back = build_k2_flip_context(&tds, facet).unwrap();
                         let _info_back =
-                            apply_bistellar_flip_raw(&mut tds, &context_back).unwrap();
+                            apply_bistellar_flip_raw(&GlobalTopology::Euclidean.model(), &mut tds, &context_back).unwrap();
                     } else {
                         let triangle = TriangleHandle::try_new(a, b, c).unwrap();
                         let context_back =
                             build_k3_flip_context_from_triangle(&tds, triangle).unwrap();
-                        let _info_back = apply_bistellar_flip_dynamic_raw(
+                        let _info_back = apply_bistellar_flip_dynamic_raw(&GlobalTopology::Euclidean.model(),
                             &mut tds,
                             $dim - 1,
                             &context_back,

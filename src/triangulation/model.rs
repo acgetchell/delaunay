@@ -155,8 +155,6 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     /// # enum ExampleError {
     /// #     #[error(transparent)]
     /// #     Construction(#[from] DelaunayTriangulationConstructionError),
-    /// #     #[error("triangulation unexpectedly contains no vertices")]
-    /// #     MissingVertex,
     /// #     #[error(transparent)]
     /// #     Coordinate(#[from] delaunay::prelude::geometry::CoordinateConversionError),
     /// #     #[error(transparent)]
@@ -169,15 +167,17 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     ///     delaunay::vertex![0.0, 1.0; data = 30]?,
     /// ];
     /// let mut dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
-    /// let key = dt.vertices().next().ok_or(ExampleError::MissingVertex)?.0;
-    /// let prev = dt.set_vertex_data(key, Some(99))?;
-    /// assert!(prev.is_some());
+    /// let keys: Vec<_> = dt.vertices().map(|(key, _)| key).collect();
+    /// assert_eq!(keys.len(), vertices.len());
+    /// for key in keys {
+    ///     let prev = dt.set_vertex_data(key, Some(99))?;
+    ///     assert!(prev.is_some());
     ///
-    /// // Clear data
-    /// let prev = dt.set_vertex_data(key, None)?;
-    /// assert_eq!(prev, Some(99));
-    /// let vertex = dt.vertex(key).ok_or(ExampleError::MissingVertex)?;
-    /// assert_eq!(vertex.data(), None);
+    ///     // Clear data
+    ///     let prev = dt.set_vertex_data(key, None)?;
+    ///     assert_eq!(prev, Some(99));
+    ///     assert!(dt.vertex(key).is_some_and(|value| value.data().is_none()));
+    /// }
     /// # Ok(())
     /// # }
     /// ```
@@ -215,8 +215,6 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     /// # enum ExampleError {
     /// #     #[error(transparent)]
     /// #     Construction(#[from] DelaunayTriangulationConstructionError),
-    /// #     #[error("triangulation unexpectedly contains no simplices")]
-    /// #     MissingSimplex,
     /// #     #[error(transparent)]
     /// #     Coordinate(#[from] delaunay::prelude::geometry::CoordinateConversionError),
     /// #     #[error(transparent)]
@@ -229,15 +227,17 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     ///     delaunay::vertex![0.0, 1.0]?,
     /// ];
     /// let mut dt = DelaunayTriangulationBuilder::new(&vertices).simplex_data_type::<i32>().build()?;
-    /// let key = dt.simplices().next().ok_or(ExampleError::MissingSimplex)?.0;
-    /// let prev = dt.set_simplex_data(key, Some(42))?;
-    /// assert_eq!(prev, None);
+    /// let keys: Vec<_> = dt.simplices().map(|(key, _)| key).collect();
+    /// assert_eq!(keys.len(), 1);
+    /// for key in keys {
+    ///     let prev = dt.set_simplex_data(key, Some(42))?;
+    ///     assert_eq!(prev, None);
     ///
-    /// // Clear data
-    /// let prev = dt.set_simplex_data(key, None)?;
-    /// assert_eq!(prev, Some(42));
-    /// let simplex = dt.simplex(key).ok_or(ExampleError::MissingSimplex)?;
-    /// assert_eq!(simplex.data(), None);
+    ///     // Clear data
+    ///     let prev = dt.set_simplex_data(key, None)?;
+    ///     assert_eq!(prev, Some(42));
+    ///     assert!(dt.simplex(key).is_some_and(|value| value.data().is_none()));
+    /// }
     /// # Ok(())
     /// # }
     /// ```

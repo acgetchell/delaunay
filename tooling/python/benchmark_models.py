@@ -1,5 +1,6 @@
 """Delaunay circumsphere method rankings for the absolute performance summary."""
 
+import math
 from dataclasses import dataclass
 
 
@@ -25,6 +26,9 @@ class CircumsphereTestCase:
 
     def lowest_mean_methods(self) -> tuple[str, ...]:
         """List all minima by name using the unrounded observed means."""
+        for method in self.methods.values():
+            if isinstance(method.time_ns, bool) or not math.isfinite(method.time_ns) or method.time_ns <= 0:
+                raise ValueError(f"expected a positive finite timing for {method.method!r}")
         minimum = min((method.time_ns for method in self.methods.values()), default=None)
         return tuple(sorted(name for name, method in self.methods.items() if method.time_ns == minimum))
 

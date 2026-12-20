@@ -59,7 +59,8 @@ method or every supported dimension.
 | Payloads, secondary maps, JSON persistence, and set similarity | `data_and_serialization` |
 | Builder-managed insertion and explicit Pachner moves | `topology_editing` |
 | Intrinsic 2D surface construction and reversible edits | [`TriangleGluing` doctests][triangle-gluing-doctests] |
-| PL-manifold and Delaunay repair | `delaunayize_repair` |
+| Raw TDS PL-manifold repair | [`repair_pl_manifold_tds` doctest](https://docs.rs/delaunay/latest/delaunay/fn.repair_pl_manifold_tds.html) |
+| Level 5 Delaunay repair | `delaunayize_repair` |
 | Typed validation reports and opt-in diagnostics | `diagnostics` |
 | Predicate kernels, degeneracy handling, and circumcenter fallback | `numerical_robustness` |
 | Stable mesh and hull export plus 3D visualization | [`00_quickstart.ipynb`](../notebooks/00_quickstart.ipynb) |

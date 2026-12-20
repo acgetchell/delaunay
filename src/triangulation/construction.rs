@@ -751,6 +751,7 @@ mod tests {
     use crate::geometry::traits::coordinate::InvalidCoordinateValue;
     use crate::vertex;
     use std::assert_matches;
+    use std::error::Error as StdError;
 
     #[test]
     fn internal_inconsistency_display() {
@@ -806,7 +807,7 @@ mod tests {
             },
         };
         let error = TriangulationConstructionError::InsertionHullExtension { reason };
-        let source = std::error::Error::source(&error)
+        let source = StdError::source(&error)
             .and_then(|source| source.downcast_ref::<HullExtensionReason>());
         assert_matches!(source, Some(HullExtensionReason::Tds { source: _ }));
     }
@@ -822,7 +823,7 @@ mod tests {
             },
         };
 
-        let source = std::error::Error::source(&error)
+        let source = StdError::source(&error)
             .and_then(|source| source.downcast_ref::<SimplexValidationError>());
         assert_matches!(
             source,
@@ -846,7 +847,7 @@ mod tests {
         };
 
         assert_eq!(
-            std::error::Error::source(&error)
+            StdError::source(&error)
                 .and_then(|source| source.downcast_ref::<SimplexValidationError>()),
             Some(&simplex_source)
         );
@@ -862,7 +863,7 @@ mod tests {
             },
         };
 
-        let source = std::error::Error::source(&error)
+        let source = StdError::source(&error)
             .and_then(|source| source.downcast_ref::<CoordinateConversionError>());
         assert_matches!(
             source,

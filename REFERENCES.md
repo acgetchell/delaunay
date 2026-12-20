@@ -204,7 +204,7 @@ This section contains the foundational algorithms and data structures that form 
   DOI: [10.1016/0167-8396(91)90038-D](https://doi.org/10.1016/0167-8396(91)90038-D)
 - Lawson, C. L. "Software for C1 Surface Interpolation."
   In J. R. Rice (ed.), *Mathematical Software III*, Academic Press, 1977, pp. 161-194.
-- Pachner, U. "PL Homeomorphic Manifolds Are Equivalent by Elementary Shellings."
+- Pachner, U. "P.L. Homeomorphic Manifolds Are Equivalent by Elementary Shellings."
   *European Journal of Combinatorics* 12, no. 2 (1991): 129-145.
   DOI: [10.1016/S0195-6698(13)80080-7](https://doi.org/10.1016/S0195-6698(13)80080-7)
 
@@ -222,11 +222,11 @@ explains the implementation's budgets, rollback, and certification limits.
   DOI: [10.1007/978-3-540-77974-2](https://doi.org/10.1007/978-3-540-77974-2)
 - Devillers, O. "The Delaunay Hierarchy." *International Journal of Foundations of Computer Science* 13,
   no. 2 (2002): 163-180. DOI: [10.1142/S0129054102001035](https://doi.org/10.1142/S0129054102001035)
-- Edelsbrunner, H. "Geometry and Topology for Mesh Generation." Cambridge: Cambridge University Press, 2001.
+- Edelsbrunner, H. "Geometry and Topology for Mesh Generation." 1st ed. Cambridge: Cambridge University Press, 2001.
   DOI: [10.1017/CBO9780511530067](https://doi.org/10.1017/CBO9780511530067)
   ISBN: 978-0-521-79309-4
 - Getchell, Adam. "la-stack: Fast, stack-allocated linear algebra for fixed dimensions in Rust." Zenodo, 2026.
-  DOI: [10.5281/zenodo.18444315](https://doi.org/10.5281/zenodo.18444315)
+  DOI: [10.5281/zenodo.18158926](https://doi.org/10.5281/zenodo.18158926)
 - The CGAL Project. "CGAL User and Reference Manual." CGAL Editorial Board, 6.0.1 edition, 2024.
   Available at: <https://doc.cgal.org/6.0.1/Manual/packages.html>
   - Triangulation_3 reference: <https://doc.cgal.org/6.0.1/Triangulation_3/index.html>
@@ -244,7 +244,7 @@ explains the implementation's budgets, rollback, and certification limits.
 ### Lifted Paraboloid Method
 
 - Edelsbrunner, Herbert. "Algorithms in Combinatorial Geometry."
-  EATCS Monographs on Theoretical Computer Science. Berlin: Springer-Verlag, 1987.
+  Monographs in Theoretical Computer Science. An EATCS Series, vol. 10. Berlin: Springer-Verlag, 1987.
   DOI: [10.1007/978-3-642-61568-9](https://doi.org/10.1007/978-3-642-61568-9)
 - Preparata, Franco P., and Michael Ian Shamos. "Computational Geometry: An Introduction."
   Texts and Monographs in Computer Science. New York: Springer-Verlag, 1985.
@@ -253,16 +253,18 @@ explains the implementation's budgets, rollback, and certification limits.
 ### Periodic and Toroidal Triangulations
 
 - Caroli, M., and Teillaud, M. "Computing 3D Periodic Triangulations."
-  In *Algorithms - ESA 2009*, Lecture Notes in Computer Science 5757,
+  In *Algorithms - ESA 2009*, Lecture Notes in Computer Science, vol. 5757,
   Springer, 2009, pp. 59–70.
   DOI: [10.1007/978-3-642-04128-0_6](https://doi.org/10.1007/978-3-642-04128-0_6)
-  Full version: INRIA Research Report RR-6823,
-  <https://inria.hal.science/inria-00356871>
+
+  The full version is available as [INRIA Research Report RR-6823](https://inria.hal.science/inria-00356871) (2009).
+
 - Kruithof, N. "2D Periodic Triangulations." *CGAL User and Reference Manual*.
   Available at <https://doc.cgal.org/latest/Periodic_2_triangulation_2/>
+
 - Caroli, M., Pellé, A., Rouxel-Labbé, M., and Teillaud, M. "3D Periodic Triangulations."
   *CGAL User and Reference Manual*.
-  Available at: <https://doc.cgal.org/latest/Periodic_3_triangulation_3/>
+  Available at <https://doc.cgal.org/latest/Periodic_3_triangulation_3/>
 
 ### Point Location in Triangulations
 
@@ -270,7 +272,7 @@ explains the implementation's budgets, rollback, and certification limits.
   *International Journal of Foundations of Computer Science* 13, no. 2 (2002): 181-199.
   DOI: [10.1142/S0129054102001047](https://doi.org/10.1142/S0129054102001047)
 - Mücke, E.P., Saias, I., and Zhu, B. "Fast Randomized Point Location Without Preprocessing in Two- and Three-Dimensional Delaunay Triangulations."
-  *Proceedings of the Twelfth Annual Symposium on Computational Geometry* (1996): 274-283.
+  *Proceedings of the Twelfth Annual Symposium on Computational Geometry (SCG '96)* (1996): 274-283.
   DOI: [10.1145/237218.237396](https://doi.org/10.1145/237218.237396)
 
 ### Scoped Local Validation and Flips
@@ -297,7 +299,7 @@ explains the implementation's budgets, rollback, and certification limits.
   *Discrete & Computational Geometry* 4, no. 1 (1989): 387-421. DOI: [10.1007/BF02187740](https://doi.org/10.1007/BF02187740)
 - Fortune, S. "A Sweepline Algorithm for Voronoi Diagrams."
   *Algorithmica* 2, no. 1-4 (1987): 153-174. DOI: [10.1007/BF01840357](https://doi.org/10.1007/BF01840357)
-- Guibas, L., Knuth, D., and Sharir, M. "Randomized Incremental Construction of Delaunay and Voronoi Diagrams."
+- Guibas, L. J., Knuth, D. E., and Sharir, M. "Randomized Incremental Construction of Delaunay and Voronoi Diagrams."
   *Algorithmica* 7, no. 1-6 (1992): 381-413. DOI: [10.1007/BF01758770](https://doi.org/10.1007/BF01758770)
 - Guibas, L., and Stolfi, J. "Primitives for the Manipulation of General Subdivisions and the Computation of Voronoi Diagrams."
   *ACM Transactions on Graphics* 4, no. 2 (1985): 74-123. DOI: [10.1145/282918.282923](https://doi.org/10.1145/282918.282923)
@@ -308,16 +310,18 @@ explains the implementation's budgets, rollback, and certification limits.
 
 ## Geometric Predicates and Numerical Robustness
 
-These references ensure the library's geometric computations are mathematically sound and numerically stable.
+These works describe methods for computing geometric predicates and handling roundoff and degeneracies.
+See [API selection and scope](docs/scientific_basis.md#api-selection-and-scope) for the library's exact-sign guarantees.
 
 ### Circumcenter and Circumradius Calculations
 
 - Lévy, Bruno, and Yang Liu. "Lp Centroidal Voronoi Tessellation and Its Applications."
-  *ACM Transactions on Graphics* 29, no. 4 (July 26, 2010): 119:1-119:11.
+  *ACM Transactions on Graphics* 29, no. 4 (July 2010): Article 119, 11 pages.
   DOI: [10.1145/1778765.1778856](https://doi.org/10.1145/1778765.1778856)
 
-- Moore, Ramon E., R. Baker Kearfott, and Michael J. Cloud. *Introduction to Interval Analysis*.
+- Moore, Ramon E., R. Baker Kearfott, and Michael J. Cloud. "Introduction to Interval Analysis."
   SIAM, 2009. DOI: [10.1137/1.9780898717716](https://doi.org/10.1137/1.9780898717716)
+  ISBN: 978-0-89871-669-6
 
   Outward-rounded interval arithmetic encloses the circumcenter and radius in
   the Level 5 scan's conservative coordinate-box broad phase. Inconclusive
@@ -344,7 +348,7 @@ These references ensure the library's geometric computations are mathematically 
 ### Robust Geometric Predicates
 
 - Fortune, S., and Van Wyk, C.J. "Efficient Exact Arithmetic for Computational Geometry."
-  *Proceedings of the Ninth Annual Symposium on Computational Geometry* (1993): 163-172.
+  *Proceedings of the Ninth Annual Symposium on Computational Geometry (SCG '93)* (1993): 163-172.
   DOI: [10.1145/160985.161015](https://doi.org/10.1145/160985.161015)
 - Fortune, S., and Van Wyk, C. J. "Static Analysis Yields Efficient Exact Integer Arithmetic for Computational Geometry."
   *ACM Transactions on Graphics* 15, no. 3 (1996): 223-248. DOI: [10.1145/231731.231735](https://doi.org/10.1145/231731.231735)
@@ -353,7 +357,7 @@ These references ensure the library's geometric computations are mathematically 
 - Jonathan Richard Shewchuk. "Adaptive Precision Floating-Point Arithmetic and Fast Robust Geometric Predicates."
   *Discrete & Computational Geometry* 18, no. 3 (1997): 305-363. DOI: [10.1007/PL00009321](https://doi.org/10.1007/PL00009321)
 - Shewchuk, J. R. "Robust Adaptive Floating-Point Geometric Predicates."
-  *Proceedings of the Twelfth Annual Symposium on Computational Geometry* (1996): 141-150.
+  *Proceedings of the Twelfth Annual Symposium on Computational Geometry (SCG '96)* (1996): 141-150.
   DOI: [10.1145/237218.237337](https://doi.org/10.1145/237218.237337)
 
 ### Simulation of Simplicity and Degeneracy Handling
@@ -371,8 +375,8 @@ These references ensure the library's geometric computations are mathematically 
 
   Background for stable angle evaluation and the former norm-weighted half-angle
   implementation. `SphericalMetric::try_distance` now delegates unsigned angles to
-  [la-stack's `VectorAngle`](https://docs.rs/la-stack/0.5.0/la_stack/trait.VectorAngle.html).
-  Its [derivation](https://github.com/acgetchell/la-stack/blob/v0.5.0/docs/mathematical_basis.md#unsigned-vector-angles)
+  [la-stack's `VectorAngle`](https://docs.rs/la-stack/0.6.0/la_stack/trait.VectorAngle.html).
+  Its [derivation](https://github.com/acgetchell/la-stack/blob/v0.6.0/docs/mathematical_basis.md#unsigned-vector-angles)
   describes power-of-two scaling, compensated exterior products, and the small-angle
   quotient that preserves representable subnormal angles. The resulting arc length
   is a rounded distance. See the [numerical integration policy](docs/dev/upstream_integration.md#numerical-operations).
@@ -388,7 +392,7 @@ and selecting high-quality simplices during triangulation repair.
   *International Journal for Numerical Methods in Engineering* 47, no. 4 (2000): 887-906.
   DOI: [10.1002/(SICI)1097-0207(20000210)47:4<887::AID-NME804>3.0.CO;2-H](https://doi.org/10.1002/(SICI)1097-0207(20000210)47:4<887::AID-NME804>3.0.CO;2-H)
 - Liu, A., and Joe, B. "Relationship between Tetrahedron Shape Measures."
-  *BIT Numerical Mathematics* 34, no. 2 (1994): 268-287. DOI: [10.1007/BF01955874](https://doi.org/10.1007/BF01955874)
+  *BIT* 34, no. 2 (1994): 268-287. DOI: [10.1007/BF01955874](https://doi.org/10.1007/BF01955874)
 - Shewchuk, J.R. "What Is a Good Linear Finite Element? Interpolation, Conditioning, Anisotropy,
   and Quality Measures." Unpublished preprint, December 31, 2002.
   Available at: <https://people.eecs.berkeley.edu/~jrs/papers/elemj.pdf>
@@ -426,7 +430,8 @@ performance optimization and memory-efficient data structures.
   with Built-In Pre- and Post-Processing Facilities." *International Journal for Numerical Methods in Engineering*
   79, no. 11 (2009): 1309-1331. DOI: [10.1002/nme.2579](https://doi.org/10.1002/nme.2579)
 - Shewchuk, J.R. "Triangle: Engineering a 2D Quality Mesh Generator and Delaunay Triangulator."
-  *Applied Computational Geometry Towards Geometric Engineering* (1996): 203-222.
+  In *Applied Computational Geometry Towards Geometric Engineering* (WACG 1996),
+  Lecture Notes in Computer Science, vol. 1148, Springer, 1996, pp. 203–222.
   DOI: [10.1007/BFb0014497](https://doi.org/10.1007/BFb0014497)
 - Si, H. "TetGen, a Delaunay-Based Quality Tetrahedral Mesh Generator."
   *ACM Transactions on Mathematical Software* 41, no. 2 (2015): Article 11.
@@ -437,7 +442,7 @@ performance optimization and memory-efficient data structures.
 These references support the library's treatment as a reusable, tested, benchmarked,
 and citable research software artifact.
 
-- Smith, A. M., Katz, D. S., Niemeyer, K. E., and the FORCE11 Software Citation Working Group.
+- Smith, A. M., Katz, D. S., Niemeyer, K. E., and FORCE11 Software Citation Working Group.
   "Software Citation Principles." *PeerJ Computer Science* 2 (2016): e86.
   DOI: [10.7717/peerj-cs.86](https://doi.org/10.7717/peerj-cs.86)
 - Wilson, G., Aruliah, D. A., Brown, C. T., Chue Hong, N. P., Davis, M.,
@@ -501,7 +506,7 @@ owns the caller-facing guarantees.
   Available at: <https://www.cs.cmu.edu/~baraff/papers/index.html>
 - Cohen, J. D., Lin, M. C., Manocha, D., and Ponamgi, M. "I-COLLIDE: An Interactive and Exact Collision
   Detection System for Large-Scale Environments." *Proceedings of the 1995 Symposium on Interactive 3D
-  Graphics* (1995): 189-196. DOI: [10.1145/199404.199437](https://doi.org/10.1145/199404.199437)
+  Graphics (SI3D '95)* (1995): 189-196. DOI: [10.1145/199404.199437](https://doi.org/10.1145/199404.199437)
 - Ericson, C. *Real-Time Collision Detection*. Morgan Kaufmann, 2005. ISBN: 978-1-55860-732-3.
   (Chapter 7: sweep-and-prune broad phase; Chapters 4-5: axis-aligned bounding boxes and the
   separating-axis test for box intersection.)

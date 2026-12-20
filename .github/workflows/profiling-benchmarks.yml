@@ -137,7 +137,7 @@ jobs:
                 [[ "$BENCH_FILTER_VALUE" == memory_profiling || "$id" == "$BENCH_FILTER_VALUE" ]] || continue ;;
               timing:construction/*|traversal:queries/*|memory_footprint:memory/*) ;;
               validation_components:validation/*|validation_components:validation_components_*/*) ;;
-              circumsphere_queries:query_latency/*|hull_queries:algorithmic_bottlenecks/*) ;;
+              circumsphere_queries:query_latency/*|hull_queries:algorithmic_bottlenecks/*|hull_queries:hull_snapshot/*) ;;
               *) continue ;;
             esac
             if jq -e '(.times | length) > 0 and (.iters | length) == (.times | length)' "$sample" >/dev/null; then

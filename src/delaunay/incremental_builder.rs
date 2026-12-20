@@ -16,10 +16,13 @@
 
 #![forbid(unsafe_code)]
 
+use la_stack::BigRational;
 use thiserror::Error;
 
 use crate::construction::default_duplicate_tolerance;
-use crate::core::algorithms::insertion::InsertionError;
+use crate::core::algorithms::insertion::{
+    CavityFillingError, InitialSimplexConstructionError, InsertionError,
+};
 use crate::core::collections::{SimplexVertexKeyBuffer, spatial_hash_grid::HashGridIndex};
 use crate::core::operations::{
     DelaunayInsertionState, InsertionOutcome, InsertionResult, InsertionStatistics,
@@ -199,6 +202,40 @@ impl<K, U, V, const D: usize> DelaunayBootstrapWorkspace<K, U, V, D> {
             })
     }
 
+    /// A dependent prefix cannot be completed by adding one point per remaining
+    /// slot. Reduce homogeneous coordinates exactly so near dependence is allowed.
+    fn independent_prefix(&self) -> bool {
+        let mut basis: Vec<(usize, Vec<BigRational>)> =
+            Vec::with_capacity(self.vertex_keys.len() + 1);
+        for (_, vertex) in self.tds.vertices() {
+            let coords = vertex.point().coords();
+            let Some(mut row) = coords
+                .iter()
+                .copied()
+                .map(BigRational::from_float)
+                .collect::<Option<Vec<_>>>()
+            else {
+                return false;
+            };
+            row.push(BigRational::ONE);
+            for (pivot, vector) in &basis {
+                let factor = row[*pivot].clone();
+                for (entry, coefficient) in row.iter_mut().zip(vector) {
+                    *entry -= &factor * coefficient;
+                }
+            }
+            let Some(pivot) = row.iter().position(|value| *value != BigRational::ZERO) else {
+                return false;
+            };
+            let scale = row[pivot].clone();
+            for entry in &mut row {
+                *entry /= &scale;
+            }
+            basis.push((pivot, row));
+        }
+        true
+    }
+
     /// Inserts one bootstrap vertex without constructing a higher-layer owner.
     fn insert_vertex(
         &mut self,
@@ -216,10 +253,28 @@ impl<K, U, V, const D: usize> DelaunayBootstrapWorkspace<K, U, V, D> {
             ));
         }
 
+        // Stage the vertex under the caller's savepoint so duplicate UUIDs
+        // retain their structural error even for a dependent prefix.
         let vertex_key = self
             .tds
             .insert_vertex(vertex)
             .map_err(InsertionError::from)?;
+
+        // A distinct pair is independent. The final vertex goes through the
+        // normal full-dimensional predicate and publication checks.
+        if (2..D).contains(&self.vertex_keys.len()) && !self.independent_prefix() {
+            return Err(InsertionError::CavityFilling {
+                reason: CavityFillingError::InitialSimplexConstruction {
+                    reason: InitialSimplexConstructionError::GeometricDegeneracy {
+                        message: format!(
+                            "affinely dependent bootstrap prefix of {} vertices in {D}D",
+                            self.vertex_keys.len() + 1
+                        ),
+                    },
+                },
+            }
+            .into());
+        }
 
         let hint = if self.vertex_keys.len() + 1 == D + 1 {
             Some(
@@ -260,8 +315,6 @@ impl<K, U, V, const D: usize> DelaunayBootstrapWorkspace<K, U, V, D> {
 impl<K, U, V, const D: usize> DelaunayBootstrapWorkspace<K, U, V, D>
 where
     K: ExactPredicates<D>,
-    U: DataType,
-    V: DataType,
 {
     /// Publishes the empty workspace, retaining it unchanged if any proof boundary fails.
     fn try_into_owner(
@@ -784,6 +837,7 @@ where
     ///   when that first simplex cannot cross its Levels 1–5 publication
     ///   boundaries.
     ///
+    /// The builder rejects an affinely dependent prefix before committing it.
     /// Publication failures restore the pre-insertion bootstrap, leaving the
     /// builder reusable.
     pub fn insert_vertex(
@@ -851,15 +905,19 @@ where
         }
     }
 
-    /// Inserts a vertex and reports retryable skips in the returned outcome.
+    /// Inserts a vertex and reports skipped inputs in the returned outcome.
+    ///
+    /// A duplicate coordinate with a fresh UUID returns `Ok` with
+    /// [`InsertionOutcome::Skipped`] and [`InsertionStatistics::skipped_duplicate`]
+    /// set, even though the duplicate is non-retryable. Retryable failures,
+    /// including a dependent bootstrap prefix, also return a skip.
+    /// Use [`Self::insert_with_statistics`] to
+    /// treat either kind of skip as an error.
     ///
     /// # Errors
     ///
-    /// Retryable insertion failures are returned as
-    /// [`InsertionOutcome::Skipped`]. This method returns:
-    ///
     /// - [`Insertion`](DelaunayIncrementalBuilderError::Insertion) for a
-    ///   non-retryable insertion failure;
+    ///   non-retryable insertion failure other than duplicate coordinates,
     /// - [`BootstrapAssembly`](DelaunayIncrementalBuilderError::BootstrapAssembly)
     ///   when the first maximal simplex cannot be staged;
     /// - [`TdsPublication`](DelaunayIncrementalBuilderError::TdsPublication),
@@ -918,6 +976,19 @@ where
                 let insertion_state_before = state.insertion_state;
                 let (outcome, statistics) = match state.insert_vertex(vertex) {
                     Ok(result) => result,
+                    Err(DelaunayIncrementalBuilderError::Insertion { source })
+                        if source.is_retryable() =>
+                    {
+                        state.tds.rollback_savepoint(publication_savepoint);
+                        return Ok((
+                            InsertionOutcome::Skipped { error: *source },
+                            InsertionStatistics {
+                                attempts: 1,
+                                simplices_removed_during_repair: 0,
+                                result: InsertionResult::SkippedDegeneracy,
+                            },
+                        ));
+                    }
                     Err(error) => {
                         state.tds.rollback_savepoint(publication_savepoint);
                         return Err(error);
@@ -958,7 +1029,12 @@ where
 
         Ok(result)
     }
+}
 
+impl<K, U, V, const D: usize> DelaunayIncrementalBuilder<K, U, V, D>
+where
+    K: ExactPredicates<D>,
+{
     /// Consumes the builder and returns its owner only after Levels 1–5 validation.
     ///
     /// # Errors
@@ -984,6 +1060,20 @@ where
     /// builder that already owns a triangulation returns
     /// [`FinalValidation`](DelaunayIncrementalBuilderError::FinalValidation)
     /// if its cumulative Levels 1–5 audit fails.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayIncrementalBuilder, DelaunayIncrementalBuilderError};
+    ///
+    /// # fn main() -> Result<(), DelaunayIncrementalBuilderError> {
+    /// let builder = DelaunayIncrementalBuilder::<_, (), (), 2>::new();
+    /// let owner = builder.finish().map_err(|failure| failure.into_reason())?;
+    /// assert_eq!(owner.number_of_vertices(), 0);
+    /// assert!(owner.validate().is_ok());
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn finish(
         self,
     ) -> Result<
@@ -1371,6 +1461,84 @@ mod tests {
             }
         );
         assert_eq!(builder.validation_policy(), policy_before);
+    }
+
+    #[test]
+    fn bootstrap_rejects_dependent_prefix_and_remains_completable() {
+        let mut builder: DelaunayIncrementalBuilder<_, (), (), 3> =
+            DelaunayIncrementalBuilder::new();
+        let origin = builder
+            .insert_vertex(vertex![0.0, 0.0, 0.0].unwrap())
+            .unwrap();
+        let unit = builder
+            .insert_vertex(vertex![1.0, 0.0, 0.0].unwrap())
+            .unwrap();
+        let error = builder
+            .insert_vertex(vertex![2.0, 0.0, 0.0].unwrap())
+            .unwrap_err();
+        assert!(
+            matches!(error, DelaunayIncrementalBuilderError::Insertion { source }
+            if matches!(*source, InsertionError::CavityFilling {
+                reason: CavityFillingError::InitialSimplexConstruction {
+                    reason: InitialSimplexConstructionError::GeometricDegeneracy { .. }
+                }
+            }))
+        );
+        let repeated = Vertex::try_new_with_uuid(
+            Point::try_new([2.0, 0.0, 0.0]).unwrap(),
+            builder.vertex(unit).unwrap().uuid(),
+            None,
+        )
+        .unwrap();
+        std::assert_matches!(builder.insert_best_effort_with_statistics(repeated),
+            Err(DelaunayIncrementalBuilderError::Insertion { source })
+            if matches!(*source, InsertionError::DuplicateUuid { .. }));
+        let (outcome, stats) = builder
+            .insert_best_effort_with_statistics(vertex![2.0, 0.0, 0.0].unwrap())
+            .unwrap();
+        std::assert_matches!(outcome, InsertionOutcome::Skipped { error } if error.is_retryable());
+        assert_eq!(stats.result, InsertionResult::SkippedDegeneracy);
+        let mut recovered = builder.finish().unwrap_err().into_owner();
+        assert_eq!(recovered.number_of_vertices(), 2);
+        recovered
+            .insert_vertex(vertex![0.0, 1.0, 0.0].unwrap())
+            .unwrap();
+        recovered
+            .insert_vertex(vertex![0.0, 0.0, 1.0].unwrap())
+            .unwrap();
+        let tri = recovered.finish().unwrap();
+        assert_eq!(tri.vertex(origin).unwrap().point().coords(), &[0.0; 3]);
+        assert_eq!(tri.vertex(unit).unwrap().point().coords(), &[1.0, 0.0, 0.0]);
+        tri.validate().unwrap();
+    }
+
+    #[test]
+    fn subnormal_bootstrap_separation_is_distinct_but_coincidence_is_not() {
+        let mut builder: DelaunayIncrementalBuilder<_, (), (), 2> =
+            DelaunayIncrementalBuilder::new();
+        let x = f64::from_bits(1 << 24);
+        builder.insert_vertex(vertex![0.0, 0.0].unwrap()).unwrap();
+        let key = builder.insert_vertex(vertex![x, 0.0].unwrap()).unwrap();
+        assert_eq!(
+            builder.vertex(key).unwrap().point().coords()[0].to_bits(),
+            x.to_bits()
+        );
+        let err = builder.insert_vertex(vertex![x, 0.0].unwrap()).unwrap_err();
+        assert!(
+            matches!(err, DelaunayIncrementalBuilderError::Insertion { source }
+            if matches!(*source, InsertionError::DuplicateCoordinates { .. }))
+        );
+        let (outcome, stats) = builder
+            .insert_best_effort_with_statistics(vertex![x, 0.0].unwrap())
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            InsertionOutcome::Skipped {
+                error: InsertionError::DuplicateCoordinates { .. }
+            }
+        ));
+        assert_eq!(stats.result, InsertionResult::SkippedDuplicate);
+        assert_eq!(builder.number_of_vertices(), 2);
     }
 
     #[test]

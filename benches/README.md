@@ -48,7 +48,8 @@ estimate, sample and Tukey bytes must equal the fresh files.
 |------|--------------|
 | `target/bench-reports/performance.run.json` | Complete measurement payload with both phases and their raw files |
 | `target/bench-reports/performance.evidence.json` | Digest-bound original provenance and acquisition declarations |
-| `target/bench-reports/performance.md` | Local comparison, with union rows and valid absolute values |
+| `target/bench-reports/performance.md` | Paired local comparison, with union rows and valid absolute values |
+| `target/bench-reports/criterion-comparison.md` | Standalone comparison against a saved Criterion baseline |
 | `target/bench-reports/preparation.json` | Independent release/ref assertions captured before release measurement |
 | `docs/performance_current.md` | [Current report](../docs/performance_current.md), written only by explicit promotion |
 | `docs/performance-runs/` | [Retained runs](../docs/performance-runs/) and latest selection |
@@ -444,7 +445,7 @@ public construction, mutation, import, validation, hull, predicate, and
 point-location workflows. Internal path/component timing, broad profiling,
 allocation instrumentation, and topology-policy experiments remain manual.
 Use `just bench-compare <baseline>` to render
-`target/bench-reports/performance.md` from existing Criterion `new` output and a
+`target/bench-reports/criterion-comparison.md` from existing Criterion `new` output and a
 saved baseline such as `last` or `v0.7.8`. If the baseline and current
 checkouts are easy to confuse, prefer `just performance-local`. Use
 `uv run --locked benchmark-utils bench-compare --scope all-benches` only when you
@@ -514,8 +515,9 @@ DELAUNAY_BENCH_EXPORT_METRICS=1 \
 ```
 
 Use `just bench-latest` to measure the public API plan and capture construction
-metrics, then `just bench-perf-summary` to render a release summary. Re-rendering
-the summary does not repeat measurements.
+metrics, then `just bench-perf-summary` to render a release summary. Strict
+summaries require a retained measurement with the `perf` Cargo profile.
+Re-rendering the summary does not repeat measurements.
 
 ## Pachner Stress
 
@@ -698,10 +700,14 @@ allows denser progress reporting on the same hardware.
 cargo bench --profile perf --bench tds_clone -- --noplot
 ```
 
-This benchmark prebuilds deterministic 2D-5D triangulations and measures only
-`Tds::clone()` on the resulting topology snapshots. Use it when comparing
-full-topology clone cost with the current touched-record rollback journals and
-any future localized rollback implementation.
+The `triangulation_clone` group prebuilds deterministic 2D–5D triangulations
+and times cloning the entire `DelaunayTriangulation` owner. Destruction runs
+outside the timed section. Use this group to compare a full owner copy with
+the touched-record rollback journals.
+
+The separate `topology_view_construction` group times borrowing the incidence
+view (`incidence_borrow`) and building the adjacency index (`adjacency_index`).
+Pass `triangulation_clone` as the Criterion filter to time only cloning.
 
 ## PL-Manifold Repair
 

@@ -12,6 +12,7 @@ use delaunay::prelude::geometry::{
     Coordinate, CoordinateValidationError, ExactPredicates, FastKernel, Orientation, Point,
     QualityError, normalized_volume, radius_ratio, simplex_orientation, surface_measure,
 };
+use delaunay::prelude::pachner::{PachnerMove, PachnerMoves};
 use delaunay::prelude::query::{
     CavityBoundary, ConvexHull, ConvexHullFacetView, QueryError, TopologyIndexBuildError,
     extract_edge_set, extract_facet_identifier_set, extract_vertex_coordinate_set,
@@ -315,6 +316,12 @@ fn payload_independent_debug_and_topology_reports_have_minimal_bounds() {
             DelaunayIncrementalBuilder::with_kernel(FastKernel::new());
         topology_report(&builder);
         assert!(builder.owner_topology_report().is_none());
+        let owner = builder
+            .finish()
+            .map_err(delaunay::RefinementError::into_reason)
+            .unwrap();
+        assert_eq!(owner.number_of_vertices(), 0);
+        owner.validate().unwrap();
     }
     check::<2>();
     check::<3>();
@@ -439,6 +446,40 @@ fn borrowed_wrappers_have_payload_agnostic_clone_and_copy_contracts() {
     assert_contracts::<3>();
     assert_contracts::<4>();
     assert_contracts::<5>();
+}
+
+#[test]
+fn pachner_flip_preserves_non_copy_vertex_data_with_opaque_simplex_payloads() {
+    let vertices = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+        .map(|point| delaunay::vertex!(point; data = format!("{point:?}")).unwrap());
+    let tds = TdsBuilder::new(&vertices, &[vec![0, 1, 2], vec![0, 2, 3]])
+        .simplex_data_type::<OpaquePayload>()
+        .build()
+        .unwrap();
+    let mut tri = TriangulationBuilder::new(tds, FastKernel::new())
+        .build()
+        .map_err(delaunay::RefinementError::into_reason)
+        .unwrap();
+    let (key, simplex) = tri.simplices().next().unwrap();
+    let slot = simplex
+        .neighbors()
+        .unwrap()
+        .position(|neighbor| neighbor.is_some())
+        .unwrap();
+    let facet = tri.facet_handle(key, u8::try_from(slot).unwrap()).unwrap();
+    let info = tri
+        .propose_pachner(PachnerMove::K2 { facet })
+        .unwrap()
+        .attempt_on(&mut tri)
+        .unwrap();
+    assert_eq!(info.new_simplices.len(), 2);
+    tri.validate().unwrap();
+    for (_, vertex) in tri.vertices() {
+        assert_eq!(
+            vertex.data(),
+            Some(&format!("{:?}", vertex.point().coords()))
+        );
+    }
 }
 
 #[test]

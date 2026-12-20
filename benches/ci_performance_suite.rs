@@ -58,7 +58,7 @@ use delaunay::prelude::geometry::{
 use delaunay::prelude::query::ConvexHull;
 use delaunay::prelude::tds::Tds;
 use delaunay::prelude::triangulation::{Triangulation, TriangulationBuilder};
-use std::{env, hint::black_box, num::NonZeroUsize, sync::Once};
+use std::{cell::LazyCell, env, hint::black_box, num::NonZeroUsize, sync::Once};
 
 /// Shared benchmark setup error helpers.
 #[path = "common/bench_utils.rs"]
@@ -95,10 +95,35 @@ const CANARY_COUNT_5D: usize = 12;
 const INSERT_BATCH_COUNT_2D_3D: usize = 10;
 const INSERT_BATCH_COUNT_4D: usize = 6;
 const INSERT_BATCH_COUNT_5D: usize = 4;
-const EXPLICIT_IMPORT_COUNT_2D: usize = 120;
-const EXPLICIT_IMPORT_COUNT_3D: usize = 30;
-const EXPLICIT_IMPORT_COUNT_4D: usize = 16;
-const EXPLICIT_IMPORT_COUNT_5D: usize = 10;
+/// The calibrated counts are part of the Criterion IDs. Register them without
+/// constructing unselected fixtures, then check both counts before timing.
+struct ImportCase<const D: usize> {
+    seed: u64,
+    vertices: usize,
+    simplices: usize,
+}
+
+const IMPORT_2D: ImportCase<2> = ImportCase {
+    seed: 42,
+    vertices: 120,
+    simplices: 226,
+};
+const IMPORT_3D: ImportCase<3> = ImportCase {
+    seed: 123,
+    vertices: 30,
+    simplices: 115,
+};
+const IMPORT_4D: ImportCase<4> = ImportCase {
+    seed: 456,
+    vertices: 16,
+    simplices: 68,
+};
+const IMPORT_5D: ImportCase<5> = ImportCase {
+    seed: 789,
+    vertices: 10,
+    simplices: 20,
+};
+
 type SeedSearchResult<const D: usize> = Option<(u64, Vec<Point<D>>, Vec<Vertex<(), D>>)>;
 type BenchTriangulation<const D: usize> = DelaunayTriangulation<AdaptiveKernel<f64>, (), (), D>;
 type BenchGenericTriangulation<const D: usize> = Triangulation<AdaptiveKernel<f64>, (), (), D>;
@@ -114,7 +139,6 @@ struct ProofBoundaryFixture<const D: usize> {
     triangulation: BenchGenericTriangulation<D>,
     topology_guarantee: TopologyGuarantee,
     global_topology: GlobalTopology<D>,
-    simplex_count: usize,
 }
 
 fn finite_point<const D: usize>(coords: [f64; D]) -> Point<D> {
@@ -270,7 +294,7 @@ fn api_benchmark_entries() -> Vec<ApiBenchmarkEntry> {
             group: "explicit_import",
             public_api: "DelaunayTriangulationBuilder::try_from_vertices_and_simplices(...).build_triangulation",
             dimensions: "2,3,4,5",
-            // Exact IDs include simplex counts and are emitted with each fixture.
+            // Exact IDs include simplex counts and are emitted at registration.
             benchmark_ids: String::new(),
             note: "reimport_levels_1_through_4_connectivity_with_explicit_pseudomanifold_guarantee",
         },
@@ -449,14 +473,12 @@ where
 }
 
 /// Export a valid Delaunay triangulation through public iterators for explicit reimport.
-fn prepare_explicit_import_fixture<const D: usize>(
-    dim_seed: u64,
-    count: usize,
-) -> ExplicitImportFixture<D>
+fn prepare_explicit_import_fixture<const D: usize>(case: &ImportCase<D>) -> ExplicitImportFixture<D>
 where
     AdaptiveKernel<f64>: ExactPredicates<D>,
 {
-    let seed = dim_seed.wrapping_add(count as u64);
+    let count = case.vertices;
+    let seed = case.seed.wrapping_add(count as u64);
     let points = generate_random_points_in_range_seeded::<D>(
         count,
         CoordinateRange::try_new(-100.0_f64, 100.0).or_abort(),
@@ -495,6 +517,16 @@ where
         simplices.push(spec);
     }
 
+    assert_eq!(
+        vertices.len(),
+        case.vertices,
+        "{D}D import fixture vertex count changed"
+    );
+    assert_eq!(
+        simplices.len(),
+        case.simplices,
+        "{D}D import fixture simplex count changed"
+    );
     ExplicitImportFixture {
         vertices,
         simplices,
@@ -502,47 +534,25 @@ where
     }
 }
 
-/// Prepares independently cloneable inputs for the two proof-boundary benchmarks.
-fn prepare_proof_boundary_fixture<const D: usize>(
-    dim_seed: u64,
-    count: usize,
-) -> ProofBoundaryFixture<D>
+/// Prepares independently cloneable inputs for the proof-boundary benchmarks.
+fn prepare_proof_boundary_fixture<const D: usize>(case: &ImportCase<D>) -> ProofBoundaryFixture<D>
 where
     AdaptiveKernel<f64>: ExactPredicates<D>,
 {
     // Retain construction provenance for Level 5 certification. Raw TDS
     // promotion cannot recover that provenance, so it measures the explicit
     // pseudomanifold contract in every dimension instead.
-    let triangulation = prepare_explicit_import_fixture::<D>(dim_seed, count).source;
+    let triangulation = prepare_explicit_import_fixture(case).source;
     triangulation.validate_realization().or_abort();
     let topology_guarantee = TopologyGuarantee::Pseudomanifold;
     let global_topology = triangulation.global_topology();
-    let simplex_count = triangulation.number_of_simplices();
     let tds = triangulation.clone().into_tds();
-
-    // Preflight both independent boundaries outside Criterion timing. A failed
-    // scientific precondition invalidates the fixture instead of timing errors.
-    TriangulationBuilder::new(tds.clone(), AdaptiveKernel::new())
-        .topology_guarantee(topology_guarantee)
-        .global_topology(global_topology)
-        .build()
-        .or_abort();
-    TriangulationBuilder::new(tds.clone(), AdaptiveKernel::new())
-        .topology_guarantee(topology_guarantee)
-        .global_topology(global_topology)
-        .canonicalizing()
-        .build()
-        .or_abort();
-    DelaunayRefinementBuilder::new(triangulation.clone())
-        .build()
-        .or_abort();
 
     ProofBoundaryFixture {
         tds,
         triangulation,
         topology_guarantee,
         global_topology,
-        simplex_count,
     }
 }
 
@@ -1224,14 +1234,21 @@ fn bench_boundary_case<const D: usize>(
             count,
         ),
         |b| {
-            b.iter(|| {
-                black_box(match dt.boundary_facets() {
-                    Ok(facets) => facets.count(),
-                    Err(error) => unreachable!(
-                        "validated benchmark triangulation should build boundary facets: {error}"
-                    ),
-                })
-            });
+            let expected = dt
+                .boundary_facets()
+                .or_abort()
+                .collect::<Result<Vec<_>, _>>()
+                .or_abort()
+                .len();
+            let count = || {
+                dt.boundary_facets()
+                    .or_abort()
+                    .try_fold(0_usize, |n, facet| facet.map(|_| n + 1))
+                    .or_abort()
+            };
+            assert!(expected > 0);
+            assert_eq!(count(), expected);
+            b.iter(|| black_box(count()));
         },
     );
 }
@@ -1468,22 +1485,20 @@ fn bench_insert_case<const D: usize>(
 
 fn bench_explicit_import_case<const D: usize>(
     group: &mut BenchmarkGroup<'_, WallTime>,
-    fixture: &ExplicitImportFixture<D>,
+    case: &ImportCase<D>,
 ) where
     AdaptiveKernel<f64>: ExactPredicates<D>,
 {
-    group.throughput(Throughput::Elements(fixture.simplices.len() as u64));
-    let parameter = format!(
-        "vertices_{}_simplices_{}",
-        fixture.vertices.len(),
-        fixture.simplices.len()
-    );
+    let fixture = LazyCell::new(|| prepare_explicit_import_fixture(case));
+    group.throughput(Throughput::Elements(case.simplices as u64));
+    let parameter = format!("vertices_{}_simplices_{}", case.vertices, case.simplices);
     println!(
         "api_benchmark group=explicit_import benchmark_ids=explicit_import/import_pseudomanifold_{D}d/{parameter}"
     );
     group.bench_function(
         BenchmarkId::new(format!("import_pseudomanifold_{D}d"), parameter),
         |b| {
+            let fixture = LazyCell::force(&fixture);
             b.iter_batched(
                 || (),
                 |()| {
@@ -1505,67 +1520,61 @@ fn bench_explicit_import_case<const D: usize>(
 
 fn bench_proof_boundary_case<const D: usize>(
     group: &mut BenchmarkGroup<'_, WallTime>,
-    fixture: &ProofBoundaryFixture<D>,
-) {
-    let parameter = format!("simplices_{}", fixture.simplex_count);
+    case: &ImportCase<D>,
+) where
+    AdaptiveKernel<f64>: ExactPredicates<D>,
+{
+    let parameter = format!("simplices_{}", case.simplices);
     println!(
         "api_benchmark group=proof_boundaries benchmark_ids=proof_boundaries/{{promote_pseudomanifold_strict_{D}d,promote_pseudomanifold_canonicalizing_{D}d,certify_pl_manifold_{D}d}}/{parameter}"
     );
-    group.throughput(Throughput::Elements(fixture.simplex_count as u64));
-    group.bench_function(
-        BenchmarkId::new(format!("promote_pseudomanifold_strict_{D}d"), &parameter),
-        |b| {
-            b.iter_batched(
-                || (fixture.tds.clone(), AdaptiveKernel::new()),
-                |(tds, kernel)| {
-                    black_box(
-                        TriangulationBuilder::new(tds, kernel)
-                            .topology_guarantee(fixture.topology_guarantee)
-                            .global_topology(fixture.global_topology)
-                            .build()
-                            .or_abort(),
-                    )
-                },
-                BatchSize::LargeInput,
-            );
-        },
-    );
-    group.bench_function(
-        BenchmarkId::new(
-            format!("promote_pseudomanifold_canonicalizing_{D}d"),
-            &parameter,
-        ),
-        |b| {
-            b.iter_batched(
-                || (fixture.tds.clone(), AdaptiveKernel::new()),
-                |(tds, kernel)| {
-                    black_box(
-                        TriangulationBuilder::new(tds, kernel)
-                            .topology_guarantee(fixture.topology_guarantee)
-                            .global_topology(fixture.global_topology)
-                            .canonicalizing()
-                            .build()
-                            .or_abort(),
-                    )
-                },
-                BatchSize::LargeInput,
-            );
-        },
-    );
+    group.throughput(Throughput::Elements(case.simplices as u64));
+    // Criterion applies its own regex or exact filter before entering the
+    // callback. Share construction across selected cases, and preflight each
+    // selected operation once outside its timed loop.
+    let fixture = LazyCell::new(|| prepare_proof_boundary_fixture(case));
+    for (mode, canonicalize) in [("strict", false), ("canonicalizing", true)] {
+        let preflight = Once::new();
+        group.bench_function(
+            BenchmarkId::new(format!("promote_pseudomanifold_{mode}_{D}d"), &parameter),
+            |b| {
+                let fixture = LazyCell::force(&fixture);
+                let setup = || (fixture.tds.clone(), AdaptiveKernel::new());
+                let promote = |(tds, kernel)| {
+                    let builder = TriangulationBuilder::new(tds, kernel)
+                        .topology_guarantee(fixture.topology_guarantee)
+                        .global_topology(fixture.global_topology);
+                    let result = if canonicalize {
+                        builder.canonicalizing().build()
+                    } else {
+                        builder.build()
+                    };
+                    black_box(result.or_abort())
+                };
+                preflight.call_once(|| {
+                    promote(setup());
+                });
+                b.iter_batched(setup, promote, BatchSize::LargeInput);
+            },
+        );
+    }
+    let preflight = Once::new();
     group.bench_function(
         BenchmarkId::new(format!("certify_pl_manifold_{D}d"), parameter),
         |b| {
-            b.iter_batched(
-                || fixture.triangulation.clone(),
-                |triangulation| {
-                    black_box(
-                        DelaunayRefinementBuilder::new(triangulation)
-                            .build()
-                            .or_abort(),
-                    )
-                },
-                BatchSize::LargeInput,
-            );
+            let fixture = LazyCell::force(&fixture);
+            let setup = || fixture.triangulation.clone();
+            let certify = |triangulation| {
+                black_box(
+                    DelaunayRefinementBuilder::new(triangulation)
+                        .build()
+                        .or_abort(),
+                )
+            };
+            preflight.call_once(|| {
+                certify(setup());
+            });
+            b.iter_batched(setup, certify, BatchSize::LargeInput);
         },
     );
 }
@@ -1910,29 +1919,13 @@ fn benchmark_explicit_import(c: &mut Criterion) {
     if discover_seeds_enabled() {
         return;
     }
-    let filters = criterion_filters();
     let mut group = c.benchmark_group("explicit_import");
     group.sample_size(10);
 
-    if benchmark_selected(&filters, "explicit_import/import_pseudomanifold_2d") {
-        let fixture_2d = prepare_explicit_import_fixture::<2>(42, EXPLICIT_IMPORT_COUNT_2D);
-        bench_explicit_import_case(&mut group, &fixture_2d);
-    }
-
-    if benchmark_selected(&filters, "explicit_import/import_pseudomanifold_3d") {
-        let fixture_3d = prepare_explicit_import_fixture::<3>(123, EXPLICIT_IMPORT_COUNT_3D);
-        bench_explicit_import_case(&mut group, &fixture_3d);
-    }
-
-    if benchmark_selected(&filters, "explicit_import/import_pseudomanifold_4d") {
-        let fixture_4d = prepare_explicit_import_fixture::<4>(456, EXPLICIT_IMPORT_COUNT_4D);
-        bench_explicit_import_case(&mut group, &fixture_4d);
-    }
-
-    if benchmark_selected(&filters, "explicit_import/import_pseudomanifold_5d") {
-        let fixture_5d = prepare_explicit_import_fixture::<5>(789, EXPLICIT_IMPORT_COUNT_5D);
-        bench_explicit_import_case(&mut group, &fixture_5d);
-    }
+    bench_explicit_import_case(&mut group, &IMPORT_2D);
+    bench_explicit_import_case(&mut group, &IMPORT_3D);
+    bench_explicit_import_case(&mut group, &IMPORT_4D);
+    bench_explicit_import_case(&mut group, &IMPORT_5D);
 
     group.finish();
 }
@@ -1942,54 +1935,13 @@ fn benchmark_proof_boundaries(c: &mut Criterion) {
     if discover_seeds_enabled() {
         return;
     }
-    let filters = criterion_filters();
     let mut group = c.benchmark_group("proof_boundaries");
     group.sample_size(10);
 
-    if benchmark_selected(
-        &filters,
-        "proof_boundaries/promote_pseudomanifold_strict_2d",
-    ) || benchmark_selected(
-        &filters,
-        "proof_boundaries/promote_pseudomanifold_canonicalizing_2d",
-    ) || benchmark_selected(&filters, "proof_boundaries/certify_pl_manifold_2d")
-    {
-        let fixture = prepare_proof_boundary_fixture::<2>(42, EXPLICIT_IMPORT_COUNT_2D);
-        bench_proof_boundary_case(&mut group, &fixture);
-    }
-    if benchmark_selected(
-        &filters,
-        "proof_boundaries/promote_pseudomanifold_strict_3d",
-    ) || benchmark_selected(
-        &filters,
-        "proof_boundaries/promote_pseudomanifold_canonicalizing_3d",
-    ) || benchmark_selected(&filters, "proof_boundaries/certify_pl_manifold_3d")
-    {
-        let fixture = prepare_proof_boundary_fixture::<3>(123, EXPLICIT_IMPORT_COUNT_3D);
-        bench_proof_boundary_case(&mut group, &fixture);
-    }
-    if benchmark_selected(
-        &filters,
-        "proof_boundaries/promote_pseudomanifold_strict_4d",
-    ) || benchmark_selected(
-        &filters,
-        "proof_boundaries/promote_pseudomanifold_canonicalizing_4d",
-    ) || benchmark_selected(&filters, "proof_boundaries/certify_pl_manifold_4d")
-    {
-        let fixture = prepare_proof_boundary_fixture::<4>(456, EXPLICIT_IMPORT_COUNT_4D);
-        bench_proof_boundary_case(&mut group, &fixture);
-    }
-    if benchmark_selected(
-        &filters,
-        "proof_boundaries/promote_pseudomanifold_strict_5d",
-    ) || benchmark_selected(
-        &filters,
-        "proof_boundaries/promote_pseudomanifold_canonicalizing_5d",
-    ) || benchmark_selected(&filters, "proof_boundaries/certify_pl_manifold_5d")
-    {
-        let fixture = prepare_proof_boundary_fixture::<5>(789, EXPLICIT_IMPORT_COUNT_5D);
-        bench_proof_boundary_case(&mut group, &fixture);
-    }
+    bench_proof_boundary_case(&mut group, &IMPORT_2D);
+    bench_proof_boundary_case(&mut group, &IMPORT_3D);
+    bench_proof_boundary_case(&mut group, &IMPORT_4D);
+    bench_proof_boundary_case(&mut group, &IMPORT_5D);
 
     group.finish();
 }

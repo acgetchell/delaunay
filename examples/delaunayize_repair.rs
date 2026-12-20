@@ -25,7 +25,9 @@ use delaunay::prelude::construction::vertex;
 use delaunay::prelude::delaunayize::*;
 use delaunay::prelude::geometry::CoordinateConversionError;
 use delaunay::prelude::pachner::{FacetError, FlipError, PachnerMove, PachnerMoves};
-use delaunay::prelude::validation::DelaunayTriangulationValidationError;
+use delaunay::prelude::validation::{
+    DelaunayTriangulationValidationError, DelaunayValidationError, DelaunayVerificationError,
+};
 
 #[derive(Debug, thiserror::Error)]
 enum DelaunayizeRepairExampleError {
@@ -36,11 +38,15 @@ enum DelaunayizeRepairExampleError {
     #[error(transparent)]
     Validation(#[from] DelaunayTriangulationValidationError),
     #[error(transparent)]
-    Flip(#[from] FlipError),
-    #[error(transparent)]
     Facet(#[from] FacetError),
     #[error(transparent)]
+    Flip(#[from] FlipError),
+    #[error(transparent)]
     CoordinateConversion(#[from] CoordinateConversionError),
+    #[error("the triangulated quadrilateral has no interior edge")]
+    MissingInteriorEdge,
+    #[error("the flipped diagonal unexpectedly passed the empty-circle check")]
+    UnexpectedCertification,
 }
 
 #[expect(
@@ -140,7 +146,9 @@ fn already_delaunay_4d() -> Result<(), DelaunayizeRepairExampleError> {
 
 /// Apply a k=2 flip in 2D to break the Delaunay property, then repair.
 ///
-/// 2D with 7 points guarantees interior facets that are flippable.
+/// The convex quadrilateral has one interior edge. After its flip, the
+/// circle through the first three points has center (2, 1) and squared
+/// radius 5. The last point lies strictly inside at squared distance 2.
 #[expect(
     clippy::result_large_err,
     reason = "example preserves the crate's typed repair errors instead of erasing them"
@@ -152,11 +160,8 @@ fn flip_then_repair_2d() -> Result<(), DelaunayizeRepairExampleError> {
     let vertices = vec![
         vertex![0.0, 0.0]?,
         vertex![4.0, 0.0]?,
-        vertex![4.0, 4.0]?,
-        vertex![0.0, 4.0]?,
-        vertex![2.0, 2.0]?,
-        vertex![1.0, 1.0]?,
-        vertex![3.0, 1.0]?,
+        vertex![4.0, 2.0]?,
+        vertex![1.0, 2.0]?,
     ];
     let dt: DelaunayTriangulation<_, (), (), 2> =
         DelaunayTriangulationBuilder::new(&vertices).build()?;
@@ -166,65 +171,44 @@ fn flip_then_repair_2d() -> Result<(), DelaunayizeRepairExampleError> {
         dt.number_of_vertices(),
         dt.number_of_simplices()
     );
-    assert!(dt.validate().is_ok());
+    dt.validate()?;
     println!("  ✓ Initially Delaunay");
 
     // Topology-changing primitives require an explicit demotion to the
     // Levels 1–4 owner.
     let mut tri = dt.into_triangulation();
-
-    // Collect interior facets and find one whose k=2 flip actually breaks Delaunay.
-    let mut facets: Vec<_> = Vec::new();
-    for (ck, simplex) in tri.simplices() {
-        if let Some(neighbors) = simplex.neighbors() {
-            for (i, n) in neighbors.enumerate() {
-                if let (Some(_), Ok(idx)) = (n, u8::try_from(i)) {
-                    facets.push(tri.facet_handle(ck, idx)?);
-                }
-            }
-        }
-    }
-
-    let mut violating_facet = None;
-    for facet in facets {
-        let mut trial = tri.clone();
-        let Ok(proposal) = trial.propose_pachner(PachnerMove::K2 { facet }) else {
-            continue;
-        };
-        if proposal.attempt_on(&mut trial).is_ok()
-            && DelaunayRefinementBuilder::new(trial).build().is_err()
-        {
-            violating_facet = Some(facet);
-            break;
-        }
-    }
-
-    let Some(facet) = violating_facet else {
-        println!("  (No k=2 flip produced a non-Delaunay state — skipping repair demonstration)");
-        return Ok(());
-    };
-
-    let selected_flip = tri
+    let (key, slot) = tri
+        .simplices()
+        .find_map(|(key, simplex)| {
+            let slot = simplex
+                .neighbors()?
+                .position(|neighbor| neighbor.is_some())?;
+            Some((key, u8::try_from(slot).ok()?))
+        })
+        .ok_or(DelaunayizeRepairExampleError::MissingInteriorEdge)?;
+    let facet = tri.facet_handle(key, slot)?;
+    let applied = tri
         .propose_pachner(PachnerMove::K2 { facet })?
         .attempt_on(&mut tri)?;
-    assert!(!selected_flip.new_simplices.is_empty());
-    tri = match DelaunayRefinementBuilder::new(tri).build() {
-        Ok(_) => {
-            println!(
-                "  Applied selected k=2 flip, but Delaunay property remained satisfied (unexpected)"
-            );
-            return Ok(());
-        }
-        Err(failure) => {
-            println!(
-                "  Applied k=2 flip; post-flip check confirms Delaunay violation: {}",
-                failure.reason()
-            );
-            failure.into_owner()
-        }
-    };
+    assert_eq!(applied.new_simplices.len(), 2);
 
-    // Repair.
+    let Err(failure) = DelaunayRefinementBuilder::new(tri).build() else {
+        return Err(DelaunayizeRepairExampleError::UnexpectedCertification);
+    };
+    let (tri, reason) = failure.into_parts();
+    if let DelaunayTriangulationValidationError::VerificationFailed { source } = &reason
+        && let DelaunayVerificationError::EmptyCircumsphere { source } = source.as_ref()
+        && matches!(
+            source.as_ref(),
+            DelaunayValidationError::DelaunayViolation { .. }
+        )
+    {
+        println!("  Applied k=2 flip and confirmed a Delaunay violation ({source})");
+    } else {
+        return Err(reason.into());
+    }
+
+    // Repair the exact owner returned by the failed refinement.
     let result = DelaunayRefinementBuilder::new(tri)
         .repair_by_flips()
         .build()

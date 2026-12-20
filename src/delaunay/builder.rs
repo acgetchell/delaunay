@@ -3457,18 +3457,14 @@ where
                 .into(),
             );
         }
-        let mut representative_lifted_by_symbolic: FastHashMap<
-            SymbolicSignature<D>,
-            SymbolicSignature<D>,
-        > = FastHashMap::default();
-        for (idx, is_selected) in best_selected.iter().copied().enumerate() {
-            if !is_selected {
-                continue;
-            }
-            let (symbolic_signature, lifted_ordered, _, _) = &candidates[idx];
-            representative_lifted_by_symbolic
-                .insert(symbolic_signature.clone(), lifted_ordered.clone());
-        }
+        // Candidates are already unique by symbolic signature. Keep their
+        // validated facet keys in the same slot order as the lifted vertices.
+        let mut selected: Vec<_> = candidates
+            .iter()
+            .zip(&best_selected)
+            .filter_map(|(candidate, &keep)| keep.then_some(candidate))
+            .collect();
+        selected.sort_unstable_by(|left, right| left.0.cmp(&right.0));
 
         // Rebuild the simplex complex from quotient representatives.
         let mut tds_mut = full_dt.into_tds();
@@ -3491,19 +3487,10 @@ where
         }
 
         // Insert quotient simplices.
-        let mut signatures_sorted: Vec<Vec<(VertexKey, [i8; D])>> =
-            representative_lifted_by_symbolic.keys().cloned().collect();
-        signatures_sorted.sort_unstable();
-
-        let mut inserted_simplex_keys: Vec<SimplexKey> =
-            Vec::with_capacity(signatures_sorted.len());
-        let mut rep_lifted_by_key: FastHashMap<SimplexKey, Vec<(VertexKey, [i8; D])>> =
+        let mut inserted_simplex_keys = Vec::with_capacity(selected.len());
+        let mut facet_occurrences: FastHashMap<PeriodicFacetKey, Vec<(SimplexKey, usize)>> =
             FastHashMap::default();
-
-        for signature in signatures_sorted {
-            let Some(lifted_vertices) = representative_lifted_by_symbolic.get(&signature) else {
-                continue;
-            };
+        for (_, lifted_vertices, facets, _) in selected {
             let canonical_vertex_keys: Vec<VertexKey> =
                 lifted_vertices.iter().map(|(ck, _)| *ck).collect();
             let offsets: PeriodicOffsetBuffer<D> =
@@ -3513,10 +3500,15 @@ where
                     TriangulationConstructionError::PeriodicQuotientSimplexCreation { source: e }
                 })?;
             let ck = tds_mut
-                .insert_simplex_with_mapping_trusted_vertices(simplex)
+                .insert_simplex_with_mapping(simplex)
                 .map_err(|source| TriangulationConstructionError::Tds { source })?;
             inserted_simplex_keys.push(ck);
-            rep_lifted_by_key.insert(ck, lifted_vertices.clone());
+            for (slot, &(signature, _)) in facets.iter().enumerate() {
+                facet_occurrences
+                    .entry(signature)
+                    .or_default()
+                    .push((ck, slot));
+            }
         }
         if inserted_simplex_keys.is_empty() {
             return Err(TriangulationConstructionError::PeriodicQuotientEmptyReconstruction.into());
@@ -3524,23 +3516,15 @@ where
 
         // Sanity-check periodic facet multiplicities before neighbor rewiring.
         // In a valid simplicial manifold each facet is incident to at most two simplices.
-        let mut periodic_facet_counts: FastHashMap<PeriodicFacetKey, usize> =
-            FastHashMap::default();
-        for lifted in rep_lifted_by_key.values() {
-            for facet_idx in 0..=D {
-                let periodic_facet_key = Self::derive_periodic_facet_key(lifted, facet_idx)?;
-                *periodic_facet_counts.entry(periodic_facet_key).or_insert(0) += 1;
-            }
-        }
-        let overloaded_facets: Vec<(PeriodicFacetKey, usize)> = periodic_facet_counts
-            .into_iter()
-            .filter(|(_, count)| *count > 2)
-            .collect();
-        if !overloaded_facets.is_empty() {
+        let overloaded_facet_count = facet_occurrences
+            .values()
+            .filter(|group| group.len() > 2)
+            .count();
+        if overloaded_facet_count > 0 {
             return Err(
                 TriangulationConstructionError::PeriodicQuotientOverloadedFacets {
-                    overloaded_facet_count: overloaded_facets.len(),
-                    selected_simplex_count: rep_lifted_by_key.len(),
+                    overloaded_facet_count,
+                    selected_simplex_count: inserted_simplex_keys.len(),
                 }
                 .into(),
             );
@@ -3553,21 +3537,6 @@ where
                 .copied()
                 .map(|ck| (ck, vec![None; D + 1]))
                 .collect();
-
-        let mut facet_occurrences: FastHashMap<PeriodicFacetKey, Vec<(SimplexKey, usize)>> =
-            FastHashMap::default();
-        for &rep_ck in &inserted_simplex_keys {
-            let Some(lifted) = rep_lifted_by_key.get(&rep_ck) else {
-                continue;
-            };
-            for facet_idx in 0..=D {
-                let sig = Self::derive_periodic_facet_key(lifted, facet_idx)?;
-                facet_occurrences
-                    .entry(sig)
-                    .or_default()
-                    .push((rep_ck, facet_idx));
-            }
-        }
 
         for (_facet_sig, occurrences) in facet_occurrences {
             match occurrences.as_slice() {
@@ -3708,6 +3677,7 @@ mod tests {
     use super::*;
     use crate::core::algorithms::insertion::{TdsConstructionFailure, TdsValidationFailure};
     use crate::geometry::kernel::RobustKernel;
+    use crate::repair::DelaunayRepairPolicy;
     use crate::topology::traits::GlobalTopologyModelError;
     use crate::topology::traits::global_topology_model::{EuclideanModel, ToroidalModel};
     use crate::triangulation::construction::PeriodicQuotientFacetKeyDerivationFailure;
@@ -4213,6 +4183,22 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(dt.topology_guarantee(), TopologyGuarantee::Pseudomanifold);
+    }
+
+    #[test]
+    fn periodic_cover_preserves_requested_batch_repair_on_retry() {
+        for policy in [
+            DelaunayRepairPolicy::EveryInsertion,
+            DelaunayRepairPolicy::Never,
+            DelaunayRepairPolicy::EveryN(NonZeroUsize::new(3).unwrap()),
+        ] {
+            let requested = ConstructionOptions::default().with_batch_repair_policy(policy);
+            let attempts: [_; 2] = periodic_cover_options::<3>(requested).into();
+            for options in attempts {
+                assert!(options.enforces_final_delaunay());
+                assert_eq!(options.batch_repair_policy(), policy);
+            }
+        }
     }
 
     #[test]

@@ -146,6 +146,11 @@ def test_debug_recipe_quotes_environment_values(dimension: int) -> None:
     words = shlex.split(command)
     assert f"DELAUNAY_LARGE_DEBUG_N_{dimension}D={literal}" in words
     assert f"DELAUNAY_LARGE_DEBUG_REPAIR_EVERY={literal}" in words
+    configuration = tomllib.loads((REPO_ROOT / ".config/nextest.toml").read_text(encoding="utf-8"))
+    profile = configuration["profile"][words[words.index("--profile") + 1]]
+    override = next(rule for rule in profile["overrides"] if rule["filter"] == "test(debug_large_scale_)")
+    watchdog = next(word.split("=")[1] for word in words if word.startswith("DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS="))
+    assert int(override["slow-timeout"]["period"].removesuffix("s")) > int(watchdog)
 
 
 def test_cli_recipe_runs_binary_unit_and_integration_targets() -> None:
@@ -156,20 +161,40 @@ def test_cli_recipe_runs_binary_unit_and_integration_targets() -> None:
     assert ("cargo nextest run --release --profile ci --features cli --bin delaunay --bin pachner-stress --test cli") in command
 
 
+@pytest.mark.parametrize(("document", "valid"), [("", False), ("{}\n[]", False), ("null", True), ("false", True), ("42", True), ("{}", True)])
+def test_json_check_requires_one_document(tmp_path: Path, document: str, *, valid: bool) -> None:
+    """Run the exact per-file jq command selected by the recipe."""
+    command = shlex.split(dry_run(REPO_ROOT, "json-check").stderr.splitlines()[-1])
+    assert command[command.index("--batch-size") + 1] == "1"
+    source = tmp_path / "input.json"
+    source.write_text(document, encoding="utf-8")
+    args = command[command.index("--") + 1 :]
+    result = run_safe_command(args[0], [*args[1:], str(source)], cwd=tmp_path, check=False, timeout=30)
+    assert (result.returncode == 0) is valid, result.stderr
+
+
 def test_feature_lane_reaches_ci_without_default_or_slow_test_runs() -> None:
     """CI executes optional library, doctest, and public allocation target lanes."""
     recipes = inspect_justfile(REPO_ROOT).recipes
-    assert {item["recipe"] for item in recipes["test-features"]["dependencies"]} == {"test-unit-features", "test-doc-features", "test-allocation"}
+    assert {item["recipe"] for item in recipes["test-features"]["dependencies"]} == {
+        "test-unit-features",
+        "test-doc-features",
+        "test-allocation",
+        "test-diagnostics-prelude",
+    }
     assert "test-features" in {item["recipe"] for item in recipes["test-rust"]["dependencies"]}
     rendered = dry_run(REPO_ROOT, "test-features").stderr
-    assert rendered.count("--features diagnostics,count-allocations,bench") == 4
+    assert rendered.count("--features diagnostics,count-allocations,bench") == 5
     assert rendered.count("--lib") == 2
-    assert rendered.count("-E '") == 2
+    assert rendered.count("-E '") == 3
+    assert rendered.count("--test prelude_exports --features diagnostics -E 'test(=diagnostics_prelude_covers_opt_in_helpers)'") == 1
     assert "--profile debug" in rendered
     assert "--release --profile ci" in rendered
-    assert rendered.count("--doc --release") == 2
+    assert rendered.count("--doc --release") == 3
     assert "bench measure_with_result" in rendered
     assert "bench debug_print_first_delaunay_violation" in rendered
+    assert "bench number_of_missed_simplices" in rendered
+    assert rendered.count("test(number_of_missed_simplices_counts_disconnected_conflict)") == 2
     assert rendered.count("--test allocation_api --features count-allocations") == 1
     assert "slow-tests" not in rendered
     assert "--all-features" not in rendered
@@ -177,7 +202,7 @@ def test_feature_lane_reaches_ci_without_default_or_slow_test_runs() -> None:
     # Each target lane appears once in the aggregate, including its multiline filter.
     # Render serially so the Python lane cannot split the Rust command block.
     ci = dry_run(REPO_ROOT, "ci", env=os.environ | {"JUST_JOBS": "1"}).stderr
-    for recipe in ("test-unit-features", "test-doc-features", "test-allocation"):
+    for recipe in ("test-unit-features", "test-doc-features", "test-allocation", "test-diagnostics-prelude"):
         commands = dry_run(REPO_ROOT, recipe).stderr
         commands = "\n".join(line for line in commands.splitlines() if "toolchain check" not in line)
         assert ci.count(commands) == 1, recipe

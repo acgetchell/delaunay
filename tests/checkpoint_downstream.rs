@@ -1,7 +1,8 @@
-//! Isolated downstream regression for checkpoint JSON without float-roundtrip features.
+//! Isolated downstream checkpoint regression without JSON float round-tripping or Ciborium's std feature.
 
 #![forbid(unsafe_code)]
 
+use serde_json::{Deserializer, Value};
 #[cfg(unix)]
 use std::{ffi::OsString, os::unix::ffi::OsStringExt};
 use std::{
@@ -13,13 +14,44 @@ use std::{
 fn downstream_command(repository: &Path) -> Command {
     let mut command = Command::new(env!("CARGO"));
     command
-        .args(["run", "--quiet", "--offline", "--locked", "--manifest-path"])
+        .args([
+            "run",
+            "--quiet",
+            "--offline",
+            "--locked",
+            "--message-format=json-render-diagnostics",
+            "--manifest-path",
+        ])
         .arg(repository.join("tests/fixtures/checkpoint_no_float_roundtrip/Cargo.toml"))
         .env(
             "CARGO_TARGET_DIR",
             repository.join("target/checkpoint-no-float-roundtrip"),
         );
     command
+}
+
+/// Check the actual fixture build so a transitive feature cannot mask a regression.
+fn assert_isolated_features(stdout: &[u8]) {
+    let artifacts: Vec<_> = Deserializer::from_slice(stdout)
+        .into_iter::<Value>()
+        .map(|message| message.expect("expected a Cargo JSON message"))
+        .filter(|message| message["reason"] == "compiler-artifact")
+        .collect();
+
+    for (name, forbidden) in [("serde_json", "float_roundtrip"), ("ciborium", "std")] {
+        let mut found = false;
+        for artifact in artifacts.iter().filter(|a| a["target"]["name"] == name) {
+            found = true;
+            let features = artifact["features"]
+                .as_array()
+                .expect("Cargo artifact must report enabled features");
+            assert!(
+                !features.iter().any(|feature| feature == forbidden),
+                "downstream fixture unexpectedly enabled {name}/{forbidden}"
+            );
+        }
+        assert!(found, "Cargo reported no artifact for {name}");
+    }
 }
 
 #[test]
@@ -42,6 +74,7 @@ fn downstream_json_without_float_roundtrip_preserves_checkpoint_bits() {
         "fixture failed:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert_isolated_features(&output.stdout);
 }
 
 #[cfg(unix)]

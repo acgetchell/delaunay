@@ -4,13 +4,14 @@
 
 use super::{
     FacetHandle, FastHashSet, FlipContext, FlipContextError, FlipError, FlipPredicateError,
-    FlipPredicateOperation, Key, LastAppliedFlip, MAX_PRACTICAL_DIMENSION_SIZE, Orientation,
-    PeriodicOffsetBuffer, RepairDiagnostics, ReplacementPeriodicOffsets, RidgeHandle, Simplex,
-    SimplexKey, SimplexKeyBuffer, SmallBuffer, Tds, VertexKey, align_periodic_offset,
-    collect_simplices_around_ridge, periodic_offset_lifted_into_simplex,
-    periodic_offsets_or_zero_frame, push_unique_simplex_key, ridge_vertices_from_simplex,
-    robust_orientation, should_emit_postcondition_facet_debug, should_emit_ridge_debug,
-    simplex_extras_for_ridge, validate_periodic_offset_len, vertices_to_points,
+    FlipPredicateOperation, GlobalTopologyModelAdapter, Key, LastAppliedFlip,
+    MAX_PRACTICAL_DIMENSION_SIZE, Orientation, PeriodicOffsetBuffer, RepairDiagnostics,
+    ReplacementPeriodicOffsets, RidgeHandle, Simplex, SimplexKey, SimplexKeyBuffer, SmallBuffer,
+    Tds, VertexKey, align_periodic_offset, collect_simplices_around_ridge,
+    periodic_offset_lifted_into_simplex, periodic_offsets_or_zero_frame, push_unique_simplex_key,
+    replacement_points, ridge_vertices_from_simplex, robust_orientation,
+    should_emit_postcondition_facet_debug, should_emit_ridge_debug, simplex_extras_for_ridge,
+    validate_periodic_offset_len,
 };
 use crate::core::util::{facet_keys::simplex_face_key, permutation::permutation_odd};
 
@@ -552,11 +553,13 @@ pub(super) fn facet_order(
 
 /// Ensures Delaunay-repair replacement simplices have positive geometric orientation.
 pub(super) fn validate_replacement_orientation<U, V, const D: usize>(
+    topology_model: &GlobalTopologyModelAdapter<D>,
     tds: &Tds<U, V, D>,
     simplices: &[SmallBuffer<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE>],
+    offsets: &[Option<PeriodicOffsetBuffer<D>>],
 ) -> Result<(), FlipError> {
-    for vertices in simplices {
-        let points = vertices_to_points(tds, vertices)?;
+    for (vertices, offsets) in simplices.iter().zip(offsets) {
+        let points = replacement_points(tds, topology_model, vertices, offsets.as_deref())?;
         match robust_orientation(&points) {
             Ok(Orientation::POSITIVE) => {}
             Ok(Orientation::DEGENERATE) => return Err(FlipError::DegenerateSimplex),
@@ -1612,12 +1615,12 @@ mod tests {
                     }
                     let positive = vertex_key_buffer(&positive_vertices);
                     let positive_simplices = vec![positive];
-                    assert!(validate_replacement_orientation(&tds, &positive_simplices).is_ok());
+                    assert!(validate_replacement_orientation(&GlobalTopology::Euclidean.model(), &tds, &positive_simplices, &vec![None; positive_simplices.len()]).is_ok());
 
                     let mut negative_vertices = positive_vertices.clone();
                     negative_vertices.swap(1, 2);
                     let negative = vertex_key_buffer(&negative_vertices);
-                    let negative_result = validate_replacement_orientation(&tds, &[negative]);
+                    let negative_result = validate_replacement_orientation(&GlobalTopology::Euclidean.model(), &tds, &[negative], &[None]);
                     assert_matches!(
                         &negative_result,
                         Err(FlipError::NegativeOrientation { simplex_vertices })
@@ -1628,7 +1631,7 @@ mod tests {
                     let mut degenerate_vertices = positive_vertices;
                     degenerate_vertices[$dim] = v_collinear;
                     let degenerate = vertex_key_buffer(&degenerate_vertices);
-                    let degenerate_result = validate_replacement_orientation(&tds, &[degenerate]);
+                    let degenerate_result = validate_replacement_orientation(&GlobalTopology::Euclidean.model(), &tds, &[degenerate], &[None]);
                     assert_matches!(
                         &degenerate_result,
                         Err(FlipError::DegenerateSimplex),
@@ -1745,7 +1748,8 @@ mod tests {
                 .any(|simplex_key| simplex_key == simplex_around_edge_2)
         );
 
-        let info = apply_bistellar_flip_raw(&mut tds, &ctx).unwrap();
+        let info =
+            apply_bistellar_flip_raw(&GlobalTopology::Euclidean.model(), &mut tds, &ctx).unwrap();
 
         // Removed simplices should be gone.
         assert!(!tds.contains_simplex(simplex_around_edge_0));

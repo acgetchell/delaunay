@@ -153,6 +153,10 @@ where
 
     /// Inserts a vertex into an already full-dimensional Delaunay triangulation.
     ///
+    /// An insertion retry may perturb the coordinates while preserving the
+    /// vertex UUID and payload. Check the stored point if exact input coordinates
+    /// are required.
+    ///
     /// Use [`DelaunayIncrementalBuilder`](crate::incremental_builder::DelaunayIncrementalBuilder)
     /// to incrementally construct a triangulation from empty. A published owner
     /// may be the valid empty complex, but it never exposes a partial bootstrap
