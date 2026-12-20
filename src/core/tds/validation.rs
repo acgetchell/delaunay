@@ -2044,9 +2044,10 @@ impl<U, V, const D: usize> Tds<U, V, D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    use crate::core::algorithms::insertion::{
+        repair_neighbor_pointers, repair_neighbor_pointers_local,
+    };
     use crate::core::tds::TdsBuilder;
-
     use crate::core::vertex::Vertex;
     use crate::vertex;
     use proptest::prelude::*;
@@ -3389,10 +3390,6 @@ mod tests {
 
     #[test]
     fn neighbor_repairs_restore_distinct_periodic_self_mirrors() {
-        use crate::core::algorithms::insertion::{
-            repair_neighbor_pointers, repair_neighbor_pointers_local,
-        };
-
         // The opposite facets are translates in this Level 2 quotient.
         let (mut tds, key) = periodic_distinct_slot_self_mirror::<3>(
             vec![[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]],

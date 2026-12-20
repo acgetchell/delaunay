@@ -927,37 +927,38 @@ mod tests {
     use crate::geometry::kernel::{AdaptiveKernel, FastKernel};
     use slotmap::KeyData;
 
+    fn check_single_simplex_split<const D: usize>() {
+        let mut vertices = vec![vertex!([0.0; D]).unwrap()];
+        for axis in 0..D {
+            let mut point = [0.0; D];
+            point[axis] = 1.0;
+            vertices.push(vertex!(point).unwrap());
+        }
+        let tds = TdsBuilder::new(&vertices, &[(0..=D).collect()])
+            .build()
+            .unwrap();
+        let mut tri = TriangulationBuilder::new(tds, AdaptiveKernel::new())
+            .canonicalizing()
+            .build()
+            .unwrap();
+        let key = tri.simplices().next().unwrap().0;
+        let candidate = vertex!([0.1; D]).unwrap();
+        let preflight = tri.can_flip_k1_insert(key, &candidate).unwrap();
+        assert_eq!(
+            tri.topology_construction_provenance,
+            TopologyConstructionProvenance::Unproven
+        );
+        let info = tri.flip_k1_insert(key, candidate).unwrap();
+        assert_eq!(info.removed_simplices, preflight.removed_simplices);
+        assert_eq!(info.new_simplices.len(), D + 1);
+        tri.validate().unwrap();
+        tri.validate_realization().unwrap();
+    }
+
     #[test]
     fn explicit_single_simplex_split_agrees_with_preflight() {
-        fn split<const D: usize>() {
-            let mut vertices = vec![vertex!([0.0; D]).unwrap()];
-            for axis in 0..D {
-                let mut point = [0.0; D];
-                point[axis] = 1.0;
-                vertices.push(vertex!(point).unwrap());
-            }
-            let tds = TdsBuilder::new(&vertices, &[(0..=D).collect()])
-                .build()
-                .unwrap();
-            let mut tri = TriangulationBuilder::new(tds, AdaptiveKernel::new())
-                .canonicalizing()
-                .build()
-                .unwrap();
-            let key = tri.simplices().next().unwrap().0;
-            let candidate = vertex!([0.1; D]).unwrap();
-            let preflight = tri.can_flip_k1_insert(key, &candidate).unwrap();
-            assert_eq!(
-                tri.topology_construction_provenance,
-                TopologyConstructionProvenance::Unproven
-            );
-            let info = tri.flip_k1_insert(key, candidate).unwrap();
-            assert_eq!(info.removed_simplices, preflight.removed_simplices);
-            assert_eq!(info.new_simplices.len(), D + 1);
-            tri.validate().unwrap();
-            tri.validate_realization().unwrap();
-        }
-        split::<4>();
-        split::<5>();
+        check_single_simplex_split::<4>();
+        check_single_simplex_split::<5>();
     }
 
     #[test]

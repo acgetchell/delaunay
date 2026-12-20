@@ -379,7 +379,10 @@ mod tests {
     use crate::triangulation::realization::TriangulationRealizationValidationError;
     use crate::triangulation::validation::ValidationConfigurationError;
     use crate::{DelaunayTriangulationBuilder, vertex};
+    use ciborium::tag::Required;
     use serde_json::Value;
+
+    type TaggedBytes<const TAG: u64> = Vec<Required<CborValue, TAG>>;
 
     #[derive(Debug, Serialize, Deserialize)]
     #[serde(transparent)]
@@ -419,6 +422,22 @@ mod tests {
         let mut wire = serde_json::to_value(&tri).unwrap();
         wire["tds"] = serde_json::json!(bytes);
         wire
+    }
+
+    fn check_required_tag<const TAG: u64>() {
+        let data = CborValue::Bytes(vec![1]);
+        let payload = CborValue::Array(vec![CborValue::Tag(TAG, Box::new(data.clone()))]);
+        let restored: TriangulationSnapshot<TaggedBytes<TAG>, TaggedBytes<TAG>, 2> =
+            serde_json::from_value(snapshot_with_payload(&payload)).unwrap();
+        let expected = vec![Required::<_, TAG>(data)];
+        assert_eq!(
+            restored.tds.vertices().next().unwrap().1.data(),
+            Some(&expected)
+        );
+        assert_eq!(
+            restored.tds.simplices().next().unwrap().1.data(),
+            Some(&expected)
+        );
     }
 
     /// Checks bitwise coordinates, UUID relations, policy, and optional payload presence.
@@ -762,28 +781,9 @@ mod tests {
 
     #[test]
     fn snapshot_retains_required_tags_inside_arrays() {
-        use ciborium::tag::Required;
-
-        fn check<const TAG: u64>() {
-            type Tagged<const N: u64> = Vec<Required<CborValue, N>>;
-            let data = CborValue::Bytes(vec![1]);
-            let payload = CborValue::Array(vec![CborValue::Tag(TAG, Box::new(data.clone()))]);
-            let restored: TriangulationSnapshot<Tagged<TAG>, Tagged<TAG>, 2> =
-                serde_json::from_value(snapshot_with_payload(&payload)).unwrap();
-            let expected = vec![Required::<_, TAG>(data)];
-            assert_eq!(
-                restored.tds.vertices().next().unwrap().1.data(),
-                Some(&expected)
-            );
-            assert_eq!(
-                restored.tds.simplices().next().unwrap().1.data(),
-                Some(&expected)
-            );
-        }
-
-        check::<42>();
-        check::<2>();
-        check::<3>();
+        check_required_tag::<42>();
+        check_required_tag::<2>();
+        check_required_tag::<3>();
     }
 
     #[test]
