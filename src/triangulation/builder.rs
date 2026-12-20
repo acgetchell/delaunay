@@ -251,6 +251,21 @@ where
     /// TDS so the caller can repair it or retry with different options. Success
     /// preserves the supplied TDS representation by default. Select
     /// [`Self::canonicalizing`] when success may normalize its orientation.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::geometry::FastKernel;
+    /// use delaunay::prelude::tds::Tds;
+    /// use delaunay::prelude::triangulation::{TriangulationBuildFailure, TriangulationBuilder};
+    ///
+    /// # fn main() -> Result<(), TriangulationBuildFailure<(), (), 2>> {
+    /// let tds = Tds::<(), (), 2>::empty();
+    /// let tri = TriangulationBuilder::new(tds, FastKernel::new()).build()?;
+    /// assert!(tri.validate_realization().is_ok());
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn build(self) -> Result<Triangulation<K, U, V, D>, TriangulationBuildFailure<U, V, D>> {
         self.build_with_topology_evidence()
             .map(|(triangulation, _evidence)| triangulation)

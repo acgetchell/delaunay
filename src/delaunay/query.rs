@@ -2557,7 +2557,6 @@ mod tests {
     use crate::delaunay_test_support::init_tracing;
     use crate::draft::DelaunayTriangulationDraft;
     use crate::geometry::kernel::{AdaptiveKernel, ExactPredicates, FastKernel};
-    use crate::geometry::traits::coordinate::{CoordinateValidationError, InvalidCoordinateValue};
     use crate::geometry::util::safe_usize_to_scalar;
     use crate::topology::traits::GlobalTopologyModelError;
     use crate::topology::traits::topological_space::ToroidalConstructionMode;
@@ -2821,7 +2820,7 @@ mod tests {
     }
 
     #[test]
-    fn simplex_barycenter_reports_point_validation_failure_after_overflowed_average() {
+    fn simplex_barycenter_retains_a_constant_maximum_coordinate() {
         let mut dt: DelaunayTriangulation<FastKernel<f64>, (), (), 2> =
             DelaunayTriangulation::with_empty_kernel(FastKernel::new());
         let a = dt
@@ -2842,16 +2841,11 @@ mod tests {
         let simplex = Simplex::try_new_with_data(vec![a, b, c], None).unwrap();
         let simplex_key = dt.tri.tds.insert_simplex_with_mapping(simplex).unwrap();
 
-        assert_matches!(
-            dt.simplex_barycenter(simplex_key),
-            Err(SimplexBarycenterError::PointValidation {
-                simplex_key: key,
-                source: CoordinateValidationError::InvalidCoordinate {
-                    coordinate_index: 0,
-                    coordinate_value: InvalidCoordinateValue::PositiveInfinity,
-                    dimension: 2,
-                },
-            }) if key == simplex_key
+        // Averaging three identical finite coordinates must preserve their bits.
+        let mean = dt.simplex_barycenter(simplex_key).unwrap();
+        assert_eq!(
+            mean.coords().map(f64::to_bits),
+            [f64::MAX, 1.0 / 3.0].map(f64::to_bits)
         );
     }
 
@@ -2941,7 +2935,7 @@ mod tests {
     }
 
     #[test]
-    fn simplex_barycenter_reports_canonicalization_failure_after_overflowed_average() {
+    fn simplex_barycenter_wraps_a_constant_maximum_coordinate() {
         let topology = GlobalTopology::try_toroidal(
             [1.0_f64, 1.0_f64],
             ToroidalConstructionMode::PeriodicImagePoint,
@@ -2971,14 +2965,11 @@ mod tests {
         let simplex = Simplex::try_new_with_data(vec![a, b, c], None).unwrap();
         let simplex_key = dt.tri.tds.insert_simplex_with_mapping(simplex).unwrap();
 
-        assert_matches!(
-            dt.simplex_barycenter(simplex_key),
-            Err(SimplexBarycenterError::BarycenterCanonicalization {
-                simplex_key: key,
-                source: GlobalTopologyModelError::NonFiniteCoordinate { axis: 0, value },
-            }) if key == simplex_key
-                && value.is_infinite()
-                && value.is_sign_positive()
+        // MAX is an integer, so the exact mean wraps to zero modulo one.
+        let mean = dt.simplex_barycenter(simplex_key).unwrap();
+        assert_eq!(
+            mean.coords().map(f64::to_bits),
+            [0.0, 1.0 / 3.0].map(f64::to_bits)
         );
     }
 

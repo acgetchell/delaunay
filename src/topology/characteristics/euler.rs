@@ -452,14 +452,15 @@ fn insert_simplices_of_size(
     }
 }
 
-/// Count simplices on the boundary (convex hull) only.
+/// Count simplices on the boundary defined by the declared global topology.
 ///
-/// This computes simplex counts for just the boundary facets,
-/// which form a (D-1)-dimensional simplicial complex.
+/// A closed complex, such as a periodic triangulation of `T^2`, has no
+/// boundary facets. Its boundary counts are all zero (in this case `[0, 0]`)
+/// and its empty boundary has Euler characteristic zero.
 ///
 /// # Algorithm
 ///
-/// 1. Extract all boundary facets using `boundary_facets()`
+/// 1. Classify facets from the TDS incidence index using the global topology
 /// 2. Collect unique vertices that appear on the boundary
 /// 3. Count (D-1)-simplices (the boundary facets themselves)
 /// 4. For intermediate dimensions k < D-1, enumerate k-simplices
@@ -467,7 +468,8 @@ fn insert_simplices_of_size(
 ///
 /// # Expected Euler Characteristics
 ///
-/// The boundary forms a (D-1)-sphere S^(D-1):
+/// For a triangulated D-ball, including a full-dimensional Euclidean convex
+/// hull, the boundary is a (D-1)-sphere. The following values apply in that case.
 /// - 2D triangulation: boundary is S¹ (circle) with χ = 0
 /// - 3D triangulation: boundary is S² (sphere) with χ = 2
 /// - 4D triangulation: boundary is S³ with χ = 0
@@ -567,8 +569,8 @@ pub fn count_boundary_simplices<U, V, const D: usize>(
         }
     }
 
-    if num_boundary_facets == 0 {
-        // No boundary - return zero counts for (D-1)-dimensional complex
+    if D == 0 || num_boundary_facets == 0 {
+        // The empty facet of a point contributes no nonnegative-dimensional faces.
         return Ok(FVector { by_dim: vec![0; D] });
     }
 
@@ -1332,6 +1334,15 @@ mod tests {
         let counts = count_simplices(&tds).unwrap();
         assert_eq!(counts.by_dim, vec![4, 6, 4]);
         assert_eq!(euler_characteristic(&counts).unwrap(), 2);
+    }
+
+    #[test]
+    fn point_has_empty_boundary_vector() {
+        let vertices = [vertex!([0.0_f64; 0]).unwrap()];
+        let tds = TdsBuilder::new(&vertices, &[vec![0]]).build().unwrap();
+        let boundary = count_boundary_simplices(&tds, GlobalTopology::Euclidean).unwrap();
+        assert_eq!(boundary.by_dim, [] as [usize; 0]);
+        assert_eq!(euler_characteristic(&boundary).unwrap(), 0);
     }
 
     #[test]

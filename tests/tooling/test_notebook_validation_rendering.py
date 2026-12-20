@@ -1,7 +1,9 @@
 """Regression tests for validation-notebook witness checks and artifact rendering."""
 
 import json
+import math
 from dataclasses import replace
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -37,6 +39,22 @@ def test_small_plot_residual_is_not_an_incircle_proof(triangle: tuple[int, ...],
     )
     with pytest.raises(ValueError, match=reason):
         validate_case_visual_invariants(case, 4)
+
+
+def test_nearly_collinear_triangle_requires_its_own_circumcircle() -> None:
+    epsilon = 2.0**-40
+    case = visual_case(
+        5,
+        ((1.0, 0.0), (1.0 - epsilon, 2.0**-20), (1.0 - epsilon, -(2.0**-20)), (0.5, 0.0)),
+        ((0, 1, 2), (2, 1, 3)),
+        highlighted_simplices=frozenset({0}),
+        invalid_points=frozenset({3}),
+        circumcircle=CircumcircleWitness(center=(0.0, 0.0), radius=1.0),
+    )
+    with pytest.raises(ValueError, match="circumcenter"):
+        validate_case_visual_invariants(case, 4)
+    correct = CircumcircleWitness(center=((1 - epsilon) / 2, 0.0), radius=(1 + epsilon) / 2)
+    validate_case_visual_invariants(replace(case, visual=replace(case.visual, circumcircle=correct)), 4)
 
 
 def visual_case(  # noqa: PLR0913 - compact builder for varied witness fixtures
@@ -120,8 +138,8 @@ def test_level_four_requires_distinct_vertices(triangle: tuple[int, ...]) -> Non
         validate_case_visual_invariants(case, 3)
 
 
-@pytest.mark.parametrize("radius", [2.0**-40, 2.0**-600, 2.0**600])
-def test_level_five_preserves_scaled_circumcircle_witness(radius: float) -> None:
+@pytest.mark.parametrize("radius", [1e-6, 1e6, 2.0**-40, 2.0**-600, 2.0**600])
+def test_level_five_preserves_scaled_circumcircle_witness(radius: float, monkeypatch: pytest.MonkeyPatch) -> None:
     case = visual_case(
         5,
         ((radius, 0.0), (0.0, radius), (-radius, 0.0), (0.0, 0.0)),
@@ -133,6 +151,152 @@ def test_level_five_preserves_scaled_circumcircle_witness(radius: float) -> None
     validate_case_visual_invariants(case, 4)
     left, right, _, _ = rendering_module.axes_limits([(radius, 0.0)], ((0.0, 0.0), radius))
     assert 0.7 < 2 * radius / (right - left) < 0.8
+    labeled, circle = rendering_module._display_chart(case.visual)
+    assert circle is not None
+    center, displayed_radius = circle
+    assert displayed_radius > 0.0
+    for _, point in labeled[:3]:
+        assert math.dist(point, center) == pytest.approx(displayed_radius)
+    assert labeled[3][1] == center
+
+    backend, axis = MagicMock(), MagicMock()
+    monkeypatch.setattr(rendering_module, "_plotting_backend", lambda: backend)
+    rendering_module.draw_visual(axis, case, show_point_labels=True)
+    left, right = axis.set_xlim.call_args.args
+    bottom, top = axis.set_ylim.call_args.args
+    for (label, point), call in zip(labeled, axis.text.call_args_list, strict=True):
+        x, y, text = call.args
+        assert text == label
+        assert left < x < right
+        assert bottom < y < top
+        assert 0.005 < math.dist((x, y), point) / (right - left) < 0.05
+
+
+@pytest.mark.parametrize(
+    "points",
+    [
+        ((1e308, 0.0), (1e308, 1e-20), (1e308, 2e-20)),
+        ((-1e308, 0.0), (0.0, 0.0), (1e308, 0.0)),
+        ((0.0, 1.0), (1e-300, 1.0), (2e-300, 1.0)),
+    ],
+)
+def test_display_chart_preserves_distinct_collinear_points(points: tuple[tuple[float, float], ...]) -> None:
+    case = visual_case(4, points, ((0, 1, 2),), highlighted_simplices=frozenset({0}))
+    validate_case_visual_invariants(case, 3)
+    labeled, circle = rendering_module._display_chart(case.visual)
+    displayed = [point for _, point in labeled]
+    first, middle, last = displayed
+    assert len(set(displayed)) == 3
+    assert math.dist(first, middle) == pytest.approx(math.dist(middle, last))
+    left, right, bottom, top = rendering_module.axes_limits(displayed, circle)
+    assert all(map(math.isfinite, (left, right, bottom, top)))
+    assert all(left < x < right and bottom < y < top for x, y in displayed)
+    assert 0.7 < math.dist(first, last) / (right - left) < 0.8
+
+
+@pytest.mark.parametrize("scale", [2.0**30, 2.0**-600])
+@pytest.mark.parametrize("context", [False, True])
+def test_chart_preserves_exact_oblique_collinearity(scale: float, *, context: bool) -> None:
+    points = ((0.0, 0.0), (scale, 3 * scale), (3 * scale, 9 * scale))
+    if context:
+        points = ((0.0, scale * 2.0**-51), *points)
+    triangle = (1, 2, 3) if context else (0, 1, 2)
+    case = visual_case(4, points, (triangle,), highlighted_simplices=frozenset({0}))
+    validate_case_visual_invariants(case, 3)
+    labeled, _ = rendering_module._display_chart(case.visual)
+    assert len({point for _, point in labeled}) == len(points)
+    (ax, ay), (bx, by), (cx, cy) = [tuple(map(Fraction, labeled[i][1])) for i in triangle]
+    assert bx != ax
+    assert (cx - ax, cy - ay) == (3 * (bx - ax), 3 * (by - ay))
+    assert by - ay == 3 * (bx - ax)
+
+
+def test_chart_rejects_underflow_that_bends_a_degenerate_witness(monkeypatch: pytest.MonkeyPatch) -> None:
+    points = ((0.0, 0.0), (1.0, 2.0**-1000), (2.0**600, 2.0**-400))
+    case = visual_case(4, points, ((0, 1, 2),), highlighted_simplices=frozenset({0}))
+    validate_case_visual_invariants(case, 3)
+    backend, axis = MagicMock(), MagicMock()
+    monkeypatch.setattr(rendering_module, "_plotting_backend", lambda: backend)
+    with pytest.raises(ValueError, match=r"display chart.*collinearity"):
+        rendering_module.draw_visual(axis, case)
+    backend.polygon.assert_not_called()
+    assert not axis.mock_calls
+
+
+def test_limits_of_large_translated_witness_remain_finite() -> None:
+    bounds = rendering_module.axes_limits([(1e308, 1e308), (1.02e308, 1.02e308)], None)
+    assert all(map(math.isfinite, bounds))
+    left, right, bottom, top = bounds
+    assert left < 1e308
+    assert right > 1.02e308
+    assert bottom < 1e308
+    assert top > 1.02e308
+
+
+def test_distant_context_cannot_hide_the_level_five_witness(monkeypatch: pytest.MonkeyPatch) -> None:
+    radius = 2.0**-600
+    case = visual_case(
+        5,
+        ((radius, 0.0), (0.0, 2.0**600), (0.0, radius), (-radius, 0.0), (0.0, -radius / 2)),
+        ((2, 0, 1), (0, 2, 3), (0, 3, 4), (3, 2, 1)),
+        highlighted_simplices=frozenset({1}),
+        invalid_points=frozenset({4}),
+        circumcircle=CircumcircleWitness(center=(0.0, 0.0), radius=radius),
+    )
+    case = replace(case, visual=replace(case.visual, highlighted_edges=((0, 3),)))
+    validate_case_visual_invariants(case, 4)
+    backend, axis = MagicMock(), MagicMock()
+    monkeypatch.setattr(rendering_module, "_plotting_backend", lambda: backend)
+    rendering_module.draw_visual(axis, case, show_point_labels=True)
+    assert backend.circle.call_args.args[:2] == ((0.0, 0.0), 1.0)
+    triangles = [call.args[0] for call in backend.polygon.call_args_list]
+    assert triangles == [[(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)], [(1.0, 0.0), (-1.0, 0.0), (0.0, -0.5)]]
+    assert axis.plot.call_args.args == ([1.0, -1.0], [0.0, 0.0])
+    assert [call.args[2] for call in axis.text.call_args_list] == ["p0", "p2", "p3", "p4"]
+    assert axis.scatter.call_args.kwargs["marker"] == "x"
+    assert "detail" in axis.set_title.call_args.args[0].lower()
+    assert len(case.visual.points) == 5
+
+
+def test_display_chart_rejects_a_collapsed_neighbor_even_with_distinct_points(monkeypatch: pytest.MonkeyPatch) -> None:
+    radius = 2.0**600
+    case = visual_case(
+        5,
+        ((radius, 0.0), (0.0, radius), (-radius, 0.0), (0.0, -(2.0**-600))),
+        ((0, 1, 2), (0, 2, 3)),
+        highlighted_simplices=frozenset({0}),
+        invalid_points=frozenset({3}),
+        circumcircle=CircumcircleWitness(center=(0.0, 0.0), radius=radius),
+    )
+    case = replace(case, visual=replace(case.visual, highlighted_edges=((0, 2),)))
+    validate_case_visual_invariants(case, 4)
+    backend, axis = MagicMock(), MagicMock()
+    monkeypatch.setattr(rendering_module, "_plotting_backend", lambda: backend)
+    with pytest.raises(ValueError, match=r"shared diagonal.*display chart"):
+        rendering_module.draw_visual(axis, case)
+    backend.polygon.assert_not_called()
+    assert not axis.mock_calls
+
+
+@pytest.mark.parametrize("with_neighbor", [False, True])
+def test_display_chart_cannot_reverse_the_incircle_result(*, with_neighbor: bool) -> None:
+    radius = 2.0**30
+    offset = 9.0 * 2.0**-27
+    # The three vertices define a circle spanning [-2 * radius, offset] on
+    # the x-axis. Rounding their normalized x-coordinates shrinks this span.
+    case = visual_case(
+        5,
+        ((0.0, 12.0), (0.0, -12.0), (offset, 0.0), (-1.5 * radius, 0.0)),
+        ((0, 1, 2), (0, 1, 3)) if with_neighbor else ((0, 1, 2),),
+        highlighted_simplices=frozenset({0}),
+        invalid_points=frozenset({3}),
+        circumcircle=CircumcircleWitness(center=(-radius, 0.0), radius=radius),
+    )
+    if with_neighbor:
+        case = replace(case, visual=replace(case.visual, highlighted_edges=((0, 1),)))
+    validate_case_visual_invariants(case, 4)
+    with pytest.raises(ValueError, match=r"display chart.*not strictly inside the circumcircle"):
+        rendering_module._display_chart(case.visual)
 
 
 def test_level_five_highlight_requires_the_shared_diagonal() -> None:
@@ -429,6 +593,15 @@ def test_figure_lifetime_covers_all_drawing_steps(tmp_path: Path, monkeypatch: p
         rendering_module.render_validation_hierarchy_figure(target)
     backend.pyplot.close.assert_called_once_with(figure)
     backend.pyplot.close.reset_mock()
+    axes = MagicMock()
+    axes.flat = [axis]
+    backend.pyplot.subplots.return_value = (figure, axes)
+    axis.set_facecolor.side_effect = RuntimeError("layer drawing failure")
+    with pytest.raises(RuntimeError, match="layer drawing failure"):
+        rendering_module.render_validation_case_figure(cases[0], target)
+    backend.pyplot.close.assert_called_once_with(figure)
+    assert not target.exists()
+    backend.pyplot.close.reset_mock()
     backend.pyplot.subplots.return_value = (figure, axis)
     monkeypatch.setattr(rendering_module, "draw_visual", MagicMock(side_effect=RuntimeError("drawing failure")))
     with pytest.raises(RuntimeError, match="drawing failure"):
@@ -481,6 +654,14 @@ def test_render_validation_figure_set_publishes_exact_scratch_and_tracked_sets(t
     for directory in (scratch, tracked):
         for level, name in enumerate(EXPECTED_VALIDATION_FIGURE_NAMES):
             assert (directory / name).read_bytes() == PNG_SIGNATURE + (f"level-{level}".encode() if level else b"hierarchy")
+
+
+def test_render_rejects_missing_case_alias_ancestors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fake_validation_renderers(monkeypatch)
+    for scratch, tracked in (("Figures", "figures/nested"), ("Figures/nested", "figures")):
+        with pytest.raises(ValueError, match="disjoint"):
+            render_validation_figure_set(valid_validation_cases(), tmp_path / scratch, tracked_directory=tmp_path / tracked)
+        assert not list(tmp_path.iterdir())
 
 
 def test_render_rejects_overlapping_directories_before_writing(tmp_path: Path) -> None:

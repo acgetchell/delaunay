@@ -2189,8 +2189,9 @@ fn sort_handles_by_storage_order(handles: &mut [FacetHandle]) {
 /// 2. Sorting the keys to ensure deterministic ordering regardless of input order
 /// 3. Combining the keys using an efficient bitwise hash algorithm
 ///
-/// The resulting key is guaranteed to be identical for any facet that contains
-/// the same set of vertices, regardless of the order in which the vertices are provided.
+/// Within a TDS, a permutation of the same vertex keys yields the same hash.
+/// This hash omits relative lattice offsets. Use the TDS facet index for
+/// periodic occurrences with different lifts of the same quotient vertices.
 ///
 /// # Arguments
 ///

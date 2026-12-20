@@ -91,7 +91,11 @@ where
     let fast_path_result = {
         let delaunay = transaction.delaunay_mut();
         delaunay.invalidate_euclidean_report_domain();
-        apply_bistellar_flip_k1_inverse_raw(&mut delaunay.tri.tds, vertex_key)
+        apply_bistellar_flip_k1_inverse_raw(
+            &delaunay.tri.global_topology.model(),
+            &mut delaunay.tri.tds,
+            vertex_key,
+        )
     };
     match fast_path_result {
         Ok(info) => Ok((info.removed_simplices.len(), Some(info.new_simplices))),

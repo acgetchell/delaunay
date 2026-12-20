@@ -1928,7 +1928,7 @@ fn for_each_candidate_simplex_pair<const D: usize, B>(
     if periodic_domain.is_some() || D == 0 {
         return exhaustive_candidate_simplex_pairs(simplices, skip, on_pair);
     }
-    sweep_and_prune_candidate_simplex_pairs(simplices, skip, on_pair)
+    sweep_and_prune_candidate_simplex_pairs(simplices, skip, None, on_pair)
 }
 
 /// Visits candidate pairs where at least one simplex belongs to a changed scope.
@@ -1937,7 +1937,7 @@ fn for_each_scoped_candidate_simplex_pair<const D: usize, B>(
     skip: &FastHashSet<SimplexKey>,
     scope: &FastHashSet<SimplexKey>,
     periodic_domain: Option<ToroidalDomain<D>>,
-    mut on_pair: impl FnMut(&RealizedSimplex<D>, &RealizedSimplex<D>) -> ControlFlow<B>,
+    on_pair: impl FnMut(&RealizedSimplex<D>, &RealizedSimplex<D>) -> ControlFlow<B>,
 ) -> (usize, Option<B>) {
     if scope.is_empty() {
         return for_each_candidate_simplex_pair(simplices, skip, periodic_domain, on_pair);
@@ -1945,13 +1945,7 @@ fn for_each_scoped_candidate_simplex_pair<const D: usize, B>(
     if periodic_domain.is_some() || D == 0 {
         return scoped_exhaustive_candidate_simplex_pairs(simplices, skip, scope, on_pair);
     }
-    sweep_and_prune_candidate_simplex_pairs(simplices, skip, |first, second| {
-        if scope.contains(&first.key) || scope.contains(&second.key) {
-            on_pair(first, second)
-        } else {
-            ControlFlow::Continue(())
-        }
-    })
+    sweep_and_prune_candidate_simplex_pairs(simplices, skip, Some(scope), on_pair)
 }
 
 /// Exhaustive `O(S^2)` pairwise enumeration over non-skipped simplices.
@@ -2025,6 +2019,7 @@ fn scoped_exhaustive_candidate_simplex_pairs<const D: usize, B>(
 fn sweep_and_prune_candidate_simplex_pairs<const D: usize, B>(
     simplices: &[RealizedSimplex<D>],
     skip: &FastHashSet<SimplexKey>,
+    scope: Option<&FastHashSet<SimplexKey>>,
     mut on_pair: impl FnMut(&RealizedSimplex<D>, &RealizedSimplex<D>) -> ControlFlow<B>,
 ) -> (usize, Option<B>) {
     let mut boxes: Vec<SimplexBoundingBox<D>> = simplices
@@ -2041,13 +2036,21 @@ fn sweep_and_prune_candidate_simplex_pairs<const D: usize, B>(
     boxes.sort_unstable_by(|left, right| left.min[sweep_axis].total_cmp(&right.min[sweep_axis]));
 
     let mut active: Vec<usize> = Vec::new();
+    let mut local_active: Vec<usize> = Vec::new();
     let mut examined = 0_usize;
     for current in 0..boxes.len() {
         let current_min = boxes[current].min[sweep_axis];
-        // Retire boxes that end before the current box begins on the sweep
-        // axis; they cannot overlap the current box or any later one.
-        active.retain(|&candidate| boxes[candidate].max[sweep_axis] >= current_min);
-        for &candidate in &active {
+        // Only scoped boxes need to inspect the entire active set. Retire
+        // expired boxes lazily from whichever list this step consults.
+        let local =
+            scope.is_none_or(|keys| keys.contains(&simplices[boxes[current].simplex_index].key));
+        let candidates = if local {
+            &mut active
+        } else {
+            &mut local_active
+        };
+        candidates.retain(|&candidate| boxes[candidate].max[sweep_axis] >= current_min);
+        for &candidate in candidates.iter() {
             if !boxes[candidate].overlaps(&boxes[current]) {
                 continue;
             }
@@ -2065,6 +2068,9 @@ fn sweep_and_prune_candidate_simplex_pairs<const D: usize, B>(
             }
         }
         active.push(current);
+        if local && scope.is_some() {
+            local_active.push(current);
+        }
     }
     (examined, None)
 }
@@ -2072,6 +2078,7 @@ fn sweep_and_prune_candidate_simplex_pairs<const D: usize, B>(
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
+    use std::iter::once;
 
     use approx::assert_abs_diff_eq;
     use la_stack::{BigRational, FromPrimitive, Signed};
@@ -2591,6 +2598,37 @@ mod tests {
             err,
             TriangulationRealizationValidationError::SimplexIntersectionOutsideSharedFace { .. }
         );
+    }
+
+    #[test]
+    fn scoped_sweep_matches_exhaustive_pairs_including_boundary_contacts() {
+        let coords = [[0., 0.], [1., 0.], [1., 1.], [0., 1.], [0.5, 0.5]];
+        let cells = [vec![0, 1, 4], vec![1, 2, 4], vec![2, 3, 4], vec![3, 0, 4]];
+        let tri = tri_from_tds(tds_from_vertices_and_simplices(&coords, &cells));
+        let cells = tri.collect_realized_simplices().unwrap();
+        for mask in 1..16 {
+            let scope = cells
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| mask & (1 << i) != 0)
+                .map(|(_, cell)| cell.key)
+                .collect();
+            for skip in [FastHashSet::default(), once(cells[0].key).collect()] {
+                let mut expected = FastHashSet::default();
+                scoped_exhaustive_candidate_simplex_pairs(&cells, &skip, &scope, |a, b| {
+                    expected.insert((a.key, b.key));
+                    ControlFlow::<()>::Continue(())
+                });
+                let mut actual = FastHashSet::default();
+                let (examined, _) =
+                    for_each_scoped_candidate_simplex_pair(&cells, &skip, &scope, None, |a, b| {
+                        assert!(actual.insert((a.key, b.key)));
+                        ControlFlow::<()>::Continue(())
+                    });
+                assert_eq!(actual, expected);
+                assert_eq!(examined, expected.len());
+            }
+        }
     }
 
     #[test]

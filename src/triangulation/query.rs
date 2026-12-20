@@ -30,15 +30,18 @@ use crate::core::tds::{SimplexKey, TdsError, VertexKey};
 use crate::core::util::usize_to_u8;
 use crate::core::vertex::Vertex;
 use crate::geometry::kernel::Kernel;
+use crate::geometry::matrix::{ExactF64Conversion, LaError};
 use crate::geometry::point::Point;
-use crate::geometry::traits::coordinate::{CoordinateConversionError, CoordinateValidationError};
-use crate::geometry::util::safe_usize_to_scalar;
+use crate::geometry::traits::coordinate::{
+    CoordinateConversionError, CoordinateConversionValue, CoordinateValidationError,
+};
 use crate::topology::manifold::{ManifoldError, boundary_facet_handles_from_index};
 use crate::topology::ridge::{RidgeCandidate, RidgeCandidateError, RidgeQuery, RidgeView};
 use crate::topology::traits::{
     GlobalTopologyModelError, global_topology_model::GlobalTopologyModel,
 };
 use crate::triangulation::Triangulation;
+use la_stack::{BigRational, FromPrimitive};
 use std::fmt;
 
 /// One simplex in an owner-bound [`ConflictRegion`].
@@ -381,6 +384,25 @@ impl From<ManifoldError> for QueryError {
 #[derive(Clone, Debug, thiserror::Error, PartialEq)]
 #[non_exhaustive]
 pub enum SimplexBarycenterError {
+    /// A lifted coordinate could not be represented as a finite rational.
+    #[error("non-finite coordinate on axis {axis} of lifted vertex {vertex_key:?}")]
+    NonFiniteLift {
+        /// Vertex in the selected chart.
+        vertex_key: VertexKey,
+        /// Coordinate within the vertex.
+        axis: usize,
+    },
+    /// The exact mean could not be rounded to a finite chart coordinate.
+    #[error("failed to round simplex {simplex_key:?} barycenter on axis {axis}: {source}")]
+    MeanConversion {
+        /// Simplex being averaged.
+        simplex_key: SimplexKey,
+        /// Coordinate within the mean.
+        axis: usize,
+        /// Exact conversion failure.
+        #[source]
+        source: LaError,
+    },
     /// The requested simplex key is not live in this triangulation.
     #[error("simplex {simplex_key:?} is not live in this triangulation")]
     MissingSimplex {
@@ -425,7 +447,7 @@ pub enum SimplexBarycenterError {
         /// Simplex carrying incompatible periodic metadata.
         simplex_key: SimplexKey,
     },
-    /// The barycenter divisor could not be represented exactly as the coordinate scalar.
+    /// The vertex count could not be converted to an exact rational divisor.
     #[error(
         "failed to convert barycenter divisor {vertex_count} for simplex {simplex_key:?}: {source}"
     )]
@@ -474,7 +496,8 @@ pub enum SimplexBarycenterError {
 impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     /// Computes the canonical barycenter of a live simplex.
     ///
-    /// Periodic triangulations are averaged in their simplex-local lifted
+    /// Each coordinate is summed and divided exactly before rounding the mean
+    /// once to binary64. Periodic triangulations are averaged in their simplex-local lifted
     /// chart and then canonicalized back into the topology model's coordinate
     /// domain. Rounding can move the candidate onto a facet. A k=1 Pachner
     /// proposal checks strict containment before accepting it.
@@ -542,14 +565,19 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
             });
         }
 
-        let divisor = safe_usize_to_scalar(vertex_count).map_err(|source| {
+        let divisor = BigRational::from_usize(vertex_count).ok_or_else(|| {
             SimplexBarycenterError::DivisorConversion {
                 simplex_key,
                 vertex_count,
-                source,
+                source: CoordinateConversionError::ConversionFailed {
+                    coordinate_index: 0,
+                    coordinate_value: CoordinateConversionValue::from_usize(vertex_count),
+                    from_type: "usize",
+                    to_type: "BigRational",
+                },
             }
         })?;
-        let mut barycenter = [0.0_f64; D];
+        let mut sums = [const { BigRational::ZERO }; D];
         for (vertex_index, &vertex_key) in simplex.vertices().iter().enumerate() {
             let vertex =
                 self.tds
@@ -567,8 +595,20 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
                     source,
                 })?;
             for axis in 0..D {
-                barycenter[axis] += lifted[axis] / divisor;
+                sums[axis] += BigRational::from_float(lifted[axis])
+                    .ok_or(SimplexBarycenterError::NonFiniteLift { vertex_key, axis })?;
             }
+        }
+
+        let mut barycenter = [0.0_f64; D];
+        for (axis, sum) in sums.into_iter().enumerate() {
+            barycenter[axis] = (sum / &divisor).to_rounded_f64().map_err(|source| {
+                SimplexBarycenterError::MeanConversion {
+                    simplex_key,
+                    axis,
+                    source,
+                }
+            })?;
         }
 
         model
@@ -2507,11 +2547,126 @@ mod tests {
     use crate::query::extract_edge_set;
     use crate::topology::traits::topological_space::{GlobalTopology, ToroidalConstructionMode};
     use crate::triangulation::builder::TriangulationBuilder;
+    use crate::triangulation::pachner::{PachnerMove, PachnerMoves};
     use crate::vertex;
 
     use slotmap::KeyData;
     use std::assert_matches;
     use std::collections::HashSet;
+
+    fn check_periodic_grid_round_trip(shift: i8) {
+        let (mut tds, keys) = Tds::periodic_grid_t2_for_test(false);
+        // Translate one whole triangle. Its relative offsets, and therefore
+        // its lifted edge identities, must remain unchanged.
+        let other = tds
+            .simplices()
+            .find(|(_, simplex)| simplex.vertices() == [keys[0], keys[4], keys[1]])
+            .unwrap()
+            .0;
+        tds.simplex_mut(other)
+            .unwrap()
+            .set_periodic_vertex_offsets(vec![[shift, 0]; 3])
+            .unwrap();
+        let topology =
+            GlobalTopology::try_toroidal([1.0; 2], ToroidalConstructionMode::PeriodicImagePoint)
+                .unwrap();
+        let mut tri = TriangulationBuilder::new(tds, RobustKernel::new())
+            .global_topology(topology)
+            .build()
+            .unwrap();
+        let before: HashSet<_> = tri.edges().collect();
+        // Adjacent strips have the same key triples in different lifts.
+        // Exercise both an interior diagonal and one crossing both seams.
+        for ([a, b, c], offsets) in [
+            ([keys[0], keys[3], keys[4]], [[0; 2]; 3]),
+            ([keys[5], keys[2], keys[0]], [[0, 0], [1, 0], [1, 1]]),
+        ] {
+            let (mut key, _) = tri
+                .simplices()
+                .find(|(_, simplex)| {
+                    simplex.vertices() == [a, b, c]
+                        && simplex.periodic_vertex_offsets() == Some(offsets.as_slice())
+                })
+                .unwrap();
+            for opposite in [b, a] {
+                let simplex = tri.simplex(key).unwrap();
+                let slot = simplex
+                    .vertices()
+                    .iter()
+                    .position(|&v| v == opposite)
+                    .unwrap();
+                let facet = tri.facet_handle(key, u8::try_from(slot).unwrap()).unwrap();
+                let info = tri
+                    .propose_pachner(PachnerMove::K2 { facet })
+                    .unwrap()
+                    .attempt_on(&mut tri)
+                    .unwrap();
+                tri.validate().unwrap();
+                assert_eq!(tri.edges().count(), 18);
+                if opposite == b {
+                    let after: HashSet<_> = tri.edges().collect();
+                    assert_eq!(after.symmetric_difference(&before).count(), 2);
+                    key = *info
+                        .new_simplices
+                        .iter()
+                        .find(|&&k| tri.simplex(k).unwrap().contains_vertex(a))
+                        .unwrap();
+                }
+            }
+            assert_eq!(tri.edges().collect::<HashSet<_>>(), before);
+        }
+    }
+
+    fn disconnected_conflict_fixture() -> Triangulation<RobustKernel<f64>, (), (), 2> {
+        let vertices = [
+            vertex![0.0, 0.0].unwrap(),
+            vertex![1.0, 0.0].unwrap(),
+            vertex![0.0, 1.0].unwrap(),
+            vertex![-1.0, 0.0].unwrap(),
+            vertex![-0.5, -0.0625].unwrap(),
+        ];
+        let tds: Tds<(), (), 2> =
+            TdsBuilder::new(&vertices, &[vec![0, 1, 2], vec![0, 2, 3], vec![0, 3, 4]])
+                .build()
+                .unwrap();
+        TriangulationBuilder::new(tds, RobustKernel::new())
+            .canonicalizing()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn barycenter_survives_cancellation_in_every_cyclic_order() {
+        let m = 2.0_f64.powi(55);
+        let mut vertices = [
+            vertex!([m, m]).unwrap(),
+            vertex!([2.625, 3.375]).unwrap(),
+            vertex!([-m, -m]).unwrap(),
+        ];
+        for _ in 0..3 {
+            let tds = TdsBuilder::new(&vertices, &[vec![0, 1, 2]])
+                .build()
+                .unwrap();
+            let tri = TriangulationBuilder::new(tds, RobustKernel::new())
+                .canonicalizing()
+                .build()
+                .unwrap();
+            let key = tri.simplices().next().unwrap().0;
+            let center = tri.simplex_barycenter(key).unwrap();
+            assert_eq!(
+                center.coords().map(f64::to_bits),
+                [0.875, 1.125].map(f64::to_bits)
+            );
+            vertices.rotate_left(1);
+        }
+    }
+
+    #[test]
+    fn periodic_grid_diagonal_flip_round_trip_preserves_lifted_edges() {
+        for shift in [0, i8::MIN] {
+            check_periodic_grid_round_trip(shift);
+        }
+    }
 
     #[test]
     fn periodic_traversal_grid_has_eighteen_distinct_edges_and_stars() {
@@ -2630,21 +2785,7 @@ mod tests {
 
     #[test]
     fn generic_conflict_search_includes_disconnected_components() {
-        let vertices = [
-            vertex![0.0, 0.0].unwrap(),
-            vertex![1.0, 0.0].unwrap(),
-            vertex![0.0, 1.0].unwrap(),
-            vertex![-1.0, 0.0].unwrap(),
-            vertex![-0.5, -0.0625].unwrap(),
-        ];
-        let tds: Tds<(), (), 2> =
-            TdsBuilder::new(&vertices, &[vec![0, 1, 2], vec![0, 2, 3], vec![0, 3, 4]])
-                .build()
-                .unwrap();
-        let tri = TriangulationBuilder::new(tds, RobustKernel::new())
-            .canonicalizing()
-            .build()
-            .unwrap();
+        let tri = disconnected_conflict_fixture();
         let keys: Vec<_> = tri.simplices().map(|(key, _)| key).collect();
         let query = Point::try_new([0.25, 0.25]).unwrap();
         let missing = SimplexKey::from(KeyData::from_ffi(u64::MAX));
@@ -2660,7 +2801,15 @@ mod tests {
             .map(ConflictSimplexView::key)
             .collect();
         assert_eq!(found, [keys[0], keys[2]]);
-        #[cfg(feature = "diagnostics")]
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn number_of_missed_simplices_counts_disconnected_conflict() {
+        let tri = disconnected_conflict_fixture();
+        let start = tri.simplices().next().unwrap().0;
+        let query = Point::try_new([0.25, 0.25]).unwrap();
+        let region = tri.find_conflict_region(&query, start).unwrap();
         assert_eq!(region.number_of_missed_simplices().unwrap(), 1);
     }
 

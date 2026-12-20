@@ -445,7 +445,8 @@ Default test recipes are split by target class:
 - `just test-features` composes `just test-unit-features` and
   `just test-doc-features` for `diagnostics,count-allocations,bench`, selecting
   feature-only library unit tests in debug/release and doctests in release,
-  plus `just test-allocation` for public integration tests with `count-allocations`.
+  plus `just test-allocation` for public integration tests with `count-allocations`
+  and `just test-diagnostics-prelude` for opt-in diagnostics exports.
 
 The debug unit-test profile keeps the same 10-second per-test budget as the
 default and CI profiles. Timeout exceptions must be nextest overrides matching

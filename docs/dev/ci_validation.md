@@ -31,7 +31,7 @@ coverage. Record total runner usage and follow the
 | `ci-python-docs`, macOS | Canonical notebook CLI build, execution and tracked-figure byte comparison, in that order |
 | `ci-rust-builds`, Linux/macOS/Windows | Cargo lock/dependencies; Clippy; workspace Rustdoc; benchmark compilation and examples |
 | `ci-rust-integrations`, Linux/macOS/Windows | Complete default release integration suite |
-| `ci-rust-tests`, Linux/macOS/Windows | Debug/release units, CLI tests, doctests, feature-only units/doctests and public allocation tests |
+| `ci-rust-tests`, Linux/macOS/Windows | Debug/release units, CLI tests, doctests, feature-only units/doctests and public allocation and diagnostics tests |
 | Repository Rule SARIF | Complete production native/prose/Rustdoc Semgrep scan, blocking findings and current-generation SARIF upload |
 | Clippy SARIF | Linux all-targets/all-feature diagnostics and security reporting |
 | Main package producer | Clean default/all-feature native Cargo packages and immutable retained archive |

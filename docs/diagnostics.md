@@ -181,12 +181,16 @@ Install a `tracing` subscriber in tests or applications to see output. In tests,
 
 ## Conflict Region Cross-Checks
 
-`ConflictRegion::number_of_missed_simplices` is a deliberately expensive
-brute-force check available with the `diagnostics` feature. It compares an
-owner-bound conflict region against a full scan of the same triangulation.
-It returns `Result<usize, ConflictError>` so a failed lookup or predicate
-cannot appear as a complete scan. Insertion can check its local traversal
-with the same helper when both conditions hold.
+The public conflict region already contains the conflicts found by a full
+scan. With `diagnostics`, `ConflictRegion::number_of_missed_simplices`
+repeats the neighbor traversal from the stored start simplex and counts
+stored conflicts it fails to reach. For example, a disconnected conflict
+can contribute one to this count while still appearing in the region.
+The method returns `Result<usize, ConflictError>` so a failed lookup or
+predicate propagates to the caller.
+
+Insertion separately checks its local traversal against a full scan and
+logs a warning for missed conflicts or a failed check when both conditions hold.
 
 - the crate was compiled with `diagnostics`
 - `DELAUNAY_DEBUG_CONFLICT_VERIFY=1` is set

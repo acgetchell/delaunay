@@ -1835,6 +1835,24 @@ pub enum RetryPolicy {
     },
 }
 
+impl RetryPolicy {
+    /// Resolve the build-mode gate identically for both construction terminals.
+    const fn shuffle_parameters(self) -> Option<(NonZeroUsize, Option<u64>)> {
+        match self {
+            Self::Disabled => None,
+            Self::DebugOnlyShuffled { .. } if !cfg!(any(test, debug_assertions)) => None,
+            Self::Shuffled {
+                attempts,
+                base_seed,
+            }
+            | Self::DebugOnlyShuffled {
+                attempts,
+                base_seed,
+            } => Some((attempts, base_seed)),
+        }
+    }
+}
+
 impl Default for RetryPolicy {
     fn default() -> Self {
         Self::Shuffled {
@@ -2087,9 +2105,9 @@ impl ConstructionOptions {
     /// Delaunay-returning builder terminals repair and validate the strict
     /// Delaunay property before returning. Exact degenerate inputs can have multiple valid
     /// triangulations under symbolic perturbation, and flip-based strict repair
-    /// may cycle among equivalent choices. Use this mode when callers need a
-    /// valid Levels 1–4 triangulation that preserves exact coordinates and will
-    /// validate or repair the Level 5 Delaunay property separately.
+    /// may cycle among equivalent choices. Use this mode to obtain a valid
+    /// Levels 1–4 triangulation and check or repair Level 5 separately.
+    /// Insertion retries can still perturb coordinates.
     /// `build_triangulation*` terminals apply this normalization automatically;
     /// a Delaunay-returning terminal given this option returns
     /// [`DelaunayTriangulationConstructionError::Level5CertificationDisabled`].
@@ -2117,7 +2135,9 @@ impl ConstructionOptions {
     /// Restores strict Level 5 enforcement for internal proof-producing scaffolds.
     #[must_use]
     pub(crate) const fn with_final_delaunay_enforcement(mut self) -> Self {
-        self.final_delaunay = FinalDelaunayEnforcement::strict_default();
+        if !self.final_delaunay.enforces_final_delaunay() {
+            self.final_delaunay = FinalDelaunayEnforcement::strict_default();
+        }
         self
     }
 
@@ -2144,6 +2164,10 @@ impl ConstructionOptions {
 }
 
 /// Aggregate statistics collected during batch construction.
+///
+/// Counters accumulate insertion outcomes across construction orders, including
+/// abandoned attempts. Duplicates removed during preprocessing never reach
+/// insertion. Compare vertex IDs to determine which inputs the final owner retains.
 #[derive(Debug, Default, Clone)]
 #[non_exhaustive]
 pub struct ConstructionStatistics {
@@ -2157,7 +2181,7 @@ pub struct ConstructionStatistics {
     pub total_attempts: usize,
     /// Maximum attempts for any single vertex.
     pub max_attempts: usize,
-    /// Histogram of attempts.
+    /// Outcomes by attempt count. Index 256 includes all counts of 256 or more.
     pub attempts_histogram: Vec<usize>,
     /// Number of vertices that required perturbation.
     pub used_perturbation: usize,
@@ -2248,11 +2272,13 @@ impl ConstructionStatistics {
         self.total_attempts = self.total_attempts.saturating_add(stats.attempts);
         self.max_attempts = self.max_attempts.max(stats.attempts);
 
-        if self.attempts_histogram.len() <= stats.attempts {
-            self.attempts_histogram.resize(stats.attempts + 1, 0);
+        // External callers can report arbitrary counts. Bound the dense
+        // histogram while preserving the maximum and saturating total above.
+        let bucket = stats.attempts.min(256);
+        if self.attempts_histogram.len() <= bucket {
+            self.attempts_histogram.resize(bucket + 1, 0);
         }
-        self.attempts_histogram[stats.attempts] =
-            self.attempts_histogram[stats.attempts].saturating_add(1);
+        self.attempts_histogram[bucket] = self.attempts_histogram[bucket].saturating_add(1);
 
         if stats.used_perturbation() {
             self.used_perturbation = self.used_perturbation.saturating_add(1);
@@ -2346,10 +2372,11 @@ impl ConstructionStatistics {
         }
     }
 
-    /// Total number of skipped vertices.
+    /// Saturating total of recorded skip outcomes across all insertion orders.
     #[must_use]
     pub const fn total_skipped(&self) -> usize {
-        self.skipped_duplicate + self.skipped_degeneracy
+        self.skipped_duplicate
+            .saturating_add(self.skipped_degeneracy)
     }
 }
 
@@ -2482,15 +2509,17 @@ impl<U, const D: usize> PreprocessVertices<U, D> {
         self.fallbacks.iter().filter_map(Option::as_deref)
     }
 
-    /// Tries the primary order and then every fallback, stopping at the first success.
+    /// Reorder only after a recoverable failure. Preserve terminal causes.
     fn try_build<T, E>(
         &self,
         input: &[Vertex<U, D>],
+        terminal: impl Fn(&E) -> bool,
         mut build: impl FnMut(&[Vertex<U, D>]) -> Result<T, E>,
     ) -> Result<T, E> {
         let mut result = build(self.primary_slice(input));
         for fallback in self.fallback_slices() {
-            if result.is_ok() {
+            let Err(error) = &result else { break };
+            if terminal(error) {
                 break;
             }
             result = build(fallback);
@@ -2506,6 +2535,7 @@ impl<U, const D: usize> PreprocessVertices<U, D> {
     fn try_build_with_statistics<T>(
         &self,
         input: &[Vertex<U, D>],
+        terminal: impl Fn(&DelaunayTriangulationConstructionError) -> bool,
         mut build: impl FnMut(
             &[Vertex<U, D>],
         ) -> Result<
@@ -2515,7 +2545,7 @@ impl<U, const D: usize> PreprocessVertices<U, D> {
     ) -> Result<(T, ConstructionStatistics), DelaunayTriangulationConstructionErrorWithStatistics>
     {
         let mut aggregate = ConstructionStatistics::default();
-        let result = self.try_build(input, |order| match build(order) {
+        let result = self.try_build(input, terminal, |order| match build(order) {
             Ok((value, statistics)) => {
                 aggregate.merge_from(&statistics);
                 Ok(value)
@@ -5293,44 +5323,19 @@ where
         )?;
         let grid_cell_size = preprocessed.grid_cell_size();
         let build_with_vertices = |vertices: &[Vertex<U, D>]| {
-            match retry_policy {
-                RetryPolicy::Disabled => {}
-                RetryPolicy::Shuffled {
+            if let Some((attempts, base_seed)) = retry_policy.shuffle_parameters()
+                && Self::should_retry_construction(vertices)
+            {
+                return Self::build_with_shuffled_retries(
+                    kernel,
+                    vertices,
+                    topology_guarantee,
                     attempts,
                     base_seed,
-                } => {
-                    if Self::should_retry_construction(vertices) {
-                        return Self::build_with_shuffled_retries(
-                            kernel,
-                            vertices,
-                            topology_guarantee,
-                            attempts,
-                            base_seed,
-                            grid_cell_size,
-                            final_delaunay,
-                            insertion_policy,
-                        );
-                    }
-                }
-                RetryPolicy::DebugOnlyShuffled {
-                    attempts,
-                    base_seed,
-                } => {
-                    if cfg!(any(test, debug_assertions))
-                        && Self::should_retry_construction(vertices)
-                    {
-                        return Self::build_with_shuffled_retries(
-                            kernel,
-                            vertices,
-                            topology_guarantee,
-                            attempts,
-                            base_seed,
-                            grid_cell_size,
-                            final_delaunay,
-                            insertion_policy,
-                        );
-                    }
-                }
+                    grid_cell_size,
+                    final_delaunay,
+                    insertion_policy,
+                );
             }
 
             Self::build_with_kernel_inner(
@@ -5343,7 +5348,11 @@ where
             )
         };
 
-        let mut result = preprocessed.try_build(vertices, build_with_vertices);
+        let mut result = preprocessed.try_build(
+            vertices,
+            Self::is_non_retryable_construction_error,
+            build_with_vertices,
+        );
 
         if let Ok(workspace) = &mut result {
             workspace.tri.validation_policy = validation_policy;
@@ -5478,44 +5487,19 @@ where
         let preprocessing_nanos = duration_nanos_saturating(preprocessing_started.elapsed());
         let grid_cell_size = preprocessed.grid_cell_size();
         let build_with_vertices = |vertices: &[Vertex<U, D>]| {
-            match retry_policy {
-                RetryPolicy::Disabled => {}
-                RetryPolicy::Shuffled {
+            if let Some((attempts, base_seed)) = retry_policy.shuffle_parameters()
+                && Self::should_retry_construction(vertices)
+            {
+                return Self::build_shuffled_with_statistics(
+                    kernel,
+                    vertices,
+                    topology_guarantee,
                     attempts,
                     base_seed,
-                } => {
-                    if Self::should_retry_construction(vertices) {
-                        return Self::build_shuffled_with_statistics(
-                            kernel,
-                            vertices,
-                            topology_guarantee,
-                            attempts,
-                            base_seed,
-                            grid_cell_size,
-                            final_delaunay,
-                            insertion_policy,
-                        );
-                    }
-                }
-                RetryPolicy::DebugOnlyShuffled {
-                    attempts,
-                    base_seed,
-                } => {
-                    if cfg!(any(test, debug_assertions))
-                        && Self::should_retry_construction(vertices)
-                    {
-                        return Self::build_shuffled_with_statistics(
-                            kernel,
-                            vertices,
-                            topology_guarantee,
-                            attempts,
-                            base_seed,
-                            grid_cell_size,
-                            final_delaunay,
-                            insertion_policy,
-                        );
-                    }
-                }
+                    grid_cell_size,
+                    final_delaunay,
+                    insertion_policy,
+                );
             }
 
             Self::build_batch_with_statistics(
@@ -5528,7 +5512,11 @@ where
             )
         };
 
-        match preprocessed.try_build_with_statistics(vertices, build_with_vertices) {
+        match preprocessed.try_build_with_statistics(
+            vertices,
+            Self::is_non_retryable_construction_error,
+            build_with_vertices,
+        ) {
             Ok((mut dt, mut stats)) => {
                 dt.tri.validation_policy = validation_policy;
                 stats
@@ -5637,6 +5625,21 @@ where
     pub(crate) fn is_non_retryable_construction_error(
         err: &DelaunayTriangulationConstructionError,
     ) -> bool {
+        // Exhausting shuffles for one prefix does not exhaust the retained
+        // construction orders. Only the underlying failure can rule them out.
+        if let DelaunayTriangulationConstructionError::Triangulation {
+            source: DelaunayConstructionFailure::ShuffledRetryExhausted { source, .. },
+        } = err
+        {
+            return match source.as_ref() {
+                DelaunayConstructionRetryFailure::Construction { source } => {
+                    Self::is_non_retryable_construction_error(source)
+                }
+                DelaunayConstructionRetryFailure::DelaunayValidation { source } => {
+                    is_non_retryable_delaunay_certification_error(source)
+                }
+            };
+        }
         matches!(
             err,
             DelaunayTriangulationConstructionError::Triangulation {
@@ -5653,7 +5656,6 @@ where
                     | DelaunayConstructionFailure::InsertionRealizationValidation { .. }
                     | DelaunayConstructionFailure::InsertionTopologyValidation { .. }
                     | DelaunayConstructionFailure::LocalRepairBudgetExceeded { .. }
-                    | DelaunayConstructionFailure::ShuffledRetryExhausted { .. }
                     | DelaunayConstructionFailure::FinalTopologyValidation { .. }
                     | DelaunayConstructionFailure::FinalDelaunayValidation { .. },
             }
@@ -6620,6 +6622,34 @@ mod tests {
     }
 
     #[test]
+    fn initial_order_fallback_preserves_terminal_duplicate_uuid() {
+        let origin = vertex!([0.0, 0.0]).unwrap();
+        let vertices: [Vertex<(), 2>; 4] = [
+            origin,
+            vertex!([1.0, 0.0]).unwrap(),
+            vertex!([2.0, 0.0]).unwrap(),
+            Vertex::try_new_with_uuid(Point::try_new([0.0, 2.0]).unwrap(), origin.uuid(), None)
+                .unwrap(),
+        ];
+        let options = ConstructionOptions::default()
+            .with_insertion_order(InsertionOrderStrategy::Input)
+            .with_initial_simplex_strategy(InitialSimplexStrategy::Balanced)
+            .with_dedup_policy(DedupPolicy::Off)
+            .with_retry_policy(RetryPolicy::Disabled);
+        let build = || DelaunayTriangulationBuilder::new(&vertices).construction_options(options);
+        for error in [
+            build().build().unwrap_err(),
+            build().build_with_statistics().unwrap_err().error,
+        ] {
+            assert_matches!(error, DelaunayTriangulationConstructionError::Triangulation {
+                source: DelaunayConstructionFailure::Tds {
+                    reason: TdsConstructionFailure::DuplicateUuid { uuid, .. },
+                }
+            } if uuid == origin.uuid());
+        }
+    }
+
+    #[test]
     fn test_with_kernel_aborts_on_duplicate_uuid_in_insertion_loop() {
         init_tracing();
         let mut vertices = vec![
@@ -6842,6 +6872,25 @@ mod tests {
             InsertionOrderStrategy::Input
         );
         assert_eq!(chained_opts.retry_policy(), RetryPolicy::Disabled);
+    }
+
+    #[test]
+    fn construction_statistics_bound_external_attempt_counts() {
+        let mut summary = ConstructionStatistics::default();
+        for attempts in [usize::MAX, usize::MAX - 1] {
+            summary.record_insertion(&InsertionStatistics {
+                attempts,
+                simplices_removed_during_repair: 0,
+                result: InsertionResult::Inserted,
+            });
+        }
+        assert_eq!(summary.inserted, 2);
+        assert_eq!(summary.total_attempts, usize::MAX);
+        assert_eq!(summary.max_attempts, usize::MAX);
+        assert_eq!(summary.attempts_histogram.last(), Some(&2));
+        summary.skipped_duplicate = usize::MAX;
+        summary.skipped_degeneracy = 1;
+        assert_eq!(summary.total_skipped(), usize::MAX);
     }
 
     #[test]
@@ -7589,21 +7638,69 @@ mod tests {
     }
 
     #[test]
+    fn shuffled_exhaustion_preserves_order_fallback_for_geometric_failures_only() {
+        let (vertices, preprocessed) = preprocess_retry_fixture();
+        let degeneracy = TriangulationConstructionError::GeometricDegeneracy {
+            message: "collinear initial prefix".to_owned(),
+        };
+        let duplicate = TriangulationConstructionError::Tds {
+            source: TdsConstructionError::DuplicateUuid {
+                entity: EntityKind::Vertex,
+                uuid: vertices[0].uuid(),
+            },
+        };
+        for (cause, terminal) in [(degeneracy, false), (duplicate, true)] {
+            let exhausted = DelaunayTriangulationConstructionError::Triangulation {
+                source: DelaunayConstructionFailure::ShuffledRetryExhausted {
+                    attempt_count: 2,
+                    source: Box::new(DelaunayConstructionRetryFailure::Construction {
+                        source: Box::new(cause.into()),
+                    }),
+                },
+            };
+            let mut attempts = 0;
+            let result = preprocessed.try_build(
+                &vertices,
+                TestDelaunay::<2>::is_non_retryable_construction_error,
+                |order| {
+                    attempts += 1;
+                    if order[0].uuid() == vertices[0].uuid() {
+                        Ok(())
+                    } else {
+                        Err(exhausted.clone())
+                    }
+                },
+            );
+            if terminal {
+                assert_eq!(result, Err(exhausted));
+                assert_eq!(attempts, 1);
+            } else {
+                result.unwrap();
+                assert_eq!(attempts, 3);
+            }
+        }
+    }
+
+    #[test]
     fn preprocessed_orders_reach_base_and_stop_at_first_success() {
         let (vertices, preprocessed) = preprocess_retry_fixture();
         let expected = [vertices[2].uuid(), vertices[1].uuid(), vertices[0].uuid()];
 
         for success_at in 0..=3 {
             let mut visited = Vec::new();
-            let result = preprocessed.try_build(&vertices, |order| {
-                let attempt = visited.len();
-                visited.push(order[0].uuid());
-                if attempt == success_at {
-                    Ok(attempt)
-                } else {
-                    Err(attempt)
-                }
-            });
+            let result = preprocessed.try_build(
+                &vertices,
+                |_| false,
+                |order| {
+                    let attempt = visited.len();
+                    visited.push(order[0].uuid());
+                    if attempt == success_at {
+                        Ok(attempt)
+                    } else {
+                        Err(attempt)
+                    }
+                },
+            );
 
             assert_eq!(visited, expected[..(success_at + 1).min(3)]);
             let expected_result = if success_at < 3 {
@@ -7626,25 +7723,30 @@ mod tests {
 
         for success_at in 0..=3 {
             let mut visited = Vec::new();
-            let result = preprocessed.try_build_with_statistics(&vertices, |order| {
-                let attempt = visited.len();
-                visited.push(order[0].uuid());
-                let statistics = ConstructionStatistics {
-                    inserted: attempt + 1,
-                    total_attempts: 10 * (attempt + 1),
-                    max_attempts: attempt + 1,
-                    attempts_histogram: vec![0, attempt + 1],
-                    ..ConstructionStatistics::default()
-                };
-                if attempt == success_at {
-                    Ok((attempt, statistics))
-                } else {
-                    Err(DelaunayTriangulationConstructionErrorWithStatistics {
-                        error: DelaunayTriangulationConstructionError::Level5CertificationDisabled,
-                        statistics,
-                    })
-                }
-            });
+            let result = preprocessed.try_build_with_statistics(
+                &vertices,
+                |_| false,
+                |order| {
+                    let attempt = visited.len();
+                    visited.push(order[0].uuid());
+                    let statistics = ConstructionStatistics {
+                        inserted: attempt + 1,
+                        total_attempts: 10 * (attempt + 1),
+                        max_attempts: attempt + 1,
+                        attempts_histogram: vec![0, attempt + 1],
+                        ..ConstructionStatistics::default()
+                    };
+                    if attempt == success_at {
+                        Ok((attempt, statistics))
+                    } else {
+                        Err(DelaunayTriangulationConstructionErrorWithStatistics {
+                            error:
+                                DelaunayTriangulationConstructionError::Level5CertificationDisabled,
+                            statistics,
+                        })
+                    }
+                },
+            );
 
             let attempts = (success_at + 1).min(3);
             assert_eq!(visited, expected[..attempts]);

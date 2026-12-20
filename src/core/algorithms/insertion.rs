@@ -43,6 +43,7 @@ use crate::core::tds::{
     SimplexKey, Tds, TdsConstructionError, TdsError, TdsErrorKind, VertexKey,
 };
 use crate::core::traits::data_type::DataType;
+use crate::core::util::facet_keys::simplex_face_key;
 use crate::core::vertex::VertexValidationError;
 use crate::geometry::kernel::RobustKernel;
 use crate::geometry::point::Point;
@@ -2774,8 +2775,6 @@ pub(crate) fn wire_cavity_neighbors<U, V, const D: usize, I>(
     conflict_simplices: Option<&SimplexKeyBuffer>,
 ) -> Result<(), InsertionError>
 where
-    U: DataType,
-    V: DataType,
     I: IntoIterator<Item = FacetHandle>,
 {
     type FacetIncidents = SmallBuffer<(SimplexKey, u8), 2>;
@@ -2800,15 +2799,7 @@ where
         ensure_neighbor_wiring_simplex_arity::<D>(simplex_key, vertex_count)?;
 
         for facet_idx in 0..vertex_count {
-            let mut facet_vkeys = SmallBuffer::<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE>::new();
-            for (i, &vkey) in simplex.vertices().iter().enumerate() {
-                if i != facet_idx {
-                    facet_vkeys.push(vkey);
-                }
-            }
-
-            facet_vkeys.sort_unstable();
-            let facet_key = facet_hash_from_sorted_vertices(&facet_vkeys);
+            let facet_key = facet_hash_for_simplex(simplex, facet_idx);
 
             let facet_idx_u8 =
                 u8::try_from(facet_idx).map_err(|_| NeighborWiringError::FacetIndexOverflow {
@@ -2842,14 +2833,7 @@ where
             .into());
         }
 
-        let mut facet_vkeys = SmallBuffer::<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE>::new();
-        for (i, &vkey) in simplex.vertices().iter().enumerate() {
-            if i != facet_idx {
-                facet_vkeys.push(vkey);
-            }
-        }
-        facet_vkeys.sort_unstable();
-        let facet_key = facet_hash_from_sorted_vertices(&facet_vkeys);
+        let facet_key = facet_hash_for_simplex(simplex, facet_idx);
 
         let Some(incidents) = facet_map.get_mut(&facet_key) else {
             return Err(NeighborWiringError::ExternalFacetNotFound {
@@ -3135,14 +3119,7 @@ pub(crate) fn external_facets_for_boundary<U, V, const D: usize>(
             .into());
         }
 
-        let mut facet_vkeys = SmallBuffer::<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE>::new();
-        for (i, &vkey) in simplex.vertices().iter().enumerate() {
-            if i != facet_idx {
-                facet_vkeys.push(vkey);
-            }
-        }
-        facet_vkeys.sort_unstable();
-        boundary_hashes.insert(facet_hash_from_sorted_vertices(&facet_vkeys));
+        boundary_hashes.insert(facet_hash_for_simplex(simplex, facet_idx));
     }
 
     // Candidate external simplices are those reachable via neighbor pointers from the internal set.
@@ -3173,14 +3150,7 @@ pub(crate) fn external_facets_for_boundary<U, V, const D: usize>(
             .ok_or(NeighborWiringError::MissingSimplex { simplex_key })?;
 
         for facet_idx in 0..simplex.number_of_vertices() {
-            let mut facet_vkeys = SmallBuffer::<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE>::new();
-            for (i, &vkey) in simplex.vertices().iter().enumerate() {
-                if i != facet_idx {
-                    facet_vkeys.push(vkey);
-                }
-            }
-            facet_vkeys.sort_unstable();
-            let facet_hash = facet_hash_from_sorted_vertices(&facet_vkeys);
+            let facet_hash = facet_hash_for_simplex(simplex, facet_idx);
 
             if !boundary_hashes.contains(&facet_hash) {
                 continue;
@@ -3204,11 +3174,7 @@ fn set_neighbor<U, V, const D: usize>(
     simplex_key: SimplexKey,
     facet_idx: u8,
     neighbor: Option<SimplexKey>,
-) -> Result<(), InsertionError>
-where
-    U: DataType,
-    V: DataType,
-{
+) -> Result<(), InsertionError> {
     let simplex = tds
         .simplex(simplex_key)
         .ok_or(NeighborWiringError::MissingSimplex { simplex_key })?;
@@ -3242,6 +3208,19 @@ fn facet_hash_from_sorted_vertices(sorted_vkeys: &[VertexKey]) -> u64 {
 /// Compute a canonical hash for one simplex facet so local repair can match
 /// newly exposed facets without scanning the full triangulation.
 fn facet_hash_for_simplex<V, const D: usize>(simplex: &Simplex<V, D>, facet_idx: usize) -> u64 {
+    if let Some(offsets) = simplex.periodic_vertex_offsets() {
+        // Uniform translations and omitted offsets both use the ordinary
+        // zero-frame hash. Only relative shifts distinguish parallel facets.
+        let mut face = offsets.iter().enumerate().filter(|(i, _)| *i != facet_idx);
+        if let Some((_, anchor)) = face.next()
+            && face.any(|(_, offset)| offset != anchor)
+        {
+            return simplex_face_key(
+                simplex,
+                (0..simplex.number_of_vertices()).filter(|&i| i != facet_idx),
+            );
+        }
+    }
     let mut facet_vkeys = SmallBuffer::<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE>::new();
     for (i, &vkey) in simplex.vertices().iter().enumerate() {
         if i != facet_idx {
@@ -3258,12 +3237,19 @@ fn neighbor_slot_points_across_facet<U, V, const D: usize>(
     simplex: &Simplex<V, D>,
     facet_idx: usize,
     neighbor_key: SimplexKey,
-) -> bool
-where
-    U: DataType,
-    V: DataType,
-{
+) -> bool {
     tds.simplex(neighbor_key).is_some_and(|neighbor_simplex| {
+        if simplex.periodic_vertex_offsets().is_some()
+            || neighbor_simplex.periodic_vertex_offsets().is_some()
+        {
+            return Tds::<U, V, D>::orientation_mirror_facet_index(
+                simplex,
+                facet_idx,
+                neighbor_simplex,
+                "local neighbor repair",
+            )
+            .is_ok();
+        }
         simplex
             .mirror_facet_index(facet_idx, neighbor_simplex)
             .is_some()
@@ -3497,10 +3483,6 @@ where
 /// Returns [`InsertionError::NonManifoldTopology`] if any facet is shared by more than
 /// 2 simplices, since neighbor pointers are not well-defined in that case.
 ///
-#[expect(
-    clippy::too_many_lines,
-    reason = "Neighbor rebuild keeps facet indexing + wiring + application cohesive; prefer correctness and debuggability"
-)]
 pub(crate) fn repair_neighbor_pointers<U, V, const D: usize>(
     tds: &mut Tds<U, V, D>,
 ) -> Result<usize, InsertionError>
@@ -3543,17 +3525,8 @@ where
         neighbors.resize(vertex_count, None);
         neighbors_by_simplex.insert(simplex_key, neighbors);
 
-        let mut facet_vkeys = SmallBuffer::<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE>::new();
-
         for facet_idx in 0..vertex_count {
-            facet_vkeys.clear();
-            for (i, &vkey) in simplex.vertices().iter().enumerate() {
-                if i != facet_idx {
-                    facet_vkeys.push(vkey);
-                }
-            }
-            facet_vkeys.sort_unstable();
-            let facet_hash = facet_hash_from_sorted_vertices(&facet_vkeys);
+            let facet_hash = facet_hash_for_simplex(simplex, facet_idx);
 
             let facet_idx_u8 =
                 u8::try_from(facet_idx).map_err(|_| NeighborWiringError::FacetIndexOverflow {
@@ -3659,65 +3632,8 @@ where
 #[cfg(debug_assertions)]
 fn validate_no_neighbor_cycles<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
-) -> Result<(), InsertionError>
-where
-    U: DataType,
-    V: DataType,
-{
-    // Sample a few simplices and try walking through their neighbor graph.
-    let sample_simplices: SimplexKeyBuffer = tds.simplices().map(|(key, _)| key).take(10).collect();
-    let max_simplices = tds.number_of_simplices();
-
-    for &start_simplex in &sample_simplices {
-        let mut visited: FastHashSet<SimplexKey> = FastHashSet::default();
-        let mut to_visit = vec![start_simplex];
-        visited.insert(start_simplex);
-
-        while let Some(current) = to_visit.pop() {
-            let simplex = tds
-                .simplex(current)
-                .ok_or(NeighborWiringError::MissingSimplex {
-                    simplex_key: current,
-                })?;
-
-            let Some(neighbors) = simplex.neighbor_keys() else {
-                continue;
-            };
-
-            for neighbor_opt in neighbors {
-                let Some(neighbor_key) = neighbor_opt else {
-                    continue;
-                };
-
-                if neighbor_key == current {
-                    return Err(NeighborWiringError::SelfNeighbor {
-                        simplex_key: current,
-                    }
-                    .into());
-                }
-
-                if !tds.contains_simplex(neighbor_key) {
-                    return Err(NeighborWiringError::MissingNeighborTarget {
-                        simplex_key: current,
-                        neighbor_key,
-                    }
-                    .into());
-                }
-
-                if visited.insert(neighbor_key) {
-                    to_visit.push(neighbor_key);
-                    if visited.len() > max_simplices {
-                        return Err(NeighborWiringError::NeighborWalkExceededSimplexCount {
-                            visited: visited.len(),
-                            total: max_simplices,
-                        }
-                        .into());
-                    }
-                }
-            }
-        }
-    }
-
+) -> Result<(), InsertionError> {
+    validate_neighbor_walks(tds, tds.simplex_keys())?;
     tracing::trace!("validate_no_neighbor_cycles: neighbor walk terminated");
     Ok(())
 }
@@ -3727,15 +3643,18 @@ where
 fn validate_no_neighbor_cycles_for_simplices<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     sample_simplices: &FastHashSet<SimplexKey>,
-) -> Result<(), InsertionError>
-where
-    U: DataType,
-    V: DataType,
-{
-    let sample_simplices: SimplexKeyBuffer = sample_simplices.iter().copied().take(10).collect();
-    let max_simplices = tds.number_of_simplices();
+) -> Result<(), InsertionError> {
+    validate_neighbor_walks(tds, sample_simplices.iter().copied())
+}
 
-    for &start_simplex in &sample_simplices {
+/// Sample starts in caller order and keep one visited set per walk.
+#[cfg(debug_assertions)]
+fn validate_neighbor_walks<U, V, const D: usize>(
+    tds: &Tds<U, V, D>,
+    starts: impl Iterator<Item = SimplexKey>,
+) -> Result<(), InsertionError> {
+    let max_simplices = tds.number_of_simplices();
+    for start_simplex in starts.take(10) {
         let mut visited: FastHashSet<SimplexKey> = FastHashSet::default();
         let mut to_visit = vec![start_simplex];
         visited.insert(start_simplex);
@@ -3756,7 +3675,9 @@ where
                     continue;
                 };
 
-                if neighbor_key == current {
+                if neighbor_key == current
+                    && !Tds::<U, V, D>::allows_periodic_self_neighbor(simplex)
+                {
                     return Err(NeighborWiringError::SelfNeighbor {
                         simplex_key: current,
                     }
@@ -3811,7 +3732,9 @@ where
                 continue;
             };
 
-            if neighbor_key == simplex_key {
+            if neighbor_key == simplex_key
+                && !Tds::<U, V, D>::allows_periodic_self_neighbor(simplex)
+            {
                 return Err(NeighborWiringError::SelfNeighbor { simplex_key }.into());
             }
 
@@ -3823,7 +3746,18 @@ where
                 .into());
             };
 
-            let mirror_facet_index = simplex.mirror_facet_index(facet_idx, neighbor_simplex);
+            let mirror_facet_index = if simplex.periodic_vertex_offsets().is_some()
+                || neighbor_simplex.periodic_vertex_offsets().is_some()
+            {
+                Some(Tds::<U, V, D>::orientation_mirror_facet_index(
+                    simplex,
+                    facet_idx,
+                    neighbor_simplex,
+                    "local neighbor symmetry",
+                )?)
+            } else {
+                simplex.mirror_facet_index(facet_idx, neighbor_simplex)
+            };
             let neighbor_back = mirror_facet_index
                 .and_then(|mirror_idx| neighbor_simplex.neighbor_key(mirror_idx).flatten());
 

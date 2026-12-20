@@ -738,8 +738,8 @@ impl Default for ValidationPolicy {
 /// Level 3 validation runs. Whether a full global audit runs automatically after
 /// a mutation is controlled independently by [`ValidationPolicy`].
 ///
-/// - [`TopologyGuarantee::Pseudomanifold`] checks the codimension-1 adjacency condition:
-///   each facet is incident to one or two simplices, and the codimension-2 boundary is closed.
+/// - [`TopologyGuarantee::Pseudomanifold`] requires a connected simplex neighbor graph,
+///   no isolated vertices, one or two incidences per facet, and a closed boundary.
 ///   This is sufficient for many geometric algorithms but does not guarantee local Euclidean structure.
 ///
 /// - [`TopologyGuarantee::PLManifold`] adds the ridge- and vertex-link conditions
@@ -780,7 +780,9 @@ impl Default for ValidationPolicy {
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TopologyGuarantee {
-    /// Validate only the pseudomanifold / manifold-with-boundary invariants:
+    /// Validate pseudomanifold invariants including
+    /// - connectivity of the simplex neighbor graph
+    /// - absence of isolated vertices
     /// - facet degree (1 or 2 incident simplices per facet)
     /// - closed boundary ("no boundary of boundary")
     Pseudomanifold,
@@ -803,8 +805,8 @@ pub enum TopologyGuarantee {
 pub enum TopologyConstructionProvenance {
     #[default]
     Unproven,
-    /// Started from a simplex and evolved through checked Euclidean Delaunay
-    /// cavity replacements that preserve a PL ball and all vertex-link types.
+    /// Started from a simplex and evolved through checked stellar subdivisions
+    /// or Euclidean Delaunay cavity replacements preserving PL vertex links.
     EuclideanDelaunayInsertion,
     /// Formed by the checked periodic image-point quotient workflow.
     PeriodicImageQuotient,
@@ -876,6 +878,19 @@ impl TopologyCertificationEvidence {
 }
 
 impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
+    /// Recognize the PL ball before a checked subdivision changes its simplex
+    /// count. Call inside the rollback transaction so failed moves lose no proof.
+    pub(crate) fn recognize_single_simplex_ball(&mut self) {
+        if D >= 4
+            && self.global_topology.is_euclidean()
+            && self.tds.number_of_simplices() == 1
+            && self.topology_construction_provenance == TopologyConstructionProvenance::Unproven
+        {
+            self.topology_construction_provenance =
+                TopologyConstructionProvenance::EuclideanDelaunayInsertion;
+        }
+    }
+
     /// Drops construction evidence before a high-dimensional mutation whose
     /// local postconditions do not prove that every vertex link remains a PL
     /// sphere or ball.

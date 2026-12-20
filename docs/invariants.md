@@ -531,10 +531,14 @@ condition:[^deberg2008][^edelsbrunner2001]
 This is a **geometric** invariant: it depends on the realization coordinates and on robust evaluation
 of orientation / in-sphere predicates.[^shewchuk1997]
 
-Edelsbrunner and Shah establish incremental topological flipping for regular
-triangulations; Delaunay triangulations are regular, so that result supplies the
-mathematical basis for the crate's flip-repair stage.[^edelshah1996] Pachner's
-theorem characterizes PL homeomorphism of **closed** combinatorial manifolds
+Edelsbrunner and Shah prove that inserting weighted points in general position
+and flipping in topological order constructs their regular triangulation.[^edelshah1996]
+With equal weights this gives the Euclidean Delaunay triangulation. Cospherical
+ties can leave nonsimplicial cells in the regular Delaunay subdivision. The
+weak empty-sphere condition permits triangulating those cells in different
+ways. It alone cannot certify that a chosen refinement is regular.
+
+Pachner's theorem characterizes PL homeomorphism of **closed** combinatorial manifolds
 by bistellar moves.[^pachner1991] For connected manifolds with nonempty
 boundary, the corresponding result uses elementary shellings and their inverses
 ([Lickorish, Theorems 5.9–5.10](../REFERENCES.md#lickorish1999)).

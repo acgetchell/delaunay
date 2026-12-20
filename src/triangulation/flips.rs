@@ -41,7 +41,6 @@ use crate::core::algorithms::flips::{
     validate_bistellar_flip_k1_inverse, validate_bistellar_flip_k2, validate_bistellar_flip_k3,
 };
 use crate::core::operations::{SuspicionFlags, TopologicalOperation};
-use crate::core::traits::data_type::DataType;
 use crate::core::vertex::Vertex;
 use crate::geometry::kernel::Kernel;
 use crate::topology::traits::GlobalTopology;
@@ -56,8 +55,6 @@ fn apply_realized_flip<K, U, V, const D: usize>(
 ) -> Result<FlipInfo<D>, FlipError>
 where
     K: Kernel<D, Scalar = f64>,
-    U: DataType,
-    V: DataType,
 {
     validate_flip_topology(tri, operation)?;
     let mut transaction = TriangulationRollbackTransaction::begin(tri);
@@ -750,8 +747,6 @@ pub trait BistellarFlips<const D: usize> {
 impl<K, U, V, const D: usize> BistellarFlips<D> for Triangulation<K, U, V, D>
 where
     K: Kernel<D, Scalar = f64>,
-    U: DataType,
-    V: DataType,
 {
     type VertexData = U;
 
@@ -769,7 +764,14 @@ where
         let (_, periodic_offset) =
             validate_bistellar_flip_k1_insert(&self.tds, &topology_model, simplex_key, &vertex)?;
         apply_realized_flip(self, TopologicalOperation::InsertVertex, |tri| {
-            apply_bistellar_flip_k1_raw(&mut tri.tds, simplex_key, vertex, periodic_offset)
+            tri.recognize_single_simplex_ball();
+            apply_bistellar_flip_k1_raw(
+                &tri.global_topology.model(),
+                &mut tri.tds,
+                simplex_key,
+                vertex,
+                periodic_offset,
+            )
         })
     }
 
@@ -786,39 +788,51 @@ where
 
     fn flip_k1_remove(&mut self, vertex_key: VertexKey) -> Result<FlipInfo<D>, FlipError> {
         apply_realized_flip(self, TopologicalOperation::DeleteVertex, |tri| {
-            apply_bistellar_flip_k1_inverse_raw(&mut tri.tds, vertex_key)
+            apply_bistellar_flip_k1_inverse_raw(
+                &tri.global_topology.model(),
+                &mut tri.tds,
+                vertex_key,
+            )
         })
     }
 
     fn can_flip_k1_remove(&self, vertex_key: VertexKey) -> Result<FlipFeasibility<D>, FlipError> {
         validate_flip_topology(self, TopologicalOperation::DeleteVertex)?;
-        validate_bistellar_flip_k1_inverse(&self.tds, vertex_key)
+        validate_bistellar_flip_k1_inverse(&self.global_topology.model(), &self.tds, vertex_key)
     }
 
     fn flip_k2(&mut self, facet: FacetHandle) -> Result<FlipInfo<D>, FlipError> {
         apply_realized_flip(self, TopologicalOperation::FacetFlip, |tri| {
             let context = build_k2_flip_context(&tri.tds, facet)?;
-            apply_bistellar_flip_raw::<U, V, D, 2>(&mut tri.tds, &context)
+            apply_bistellar_flip_raw::<U, V, D, 2>(
+                &tri.global_topology.model(),
+                &mut tri.tds,
+                &context,
+            )
         })
     }
 
     fn can_flip_k2(&self, facet: FacetHandle) -> Result<FlipFeasibility<D>, FlipError> {
         validate_flip_topology(self, TopologicalOperation::FacetFlip)?;
         let context = build_k2_flip_context(&self.tds, facet)?;
-        validate_bistellar_flip_k2(&self.tds, &context)
+        validate_bistellar_flip_k2(&self.global_topology.model(), &self.tds, &context)
     }
 
     fn flip_k3(&mut self, ridge: RidgeHandle) -> Result<FlipInfo<D>, FlipError> {
         apply_realized_flip(self, TopologicalOperation::CavityFlip, |tri| {
             let context = build_k3_flip_context(&tri.tds, ridge)?;
-            apply_bistellar_flip_raw::<U, V, D, 3>(&mut tri.tds, &context)
+            apply_bistellar_flip_raw::<U, V, D, 3>(
+                &tri.global_topology.model(),
+                &mut tri.tds,
+                &context,
+            )
         })
     }
 
     fn can_flip_k3(&self, ridge: RidgeHandle) -> Result<FlipFeasibility<D>, FlipError> {
         validate_flip_topology(self, TopologicalOperation::CavityFlip)?;
         let context = build_k3_flip_context(&self.tds, ridge)?;
-        validate_bistellar_flip_k3(&self.tds, &context)
+        validate_bistellar_flip_k3(&self.global_topology.model(), &self.tds, &context)
     }
 
     fn flip_k2_inverse_from_edge(&mut self, edge: EdgeKey<D>) -> Result<FlipInfo<D>, FlipError> {
@@ -828,7 +842,12 @@ where
 
         apply_realized_flip(self, TopologicalOperation::CavityFlip, |tri| {
             let context = build_k2_flip_context_from_edge(&tri.tds, edge)?;
-            apply_bistellar_flip_dynamic_raw(&mut tri.tds, D, &context)
+            apply_bistellar_flip_dynamic_raw(
+                &tri.global_topology.model(),
+                &mut tri.tds,
+                D,
+                &context,
+            )
         })
     }
 
@@ -842,7 +861,7 @@ where
 
         validate_flip_topology(self, TopologicalOperation::CavityFlip)?;
         let context = build_k2_flip_context_from_edge(&self.tds, edge)?;
-        validate_bistellar_flip_dynamic(&self.tds, D, &context)
+        validate_bistellar_flip_dynamic(&self.global_topology.model(), &self.tds, D, &context)
     }
 
     fn flip_k3_inverse_from_triangle(
@@ -862,7 +881,12 @@ where
                 .checked_sub(1)
                 .ok_or(FlipError::UnsupportedDimension { dimension: D })?;
 
-            apply_bistellar_flip_dynamic_raw(&mut tri.tds, k_move, &context)
+            apply_bistellar_flip_dynamic_raw(
+                &tri.global_topology.model(),
+                &mut tri.tds,
+                k_move,
+                &context,
+            )
         })
     }
 
@@ -883,7 +907,7 @@ where
             .checked_sub(1)
             .ok_or(FlipError::UnsupportedDimension { dimension: D })?;
 
-        validate_bistellar_flip_dynamic(&self.tds, k_move, &context)
+        validate_bistellar_flip_dynamic(&self.global_topology.model(), &self.tds, k_move, &context)
     }
 }
 
@@ -892,6 +916,8 @@ mod tests {
     use super::*;
     use crate::DelaunayTriangulation;
     use crate::core::facet::FacetError;
+    use crate::core::tds::TdsBuilder;
+    use crate::triangulation::builder::TriangulationBuilder;
     use crate::triangulation::validation::TopologyConstructionProvenance;
     use crate::validation_report::InvariantError;
     use crate::vertex;
@@ -900,6 +926,39 @@ mod tests {
     use crate::core::collections::{SimplexKeyBuffer, SmallBuffer};
     use crate::geometry::kernel::{AdaptiveKernel, FastKernel};
     use slotmap::KeyData;
+
+    #[test]
+    fn explicit_single_simplex_split_agrees_with_preflight() {
+        fn split<const D: usize>() {
+            let mut vertices = vec![vertex!([0.0; D]).unwrap()];
+            for axis in 0..D {
+                let mut point = [0.0; D];
+                point[axis] = 1.0;
+                vertices.push(vertex!(point).unwrap());
+            }
+            let tds = TdsBuilder::new(&vertices, &[(0..=D).collect()])
+                .build()
+                .unwrap();
+            let mut tri = TriangulationBuilder::new(tds, AdaptiveKernel::new())
+                .canonicalizing()
+                .build()
+                .unwrap();
+            let key = tri.simplices().next().unwrap().0;
+            let candidate = vertex!([0.1; D]).unwrap();
+            let preflight = tri.can_flip_k1_insert(key, &candidate).unwrap();
+            assert_eq!(
+                tri.topology_construction_provenance,
+                TopologyConstructionProvenance::Unproven
+            );
+            let info = tri.flip_k1_insert(key, candidate).unwrap();
+            assert_eq!(info.removed_simplices, preflight.removed_simplices);
+            assert_eq!(info.new_simplices.len(), D + 1);
+            tri.validate().unwrap();
+            tri.validate_realization().unwrap();
+        }
+        split::<4>();
+        split::<5>();
+    }
 
     #[test]
     fn triangulation_flip_k1_insert_and_remove_roundtrip() {

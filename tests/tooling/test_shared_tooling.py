@@ -203,6 +203,27 @@ def test_interrupted_release_reuses_the_checkpoint_and_report_inputs(recording_r
     ]
 
 
+def test_figure_check_requires_new_renders(recording_recipes: Path) -> None:
+    """A successful notebook command can skip its render cell."""
+    root = recording_recipes
+    for directory in (root / "docs/assets/validation", root / "target/notebooks/01_validation/validation_figures"):
+        directory.mkdir(parents=True)
+        for name in validation_rendering.EXPECTED_VALIDATION_FIGURE_NAMES:
+            (directory / name).write_bytes(validation_rendering.PNG_SIGNATURE + name.encode())
+    write_stub(
+        root / "bin",
+        "uv",
+        "import sys\n"
+        f"sys.path.insert(0, {str(Path(validation_rendering.__file__).parent)!r})\n"
+        "import notebook_validation_rendering as rendering\n"
+        "if 'notebook_validation_rendering' in sys.argv:\n"
+        "    sys.exit(rendering.main(sys.argv[sys.argv.index('notebook_validation_rendering') + 1:]))\n",
+    )
+    result, _ = invoke_recipe(root, "validation-doc-figures-check")
+    assert result.returncode == 1
+    assert "unable to compare validation figures" in result.stderr
+
+
 @pytest.mark.parametrize("stale", [False, True])
 def test_figure_check_ignores_ambient_publish_destination(recording_recipes: Path, monkeypatch: pytest.MonkeyPatch, *, stale: bool) -> None:
     """The real check recipe never publishes, even when its parent enables refreshes."""

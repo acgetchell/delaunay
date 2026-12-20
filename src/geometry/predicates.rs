@@ -394,6 +394,9 @@ impl fmt::Display for Orientation {
 /// D = 4–6), `la-stack` evaluates the sign with exact integer arithmetic.
 /// Dimensions above D = 6 are unsupported.
 ///
+/// For the filtered-exact strategy, see [Shewchuk, 1 in REFERENCES.md](https://github.com/acgetchell/delaunay/blob/main/REFERENCES.md#robust-geometric-predicates).
+/// For fraction-free elimination in the exact backend, see [Bareiss, 6 in REFERENCES.md](https://github.com/acgetchell/delaunay/blob/main/REFERENCES.md#exact-determinant-sign-computation).
+///
 /// # Arguments
 ///
 /// * `simplex_points` - A slice of points that form the simplex (must have exactly D+1 points)

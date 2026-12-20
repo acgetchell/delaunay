@@ -49,9 +49,12 @@ independent consumer:
   performs the downstream checkpoint round trip and compares the exact
   coordinate bits before running cumulative validation.
 - [`checkpoint_downstream.rs`](./checkpoint_downstream.rs) launches the fixture
-  through its own manifest and redirects `CARGO_TARGET_DIR` to the repository's
-  ignored `target/checkpoint-no-float-roundtrip/` directory. Cargo build output
-  must never be committed under `tests/fixtures/`.
+  through its own manifest. It checks Cargo's build messages for both libraries
+  and fails if any dependency enables `serde_json/float_roundtrip` or
+  `ciborium/std`. The latter would change the decoder configuration used by
+  the malformed checkpoint tests. The harness redirects `CARGO_TARGET_DIR` to
+  the repository's ignored `target/checkpoint-no-float-roundtrip/` directory.
+  Cargo build output must never be committed under `tests/fixtures/`.
 
 The nested directory alone does not isolate Cargo features. The harness's
 separate `cargo run --manifest-path ...` invocation creates the independent
@@ -384,7 +387,7 @@ a point lies inside the circumsphere of a simplex in 2D, 3D, and 4D.
 # Run specific debug test functions with verbose output
 cargo test --test circumsphere_debug_tools --features diagnostics test_2d_circumsphere_debug -- --nocapture
 cargo test --test circumsphere_debug_tools --features diagnostics test_3d_circumsphere_debug -- --nocapture
-cargo test --test circumsphere_debug_tools --features diagnostics test_all_debug -- --exact --nocapture
+cargo test --test circumsphere_debug_tools --features diagnostics -- --nocapture
 
 # Run all debug tests at once (recommended)
 just test-diagnostics
@@ -397,7 +400,6 @@ just test-diagnostics
 - `test_4d_circumsphere_debug` - 4D simplex circumsphere testing
 - `test_3d_matrix_analysis_debug` - Step-by-step matrix method analysis
 - `test_compare_methods_debug` - Cross-dimensional method comparison
-- `test_all_debug` - Complete comprehensive test suite
 
 [View source](./circumsphere_debug_tools.rs)
 

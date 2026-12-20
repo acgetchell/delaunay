@@ -25,12 +25,30 @@ def normalize_codacy_fixture(tmp_path: Path, document: dict[str, object]) -> Pat
     workflow = yaml.safe_load((ROOT / ".github/workflows/codacy.yml").read_text(encoding="utf-8"))
     steps = workflow["jobs"]["codacy-quality-scan"]["steps"]
     step = next(step for step in steps if step["name"] == "Normalize Codacy SARIF rule indices")
-    script = step["run"].split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+    script = "tooling/python/ci/normalize_codacy.py"
+    assert f"python {script}" in step["run"]
     source = tmp_path / "raw.sarif"
     source.write_text(json.dumps(document), encoding="utf-8")
     output = tmp_path / "normalized.sarif"
-    run_command(sys.executable, ["-", str(source), str(output)], input=script)
+    run_command(sys.executable, [str(ROOT / script), str(source), str(output)])
     return output
+
+
+@pytest.mark.parametrize(
+    ("raw", "message"),
+    [
+        *((f'{{"runs": {token}, "runs": []}}', "Invalid JSON constant") for token in ("NaN", "Infinity", "-Infinity")),
+        ('{"runs": [{"tool": {"driver": {"name": "Other"}}, "results": [{}], "results": []}]}', "Duplicate JSON key"),
+    ],
+)
+def test_codacy_rejects_invalid_json_before_key_replacement(tmp_path: Path, raw: str, message: str) -> None:
+    source = tmp_path / "raw.sarif"
+    source.write_text(raw, encoding="utf-8")
+    output = tmp_path / "normalized.sarif"
+    with pytest.raises(subprocess.CalledProcessError) as failure:
+        run_command(sys.executable, [str(ROOT / "tooling/python/ci/normalize_codacy.py"), str(source), str(output)])
+    assert message in str(failure.value.stderr)
+    assert not output.exists()
 
 
 @pytest.mark.parametrize("suite", tuple(profiling_metadata.DIAGNOSTIC_TARGETS))

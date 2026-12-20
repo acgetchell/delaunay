@@ -61,7 +61,10 @@ than mutate the process environment.
 | Variable | Activation | Module | Description |
 |---|---|---|---|
 | `DELAUNAY_DEBUG_LOCATE` | presence | `triangulation/insertion.rs` | Locate stats (walk steps, hint usage, fallback) |
-| `DELAUNAY_DEBUG_VALIDATE_LOCATE` | presence | `core/algorithms/locate.rs` | Cross-validates locate result against brute-force scan |
+| `DELAUNAY_DEBUG_VALIDATE_LOCATE` | presence | `triangulation/insertion.rs` | Runs another locate walk without a hint and propagates errors. |
+
+A successful walk with `DELAUNAY_DEBUG_VALIDATE_LOCATE` does not force a
+brute-force comparison.
 
 ## Conflict Region
 
@@ -124,23 +127,26 @@ than mutate the process environment.
 
 ## Large-Scale Debug Test Harness
 
-These variables configure `tests/large_scale_debug.rs` and run in both debug
-and release builds.
+These variables configure `tests/large_scale_debug.rs` in debug and release
+builds. Seeds are decimal by default. A `0x` or `0X` prefix selects hexadecimal.
+For flags marked **boolean**, an unset variable, an empty trimmed value, `0`,
+or lowercase `false` disables the flag. Other trimmed values enable it.
+Both debug modes require `TopologyGuarantee::PLManifold`.
 
 | Variable | Activation | Description |
 |---|---|---|
 | `DELAUNAY_LARGE_DEBUG_N` | **value** | Number of vertices (global default) |
 | `DELAUNAY_LARGE_DEBUG_N_{D}D` | **value** | Per-dimension vertex count override (e.g. `_N_3D=35`) |
-| `DELAUNAY_LARGE_DEBUG_SEED` | **value** (hex) | Master RNG seed |
-| `DELAUNAY_LARGE_DEBUG_CASE_SEED` | **value** (hex) | Per-case RNG seed (global default) |
-| `DELAUNAY_LARGE_DEBUG_CASE_SEED_{D}D` | **value** (hex) | Per-dimension case seed override |
+| `DELAUNAY_LARGE_DEBUG_SEED` | **value** | Master RNG seed |
+| `DELAUNAY_LARGE_DEBUG_CASE_SEED` | **value** | Per-case RNG seed (global default) |
+| `DELAUNAY_LARGE_DEBUG_CASE_SEED_{D}D` | **value** | Per-dimension case seed override |
 | `DELAUNAY_LARGE_DEBUG_DISTRIBUTION` | **value** | `ball` or `box` |
 | `DELAUNAY_LARGE_DEBUG_BALL_RADIUS` | **value** | Radius for ball distribution |
 | `DELAUNAY_LARGE_DEBUG_BOX_HALF_WIDTH` | **value** | Half-width for box distribution |
 | `DELAUNAY_LARGE_DEBUG_CONSTRUCTION_MODE` | **value** | `new` (batch) or `incremental` |
 | `DELAUNAY_LARGE_DEBUG_INITIAL_SIMPLEX` | **value** | Batch initial simplex strategy: `max-volume` (default), `balanced`, or `first` |
-| `DELAUNAY_LARGE_DEBUG_DEBUG_MODE` | **value** | `cadenced` (ridge-link) or `strict` (per-insertion vertex-link) |
-| `DELAUNAY_LARGE_DEBUG_SHUFFLE_SEED` | **value** | Vertex shuffle seed |
+| `DELAUNAY_LARGE_DEBUG_DEBUG_MODE` | **value** | Validation cadence. `cadenced` (default) uses `OnSuspicion`. `always` or `strict` uses `Always`. |
+| `DELAUNAY_LARGE_DEBUG_SHUFFLE_SEED` | **value** | Shuffle insertion order in incremental mode only |
 | `DELAUNAY_LARGE_DEBUG_PROGRESS_EVERY` | **value** | Incremental progress interval; batch fallback if the canonical knob is unset |
 | `DELAUNAY_LARGE_DEBUG_VALIDATE_EVERY` | **value** | Validation interval |
 | `DELAUNAY_LARGE_DEBUG_VALIDATION` | **value** | Scope: `full` (Levels 1-5), `realization` (Level 4), or `construction` (Levels 1-3 + 5) |
@@ -148,9 +154,9 @@ and release builds.
 | `DELAUNAY_LARGE_DEBUG_REPAIR_MAX_FLIPS` | **value** | Flip budget override |
 | `DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS` | **value** | Timeout, plus up to 100 ms waiting for diagnostics (0 = no cap) |
 | `DELAUNAY_LARGE_DEBUG_MAX_SKIP_PCT` | **value** | Maximum skipped-vertex percentage before failing (default: 5.0) |
-| `DELAUNAY_LARGE_DEBUG_ALLOW_SKIPS` | presence | Allow any number of vertex insertion skips |
-| `DELAUNAY_LARGE_DEBUG_SKIP_FINAL_REPAIR` | presence | Skip final global repair pass |
-| `DELAUNAY_LARGE_DEBUG_FALLBACK_REBUILD` | presence | Allow final conversion to rebuild after bounded flip repair fails (disabled by default) |
+| `DELAUNAY_LARGE_DEBUG_ALLOW_SKIPS` | **boolean** | Allow any number of vertex insertion skips |
+| `DELAUNAY_LARGE_DEBUG_SKIP_FINAL_REPAIR` | **boolean** | Skip final global repair pass |
+| `DELAUNAY_LARGE_DEBUG_FALLBACK_REBUILD` | **boolean** | Allow final conversion to rebuild after bounded flip repair fails (disabled by default) |
 | `DELAUNAY_BATCH_REPAIR_TRACE` | presence | Trace cadenced batch-repair seed counts, flips, queues, and elapsed time |
 
 The runtime-cap guard cancels and joins its watchdog on normal return or panic.
@@ -179,9 +185,17 @@ release builds only.
 
 | Variable | Activation | Description |
 |---|---|---|
-| `DELAUNAY_BENCH_DISCOVER_SEEDS` | presence | Seed-discovery mode: find and print stable seeds instead of running benchmarks |
+| `DELAUNAY_BENCH_DISCOVER_SEEDS` | any value except `0` | Find and print stable seeds for selected construction cases before metric export or timing |
 | `DELAUNAY_BENCH_DISCOVER_SEEDS_LIMIT` | **value** (integer) | Maximum seeds to try per (dim, count) pair during discovery or fallback (default: 2000) |
-| `DELAUNAY_BENCH_EXPORT_METRICS` | presence | Metric-only mode: print `api_benchmark_metric` vertex/simplex counts; optional `tds_new` filter |
+| `DELAUNAY_BENCH_EXPORT_METRICS` | any value except `0` | Print `api_benchmark_metric` vertex and simplex counts and skip construction timing |
+
+For a metric-only run, filter to `tds_new` and disable seed discovery.
+Without the filter, the other benchmark groups still run.
+
+```bash
+DELAUNAY_BENCH_DISCOVER_SEEDS=0 DELAUNAY_BENCH_EXPORT_METRICS=1 \
+  cargo bench --profile perf --bench ci_performance_suite -- tds_new
+```
 
 ### Profiling Suite
 

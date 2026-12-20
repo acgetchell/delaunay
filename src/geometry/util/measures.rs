@@ -201,6 +201,7 @@ fn tetrahedron_volume<const D: usize>(points: &[Point<D>]) -> Result<f64, Circum
 /// **Volume = (1/D!) × √(det(G))**
 ///
 /// where G is the Gram matrix of edge vectors from p₀ to all other vertices.
+/// See [Minemyer, 10 in REFERENCES.md](https://github.com/acgetchell/delaunay/blob/main/REFERENCES.md#volume-computation-and-gram-matrix-methods).
 ///
 /// # Arguments
 ///
@@ -623,7 +624,14 @@ pub fn inradius<const D: usize>(points: &[Point<D>]) -> Result<f64, Circumcenter
         }),
     })?;
 
-    let inradius = (d_scalar * volume) / surface_area;
+    // Multiply first for subnormal volumes. An overflowing numerator instead
+    // guarantees that dividing the volume first cannot underflow.
+    let numerator = d_scalar * volume;
+    let inradius = if numerator.is_finite() {
+        numerator / surface_area
+    } else {
+        (volume / surface_area) * d_scalar
+    };
     ensure_positive_measure_value(inradius, DegenerateMeasure::Length)?;
     Ok(inradius)
 }
@@ -1690,6 +1698,17 @@ mod tests {
             Point::try_new([4.0]).expect("finite point coordinates"),
         ];
         assert_relative_eq!(inradius(&points).unwrap(), 3.0, epsilon = 1e-12);
+    }
+
+    #[test]
+    fn inradius_stays_finite_when_scaled_volume_overflows() {
+        let scale = 2.0_f64.powi(342);
+        let points = scaled_axis_simplex([scale; 3]);
+        assert_relative_eq!(
+            inradius(&points).unwrap(),
+            scale / (3.0 + 3.0_f64.sqrt()),
+            max_relative = 1.0e-14
+        );
     }
 
     #[test]

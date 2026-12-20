@@ -170,7 +170,7 @@ macro_rules! gen_insphere_simplex_vertices_on_boundary {
     };
 }
 
-// 2D: scale from circumcenter toward centroid -> INSIDE or BOUNDARY
+// The centroid of a right triangle lies one third of a radius from its circumcenter.
 macro_rules! gen_insphere_inward_scaling_inside {
     ($dim:literal) => {
         pastey::paste! {
@@ -207,16 +207,13 @@ macro_rules! gen_insphere_inward_scaling_inside {
                                 $dim,
                             ))
                         })?;
-                            // Check separation to avoid degenerate case
-                            let mut dist_sq = 0.0;
-                            for i in 0..$dim { let d = center_coords[i] - centroid[i]; dist_sq = d.mul_add(d, dist_sq); }
-                            if dist_sq > 1e-6 {
-                                prop_assert!(
-                                    result == InSphere::INSIDE || result == InSphere::BOUNDARY,
-                                    "Point scaled toward centroid should be INSIDE or BOUNDARY, got {:?}",
-                                    result
-                                );
-                            }
+                        let mut dist_sq = 0.0;
+                        for i in 0..$dim {
+                            let d = center_coords[i] - centroid[i];
+                            dist_sq = d.mul_add(d, dist_sq);
+                        }
+                        prop_assert!(dist_sq > 1e-6, "the bounded triangle must have a strict margin");
+                        prop_assert_eq!(result, InSphere::INSIDE);
                 }
             }
         }

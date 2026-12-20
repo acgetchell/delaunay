@@ -9,7 +9,7 @@ use super::errors::{
 use super::model::{SimplexUuidSortKey, Tds};
 use super::{SimplexKey, VertexKey};
 use crate::core::collections::{
-    FacetToSimplicesMap, FastHashMap, MAX_PRACTICAL_DIMENSION_SIZE, NeighborBuffer,
+    FacetToSimplicesMap, FastHashMap, FastHashSet, MAX_PRACTICAL_DIMENSION_SIZE, NeighborBuffer,
     SimplexVerticesMap, SmallBuffer, VertexKeySet, fast_hash_map_with_capacity,
 };
 use crate::core::facet::{FacetHandle, FacetToSimplicesIndex};
@@ -346,6 +346,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// [`Self::validate_vertex_incidence`], which only validates each vertex's single
     /// optional `incident_simplex` hint.
     pub(crate) fn validate_vertex_to_simplices_index(&self) -> Result<(), TdsError> {
+        const LINEAR_LIMIT: usize = 32;
         let vertex_to_simplices = self.vertex_to_simplices.as_map();
 
         if vertex_to_simplices.len() != self.vertices.len() {
@@ -393,15 +394,26 @@ impl<U, V, const D: usize> Tds<U, V, D> {
             });
         }
 
-        for incident_simplices in vertex_to_simplices.values() {
+        // Small stars fit in a short linear scan. Index larger stars once
+        // for both uniqueness and reverse membership, keeping the same errors.
+        let mut large_stars = FastHashMap::default();
+        for (&vertex, incident_simplices) in vertex_to_simplices {
+            let mut star = (incident_simplices.len() > LINEAR_LIMIT).then(FastHashSet::default);
             for (index, &simplex_key) in incident_simplices.iter().enumerate() {
-                if incident_simplices[..index].contains(&simplex_key) {
+                let duplicate = star.as_mut().map_or_else(
+                    || incident_simplices[..index].contains(&simplex_key),
+                    |seen| !seen.insert(simplex_key),
+                );
+                if duplicate {
                     return Err(TdsError::InconsistentDataStructure {
                         message: format!(
                             "Vertex-to-simplices index contains duplicate simplex {simplex_key:?}"
                         ),
                     });
                 }
+            }
+            if let Some(star) = star {
+                large_stars.insert(vertex, star);
             }
         }
 
@@ -413,7 +425,14 @@ impl<U, V, const D: usize> Tds<U, V, D> {
                         context: format!("simplex {simplex_key:?} vertex-to-simplices index entry"),
                     });
                 };
-                if !incident_simplices.contains(&simplex_key) {
+                let present = if incident_simplices.len() > LINEAR_LIMIT {
+                    large_stars
+                        .get(vertex_key)
+                        .is_some_and(|star| star.contains(&simplex_key))
+                } else {
+                    incident_simplices.contains(&simplex_key)
+                };
+                if !present {
                     return Err(TdsError::InconsistentDataStructure {
                         message: format!(
                             "Vertex-to-simplices index missing simplex {simplex_key:?} from vertex {vertex_key:?}"
@@ -3369,6 +3388,39 @@ mod tests {
     }
 
     #[test]
+    fn neighbor_repairs_restore_distinct_periodic_self_mirrors() {
+        use crate::core::algorithms::insertion::{
+            repair_neighbor_pointers, repair_neighbor_pointers_local,
+        };
+
+        // The opposite facets are translates in this Level 2 quotient.
+        let (mut tds, key) = periodic_distinct_slot_self_mirror::<3>(
+            vec![[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]],
+            [0, 3],
+        );
+        for local in [false, true] {
+            tds.simplex_mut(key)
+                .unwrap()
+                .set_neighbors_from_keys(vec![None; 4])
+                .unwrap();
+            let repaired = if local {
+                repair_neighbor_pointers_local(&mut tds, &[key], None)
+            } else {
+                repair_neighbor_pointers(&mut tds)
+            };
+            assert_eq!(repaired.unwrap(), 2);
+            let simplex = tds.simplex(key).unwrap();
+            assert!(
+                simplex
+                    .neighbor_keys()
+                    .unwrap()
+                    .eq([Some(key), None, None, Some(key)])
+            );
+            tds.validate_coherent_orientation().unwrap();
+        }
+    }
+
+    #[test]
     fn periodic_structure_self_mirror_requires_reciprocal_slot() {
         let (mut tds, simplex_key) = periodic_distinct_slot_self_mirror::<3>(
             vec![[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]],
@@ -3963,6 +4015,28 @@ mod tests {
 
         let err = tds.validate_vertex_incidence().unwrap_err();
         assert_matches!(err, TdsError::SimplexNotFound { .. });
+    }
+
+    #[test]
+    fn high_valence_star_agrees_with_storage_scan() {
+        let mut vertices = vec![vertex![0.0, 0.0].unwrap()];
+        vertices.extend((0..=64).map(|i| vertex![1.0, f64::from(i)].unwrap()));
+        let triangles: Vec<_> = (1..=64).map(|i| vec![0, i, i + 1]).collect();
+        let tds = TdsBuilder::new(&vertices, &triangles).build().unwrap();
+        tds.validate_vertex_to_simplices_index().unwrap();
+        for (key, _) in tds.vertices() {
+            let expected: FastHashSet<_> = tds
+                .simplices()
+                .filter_map(|(simplex_key, simplex)| {
+                    simplex.contains_vertex(key).then_some(simplex_key)
+                })
+                .collect();
+            assert_eq!(
+                tds.simplex_keys_containing_vertex(key)
+                    .collect::<FastHashSet<_>>(),
+                expected
+            );
+        }
     }
 
     #[test]

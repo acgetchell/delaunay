@@ -49,10 +49,6 @@ pub type VertexUuidSet = FastHashSet<Uuid>;
 /// #     },
 /// #     #[error(transparent)]
 /// #     Coordinate(#[from] delaunay::prelude::geometry::CoordinateConversionError),
-/// #     #[error("expected at least one vertex in the triangulation")]
-/// #     MissingVertex,
-/// #     #[error("vertex key should resolve in the triangulation")]
-/// #     UnresolvedVertexKey,
 /// # }
 /// # fn main() -> Result<(), ReverseLookupExampleError> {
 /// let vertices = vec![
@@ -66,14 +62,14 @@ pub type VertexUuidSet = FastHashSet<Uuid>;
 ///     .build()?;
 /// println!("Topology guarantee: {:?}", dt.topology_guarantee());
 ///
-/// // Get first vertex key and its UUID
-/// let Some((vertex_key, _)) = dt.vertices().next() else {
-///     return Err(ReverseLookupExampleError::MissingVertex);
-/// };
-/// let Some(vertex_uuid) = dt.vertex_uuid_from_key(vertex_key) else {
-///     return Err(ReverseLookupExampleError::UnresolvedVertexKey);
-/// };
-/// assert_eq!(dt.vertex_key_from_uuid(&vertex_uuid), Some(vertex_key));
+/// let mut checked = 0;
+/// for (key, vertex) in dt.vertices() {
+///     let uuid = vertex.uuid();
+///     assert_eq!(dt.vertex_uuid_from_key(key), Some(uuid));
+///     assert_eq!(dt.vertex_key_from_uuid(&uuid), Some(key));
+///     checked += 1;
+/// }
+/// assert_eq!(checked, vertices.len());
 /// # Ok(())
 /// # }
 /// ```
@@ -104,10 +100,6 @@ pub type UuidToVertexKeyMap = FastHashMap<Uuid, VertexKey>;
 /// #     },
 /// #     #[error(transparent)]
 /// #     Coordinate(#[from] delaunay::prelude::geometry::CoordinateConversionError),
-/// #     #[error("expected at least one simplex in the triangulation")]
-/// #     MissingSimplex,
-/// #     #[error("simplex key should resolve in the triangulation")]
-/// #     UnresolvedSimplexKey,
 /// # }
 /// # fn main() -> Result<(), ReverseLookupExampleError> {
 /// let vertices = vec![
@@ -121,15 +113,14 @@ pub type UuidToVertexKeyMap = FastHashMap<Uuid, VertexKey>;
 ///     .build()?;
 /// assert_eq!(dt.topology_guarantee(), TopologyGuarantee::PLManifold);
 ///
-/// // Get first simplex key and its UUID
-/// let Some((simplex_key, _)) = dt.simplices().next() else {
-///     return Err(ReverseLookupExampleError::MissingSimplex);
-/// };
-/// let Some(simplex) = dt.simplex(simplex_key) else {
-///     return Err(ReverseLookupExampleError::UnresolvedSimplexKey);
-/// };
-/// let simplex_uuid = simplex.uuid();
-/// assert_eq!(dt.simplex_key_from_uuid(&simplex_uuid), Some(simplex_key));
+/// let mut checked = 0;
+/// for (key, simplex) in dt.simplices() {
+///     let uuid = simplex.uuid();
+///     assert_eq!(dt.simplex_uuid_from_key(key), Some(uuid));
+///     assert_eq!(dt.simplex_key_from_uuid(&uuid), Some(key));
+///     checked += 1;
+/// }
+/// assert_eq!(checked, 1);
 /// # Ok(())
 /// # }
 /// ```

@@ -800,7 +800,7 @@ where
             ));
         }
 
-        let applied = match apply_delaunay_flip_k2(tds, &context) {
+        let applied = match apply_delaunay_flip_k2(topology_model, tds, &context) {
             Ok(applied) => applied,
             Err(err) if repair_flip_is_unavailable(&err) => {
                 if env::var_os("DELAUNAY_REPAIR_DEBUG_FACETS").is_some() {
@@ -1685,23 +1685,24 @@ where
 
         match is_delaunay_violation_k2(tds, kernel, topology_model, &context, config, diagnostics) {
             Ok(true) => {
-                let flip_degenerate = match k2_flip_would_create_degenerate_simplex(tds, &context) {
-                    Ok(degenerate) => degenerate,
-                    Err(error @ FlipError::PredicateFailure { .. }) => {
-                        resolve_postcondition_predicate_failure(
-                            mode,
-                            DelaunayRepairVerificationContext::LocalK2DegeneracyVerification,
-                            &error,
-                        )?;
-                        continue;
-                    }
-                    Err(e) => {
-                        return Err(verification_failed(
-                            DelaunayRepairVerificationContext::LocalK2DegeneracyVerification,
-                            e,
-                        ));
-                    }
-                };
+                let flip_degenerate =
+                    match k2_flip_would_create_degenerate_simplex(topology_model, tds, &context) {
+                        Ok(degenerate) => degenerate,
+                        Err(error @ FlipError::PredicateFailure { .. }) => {
+                            resolve_postcondition_predicate_failure(
+                                mode,
+                                DelaunayRepairVerificationContext::LocalK2DegeneracyVerification,
+                                &error,
+                            )?;
+                            continue;
+                        }
+                        Err(e) => {
+                            return Err(verification_failed(
+                                DelaunayRepairVerificationContext::LocalK2DegeneracyVerification,
+                                e,
+                            ));
+                        }
+                    };
 
                 // A forbidden replacement does not certify the current geometry.
                 // Only a perturbation-only violation may be ignored: replay the
@@ -1794,7 +1795,9 @@ where
         match is_delaunay_violation_k3(tds, kernel, topology_model, &context, config, diagnostics) {
             Ok(true) => {
                 let flip_degenerate = match flip_would_create_degenerate_simplex(
+                    topology_model,
                     tds,
+                    &context.removed_simplices,
                     &context.removed_face_vertices,
                     &context.inserted_face_vertices,
                 ) {
@@ -1930,7 +1933,7 @@ where
         }
 
         let inverse_kind = BistellarFlipKind::from_validated(2, D).inverse();
-        match validate_delaunay_flip_dynamic(tds, inverse_kind.k(), &context) {
+        match validate_delaunay_flip_dynamic(topology_model, tds, inverse_kind.k(), &context) {
             Ok(()) => {
                 if repair_trace_enabled() {
                     tracing::debug!(
@@ -2033,7 +2036,7 @@ where
         }
 
         let inverse_kind = BistellarFlipKind::from_validated(3, D).inverse();
-        match validate_delaunay_flip_dynamic(tds, inverse_kind.k(), &context) {
+        match validate_delaunay_flip_dynamic(topology_model, tds, inverse_kind.k(), &context) {
             Ok(()) => {
                 if repair_trace_enabled() {
                     tracing::debug!(
@@ -2181,7 +2184,14 @@ mod tests {
         let facet =
             FacetHandle::try_new(tds, simplex_key, u8::try_from(facet_index).unwrap()).unwrap();
         let context = build_k2_flip_context(tds, facet).unwrap();
-        assert!(k2_flip_would_create_degenerate_simplex(tds, &context).unwrap());
+        assert!(
+            k2_flip_would_create_degenerate_simplex(
+                &GlobalTopology::Euclidean.model(),
+                tds,
+                &context
+            )
+            .unwrap()
+        );
         let mut queue = VecDeque::from([(facet, 0)]);
         verify_postcondition_k2_facets(
             tds,

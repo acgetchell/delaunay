@@ -5,7 +5,8 @@ import math
 import shutil
 import sys
 import tempfile
-from dataclasses import dataclass
+import unicodedata
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from functools import cache
 from pathlib import Path
@@ -285,10 +286,28 @@ def _inside_triangle_circle(vertices: list[Point2], point: Point2) -> bool:
     return orientation * determinant > 0
 
 
-def _validate_circle_triangles(case_index: int, witness: VisualWitness, center: Point2, radius: float, tolerance: float) -> None:
+def _check_circumcenter(vertices: list[Point2], center: Point2, radius: float, context: str) -> None:
+    """Solve the two perpendicular bisectors exactly for a noncollinear triangle."""
+    (ax, ay), (bx, by), (cx, cy) = [(Fraction(x), Fraction(y)) for x, y in vertices]
+    ux, uy, vx, vy = bx - ax, by - ay, cx - ax, cy - ay
+    denominator = 2 * (ux * vy - uy * vx)
+    u2, v2 = ux * ux + uy * uy, vx * vx + vy * vy
+    dx = (u2 * vy - v2 * uy) / denominator
+    dy = (v2 * ux - u2 * vx) / denominator
+    # Radial residuals alone can be tiny for many circles through a short arc.
+    r = Fraction(radius)
+    tolerance = Fraction(VISUAL_CIRCLE_TOLERANCE) * r
+    if (ax + dx - Fraction(center[0])) ** 2 + (ay + dy - Fraction(center[1])) ** 2 > tolerance**2:
+        raise ValueError(f"{context} circumcenter disagrees with the plotted center")
+    if not (r - tolerance) ** 2 <= dx * dx + dy * dy <= (r + tolerance) ** 2:
+        raise ValueError(f"{context} circumradius disagrees with the plotted radius")
+
+
+def _validate_circle_geometry(source: str, witness: VisualWitness, center: Point2, radius: float) -> None:
     """Check the plotted circle and independently certify every strict violation."""
+    tolerance = circle_tolerance(radius)
     for simplex_index in sorted(witness.highlighted_simplices):
-        simplices_context = f"cases[{case_index}].visual.simplices"
+        simplices_context = f"{source}.visual.simplices"
         simplex = simplex_by_index(witness.simplices, simplex_index, simplices_context)
         context = f"{simplices_context}[{simplex_index}]"
         if len(set(simplex)) != 3 or triangle_is_collinear(witness.points, simplex, context):
@@ -297,12 +316,19 @@ def _validate_circle_triangles(case_index: int, witness: VisualWitness, center: 
             vertex = point_by_index(witness.points, vertex_index, context)
             residual = abs(point_distance(vertex, center) - radius)
             if residual > tolerance:
-                raise ValueError(f"cases[{case_index}] simplex vertex {vertex_index} has circumcircle residual {residual}, tolerance {tolerance}")
+                raise ValueError(f"{source} simplex vertex {vertex_index} has circumcircle residual {residual}, tolerance {tolerance}")
         vertices = list(simplex_points(witness.points, simplex, context))
         for index in sorted(witness.invalid_points):
-            point = point_by_index(witness.points, index, f"cases[{case_index}].visual.invalid_points")
+            point = point_by_index(witness.points, index, f"{source}.visual.invalid_points")
             if not _inside_triangle_circle(vertices, point):
-                raise ValueError(f"cases[{case_index}] invalid point {index} is not strictly inside the circumcircle of {context}")
+                raise ValueError(f"{source} invalid point {index} is not strictly inside the circumcircle of {context}")
+        _check_circumcenter(vertices, center, radius, context)
+    for point_index in sorted(witness.invalid_points):
+        point = point_by_index(witness.points, point_index, f"{source}.visual.invalid_points")
+        distance = point_distance(point, center)
+        if distance >= radius - tolerance:
+            message = f"{source} invalid point {point_index} is not strictly inside the circumcircle: distance {distance}, radius {radius}"
+            raise ValueError(message)
 
 
 def validate_circumcircle_witness(case_index: int, level: int, witness: VisualWitness) -> None:
@@ -316,16 +342,7 @@ def validate_circumcircle_witness(case_index: int, level: int, witness: VisualWi
         raise ValueError(f"cases[{case_index}] Level 5 must highlight a circumcircle-defining simplex")
     if not witness.invalid_points:
         raise ValueError(f"cases[{case_index}] Level 5 must mark an interior invalid point")
-    center = circle.center
-    radius = circle.radius
-    tolerance = circle_tolerance(radius)
-    _validate_circle_triangles(case_index, witness, center, radius, tolerance)
-    for point_index in sorted(witness.invalid_points):
-        point = point_by_index(witness.points, point_index, f"cases[{case_index}].visual.invalid_points")
-        distance = point_distance(point, center)
-        if distance >= radius - tolerance:
-            message = f"cases[{case_index}] invalid point {point_index} is not strictly inside the circumcircle: distance {distance}, radius {radius}"
-            raise ValueError(message)
+    _validate_circle_geometry(f"cases[{case_index}]", witness, circle.center, circle.radius)
 
 
 def _is_shared_diagonal(witness: VisualWitness, left: int, right: int, context: str) -> bool:
@@ -349,22 +366,24 @@ def _is_shared_diagonal(witness: VisualWitness, left: int, right: int, context: 
     )
 
 
-def validate_case_visual_invariants(case: ValidationCase, case_index: int) -> None:
-    """Verify that rendered visual metadata independently witnesses the claimed failure."""
-    level = case.level
-    visual = case.visual
-    labeled_points = visual_points(visual)
-    points = [point for _, point in labeled_points]
-    simplices = visual_simplices(visual)
-    witness = VisualWitness(
+def _visual_witness(visual: ValidationVisual, points: list[Point2]) -> VisualWitness:
+    """Pair the visual's incidence data with coordinates in the chart being checked."""
+    return VisualWitness(
         circumcircle=visual.circumcircle,
         points=points,
-        simplices=simplices,
+        simplices=visual_simplices(visual),
         highlighted_simplices=visual.highlighted_simplices,
         invalid_points=visual.invalid_points,
         isolated_points=visual.isolated_points,
         duplicate_simplices=list(visual.duplicate_simplices),
     )
+
+
+def validate_case_visual_invariants(case: ValidationCase, case_index: int) -> None:
+    """Verify that rendered visual metadata independently witnesses the claimed failure."""
+    level = case.level
+    visual = case.visual
+    witness = _visual_witness(visual, [point.coordinates for point in visual.points])
     if level == 1 and not witness.invalid_points:
         raise ValueError(f"cases[{case_index}] Level 1 must mark the invalid point")
     validate_duplicate_simplex_witness(case_index, level, witness)
@@ -391,16 +410,105 @@ def axes_limits(points: list[Point2], circle: tuple[Point2, float] | None) -> tu
     max_y = max(ys) if ys else 1.0
     span = max(max_x - min_x, max_y - min_y) or 1.0
     padding = 0.18 * span
-    center_x = (min_x + max_x) / 2.0
-    center_y = (min_y + max_y) / 2.0
+    center_x = min_x / 2.0 + max_x / 2.0
+    center_y = min_y / 2.0 + max_y / 2.0
     half_span = span / 2.0 + padding
-    return (center_x - half_span, center_x + half_span, center_y - half_span, center_y + half_span)
+    bounds = (center_x - half_span, center_x + half_span, center_y - half_span, center_y + half_span)
+    if not all(map(math.isfinite, bounds)):
+        msg = "plot bounds exceed the finite coordinate range"
+        raise ValueError(msg)
+    return bounds
+
+
+def _circle_detail(visual: ValidationVisual) -> ValidationVisual:
+    """Keep the Level 5 witness legible when distant context would hide it."""
+    circle = visual.circumcircle
+    if circle is None:
+        return visual
+    # Beyond 32 radii even a full-size panel leaves little room for the circle.
+    # Restrict only the display copy. Keep original labels and all witness indices.
+    cx, cy = map(Fraction, circle.center)
+    limit = 32 * Fraction(circle.radius)
+    kept = [i for i, (_, (x, y)) in enumerate(visual_points(visual)) if max(abs(Fraction(x) - cx), abs(Fraction(y) - cy)) <= limit]
+    if len(kept) == len(visual.points):
+        return visual
+    remap = {old: new for new, old in enumerate(kept)}
+    cells = [index for index, cell in enumerate(visual.simplices) if all(vertex in remap for vertex in cell)]
+    missing_edge = any(v not in remap for edge in visual.highlighted_edges for v in edge)
+    if missing_edge or not visual.highlighted_simplices.issubset(cells) or not visual.invalid_points.issubset(remap):
+        msg = "the highlighted witness exceeds the circumcircle detail view"
+        raise ValueError(msg)
+    return replace(
+        visual,
+        points=tuple(visual.points[index] for index in kept),
+        simplices=tuple(tuple(remap[v] for v in visual.simplices[index]) for index in cells),
+        highlighted_simplices=frozenset(new for new, old in enumerate(cells) if old in visual.highlighted_simplices),
+        highlighted_edges=tuple((remap[a], remap[b]) for a, b in visual.highlighted_edges),
+        invalid_points=frozenset(remap[v] for v in visual.invalid_points),
+        isolated_points=frozenset(remap[v] for v in visual.isolated_points if v in remap),
+        duplicate_simplices=tuple(tuple(remap[v] for v in cell) for cell in visual.duplicate_simplices if all(v in remap for v in cell)),
+    )
+
+
+def _check_chart_orientation(visual: ValidationVisual, points: list[Point2]) -> None:
+    """Check exact orientation, including zero, after conversion to plotting coordinates."""
+    original = [point.coordinates for point in visual.points]
+    for index, simplex in enumerate(visual.simplices):
+        context = f"display chart simplex {index}"
+        before = _signed_double_area(original, simplex, context)
+        after = _signed_double_area(points, simplex, context)
+        if (before > 0) != (after > 0) or (before < 0) != (after < 0):
+            raise ValueError(f"{context} cannot preserve orientation and collinearity")
+
+
+def _display_chart(visual: ValidationVisual) -> tuple[list[tuple[str, Point2]], tuple[Point2, float] | None]:
+    """Keep the witness and any circle in one chart at a scale suitable for plotting."""
+    labeled_points = visual_points(visual)
+    circle = visual_circle(visual)
+    if not labeled_points:
+        return labeled_points, circle
+    # Translate before scaling. Exact differences handle both opposite finite
+    # extremes and tiny displacements perpendicular to a large common offset.
+    (cx, cy), radius = circle if circle is not None else (labeled_points[0][1], 0.0)
+    origin_x, origin_y = Fraction(cx), Fraction(cy)
+    coordinates = [(label, Fraction(x), Fraction(y)) for label, (x, y) in labeled_points]
+    extent = max(max(abs(x - origin_x), abs(y - origin_y)) for _, x, y in coordinates)
+    scale = max(Fraction(radius), extent) or Fraction(1)
+    # Preserve the original chart at ordinary plotting scales.
+    if 1e-8 <= scale <= 1e8 and max(abs(cx), abs(cy)) <= 1e8 * scale and (circle is None or 1e-8 <= radius <= 1e8):
+        return labeled_points, circle
+    if circle is None:
+        # Preserve the binary significands of oblique lines. Only translate an
+        # axis when its common offset puts all coordinates within a factor of
+        # two of the anchor, so the differences are exactly representable.
+        origin_x = origin_x if abs(origin_x) > 2 * scale else Fraction(0)
+        origin_y = origin_y if abs(origin_y) > 2 * scale else Fraction(0)
+        scale = Fraction(2) ** (scale.numerator.bit_length() - scale.denominator.bit_length())
+    labeled_points = [(label, (float((x - origin_x) / scale), float((y - origin_y) / scale))) for label, x, y in coordinates]
+    points = [point for _, point in labeled_points]
+    if len(set(points)) != len({point.coordinates for point in visual.points}):
+        msg = "distinct witness points cannot be represented in a single display chart"
+        raise ValueError(msg)
+    if circle is not None:
+        circle = ((0.0, 0.0), float(Fraction(radius) / scale))
+        # Rounding can reverse the incircle sign or flatten a neighboring
+        # triangle even when all the displayed vertices remain distinct.
+        witness = _visual_witness(visual, points)
+        _validate_circle_geometry("display chart", witness, *circle)
+        for left, right in visual.highlighted_edges:
+            if not _is_shared_diagonal(witness, left, right, "display chart"):
+                msg = "the shared diagonal cannot be represented in a single display chart"
+                raise ValueError(msg)
+    _check_chart_orientation(visual, points)
+    return labeled_points, circle
 
 
 def draw_visual(ax: Any, case: ValidationCase, *, show_point_labels: bool = False) -> None:
     """Draw one validation case from generated visual metadata."""
-    visual = case.visual
-    labeled_points = visual_points(visual)
+    visual = _circle_detail(case.visual) if case.level == 5 else case.visual
+    labeled_points, circle = _display_chart(visual)
+    if visual is not case.visual:
+        ax.set_title("Circumcircle detail (distant context omitted)")
     points = [point for _, point in labeled_points]
     simplices = visual_simplices(visual)
     highlighted_simplices = visual.highlighted_simplices
@@ -408,13 +516,6 @@ def draw_visual(ax: Any, case: ValidationCase, *, show_point_labels: bool = Fals
     invalid_points = visual.invalid_points
     isolated_points = visual.isolated_points
     duplicate_simplices = list(visual.duplicate_simplices)
-    circle = visual_circle(visual)
-    if circle is not None and not 1e-8 <= circle[1] <= 1e8:
-        # Keep the plotted circle and all of its witnesses in one display chart.
-        (cx, cy), radius = circle
-        labeled_points = [(label, ((x - cx) / radius, (y - cy) / radius)) for label, (x, y) in labeled_points]
-        points = [point for _, point in labeled_points]
-        circle = ((0.0, 0.0), 1.0)
 
     palette = ["#7dd3fc", "#fca5a5", "#86efac", "#fde68a", "#c4b5fd"]
     for simplex_index, simplex in enumerate(simplices):
@@ -453,6 +554,8 @@ def draw_visual(ax: Any, case: ValidationCase, *, show_point_labels: bool = Fals
         ax.add_patch(_plotting_backend().circle(center, radius, fill=False, linestyle="--", linewidth=1.6, edgecolor="#f97316", alpha=0.9))
         ax.scatter([center[0]], [center[1]], s=18, color="#f97316", zorder=5)
 
+    limits = axes_limits(points, circle)
+    label_offset = 0.015 * (limits[1] - limits[0])
     for index, (label, point) in enumerate(labeled_points):
         marker = "x" if index in invalid_points else "o"
         color = "#dc2626" if index in invalid_points else "#0f172a"
@@ -461,9 +564,8 @@ def draw_visual(ax: Any, case: ValidationCase, *, show_point_labels: bool = Fals
         if index in isolated_points:
             ax.scatter([point[0]], [point[1]], marker="o", s=180, facecolor="none", edgecolor="#dc2626", linewidth=1.8, zorder=5)
         if show_point_labels:
-            ax.text(point[0] + 0.03, point[1] + 0.03, label, fontsize=9, weight="bold", color=color)
+            ax.text(point[0] + label_offset, point[1] + label_offset, label, fontsize=9, weight="bold", color=color)
 
-    limits = axes_limits(points, circle)
     ax.set_xlim(limits[0], limits[1])
     ax.set_ylim(limits[2], limits[3])
     ax.set_aspect("equal", adjustable="box")
@@ -818,7 +920,7 @@ def draw_level_3_glyph(axis: Any, family_index: int) -> None:  # noqa: C901
         isolated = (0.82, 0.52)
         axis.scatter([isolated[0]], [isolated[1]], s=32, color="#0f172a")
         axis.add_patch(_plotting_backend().circle(isolated, 0.10, fill=False, edgecolor="#dc2626", linestyle="--", linewidth=1.7))
-        axis.text(0.82, 0.33, "star = empty", fontsize=8, ha="center", color="#991b1b")
+        axis.text(0.80, 0.26, "no incident\nD-simplices", fontsize=8, ha="center", color="#991b1b")
     elif family_index == 2:
         axis.add_patch(_plotting_backend().circle((0.50, 0.50), 0.28, fill=False, edgecolor="#64748b", linewidth=1.6))
         axis.plot([0.33, 0.67], [0.72, 0.72], color="#dc2626", linewidth=3.0)
@@ -977,6 +1079,11 @@ def render_validation_case_figure(
         plotting.pyplot.close(figure)
 
 
+def _portable_destination(path: Path) -> Path:
+    """Include absent path components when checking for case and Unicode aliases."""
+    return Path(unicodedata.normalize("NFC", str(path.resolve())).casefold())
+
+
 def render_validation_figure_set(
     cases: tuple[ValidationCase, ...],
     scratch_directory: Path,
@@ -991,8 +1098,8 @@ def render_validation_figure_set(
         validate_case_visual_invariants(case, case_index)
 
     if tracked_directory is not None:
-        scratch = scratch_directory.resolve()
-        tracked = tracked_directory.resolve()
+        scratch = _portable_destination(scratch_directory)
+        tracked = _portable_destination(tracked_directory)
         if scratch.is_relative_to(tracked) or tracked.is_relative_to(scratch):
             msg = "validation figure destinations must be disjoint"
             raise ValueError(msg)

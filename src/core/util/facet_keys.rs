@@ -58,8 +58,11 @@ pub(crate) fn stable_facet_identifier_from_vertex_uuids(vertex_uuids: &[Uuid]) -
 
 /// Derives a facet key directly from vertex keys.
 ///
-/// Computes the canonical facet key for lookup in facet-to-simplices mappings. This is useful
-/// in hot paths like visibility checking in convex hull algorithms and boundary analysis.
+/// Checks the arity and hashes the unordered vertex keys within one TDS.
+/// This lookup applies to ordinary facets and periodic facets whose vertices
+/// share a common offset. For other periodic facets, use the owning simplex
+/// and opposite slot to look up the lifted occurrence in the TDS facet index.
+/// Bare vertex keys lose relative lattice offsets.
 ///
 /// If you have `Vertex` instances instead of `VertexKey`s, obtain the keys via the TDS
 /// using the vertex's UUID (e.g., `tds.vertex_key_from_uuid(vertex.uuid())`).

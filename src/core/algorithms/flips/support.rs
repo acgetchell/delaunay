@@ -4,9 +4,8 @@
 
 use super::{
     Cow, FlipContextError, FlipError, FlipPredicateError, GlobalTopologyModel,
-    GlobalTopologyModelAdapter, Key, MAX_PRACTICAL_DIMENSION_SIZE, Point, Simplex, SimplexKey,
-    SimplexKeyBuffer, SmallBuffer, Tds, VertexKey, env, repair_trace_enabled,
-    stable_hash_u64_slice,
+    GlobalTopologyModelAdapter, MAX_PRACTICAL_DIMENSION_SIZE, Point, Simplex, SimplexKey,
+    SimplexKeyBuffer, SmallBuffer, Tds, VertexKey,
 };
 use crate::core::util::facet_keys::simplex_face_key;
 
@@ -493,12 +492,18 @@ pub(super) fn align_periodic_offset<const D: usize>(
 ) -> Result<[i8; D], FlipError> {
     let mut aligned = [0_i8; D];
     for axis in 0..D {
-        let delta = target_reference_offset[axis]
-            .checked_sub(source_reference_offset[axis])
-            .ok_or(FlipContextError::PeriodicOffsetSubtractionOverflow { axis })?;
-        aligned[axis] = source_vertex_offset[axis]
-            .checked_add(delta)
-            .ok_or(FlipContextError::PeriodicOffsetAdditionOverflow { axis })?;
+        // A common translation can span the entire i8 range even when
+        // the aligned vertex is representable. Narrow only the final sum.
+        let delta =
+            i16::from(target_reference_offset[axis]) - i16::from(source_reference_offset[axis]);
+        let offset = i16::from(source_vertex_offset[axis]) + delta;
+        aligned[axis] = i8::try_from(offset).map_err(|_| {
+            if i8::try_from(delta).is_err() {
+                FlipContextError::PeriodicOffsetSubtractionOverflow { axis }
+            } else {
+                FlipContextError::PeriodicOffsetAdditionOverflow { axis }
+            }
+        })?;
     }
     Ok(aligned)
 }
@@ -531,286 +536,8 @@ pub(super) fn removed_simplex_frame(
         .ok_or_else(|| FlipContextError::MissingRemovedSimplexFrame.into())
 }
 
-#[derive(Debug, Default)]
-pub(super) struct FlipTopologyIndex {
-    /// Candidate simplex signature → the first existing simplex that matches it.
-    ///
-    /// The number of candidate simplices per flip is small (≤ D+1), so a flat buffer is
-    /// faster than a `HashMap` in this hot path.
-    duplicate_signature_to_simplex: SmallBuffer<(u64, SimplexKey), MAX_PRACTICAL_DIMENSION_SIZE>,
-
-    /// Candidate *internal* facet hash → topology metadata, sorted by hash for binary search.
-    ///
-    /// We only track internal facets (facets that contain the inserted face). Boundary facets
-    /// lie on the cavity boundary and cannot become non-manifold when the surrounding topology is
-    /// valid.
-    candidate_facet_info: SmallBuffer<
-        (u64, CandidateFacetInfo),
-        { MAX_PRACTICAL_DIMENSION_SIZE * MAX_PRACTICAL_DIMENSION_SIZE },
-    >,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(super) struct CandidateFacetInfo {
-    existing_count: u8,
-    last_simplex: Option<SimplexKey>,
-}
-
-/// Sorts stable slotmap key values before hashing so signatures are independent
-/// of local simplex vertex order.
-pub(super) fn sorted_vertex_key_values(
-    vertices: &[VertexKey],
-) -> SmallBuffer<u64, MAX_PRACTICAL_DIMENSION_SIZE> {
-    let mut key_values: SmallBuffer<u64, MAX_PRACTICAL_DIMENSION_SIZE> =
-        vertices.iter().map(|key| key.data().as_ffi()).collect();
-    key_values.sort_unstable();
-    key_values
-}
-
-/// Hashes a complete simplex vertex set for duplicate-simplex detection during flips.
-pub(super) fn simplex_signature(vertices: &[VertexKey]) -> u64 {
-    let key_values = sorted_vertex_key_values(vertices);
-    stable_hash_u64_slice(&key_values)
-}
-
-/// Builds the small topology index needed to reject duplicate simplices and
-/// non-manifold internal facets without repeated global scans.
-pub(super) fn build_flip_topology_index<U, V, const D: usize>(
-    tds: &Tds<U, V, D>,
-    new_simplex_vertices: &[SmallBuffer<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE>],
-    removed_simplices: &[SimplexKey],
-    inserted_face_vertices: &[VertexKey],
-) -> FlipTopologyIndex {
-    let inserted_values = sorted_vertex_key_values(inserted_face_vertices);
-
-    let mut candidate_simplex_signatures: SmallBuffer<u64, MAX_PRACTICAL_DIMENSION_SIZE> =
-        SmallBuffer::with_capacity(new_simplex_vertices.len());
-
-    let mut candidate_facet_info: SmallBuffer<
-        (u64, CandidateFacetInfo),
-        { MAX_PRACTICAL_DIMENSION_SIZE * MAX_PRACTICAL_DIMENSION_SIZE },
-    > = SmallBuffer::new();
-
-    // Seed the facet map with the facets that will exist after the flip.
-    for vertices in new_simplex_vertices {
-        let simplex_values = sorted_vertex_key_values(vertices);
-        candidate_simplex_signatures.push(stable_hash_u64_slice(&simplex_values));
-
-        let mut facet_values: SmallBuffer<u64, MAX_PRACTICAL_DIMENSION_SIZE> =
-            SmallBuffer::with_capacity(simplex_values.len().saturating_sub(1));
-        for omit_idx in 0..simplex_values.len() {
-            facet_values.clear();
-            for (i, &val) in simplex_values.iter().enumerate() {
-                if i != omit_idx {
-                    facet_values.push(val);
-                }
-            }
-
-            let facet_hash = stable_hash_u64_slice(&facet_values);
-            let internal = inserted_values
-                .iter()
-                .all(|v| facet_values.binary_search(v).is_ok());
-
-            // Only internal facets can become non-manifold: boundary facets are part of the cavity
-            // boundary and already exist in the surrounding triangulation.
-            if !internal {
-                continue;
-            }
-
-            // Intentional hash-only dedup (no vertex-level tie-break): a 64-bit collision is
-            // astronomically unlikely, and avoiding extra comparisons keeps this hot path fast.
-            if candidate_facet_info
-                .iter()
-                .any(|(hash, _info)| *hash == facet_hash)
-            {
-                continue;
-            }
-
-            candidate_facet_info.push((
-                facet_hash,
-                CandidateFacetInfo {
-                    existing_count: 0,
-                    last_simplex: None,
-                },
-            ));
-        }
-    }
-
-    candidate_facet_info.sort_unstable_by_key(|(hash, _info)| *hash);
-
-    let mut duplicate_signature_to_simplex: SmallBuffer<
-        (u64, SimplexKey),
-        MAX_PRACTICAL_DIMENSION_SIZE,
-    > = SmallBuffer::new();
-
-    let mut facet_values: SmallBuffer<u64, MAX_PRACTICAL_DIMENSION_SIZE> =
-        SmallBuffer::with_capacity(D);
-    let mut simplex_values: SmallBuffer<u64, MAX_PRACTICAL_DIMENSION_SIZE> =
-        SmallBuffer::with_capacity(D + 1);
-
-    // Scan existing simplices once.
-    //
-    // Both duplicate simplices and existing internal facets must contain all inserted-face vertices.
-    for (simplex_key, simplex) in tds.simplices() {
-        if removed_simplices.contains(&simplex_key) {
-            continue;
-        }
-        if !inserted_face_vertices
-            .iter()
-            .all(|v| simplex.contains_vertex(*v))
-        {
-            continue;
-        }
-
-        simplex_values.clear();
-        for key in simplex.vertices() {
-            simplex_values.push(key.data().as_ffi());
-        }
-        simplex_values.sort_unstable();
-
-        let signature = stable_hash_u64_slice(&simplex_values);
-        if candidate_simplex_signatures.contains(&signature)
-            && !duplicate_signature_to_simplex
-                .iter()
-                .any(|(s, _simplex_key)| *s == signature)
-        {
-            duplicate_signature_to_simplex.push((signature, simplex_key));
-        }
-
-        // If there are no internal facets to check, skip facet hashing.
-        if candidate_facet_info.is_empty() {
-            continue;
-        }
-
-        for omit_idx in 0..simplex_values.len() {
-            facet_values.clear();
-            for (i, &val) in simplex_values.iter().enumerate() {
-                if i != omit_idx {
-                    facet_values.push(val);
-                }
-            }
-            let facet_hash = stable_hash_u64_slice(&facet_values);
-
-            // Hash-only lookup (see comment above); collision risk is astronomically low.
-            let Ok(idx) =
-                candidate_facet_info.binary_search_by_key(&facet_hash, |(hash, _info)| *hash)
-            else {
-                continue;
-            };
-            let info = &mut candidate_facet_info[idx].1;
-
-            if info.existing_count < 2 {
-                info.existing_count += 1;
-            }
-            info.last_simplex = Some(simplex_key);
-        }
-    }
-
-    FlipTopologyIndex {
-        duplicate_signature_to_simplex,
-        candidate_facet_info,
-    }
-}
-
-/// Checks candidate simplices against the topology index before mutation so a flip
-/// cannot introduce two simplices with the same vertex set.
-pub(super) fn flip_would_duplicate_simplex_any<U, V, const D: usize>(
-    tds: &Tds<U, V, D>,
-    vertices: &[VertexKey],
-    topology: &FlipTopologyIndex,
-) -> bool {
-    let signature = simplex_signature(vertices);
-    let Some(simplex_key) = topology
-        .duplicate_signature_to_simplex
-        .iter()
-        .find_map(|(s, ck)| (*s == signature).then_some(*ck))
-    else {
-        return false;
-    };
-
-    if env::var_os("DELAUNAY_REPAIR_DEBUG_FACETS").is_some() || repair_trace_enabled() {
-        let mut target: SmallBuffer<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE> =
-            vertices.iter().copied().collect();
-        target.sort_unstable();
-
-        let existing_sorted = tds.simplex(simplex_key).map(|simplex| {
-            let mut v: SmallBuffer<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE> =
-                simplex.vertices().iter().copied().collect();
-            v.sort_unstable();
-            v
-        });
-
-        if env::var_os("DELAUNAY_REPAIR_DEBUG_FACETS").is_some() {
-            tracing::debug!(
-                "k=2 flip would duplicate existing simplex {simplex_key:?}; target={target:?}; existing={existing_sorted:?}"
-            );
-        }
-        if repair_trace_enabled() {
-            tracing::debug!(
-                "[repair] flip would duplicate existing simplex {simplex_key:?}; target={target:?}; existing={existing_sorted:?}"
-            );
-        }
-    }
-
-    true
-}
-
-/// Checks candidate internal facets against existing incidence so a flip cannot
-/// create facet multiplicity greater than two.
-pub(super) fn flip_would_create_nonmanifold_facets_any(
-    vertices: &[VertexKey],
-    topology: &FlipTopologyIndex,
-) -> bool {
-    let sorted_values = sorted_vertex_key_values(vertices);
-
-    let mut sorted_vertices: SmallBuffer<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE> =
-        vertices.iter().copied().collect();
-    sorted_vertices.sort_unstable_by_key(|v| v.data().as_ffi());
-
-    let mut facet_values: SmallBuffer<u64, MAX_PRACTICAL_DIMENSION_SIZE> =
-        SmallBuffer::with_capacity(sorted_values.len().saturating_sub(1));
-    let mut facet_vertices: SmallBuffer<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE> =
-        SmallBuffer::with_capacity(sorted_vertices.len().saturating_sub(1));
-
-    for omit_idx in 0..sorted_values.len() {
-        facet_values.clear();
-        facet_vertices.clear();
-
-        for (i, &value) in sorted_values.iter().enumerate() {
-            if i != omit_idx {
-                facet_values.push(value);
-                facet_vertices.push(sorted_vertices[i]);
-            }
-        }
-
-        let facet_hash = stable_hash_u64_slice(&facet_values);
-        let Ok(idx) = topology
-            .candidate_facet_info
-            .binary_search_by_key(&facet_hash, |(hash, _info)| *hash)
-        else {
-            // Boundary facet: not tracked in the index.
-            continue;
-        };
-        let info = &topology.candidate_facet_info[idx].1;
-
-        if info.existing_count > 0 {
-            if repair_trace_enabled() {
-                tracing::debug!(
-                    "[repair] flip would create non-manifold internal facet: facet={facet_vertices:?} shared_count={} last_simplex={:?}",
-                    info.existing_count,
-                    info.last_simplex,
-                );
-            }
-            return true;
-        }
-    }
-
-    false
-}
-
 #[cfg(test)]
 mod tests {
-    use super::super::support::vertex_point_with_optional_lift;
     use super::super::*;
     use super::*;
     use crate::core::algorithms::insertion::repair_neighbor_pointers;
@@ -1017,35 +744,47 @@ mod tests {
                 }
 
                 #[test]
-                fn [<test_align_periodic_offset_subtraction_overflow_ $dim d>]() {
-                    // i8::MIN - 1 overflows.
-                    let mut source_reference_offset = [0_i8; $dim];
-                    source_reference_offset[0] = 1;
-                    let mut target_reference_offset = [0_i8; $dim];
-                    target_reference_offset[0] = i8::MIN;
+                fn [<test_align_periodic_offset_wide_translation_ $dim d>]() {
+                    for (source, target) in [(i8::MIN, i8::MAX), (i8::MAX, i8::MIN)] {
+                        let aligned = align_periodic_offset([source; $dim], [source; $dim], [target; $dim]);
+                        assert_eq!(aligned.unwrap(), [target; $dim]);
+                    }
+                }
 
-                    let result = align_periodic_offset(
-                        [0_i8; $dim],
-                        source_reference_offset,
-                        target_reference_offset,
-                    );
-                    assert!(result.is_err());
+                #[test]
+                fn [<test_align_periodic_offset_subtraction_overflow_ $dim d>]() {
+                    for axis in 0..$dim {
+                        // i8::MIN - 1 overflows.
+                        let mut source_reference_offset = [0_i8; $dim];
+                        source_reference_offset[axis] = 1;
+                        let mut target_reference_offset = [0_i8; $dim];
+                        target_reference_offset[axis] = i8::MIN;
+
+                        let result = align_periodic_offset(
+                            [0_i8; $dim],
+                            source_reference_offset,
+                            target_reference_offset,
+                        );
+                        assert_eq!(result, Err(FlipContextError::PeriodicOffsetSubtractionOverflow { axis }.into()));
+                    }
                 }
 
                 #[test]
                 fn [<test_align_periodic_offset_addition_overflow_ $dim d>]() {
-                    // i8::MAX + 1 overflows.
-                    let mut source_vertex_offset = [0_i8; $dim];
-                    source_vertex_offset[0] = i8::MAX;
-                    let mut target_reference_offset = [0_i8; $dim];
-                    target_reference_offset[0] = 1;
+                    for axis in 0..$dim {
+                        // i8::MAX + 1 overflows.
+                        let mut source_vertex_offset = [0_i8; $dim];
+                        source_vertex_offset[axis] = i8::MAX;
+                        let mut target_reference_offset = [0_i8; $dim];
+                        target_reference_offset[axis] = 1;
 
-                    let result = align_periodic_offset(
-                        source_vertex_offset,
-                        [0_i8; $dim],
-                        target_reference_offset,
-                    );
-                    assert!(result.is_err());
+                        let result = align_periodic_offset(
+                            source_vertex_offset,
+                            [0_i8; $dim],
+                            target_reference_offset,
+                        );
+                        assert_eq!(result, Err(FlipContextError::PeriodicOffsetAdditionOverflow { axis }.into()));
+                    }
                 }
             }
         };
@@ -1220,8 +959,14 @@ mod tests {
             let (_, chosen_offset) =
                 validate_bistellar_flip_k1_insert(&tds, &model, simplex_key, &canonical).unwrap();
             assert_eq!(chosen_offset, Some([-1; D]));
-            let info = apply_bistellar_flip_k1_raw(&mut tds, simplex_key, canonical, chosen_offset)
-                .unwrap();
+            let info = apply_bistellar_flip_k1_raw(
+                &model,
+                &mut tds,
+                simplex_key,
+                canonical,
+                chosen_offset,
+            )
+            .unwrap();
             let inserted = tds.vertex_key_from_uuid(&uuid).unwrap();
             assert_eq!(
                 tds.vertex(inserted)
@@ -1284,10 +1029,15 @@ mod tests {
         let candidate = vertex!([0.25; 2]).unwrap();
         let uuid = candidate.uuid();
         {
-            let mut transaction = crate::core::tds::TdsRollbackTransaction::begin(&mut tds);
-            let error =
-                apply_bistellar_flip_k1_raw(transaction.tds_mut(), simplex_key, candidate, None)
-                    .unwrap_err();
+            let mut transaction = TdsRollbackTransaction::begin(&mut tds);
+            let error = apply_bistellar_flip_k1_raw(
+                &GlobalTopology::Euclidean.model(),
+                transaction.tds_mut(),
+                simplex_key,
+                candidate,
+                None,
+            )
+            .unwrap_err();
             assert_matches!(error, FlipError::InvalidFlipContext { reason } if matches!(*reason, FlipContextError::MissingInsertedVertexPeriodicOffset { simplex_key: key, .. } if key == simplex_key));
         }
         assert_eq!(serde_json::to_value(&tds).unwrap(), before);
@@ -1488,6 +1238,7 @@ mod tests {
                     let err = find_surviving_coface(
                         &tds,
                         &vertices[..2],
+                        None,
                         &SimplexKeyBuffer::new(),
                     )
                     .unwrap_err();

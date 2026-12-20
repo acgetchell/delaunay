@@ -1435,12 +1435,11 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     ///     delaunay::vertex![0.0, 1.0, 0.0]?,
     ///     delaunay::vertex![0.0, 0.0, 1.0]?,
     /// ];
-    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
-    /// assert!(dt.as_triangulation().is_valid_topology().is_ok());
-    ///
-    /// let empty_or_connected =
-    ///     dt.number_of_simplices() == 0 || dt.as_triangulation().is_valid_topology().is_ok();
-    /// assert!(empty_or_connected);
+    /// let tds = DelaunayTriangulationBuilder::new(&vertices)
+    ///     .build()?
+    ///     .into_triangulation()
+    ///     .into_tds();
+    /// assert!(tds.is_connected());
     /// # Ok(())
     /// # }
     /// ```

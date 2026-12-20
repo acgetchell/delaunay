@@ -25,22 +25,45 @@ pub const TRIANGULATION_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredPayload<T> {
+    #[serde(
+        deserialize_with = "restore_payload",
+        bound(deserialize = "T: DataDeserialize")
+    )]
     value: T,
+}
+
+/// Inspect the wire value before an Option or unit decoder can erase a null.
+fn restore_payload<'de, T: DataDeserialize, De: Deserializer<'de>>(
+    deserializer: De,
+) -> Result<T, De::Error> {
+    let value = CborValue::deserialize(deserializer)?;
+    validate_payload(&value).map_err(de::Error::custom)?;
+    value.deserialized().map_err(de::Error::custom)
+}
+
+/// Apply the same representation constraints on both sides of the snapshot.
+fn validate_payload(value: &CborValue) -> Result<(), &'static str> {
+    let mut has_null = false;
+    check_payload(value, MAX_CBOR_PAYLOAD_DEPTH, &mut has_null)?;
+    if has_null {
+        return Err(
+            "triangulation payload contains ambiguous CBOR null/unit data; use an explicitly tagged payload enum",
+        );
+    }
+    Ok(())
 }
 
 /// Check the materialized payload once. Depth errors take precedence over
 /// ambiguous nulls even if the null appears in an earlier branch.
-fn check_payload<E: ser::Error>(
+fn check_payload(
     value: &CborValue,
     remaining: usize,
     has_null: &mut bool,
-) -> Result<(), E> {
+) -> Result<(), &'static str> {
     match value {
         CborValue::Null => *has_null = true,
         CborValue::Array(_) | CborValue::Map(_) | CborValue::Tag(_, _) if remaining == 0 => {
-            return Err(E::custom(
-                "triangulation payload exceeds the CBOR nesting limit",
-            ));
+            return Err("triangulation payload exceeds the CBOR nesting limit");
         }
         CborValue::Array(values) => {
             for item in values {
@@ -64,13 +87,7 @@ fn capture_payload<T: Serialize, E: ser::Error>(
     payload: &T,
 ) -> Result<StoredPayload<CborValue>, E> {
     let value = CborValue::serialized(payload).map_err(E::custom)?;
-    let mut has_null = false;
-    check_payload(&value, MAX_CBOR_PAYLOAD_DEPTH, &mut has_null)?;
-    if has_null {
-        return Err(E::custom(
-            "triangulation payload contains ambiguous CBOR null/unit data; use an explicitly tagged payload enum",
-        ));
-    }
+    validate_payload(&value).map_err(E::custom)?;
     Ok(StoredPayload { value })
 }
 
@@ -141,7 +158,7 @@ struct SnapshotWire {
 /// Serialization through [`Triangulation`] borrows payloads and requires only
 /// `Serialize`. Both snapshot promotion and direct deserialization transfer
 /// ownership of payloads without requiring `Clone`.
-/// Present payloads containing null/unit values are rejected during serialization
+/// Present payloads containing null/unit values are rejected on save and load
 /// because CBOR cannot distinguish all nested `Option` states. Use explicit
 /// tagged enums for those values; an absent entity payload remains supported.
 #[derive(Debug)]
@@ -705,6 +722,61 @@ mod tests {
         let mut forged = original;
         forged["construction_provenance"] = Value::from("euclidean_delaunay_insertion");
         assert!(serde_json::from_value::<TriangulationSnapshot<u32, u32, 2>>(forged).is_err());
+    }
+
+    #[test]
+    fn snapshot_rejects_present_null_in_either_payload_slot() {
+        let tri = sample::<2>();
+        let validated = ValidatedTdsSerialization::try_new(&tri.tds).unwrap();
+        for vertex_null in [true, false] {
+            let malformed = validated.snapshot().unwrap().map_payloads(
+                |value| StoredPayload {
+                    value: (!vertex_null).then_some(value),
+                },
+                |value| StoredPayload {
+                    value: vertex_null.then_some(value),
+                },
+            );
+            let mut bytes = Vec::new();
+            ciborium::ser::into_writer(&malformed.into_raw(), &mut bytes).unwrap();
+            let mut wire = serde_json::to_value(&tri).unwrap();
+            wire["tds"] = serde_json::json!(bytes);
+            let error =
+                serde_json::from_value::<TriangulationSnapshot<Option<u32>, Option<u32>, 2>>(wire)
+                    .expect_err("a present null must fail before promotion");
+            assert!(
+                error.to_string().contains("ambiguous CBOR null/unit data"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_keeps_absent_and_present_payloads_reserializable() {
+        let mut tri = sample::<2>();
+        let key = tri.vertices().next().unwrap().0;
+        tri.set_vertex_data(key, None).unwrap();
+        let wire = serde_json::to_string(&tri).unwrap();
+        let restored: Triangulation<RobustKernel<f64>, Option<u32>, Option<u32>, 2> =
+            serde_json::from_str(&wire).unwrap();
+        assert_eq!(
+            restored
+                .vertices()
+                .filter(|(_, v)| v.data().is_none())
+                .count(),
+            1
+        );
+        assert_eq!(
+            restored.simplices().next().unwrap().1.data(),
+            Some(&Some(42))
+        );
+        let encoded = serde_json::to_string(&restored).unwrap();
+        let again: Triangulation<RobustKernel<f64>, u32, u32, 2> =
+            serde_json::from_str(&encoded).unwrap();
+        assert_eq!(
+            serde_json::to_value(again.tds).unwrap(),
+            serde_json::to_value(tri.tds).unwrap()
+        );
     }
 
     #[test]

@@ -41,6 +41,9 @@ use crate::topology::traits::GlobalTopology;
 /// triangulation. Parse it through [`PachnerMoves::propose_pachner`] before
 /// attempting a unified Pachner move.
 ///
+/// Equality compares the move kind and its fields. For an insertion, the
+/// simplex key and vertex coordinates determine equality, following [`Vertex`].
+///
 /// # Examples
 ///
 /// ```rust
@@ -79,7 +82,7 @@ use crate::topology::traits::GlobalTopology;
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 #[must_use]
 #[non_exhaustive]
 pub enum PachnerMove<U, const D: usize> {
@@ -111,11 +114,44 @@ pub enum PachnerMove<U, const D: usize> {
         ridge: RidgeHandle,
     },
     /// Apply the inverse k=3 move from a triangle star.
+    ///
+    /// Requires `D >= 4`. In 3D, reverse a 3→2 move with [`Self::K2`] on
+    /// the triangular facet shared by the two resulting tetrahedra.
     K3Inverse {
         /// Triangle whose star is collapsed by the inverse move.
         triangle: TriangleHandle,
     },
 }
+
+// Deriving equality would require the payload to implement it, even though
+// Vertex compares coordinates independently of its payload.
+impl<U, const D: usize> PartialEq for PachnerMove<U, D> {
+    fn eq(&self, other: &Self) -> bool {
+        match self {
+            Self::K1Insert {
+                simplex_key,
+                vertex,
+            } => matches!(
+                other,
+                Self::K1Insert { simplex_key: key, vertex: rhs }
+                    if simplex_key == key && vertex == rhs
+            ),
+            Self::K1Remove { vertex_key } => {
+                matches!(other, Self::K1Remove { vertex_key: key } if vertex_key == key)
+            }
+            Self::K2 { facet } => matches!(other, Self::K2 { facet: rhs } if facet == rhs),
+            Self::K2Inverse { edge } => {
+                matches!(other, Self::K2Inverse { edge: rhs } if edge == rhs)
+            }
+            Self::K3 { ridge } => matches!(other, Self::K3 { ridge: rhs } if ridge == rhs),
+            Self::K3Inverse { triangle } => {
+                matches!(other, Self::K3Inverse { triangle: rhs } if triangle == rhs)
+            }
+        }
+    }
+}
+
+impl<U, const D: usize> Eq for PachnerMove<U, D> {}
 
 /// Provenanced Pachner move proposal parsed from a raw [`PachnerMove`].
 ///
@@ -126,6 +162,8 @@ pub enum PachnerMove<U, const D: usize> {
 /// report proven when the raw request was parsed. The raw request is still
 /// revalidated at commit time, so owner/generation checks complement rather
 /// than replace mutating local topology validation.
+/// Equality includes the request, owner, generation, topology context and
+/// feasibility report. Vertex payloads need no equality implementation.
 ///
 /// # Examples
 ///
@@ -153,7 +191,7 @@ pub enum PachnerMove<U, const D: usize> {
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 #[must_use]
 pub struct PachnerProposal<U, const D: usize> {
     owner_id: TopologyOwnerId,
@@ -162,6 +200,18 @@ pub struct PachnerProposal<U, const D: usize> {
     pachner_move: PachnerMove<U, D>,
     feasibility: PachnerMoveFeasibility<D>,
 }
+
+impl<U, const D: usize> PartialEq for PachnerProposal<U, D> {
+    fn eq(&self, other: &Self) -> bool {
+        self.owner_id == other.owner_id
+            && self.topology_generation == other.topology_generation
+            && self.topology_context == other.topology_context
+            && self.pachner_move == other.pachner_move
+            && self.feasibility == other.feasibility
+    }
+}
+
+impl<U, const D: usize> Eq for PachnerProposal<U, D> {}
 
 impl<U, const D: usize> PachnerProposal<U, D> {
     /// Builds a proposal after the owning triangulation has validated the raw request.
@@ -815,6 +865,33 @@ mod tests {
     type Tri3 = Triangulation<AdaptiveKernel<f64>, (), (), 3>;
     type Tri4 = Triangulation<AdaptiveKernel<f64>, (), (), 4>;
 
+    #[derive(Debug)]
+    enum Payload {
+        First,
+        Second,
+    }
+
+    fn require_eq<T: Eq>() {}
+
+    fn check_move_equality<const D: usize>() {
+        require_eq::<PachnerMove<Payload, D>>();
+        require_eq::<PachnerProposal<Payload, D>>();
+        let insert = |key, coordinate, data| PachnerMove::K1Insert {
+            simplex_key: SimplexKey::from(KeyData::from_ffi(key)),
+            vertex: vertex![[coordinate; D]; data = data].expect("valid test vertex"),
+        };
+        let request = insert(11, 0.25, Payload::First);
+        assert_eq!(request, insert(11, 0.25, Payload::Second));
+        assert_ne!(request, insert(12, 0.25, Payload::First));
+        assert_ne!(request, insert(11, 0.5, Payload::First));
+        assert_ne!(
+            request,
+            PachnerMove::K1Remove {
+                vertex_key: VertexKey::from(KeyData::from_ffi(11)),
+            }
+        );
+    }
+
     fn triangle_dt() -> Tri2 {
         let vertices: Vec<Vertex<(), 2>> = vec![
             vertex![0.0, 0.0].expect("test vertex should be valid"),
@@ -915,6 +992,44 @@ mod tests {
                 (first == *a && second == *b) || (first == *b && second == *a)
             })
             .expect("reported k=2 inserted edge should be live")
+    }
+
+    #[test]
+    fn pachner_equality_is_independent_of_vertex_payload_traits() {
+        check_move_equality::<2>();
+        check_move_equality::<3>();
+        check_move_equality::<4>();
+        check_move_equality::<5>();
+    }
+
+    #[test]
+    fn pachner_proposal_equality_includes_provenance_and_feasibility() {
+        let dt = triangle_dt();
+        let proposal = dt
+            .propose_pachner(PachnerMove::K1Insert {
+                simplex_key: first_simplex_key(&dt),
+                vertex: vertex![0.25, 0.25].unwrap(),
+            })
+            .unwrap();
+        let mut other = proposal.clone();
+        assert_eq!(proposal, other);
+        other.owner_id = triangle_dt().topology_owner_id();
+        assert_ne!(proposal, other);
+        other = proposal.clone();
+        other.topology_generation += 1;
+        assert_ne!(proposal, other);
+        other = proposal.clone();
+        other.topology_context = None;
+        assert_ne!(proposal, other);
+        other = proposal.clone();
+        other.pachner_move = PachnerMove::K1Insert {
+            simplex_key: first_simplex_key(&dt),
+            vertex: vertex![0.125, 0.25].unwrap(),
+        };
+        assert_ne!(proposal, other);
+        other = proposal.clone();
+        other.feasibility.direction = FlipDirection::Inverse;
+        assert_ne!(proposal, other);
     }
 
     #[test]

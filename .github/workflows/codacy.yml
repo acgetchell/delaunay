@@ -115,31 +115,8 @@ jobs:
       - name: Normalize Codacy SARIF rule indices
         run: |
           set -euo pipefail
-          uv run --locked --no-sync --no-python-downloads python - "$CODACY_SARIF" "$RUNNER_TEMP/normalized-codacy.sarif" <<'PY'
-          import json
-          import sys
-          from pathlib import Path
-
-          document = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-          for run in document["runs"]:
-              driver = run["tool"]["driver"]
-              if driver["name"] != "Opengrep (reported by Codacy)":
-                  continue
-              rules = driver.get("rules", [])
-              indices = {rule["id"]: index for index, rule in enumerate(rules)}
-              for result in run.get("results", []):
-                  old_index = result.get("ruleIndex")
-                  rule_id = result.get("ruleId")
-                  if type(old_index) is not int or not -1 <= old_index < len(rules):
-                      continue
-                  if not isinstance(rule_id, str) or not rule_id.strip():
-                      continue
-                  if rule_id in indices:
-                      result["ruleIndex"] = indices[rule_id]
-                  elif old_index == -1:
-                      del result["ruleIndex"]
-          Path(sys.argv[2]).write_text(json.dumps(document, allow_nan=False), encoding="utf-8")
-          PY
+          uv run --locked --no-sync --no-python-downloads python tooling/python/ci/normalize_codacy.py \
+            "$CODACY_SARIF" "$RUNNER_TEMP/normalized-codacy.sarif"
 
       - name: Split SARIF runs for upload
         id: sarif

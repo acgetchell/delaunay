@@ -547,7 +547,8 @@ fn pachner_3d_k3() -> ExampleResult {
     print_stats_3d(&dt);
     println!("  Removed: {} simplices", flip_info.removed_simplices.len());
     println!("  Inserted: {} simplices", flip_info.new_simplices.len());
-    println!("  Inverse candidate triangle: {triangle:?}");
+    println!("  Inserted triangle: {triangle:?}");
+    println!("  To reverse this 3D move, use K2 on the shared triangular facet.");
     println!("\n✓ k=3 move API demonstrated (Pachner Move API - 3D+ only)");
     Ok(())
 }
@@ -697,7 +698,7 @@ fn inserted_edge_3d(
     Ok(dt.edge_key(*a, *b)?)
 }
 
-/// Parses the inserted face of a k=3 move into its inverse triangle candidate.
+/// Parses the triangle shared by the two new tetrahedra.
 fn inserted_triangle(vertices: &[VertexKey], demo: &'static str) -> ExampleResult<TriangleHandle> {
     let [a, b, c] = vertices else {
         return Err(

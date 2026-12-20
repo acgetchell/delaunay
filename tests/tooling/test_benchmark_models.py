@@ -1,5 +1,7 @@
 """Tests for Delaunay circumsphere rankings."""
 
+import pytest
+
 from benchmark_models import CircumspherePerformanceData, CircumsphereTestCase
 
 
@@ -39,6 +41,15 @@ class TestCircumsphereTestCase:
             case = CircumsphereTestCase("tie", "3D", methods)
             assert case.get_winner() is None
             assert case.lowest_mean_methods() == ("distance", "lifted")
+
+    @pytest.mark.parametrize("timing", [float("nan"), float("inf"), -1.0, 0.0, True])
+    def test_invalid_timing_rejected_in_either_order(self, timing: float) -> None:
+        for order in (("a", "b"), ("b", "a")):
+            methods = {name: CircumspherePerformanceData(name, 1.0) for name in order}
+            case = CircumsphereTestCase("mutated", "3D", methods)
+            methods["a"].time_ns = timing
+            with pytest.raises(ValueError, match="positive finite"):
+                case.get_winner()
 
     def test_get_winner_empty_methods(self) -> None:
         """Test get_winner with empty methods dict."""

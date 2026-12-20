@@ -95,15 +95,16 @@ type MeasurementMode = Literal["local-worktrees", "github-assets"]
 type HostStatus = Literal["recorded", "unavailable"]
 
 _SEMVER_PRERELEASE_IDENTIFIER_RE = r"(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)"
-_SEMVER_TAG_RE = re.compile(
-    r"^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+_SEMVER_PATTERN = (
+    r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
     rf"(?:-{_SEMVER_PRERELEASE_IDENTIFIER_RE}(?:\.{_SEMVER_PRERELEASE_IDENTIFIER_RE})*)?"
-    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
 )
+_SEMVER_TAG_RE = re.compile(rf"v{_SEMVER_PATTERN}")
 _GIT_OBJECT_ID_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _GIT_REF_RE = re.compile(r"^(?:HEAD|[A-Za-z0-9][A-Za-z0-9._/+-]*)$")
 _RUSTC_RE = re.compile(r"^rustc\s+[0-9]+\.[0-9]+\.[0-9]+(?:[-+][^\s]+)?(?:\s+.*)?$")
-_VERSION_RE = re.compile(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:[-+][0-9A-Za-z.-]+)?$")
+_VERSION_RE = re.compile(_SEMVER_PATTERN)
 
 
 def _require_non_empty(field: str, value: str) -> None:
@@ -1249,13 +1250,13 @@ def load_bundle(paths: ArtifactPaths) -> PerformanceBundle:
     return load_bundle_bytes(paths.payload.read_bytes(), paths.provenance.read_bytes(), source=str(paths.payload.parent))
 
 
-def write_bundle(paths: ArtifactPaths, bundle: PerformanceBundle) -> None:
-    """Publish validated shared evidence through the package's transaction."""
+def write_bundle(paths: ArtifactPaths, bundle: PerformanceBundle) -> PerformanceBundle:
+    """Publish transactionally and return the verified bundle to render with its new digest."""
     evidence = evidence_for_bundle(bundle)
     payload, manifest = serialize_evidence(evidence)
-    if load_bundle_bytes(payload, manifest, source="new shared bundle") != PerformanceBundle(
-        context=bundle.context, rows=bundle.sorted_rows, measurements=bundle.measurements
-    ):
+    published = load_bundle_bytes(payload, manifest, source="new shared bundle")
+    if published != PerformanceBundle(context=bundle.context, rows=bundle.sorted_rows, measurements=bundle.measurements):
         msg = "serialized performance bundle does not match validated measurements"
         raise ValueError(msg)
     publish_evidence(evidence, paths.payload, paths.provenance)
+    return published

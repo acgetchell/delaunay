@@ -190,7 +190,12 @@ def _metadata(data: JsonObject) -> JsonObject:
     schema_version = exact_integer(metadata.get("schema_version"), "visualization schema_version")
     if schema_version not in {1, 2}:
         raise ValueError(f"unsupported visualization schema_version: {schema_version!r}")
-    if metadata.get("topology_kind") == "Toroidal" or data.get("periodic") is not None:
+    topology = metadata.get("topology_kind", "Euclidean")
+    if not isinstance(topology, str):
+        _fail_type("visualization topology_kind must be a string")
+    if topology not in {"Euclidean", "Spherical", "Hyperbolic", "Toroidal"}:
+        raise ValueError(f"unsupported visualization topology_kind: {topology!r}")
+    if topology == "Toroidal" or data.get("periodic") is not None:
         msg = "periodic visualization requires lifted simplex charts; this 3D plotter supports only nonperiodic coordinates"
         raise ValueError(msg)
     dimension = exact_integer(metadata.get("dimension"), "visualization dimension")
@@ -215,8 +220,11 @@ def _spherical_vertices(data: JsonObject, expected_vertex_count: int) -> tuple[P
             finite_coordinate(raw_vertex[1], f"vertices[{vertex_index}][1]"),
             finite_coordinate(raw_vertex[2], f"vertices[{vertex_index}][2]"),
         )
-        squared_norm = math.fsum(coordinate * coordinate for coordinate in point)
-        if not math.isclose(squared_norm, 1.0, rel_tol=0.0, abs_tol=1.0e-12):
+        # Bound the terms before summing squares, allowing the full tolerance.
+        tolerance = 1.0e-12
+        if max(map(abs, point)) > 1.0 + tolerance or not math.isclose(
+            math.fsum(coordinate * coordinate for coordinate in point), 1.0, rel_tol=0.0, abs_tol=tolerance
+        ):
             raise ValueError(f"spherical hero vertices[{vertex_index}] must lie on the unit sphere")
         vertices.append(point)
     if len(set(vertices)) != len(vertices):
@@ -426,6 +434,7 @@ def _validate_adjacency_facets(simplices: dict[str, SimplexVertices], neighbors:
 
 
 def _validate_references(coordinates: dict[str, Point3], simplices: dict[str, SimplexVertices], neighbors: dict[str, NeighborSlots]) -> None:
+    """Resolve vertex IDs first, then neighbor IDs, then verify reciprocal adjacency across the same facets."""
     missing_vertices = sorted({vertex_id for vertex_ids in simplices.values() for vertex_id in vertex_ids if vertex_id not in coordinates})
     if missing_vertices:
         raise KeyError(f"simplices reference {len(missing_vertices)} unknown vertex ID(s), first: {missing_vertices[:5]}")

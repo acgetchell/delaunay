@@ -15,12 +15,12 @@ they exercise.
 | Export stable simplicial-complex primitives | `use delaunay::prelude::export::*` |
 | Validation policies, errors, reports, PL-manifold link errors, and Level 5 diagnostics | `use delaunay::prelude::validation::*` |
 | Raw-TDS PL-manifold repair and restoration context | `use delaunay::prelude::repair::{repair_pl_manifold_tds, GlobalTopology, PlManifoldRepairConfig}` |
-| Delaunay repair diagnostics and policies | `use delaunay::prelude::repair::*` |
+| Delaunay repair diagnostics and policies, including `DelaunayRepairPolicy` | `use delaunay::prelude::repair::*` |
 | Delaunay refinement workflow | `use delaunay::prelude::delaunayize::*` |
 | Hilbert ordering and quantization utilities | `use delaunay::prelude::ordering::*` |
 | Incremental insertion diagnostics and result types | `use delaunay::prelude::insertion::*` |
 | Post-construction vertex deletion errors and keys | `use delaunay::prelude::deletion::*` |
-| Topological operation outcomes, policies, and telemetry | `use delaunay::prelude::operations::*` |
+| Topological operation outcomes, repair decisions, and telemetry | `use delaunay::prelude::operations::*` |
 | Construct, stage, inspect, or validate low-level TDS values | `use delaunay::prelude::tds::*` |
 | Points, periodic domains, simplex realizations, coordinate ranges, kernels, predicates, and geometric measures | `use delaunay::prelude::geometry::*` |
 | Random points or triangulations for examples, tests, and benchmarks | `use delaunay::prelude::generators::*` |

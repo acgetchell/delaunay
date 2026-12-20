@@ -36,7 +36,6 @@
 //!
 //! ```rust
 //! use delaunay::prelude::geometry::*;
-//! use delaunay::prelude::geometry::Point;
 //!
 //! # fn main() -> Result<(), delaunay::prelude::geometry::CoordinateConversionError> {
 //! // Create coordinates using Point (which implements Coordinate)

@@ -123,10 +123,11 @@ pub fn duplicate_coordinate_tolerance_from_references<'a, const D: usize>(
 fn scale_aware_duplicate_coordinate_tolerance(feature_scale: f64, magnitude_scale: f64) -> f64 {
     let relative_tolerance = DUPLICATE_RELATIVE_TOLERANCE * feature_scale;
     let ulp_tolerance = f64::EPSILON * 16.0 * magnitude_scale;
-    let mut tolerance = relative_tolerance.max(ulp_tolerance);
-    if !tolerance.is_finite() || tolerance <= 0.0 {
-        tolerance = DUPLICATE_RELATIVE_TOLERANCE;
+    let tolerance = relative_tolerance.max(ulp_tolerance);
+    if !tolerance.is_finite() {
+        return DUPLICATE_RELATIVE_TOLERANCE;
     }
+    // When both products underflow, only exact coincidences are duplicates.
     tolerance
 }
 
@@ -1100,7 +1101,7 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
             );
         }
 
-        let feature_scale = self.estimate_local_perturbation_scale(coords, None);
+        let feature_scale = self.nearest_vertex_distance(coords, None);
         let magnitude_scale = coords.iter().fold(feature_scale, |scale, coordinate| {
             scale.max(coordinate.abs())
         });
@@ -1217,51 +1218,41 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
         coords: &[f64; D],
         hint: Option<SimplexKey>,
     ) -> f64 {
-        let mut min_dist_sq: Option<f64> = None;
+        self.nearest_vertex_distance(coords, hint)
+            .max(DEFAULT_TOLERANCE_F64)
+    }
 
-        let consider_vertex = |vertex: &Vertex<U, D>, min_dist_sq: &mut Option<f64>| {
-            let vcoords = vertex.point().coords();
-            let mut dist_sq = 0.0;
+    /// Duplicate tests need the actual local scale, including subnormal distances.
+    fn nearest_vertex_distance(&self, coords: &[f64; D], hint: Option<SimplexKey>) -> f64 {
+        let distance = |vertex: &Vertex<U, D>| {
+            let point = vertex.point().coords();
+            let mut squared = 0.0;
             for i in 0..D {
-                let diff = vcoords[i] - coords[i];
-                dist_sq = diff.mul_add(diff, dist_sq);
+                let diff = point[i] - coords[i];
+                squared = diff.mul_add(diff, squared);
             }
-            match min_dist_sq {
-                Some(current) => {
-                    if dist_sq < *current {
-                        *current = dist_sq;
-                    }
-                }
-                None => {
-                    *min_dist_sq = Some(dist_sq);
-                }
+            if squared.is_normal() {
+                squared.sqrt()
+            } else {
+                // Squaring can underflow or overflow even for representable lengths.
+                (0..D).fold(0.0_f64, |length, i| length.hypot(point[i] - coords[i]))
             }
         };
-
-        if let Some(simplex_key) = hint
-            && let Some(simplex) = self.tds.simplex(simplex_key)
+        if let Some(simplex) = hint.and_then(|key| self.tds.simplex(key))
+            && let Some(nearest) = simplex
+                .vertices()
+                .iter()
+                .filter_map(|&key| self.tds.vertex(key))
+                .map(distance)
+                .reduce(f64::min)
         {
-            for &vkey in simplex.vertices() {
-                if let Some(vertex) = self.tds.vertex(vkey) {
-                    consider_vertex(vertex, &mut min_dist_sq);
-                }
-            }
+            return nearest;
         }
-
-        if min_dist_sq.is_none() {
-            for (_, vertex) in self.tds.vertices() {
-                consider_vertex(vertex, &mut min_dist_sq);
-            }
-        }
-
-        let mut scale = min_dist_sq.map_or(1.0, f64::sqrt);
-
-        let min_scale = DEFAULT_TOLERANCE_F64;
-        if scale < min_scale {
-            scale = min_scale;
-        }
-
-        scale
+        self.tds
+            .vertices()
+            .map(|(_, vertex)| distance(vertex))
+            .reduce(f64::min)
+            .unwrap_or(1.0)
     }
 
     /// Attempt an insertion, and if Level 3 validation fails, roll back and try a
@@ -2363,18 +2354,7 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
                 },
             })?;
 
-        // A single maximal simplex is a directly recognizable PL ball. Once
-        // insertion evolves that base exclusively through checked stellar or
-        // Delaunay cavity replacements, the existing construction-provenance
-        // contract applies in high dimensions. Arbitrary multi-simplex input
-        // remains unproven and is never promoted here.
-        if D >= 4
-            && self.tds.number_of_simplices() == 1
-            && self.topology_construction_provenance == TopologyConstructionProvenance::Unproven
-        {
-            self.topology_construction_provenance =
-                TopologyConstructionProvenance::EuclideanDelaunayInsertion;
-        }
+        self.recognize_single_simplex_ball();
 
         // 1. Insert vertex into Tds
         let v_key = self

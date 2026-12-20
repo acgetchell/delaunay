@@ -1,10 +1,12 @@
 """Delaunay sampling policy integrated with the installed shared measurement APIs."""
 
 import json
+import os
 import shutil
 import subprocess
 from itertools import product
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from research_repo_tools import criterion_inventory, measurement
@@ -191,6 +193,85 @@ def test_successful_process_is_insufficient_measurement_evidence(
     assert ("measure" in native_boundary) == (failure != "gate")
 
 
+def test_duplicate_saved_identity_fails_before_discovery(tmp_path: Path, native_boundary: list[str]) -> None:
+    criterion = tmp_path / "target/criterion"
+    write_case(criterion, "validation/removed", 15)
+    shutil.copytree(criterion / "validation_removed/last", criterion / "alias/last")
+    with pytest.raises(ValueError, match="duplicate Criterion full_id"):
+        benchmark_utils._measure_suite(tmp_path, TARGETS)
+    assert not native_boundary
+
+
+def test_preservation_cannot_replace_a_fresh_subtree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    criterion = tmp_path / "target/criterion"
+    write_case(criterion, "validation/removed", 15)
+    prior = criterion / "validation_removed/last/sample.json"
+    original = prior.read_bytes()
+
+    def acquire(_root: Path, candidate: Path, *_args: object) -> dict[str, str]:
+        write_case(candidate, "validation/fresh", 15, saved=False)
+        parent = candidate / "validation_removed"
+        parent.mkdir()
+        (candidate / "validation_fresh").rename(parent / "last")
+        return {}
+
+    monkeypatch.setattr(benchmark_utils, "_measure_suite_into", acquire)
+    with pytest.raises(ValueError, match="sample path conflicts"):
+        benchmark_utils._measure_suite(tmp_path, TARGETS)
+    assert prior.read_bytes() == original
+
+
+def test_wrong_case_owner_fails_before_sampling(tmp_path: Path, native_boundary: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    criterion = tmp_path / "target/criterion"
+    write_case(criterion, "validation/removed", 15)
+    inventory = criterion_inventory.CriterionInventory(((TARGETS[0], ("predicates/hot/insphere/3d",)), (TARGETS[1], ("validation/validate_3d/750",))))
+    monkeypatch.setattr(benchmark_utils, "discover_inventory", lambda *_args, **_kwargs: inventory)
+    with pytest.raises(ValueError, match="belongs to"):
+        benchmark_utils._measure_suite(tmp_path, TARGETS)
+    assert not native_boundary
+    assert (criterion / "validation_removed/last/sample.json").is_file()
+
+
+def test_saved_case_enumeration_error_aborts_replacement(tmp_path: Path, native_boundary: list[str]) -> None:
+    """A partial preservation scan must leave the entire prior generation in place."""
+    criterion = tmp_path / "target/criterion"
+    benchmark_utils._measure_suite(tmp_path, TARGETS, save_baseline="last")
+    native_boundary.clear()
+    original = {path: path.read_bytes() for path in criterion.rglob("*") if path.is_file()}
+    blocked = criterion / "validation_validate_3d_750"
+    scandir = os.scandir
+
+    def scan(path: str | Path | int) -> object:
+        if "measure" in native_boundary and not isinstance(path, int) and Path(path) == blocked:
+            message = "saved case unreadable"
+            raise OSError(message)
+        return scandir(path)
+
+    with patch.object(os, "scandir", side_effect=scan), pytest.raises(OSError, match="saved case unreadable"):
+        benchmark_utils._measure_suite(tmp_path, TARGETS)
+    assert {path: path.read_bytes() for path in criterion.rglob("*") if path.is_file()} == original
+
+
+def test_preservation_verifies_copied_case_identities(tmp_path: Path, native_boundary: list[str]) -> None:
+    """Even a copy reporting the right count must preserve the original case IDs."""
+    criterion = tmp_path / "target/criterion"
+    benchmark_utils._measure_suite(tmp_path, TARGETS, save_baseline="last")
+    previous = {path: path.read_bytes() for path in criterion.glob("*/last/*")}
+    copy = benchmark_utils._copy_criterion_sample
+
+    def substitute(*, source_criterion: Path, target_criterion: Path, source_sample: str, target_sample: str) -> int:
+        count = copy(source_criterion=source_criterion, target_criterion=target_criterion, source_sample=source_sample, target_sample=target_sample)
+        case = target_criterion / "validation_validate_3d_750" / target_sample / "benchmark.json"
+        metadata = json.loads(case.read_bytes())
+        metadata["full_id"] = "validation/validate_3d/999"
+        case.write_text(json.dumps(metadata), encoding="utf-8")
+        return count
+
+    with patch.object(benchmark_utils, "_copy_criterion_sample", substitute), pytest.raises(ValueError, match=r"inventory changed.*last"):
+        benchmark_utils._measure_suite(tmp_path, TARGETS)
+    assert {path: path.read_bytes() for path in criterion.glob("*/last/*")} == previous
+
+
 def test_latest_measurement_retains_saved_baseline_and_replaces_stale_new_rows(tmp_path: Path, native_boundary: list[str]) -> None:
     """The save-last then measure-latest workflow keeps named raw bytes and coverage."""
     criterion = tmp_path / "target/criterion"
@@ -336,7 +417,6 @@ def test_discovery_failures_keep_captured_diagnostics_and_prior_output(
         raise subprocess.CalledProcessError(101, ["cargo", "bench", "--list"], output=output, stderr=diagnostic)
 
     monkeypatch.setattr(criterion_inventory, "run_command", fail_discovery)
-    monkeypatch.setattr(benchmark_utils.PerformanceSummaryGenerator, "_get_version_date", lambda _self: "2026-10-17")
     options = ["--suite", "ci"] if command == "run-release-signal" else ["--run-benchmarks", "--output", str(report)]
     args = benchmark_utils.create_argument_parser().parse_args([command, *options])
 

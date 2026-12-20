@@ -1224,14 +1224,21 @@ fn bench_boundary_case<const D: usize>(
             count,
         ),
         |b| {
-            b.iter(|| {
-                black_box(match dt.boundary_facets() {
-                    Ok(facets) => facets.count(),
-                    Err(error) => unreachable!(
-                        "validated benchmark triangulation should build boundary facets: {error}"
-                    ),
-                })
-            });
+            let expected = dt
+                .boundary_facets()
+                .or_abort()
+                .collect::<Result<Vec<_>, _>>()
+                .or_abort()
+                .len();
+            let count = || {
+                dt.boundary_facets()
+                    .or_abort()
+                    .try_fold(0_usize, |n, facet| facet.map(|_| n + 1))
+                    .or_abort()
+            };
+            assert!(expected > 0);
+            assert_eq!(count(), expected);
+            b.iter(|| black_box(count()));
         },
     );
 }
@@ -1910,29 +1917,20 @@ fn benchmark_explicit_import(c: &mut Criterion) {
     if discover_seeds_enabled() {
         return;
     }
-    let filters = criterion_filters();
     let mut group = c.benchmark_group("explicit_import");
     group.sample_size(10);
 
-    if benchmark_selected(&filters, "explicit_import/import_pseudomanifold_2d") {
-        let fixture_2d = prepare_explicit_import_fixture::<2>(42, EXPLICIT_IMPORT_COUNT_2D);
-        bench_explicit_import_case(&mut group, &fixture_2d);
-    }
+    let fixture_2d = prepare_explicit_import_fixture::<2>(42, EXPLICIT_IMPORT_COUNT_2D);
+    bench_explicit_import_case(&mut group, &fixture_2d);
 
-    if benchmark_selected(&filters, "explicit_import/import_pseudomanifold_3d") {
-        let fixture_3d = prepare_explicit_import_fixture::<3>(123, EXPLICIT_IMPORT_COUNT_3D);
-        bench_explicit_import_case(&mut group, &fixture_3d);
-    }
+    let fixture_3d = prepare_explicit_import_fixture::<3>(123, EXPLICIT_IMPORT_COUNT_3D);
+    bench_explicit_import_case(&mut group, &fixture_3d);
 
-    if benchmark_selected(&filters, "explicit_import/import_pseudomanifold_4d") {
-        let fixture_4d = prepare_explicit_import_fixture::<4>(456, EXPLICIT_IMPORT_COUNT_4D);
-        bench_explicit_import_case(&mut group, &fixture_4d);
-    }
+    let fixture_4d = prepare_explicit_import_fixture::<4>(456, EXPLICIT_IMPORT_COUNT_4D);
+    bench_explicit_import_case(&mut group, &fixture_4d);
 
-    if benchmark_selected(&filters, "explicit_import/import_pseudomanifold_5d") {
-        let fixture_5d = prepare_explicit_import_fixture::<5>(789, EXPLICIT_IMPORT_COUNT_5D);
-        bench_explicit_import_case(&mut group, &fixture_5d);
-    }
+    let fixture_5d = prepare_explicit_import_fixture::<5>(789, EXPLICIT_IMPORT_COUNT_5D);
+    bench_explicit_import_case(&mut group, &fixture_5d);
 
     group.finish();
 }
@@ -1942,54 +1940,17 @@ fn benchmark_proof_boundaries(c: &mut Criterion) {
     if discover_seeds_enabled() {
         return;
     }
-    let filters = criterion_filters();
     let mut group = c.benchmark_group("proof_boundaries");
     group.sample_size(10);
 
-    if benchmark_selected(
-        &filters,
-        "proof_boundaries/promote_pseudomanifold_strict_2d",
-    ) || benchmark_selected(
-        &filters,
-        "proof_boundaries/promote_pseudomanifold_canonicalizing_2d",
-    ) || benchmark_selected(&filters, "proof_boundaries/certify_pl_manifold_2d")
-    {
-        let fixture = prepare_proof_boundary_fixture::<2>(42, EXPLICIT_IMPORT_COUNT_2D);
-        bench_proof_boundary_case(&mut group, &fixture);
-    }
-    if benchmark_selected(
-        &filters,
-        "proof_boundaries/promote_pseudomanifold_strict_3d",
-    ) || benchmark_selected(
-        &filters,
-        "proof_boundaries/promote_pseudomanifold_canonicalizing_3d",
-    ) || benchmark_selected(&filters, "proof_boundaries/certify_pl_manifold_3d")
-    {
-        let fixture = prepare_proof_boundary_fixture::<3>(123, EXPLICIT_IMPORT_COUNT_3D);
-        bench_proof_boundary_case(&mut group, &fixture);
-    }
-    if benchmark_selected(
-        &filters,
-        "proof_boundaries/promote_pseudomanifold_strict_4d",
-    ) || benchmark_selected(
-        &filters,
-        "proof_boundaries/promote_pseudomanifold_canonicalizing_4d",
-    ) || benchmark_selected(&filters, "proof_boundaries/certify_pl_manifold_4d")
-    {
-        let fixture = prepare_proof_boundary_fixture::<4>(456, EXPLICIT_IMPORT_COUNT_4D);
-        bench_proof_boundary_case(&mut group, &fixture);
-    }
-    if benchmark_selected(
-        &filters,
-        "proof_boundaries/promote_pseudomanifold_strict_5d",
-    ) || benchmark_selected(
-        &filters,
-        "proof_boundaries/promote_pseudomanifold_canonicalizing_5d",
-    ) || benchmark_selected(&filters, "proof_boundaries/certify_pl_manifold_5d")
-    {
-        let fixture = prepare_proof_boundary_fixture::<5>(789, EXPLICIT_IMPORT_COUNT_5D);
-        bench_proof_boundary_case(&mut group, &fixture);
-    }
+    let fixture = prepare_proof_boundary_fixture::<2>(42, EXPLICIT_IMPORT_COUNT_2D);
+    bench_proof_boundary_case(&mut group, &fixture);
+    let fixture = prepare_proof_boundary_fixture::<3>(123, EXPLICIT_IMPORT_COUNT_3D);
+    bench_proof_boundary_case(&mut group, &fixture);
+    let fixture = prepare_proof_boundary_fixture::<4>(456, EXPLICIT_IMPORT_COUNT_4D);
+    bench_proof_boundary_case(&mut group, &fixture);
+    let fixture = prepare_proof_boundary_fixture::<5>(789, EXPLICIT_IMPORT_COUNT_5D);
+    bench_proof_boundary_case(&mut group, &fixture);
 
     group.finish();
 }

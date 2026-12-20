@@ -463,8 +463,8 @@ Use the [validation matrix](#validation-command-selection) for focused commands.
 The [testing guidelines](testing.md#test-commands) explain the routine buckets,
 nextest profiles and timeout exceptions.
 
-`test-features` composes `test-unit-features`, `test-doc-features`, and
-`test-allocation`. The unit and doctest lanes use
+`test-features` composes `test-unit-features`, `test-doc-features`,
+`test-allocation`, and `test-diagnostics-prelude`. The unit and doctest lanes use
 `diagnostics,count-allocations,bench`. The unit lane uses a focused nextest
 filter in debug and release modes; the doctest lane selects allocation
 measurement and diagnostics examples. These selections exclude default tests
@@ -473,7 +473,9 @@ tests requires checking nextest discovery with and without these features and
 updating `_feature_unit_filter` to cover the difference. Likewise, update the
 doctest filters when adding feature-only examples. The allocation lane executes
 the public `allocation_api` integration target with `count-allocations`.
-The hosted `ci-rust-tests` stage reaches all three feature lanes once through
+The diagnostics lane selects `diagnostics_prelude_covers_opt_in_helpers` in
+`prelude_exports` with `diagnostics` enabled.
+The hosted `ci-rust-tests` stage reaches all four feature lanes once through
 `test-features`; local `just ci` reaches them through `test-rust`.
 
 ---
@@ -957,7 +959,7 @@ JSON/SARIF reports from `target/security/` for seven days, including on findings
 | Run CLI-feature binary unit and integration tests | `just test-cli` |
 | Run Rust lib unit tests only | `just test-unit` |
 | Run doctests only | `just test-doc` |
-| Run feature-only library tests, doctests, and allocation integrations | `just test-features` |
+| Run feature-only library tests, doctests, allocation and diagnostics integrations | `just test-features` |
 | Run integration tests | `just test-integration` |
 | Compile benchmark harnesses | `just bench-compile` |
 | Compile release integration tests without running | `just test-integration-compile` |

@@ -458,6 +458,25 @@ impl<'a, U, V, const D: usize> TdsBuilder<'a, U, D, V> {
     /// insertion fails, derived adjacency or incidence cannot be established,
     /// coherent orientation cannot be normalized, or final Levels 1–2
     /// validation fails.
+    ///
+    /// # Examples
+    ///
+    /// Reject a simplex whose last index is outside the vertex slice.
+    ///
+    /// ```rust
+    /// use delaunay::prelude::geometry::CoordinateConversionError;
+    /// use delaunay::prelude::tds::TdsBuilder;
+    ///
+    /// # fn main() -> Result<(), CoordinateConversionError> {
+    /// let vertices = [
+    ///     delaunay::vertex![0.0, 0.0]?,
+    ///     delaunay::vertex![1.0, 0.0]?,
+    ///     delaunay::vertex![0.0, 1.0]?,
+    /// ];
+    /// assert!(TdsBuilder::new(&vertices, &[vec![0, 1, 3]]).build().is_err());
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn build(self) -> Result<Tds<U, V, D>, TdsBuilderError>
     where
         U: Clone,

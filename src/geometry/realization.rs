@@ -39,6 +39,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::cmp::Ordering;
+
 use thiserror::Error;
 
 use crate::core::collections::{MAX_PRACTICAL_DIMENSION_SIZE, SmallBuffer, collect_bounded};
@@ -545,12 +547,10 @@ pub fn periodic_simplex_span<L, const D: usize>(
         // On rounded equality use the FastTwoSum residual, with the larger
         // magnitude first. The residual is the exact span minus its rounded value.
         let spans_period = match span.total_cmp(&period) {
-            std::cmp::Ordering::Less => false,
-            std::cmp::Ordering::Greater => true,
-            std::cmp::Ordering::Equal if max_coord.abs() >= min_coord.abs() => {
-                max_coord - span >= min_coord
-            }
-            std::cmp::Ordering::Equal => -min_coord - span >= -max_coord,
+            Ordering::Less => false,
+            Ordering::Greater => true,
+            Ordering::Equal if max_coord.abs() >= min_coord.abs() => max_coord - span >= min_coord,
+            Ordering::Equal => -min_coord - span >= -max_coord,
         };
         if spans_period {
             return Some(PeriodicSimplexSpan { axis, span, period });

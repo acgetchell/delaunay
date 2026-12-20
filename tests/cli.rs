@@ -972,6 +972,44 @@ mod cli_tests {
     }
 
     #[test]
+    fn pachner_stress_checks_resolved_summary_before_overwriting_progress() {
+        let directory = tempfile::tempdir().unwrap();
+        let reports = directory.path().join("reports");
+        let progress = directory.path().join("progress.csv");
+        fs::create_dir(&reports).unwrap();
+        fs::write(&progress, b"previous run\n").unwrap();
+        let run = |summary: &str| {
+            pachner_stress_command()
+                .current_dir(directory.path())
+                .args([
+                    "--quiet",
+                    "--vertices",
+                    "5",
+                    "--attempts",
+                    "2",
+                    "--seed",
+                    "7",
+                    "--progress-csv",
+                    "progress.csv",
+                    "--summary-json",
+                    summary,
+                ])
+                .output()
+                .unwrap()
+        };
+        let rejected = run("new/../reports");
+        assert_exit_code(&rejected, 1);
+        assert_stderr_contains(&rejected, "must be a regular file");
+        assert_eq!(fs::read(&progress).unwrap(), b"previous run\n");
+        assert!(reports.is_dir());
+        assert_success(&run("new/../reports/summary.json"));
+        assert_eq!(
+            file_json(&reports.join("summary.json"))["configured_steps"],
+            2
+        );
+    }
+
+    #[test]
     fn pachner_stress_rejects_duplicate_artifact_paths() {
         let path = target_json_path("pachner-stress-duplicate-artifact");
         let path = path.to_str().expect("target path should be UTF-8");

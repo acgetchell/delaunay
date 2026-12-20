@@ -223,8 +223,12 @@ Level 4: Valid Realization
 Level 5: Geometric Predicates
 ```
 
-Layer-local `is_valid_*` checks isolate one level; cumulative `validate()` and
-`validation_report()` APIs add every lower layer owned by the receiver.
+Euclidean and toroidal `is_valid_*` checks target individual layers.
+The spherical owner also checks prerequisites. Its `is_valid_realization()`
+runs topology validation (Levels 1–3) before Level 4, and
+`is_valid_delaunay()` runs that full realization check before Level 5.
+Cumulative `validate()` and `validation_report()` APIs include every lower
+layer owned by the receiver.
 
 ## Validation API Pattern
 
@@ -844,7 +848,9 @@ until trusted periodic construction is available in those dimensions.
    vertex incident-simplex hint resolves to a compatible stored object
 3. **Vertex-to-Simplices Index**: The derived incidence index exactly matches
    simplex membership
-4. **No Duplicate Simplices**: No simplices with identical vertex sets
+4. **No Duplicate Simplices**: Vertex UUIDs identify an ordinary simplex.
+   Periodic simplex identity also includes each vertex's relative lattice
+   offset. Translating all offsets by the same vector preserves that identity.
 5. **Facet Sharing Invariant**: Each facet shared by at most 2 simplices
 6. **Neighbor Consistency**: Mutual neighbor relationships are correct:
    manifold boundary facets are open, interior facets have reciprocal

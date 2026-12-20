@@ -231,10 +231,13 @@ pub enum EdgeKeyError {
 
 /// Canonical identifier for an (undirected) edge.
 ///
-/// `EdgeKey` is a runtime topology key, not durable identity. It stores canonicalized
-/// storage-local [`VertexKey`] endpoints and their relative periodic offset, so it is valid only for the live [`Tds`] whose
-/// endpoints were checked by [`EdgeKey::try_new`]. Persist or compare edges across I/O
-/// boundaries with stable vertex UUIDs instead.
+/// `EdgeKey` belongs to one live [`Tds`]. It stores canonicalized, storage-local
+/// [`VertexKey`] endpoints and their relative lattice displacement.
+///
+/// Across I/O boundaries, retain both endpoint UUIDs and [`Self::displacement`]
+/// in the same lattice basis. Reversing the endpoints negates the displacement.
+/// Treat these two orientations as equivalent, including for periodic loops.
+/// UUIDs alone cannot distinguish parallel periodic edges.
 ///
 /// # Examples
 ///
