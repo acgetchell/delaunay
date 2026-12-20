@@ -2487,6 +2487,14 @@ class TestPerformanceSummaryGenerator:
         with pytest.raises(ValueError, match="conflicting benchmark_ids"):
             parse(f"{line} benchmark_ids=validation/omitted")
 
+    def test_strict_fresh_summary_rejects_incompatible_profile_before_measurement(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        output = tmp_path / "reports" / "summary.md"
+        with patch.object(benchmark_utils, "run_release_signal_measurement_plan") as measure:
+            assert not PerformanceSummaryGenerator(tmp_path).generate_summary(output_path=output, run_benchmarks=True, strict=True, cargo_profile="dev")
+        measure.assert_not_called()
+        assert not output.parent.exists()
+        assert "expected Cargo profile 'perf'" in capsys.readouterr().err
+
     @pytest.mark.parametrize("profile", ["release", None])
     def test_strict_summary_requires_perf_profile(self, tmp_path: Path, profile: str | None, capsys: pytest.CaptureFixture[str]) -> None:
         write_complete_summary_measurement(tmp_path, cargo_profile=profile)

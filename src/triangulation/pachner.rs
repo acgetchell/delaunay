@@ -1003,6 +1003,41 @@ mod tests {
     }
 
     #[test]
+    fn pachner_equality_distinguishes_move_kinds_and_targets() {
+        let dt = k3_roundtrip_dt();
+        let mut vertices = dt.vertices().map(|(key, _)| key);
+        let [a, b, c, d] = std::array::from_fn(|_| vertices.next().unwrap());
+        let mut facets = dt.facets().map(|facet| facet.unwrap().handle());
+        let mut edges = dt.edges();
+        let mut ridges = dt.ridge_handles().map(Result::unwrap);
+        let mut moves = |key| -> [PachnerMove<Payload, 4>; 5] {
+            [
+                PachnerMove::K1Remove { vertex_key: key },
+                PachnerMove::K2 {
+                    facet: facets.next().unwrap(),
+                },
+                PachnerMove::K2Inverse {
+                    edge: edges.next().unwrap(),
+                },
+                PachnerMove::K3 {
+                    ridge: ridges.next().unwrap(),
+                },
+                PachnerMove::K3Inverse {
+                    triangle: TriangleHandle::try_new(a, b, key).unwrap(),
+                },
+            ]
+        };
+        let first = moves(c);
+        let other = moves(d);
+        for (index, request) in first.iter().enumerate() {
+            assert_ne!(request, &other[index]);
+            for (other_index, candidate) in first.iter().enumerate() {
+                assert_eq!(request == candidate, index == other_index);
+            }
+        }
+    }
+
+    #[test]
     fn pachner_proposal_equality_includes_provenance_and_feasibility() {
         let dt = triangle_dt();
         let proposal = dt

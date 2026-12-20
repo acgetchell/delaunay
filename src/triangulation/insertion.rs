@@ -3704,6 +3704,16 @@ mod tests {
         let length_overflow =
             duplicate_coordinate_tolerance_from_references(&origin, [&[f64::MAX; D]]);
         assert_relative_eq!(length_overflow, DUPLICATE_RELATIVE_TOLERANCE);
+
+        // Without a hint the nearest-neighbor distance can itself overflow,
+        // even though both the stored vertex and query are finite.
+        let mut tri: Triangulation<FastKernel<f64>, (), (), D> =
+            Triangulation::new_empty(FastKernel::new());
+        tri.tds
+            .insert_vertex_with_mapping(vertex!(negative).unwrap())
+            .unwrap();
+        let tolerance = tri.estimate_duplicate_coordinate_tolerance(&positive, None);
+        assert_relative_eq!(tolerance, DUPLICATE_RELATIVE_TOLERANCE);
     }
 
     fn duplicate_coordinate_tolerance_scales_down_for_small_features<const D: usize>() {

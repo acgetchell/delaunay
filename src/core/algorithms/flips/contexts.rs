@@ -1816,7 +1816,8 @@ mod tests {
         };
         let (mut tds, keys) = cospherical_k3_fixture::<D>(first, reverse);
         let mut diagnostics = RepairDiagnostics::default();
-        let forward = build_k3_flip_context(&tds, ridge_handle_for_face(&tds, &keys[3..])).unwrap();
+        let ridge = ridge_handle_for_face(&tds, &keys[3..]);
+        let forward = build_k3_flip_context(&tds, ridge).unwrap();
         let violates =
             is_delaunay_violation_k3(&tds, &kernel, &model, &forward, &config, &mut diagnostics)
                 .unwrap();
@@ -1831,6 +1832,29 @@ mod tests {
             first != 0,
             "D={D}, first={first}, reverse={reverse}"
         );
+        // The repair verifier must report the same ridge when the symbolic
+        // decision requires a nondegenerate replacement.
+        let result = verify_postcondition_k3_ridges(
+            &tds,
+            &kernel,
+            &model,
+            &mut VecDeque::from([(ridge, 0)]),
+            &config,
+            &mut RepairDiagnostics::default(),
+            PostconditionMode::Strict,
+            None,
+        );
+        if first == 0 {
+            result.unwrap();
+        } else {
+            assert_matches!(
+                result,
+                Err(DelaunayRepairError::PostconditionFailed { reason })
+                    if matches!(reason.as_ref(),
+                        DelaunayRepairPostconditionFailure::LocalK3Violation { ridge: target }
+                            if *target == ridge)
+            );
+        }
         // Robust predicates retain the unperturbed exact boundary.
         assert!(
             !is_delaunay_violation_k3(

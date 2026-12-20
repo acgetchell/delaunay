@@ -7638,6 +7638,32 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_certification_retries_only_geometric_failures() {
+        let structural = DelaunayTriangulationValidationError::VerificationFailed {
+            source: Box::new(DelaunayVerificationError::from(DelaunayRepairError::from(
+                FlipError::UnsupportedDimension { dimension: 1 },
+            ))),
+        };
+        for (cause, terminal) in [
+            (synthetic_delaunay_verification_error(), false),
+            (structural, true),
+        ] {
+            let exhausted = DelaunayTriangulationConstructionError::Triangulation {
+                source: DelaunayConstructionFailure::ShuffledRetryExhausted {
+                    attempt_count: 2,
+                    source: Box::new(DelaunayConstructionRetryFailure::DelaunayValidation {
+                        source: Box::new(cause),
+                    }),
+                },
+            };
+            assert_eq!(
+                TestDelaunay::<3>::is_non_retryable_construction_error(&exhausted),
+                terminal
+            );
+        }
+    }
+
+    #[test]
     fn shuffled_exhaustion_preserves_order_fallback_for_geometric_failures_only() {
         let (vertices, preprocessed) = preprocess_retry_fixture();
         let degeneracy = TriangulationConstructionError::GeometricDegeneracy {

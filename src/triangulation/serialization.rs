@@ -25,20 +25,17 @@ pub const TRIANGULATION_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredPayload<T> {
-    #[serde(
-        deserialize_with = "restore_payload",
-        bound(deserialize = "T: DataDeserialize")
-    )]
     value: T,
 }
 
-/// Inspect the wire value before an Option or unit decoder can erase a null.
-fn restore_payload<'de, T: DataDeserialize, De: Deserializer<'de>>(
-    deserializer: De,
-) -> Result<T, De::Error> {
-    let value = CborValue::deserialize(deserializer)?;
-    validate_payload(&value).map_err(de::Error::custom)?;
-    value.deserialized().map_err(de::Error::custom)
+/// Check each present payload before an Option or unit decoder can erase a null.
+struct CheckedPayload;
+
+impl<'de> Deserialize<'de> for CheckedPayload {
+    fn deserialize<De: Deserializer<'de>>(deserializer: De) -> Result<Self, De::Error> {
+        validate_payload(&CborValue::deserialize(deserializer)?).map_err(de::Error::custom)?;
+        Ok(Self)
+    }
 }
 
 /// Apply the same representation constraints on both sides of the snapshot.
@@ -286,6 +283,7 @@ where
     where
         De: Deserializer<'de>,
     {
+        type Checked = StoredPayload<CheckedPayload>;
         let wire = SnapshotWire::deserialize(deserializer)?;
         if wire.schema_version != TRIANGULATION_SNAPSHOT_SCHEMA_VERSION {
             return Err(de::Error::custom(format_args!(
@@ -319,6 +317,11 @@ where
             StoredTopology::Spherical {} => GlobalTopology::Spherical,
             StoredTopology::Hyperbolic {} => GlobalTopology::Hyperbolic,
         };
+        // Inspect the same immutable image before decoding user types. Discard
+        // the inspection tree first. Ciborium's Value decoder normalizes bignum
+        // tags and accepts fewer byte-string representations than its wire decoder.
+        let _: RawTdsSnapshot<Checked, Checked, D> =
+            ciborium::de::from_reader(wire.tds.as_slice()).map_err(de::Error::custom)?;
         let mut remaining = wire.tds.as_slice();
         let raw: RawTdsSnapshot<StoredPayload<U>, StoredPayload<V>, D> =
             ciborium::de::from_reader(&mut remaining).map_err(de::Error::custom)?;
@@ -403,6 +406,19 @@ mod tests {
         let key = tri.simplices().next().unwrap().0;
         tri.set_simplex_data(key, Some(42)).unwrap();
         tri
+    }
+
+    /// Put the same CBOR representation in both kinds of present payload slot.
+    fn snapshot_with_payload(payload: &CborValue) -> Value {
+        let tri = sample::<2>();
+        let validated = ValidatedTdsSerialization::try_new(&tri.tds).unwrap();
+        let capture = |_: &u32| capture_payload::<_, serde_json::Error>(payload).unwrap();
+        let image = validated.snapshot().unwrap().map_payloads(capture, capture);
+        let mut bytes = Vec::new();
+        ciborium::ser::into_writer(&image.into_raw(), &mut bytes).unwrap();
+        let mut wire = serde_json::to_value(&tri).unwrap();
+        wire["tds"] = serde_json::json!(bytes);
+        wire
     }
 
     /// Checks bitwise coordinates, UUID relations, policy, and optional payload presence.
@@ -722,6 +738,52 @@ mod tests {
         let mut forged = original;
         forged["construction_provenance"] = Value::from("euclidean_delaunay_insertion");
         assert!(serde_json::from_value::<TriangulationSnapshot<u32, u32, 2>>(forged).is_err());
+    }
+
+    #[test]
+    fn snapshot_preserves_byte_strings_and_arrays_for_sequence_decoders() {
+        for payload in [
+            CborValue::Array(vec![1.into(), 2.into()]),
+            CborValue::Bytes(vec![1, 2]),
+        ] {
+            let restored: TriangulationSnapshot<Vec<u8>, Vec<u8>, 2> =
+                serde_json::from_value(snapshot_with_payload(&payload)).unwrap();
+            let expected = vec![1, 2];
+            assert_eq!(
+                restored.tds.vertices().next().unwrap().1.data(),
+                Some(&expected)
+            );
+            assert_eq!(
+                restored.tds.simplices().next().unwrap().1.data(),
+                Some(&expected)
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_retains_required_tags_inside_arrays() {
+        use ciborium::tag::Required;
+
+        fn check<const TAG: u64>() {
+            type Tagged<const N: u64> = Vec<Required<CborValue, N>>;
+            let data = CborValue::Bytes(vec![1]);
+            let payload = CborValue::Array(vec![CborValue::Tag(TAG, Box::new(data.clone()))]);
+            let restored: TriangulationSnapshot<Tagged<TAG>, Tagged<TAG>, 2> =
+                serde_json::from_value(snapshot_with_payload(&payload)).unwrap();
+            let expected = vec![Required::<_, TAG>(data)];
+            assert_eq!(
+                restored.tds.vertices().next().unwrap().1.data(),
+                Some(&expected)
+            );
+            assert_eq!(
+                restored.tds.simplices().next().unwrap().1.data(),
+                Some(&expected)
+            );
+        }
+
+        check::<42>();
+        check::<2>();
+        check::<3>();
     }
 
     #[test]

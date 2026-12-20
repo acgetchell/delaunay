@@ -3409,6 +3409,12 @@ mod tests {
                 repair_neighbor_pointers(&mut tds)
             };
             assert_eq!(repaired.unwrap(), 2);
+            // A second local pass must recognize both existing reciprocal
+            // slots even though all lifted vertices have one quotient key.
+            assert_eq!(
+                repair_neighbor_pointers_local(&mut tds, &[key], None).unwrap(),
+                0
+            );
             let simplex = tds.simplex(key).unwrap();
             assert!(
                 simplex

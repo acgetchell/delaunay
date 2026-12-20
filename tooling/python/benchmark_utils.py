@@ -1292,6 +1292,12 @@ class PerformanceSummaryGenerator:
             ValueError: If bench_timeout is not a positive integer.
         """
         _require_positive_int_field("bench_timeout", bench_timeout)
+        if strict and run_benchmarks and cargo_profile not in (None, BENCHMARK_BUILD_FLAVOR):
+            _print_benchmark_message(
+                f"❌ Strict summary expected Cargo profile {BENCHMARK_BUILD_FLAVOR!r}, got {cargo_profile!r}. No benchmarks were run.",
+                error=True,
+            )
+            return False
         try:
             if output_path is None:
                 output_path = self.project_root / "benches" / "PERFORMANCE_RESULTS.md"

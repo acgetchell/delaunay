@@ -2210,6 +2210,29 @@ mod tests {
     }
 
     #[test]
+    fn inconclusive_replacement_predicates_cannot_certify_a_repair() {
+        let failure = FlipError::from(FlipPredicateError::coordinate_conversion(
+            FlipPredicateOperation::DegenerateSimplexPrecheck,
+            CoordinateConversionError::UnsupportedMatrixDimension {
+                requested: 7,
+                max: 6,
+            },
+        ));
+        for context in [
+            DelaunayRepairVerificationContext::LocalK2DegeneracyVerification,
+            DelaunayRepairVerificationContext::LocalK3DegeneracyVerification,
+        ] {
+            resolve_postcondition_predicate_failure(PostconditionMode::Repair, context, &failure)
+                .unwrap();
+            assert_matches!(
+                resolve_postcondition_predicate_failure(PostconditionMode::Strict, context, &failure),
+                Err(DelaunayRepairError::VerificationFailed { context: phase, source })
+                    if phase == context && *source == failure
+            );
+        }
+    }
+
+    #[test]
     fn nonflippable_positive_insphere_fails_strict_and_repair_postconditions() {
         // ABCD has center (0,0,0), radius 1; E has squared radius 1/4.
         // The unavailable 2->3 move cannot excuse this strict geometric violation.
