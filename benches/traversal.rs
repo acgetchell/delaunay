@@ -3,6 +3,8 @@
 //! Manual diagnostics extracted from `profiling_suite`; excluded from release signals.
 //! Fixtures are initialized inside selected Criterion callbacks, before timing.
 
+#![forbid(unsafe_code)]
+
 use bench_utils::OrAbortWithContext;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use delaunay::prelude::construction::DelaunayTriangulation;
@@ -12,7 +14,7 @@ use std::{hint::black_box, sync::OnceLock};
 #[path = "common/bench_utils.rs"]
 pub mod bench_utils;
 #[path = "common/profiling_fixtures.rs"]
-mod profiling_fixtures;
+pub mod profiling_fixtures;
 use profiling_fixtures::{
     bench_time, criterion_config, scale_cases, seed_for_case, validated_fixture,
 };

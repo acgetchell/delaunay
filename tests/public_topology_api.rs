@@ -7,18 +7,20 @@
 //! - Simplex neighborhood traversal via [`DelaunayTriangulation::simplex_neighbors`]
 //! - Building and validating opt-in split topology views
 
-use delaunay::prelude::DelaunayTriangulationConstructionError;
-use delaunay::prelude::TopologyGuarantee;
-use delaunay::prelude::Vertex;
+#![forbid(unsafe_code)]
+
 use delaunay::prelude::geometry::{AdaptiveKernel, CoordinateConversionError, ExactPredicates};
 use delaunay::prelude::query::*;
 use delaunay::prelude::tds::{
     SimplexKey, TdsError, TdsInvariantViolation, TdsValidationReport, VertexKey,
 };
 use delaunay::prelude::validation::ManifoldError;
+use delaunay::prelude::{DelaunayTriangulationConstructionError, TopologyGuarantee, Vertex};
 use delaunay::vertex;
-use std::collections::HashSet;
+
 use uuid::Uuid;
+
+use std::collections::HashSet;
 
 #[derive(Debug, thiserror::Error)]
 enum PublicTopologyApiTestError {

@@ -56,10 +56,10 @@
 //! # fn main() -> Result<(), ExampleError> {
 //! // Create vertices for a tetrahedron
 //! let vertices = vec![
-//!     delaunay::vertex![0.0, 0.0, 0.0]?,
-//!     delaunay::vertex![1.0, 0.0, 0.0]?,
-//!     delaunay::vertex![0.0, 1.0, 0.0]?,
-//!     delaunay::vertex![0.0, 0.0, 1.0]?,
+//!     vertex![0.0, 0.0, 0.0]?,
+//!     vertex![1.0, 0.0, 0.0]?,
+//!     vertex![0.0, 1.0, 0.0]?,
+//!     vertex![0.0, 0.0, 1.0]?,
 //! ];
 //!
 //! // Create a 3D triangulation
@@ -87,16 +87,20 @@ use super::{
     tds::{NeighborValidationError, SimplexKey, Tds, TdsError, VertexKey},
     vertex::Vertex,
 };
+
 use crate::geometry::traits::coordinate::CoordinateConversionError;
+
 use slotmap::Key;
+use thiserror::Error;
+use uuid::Uuid;
+
 use std::{
     fmt::{self, Debug},
     iter::FusedIterator,
+    ptr,
     sync::Arc,
     vec::IntoIter,
 };
-use thiserror::Error;
-use uuid::Uuid;
 
 // =============================================================================
 // ERROR TYPES
@@ -124,7 +128,7 @@ pub enum FacetError {
         /// The UUID that was not found.
         uuid: Uuid,
     },
-    /// Facet has insufficient vertices for the given dimension.
+    /// The facet vertex count differs from the dimension.
     #[error(
         "Facet must have exactly {expected} vertices for {dimension}D triangulation, got {actual}"
     )]
@@ -220,6 +224,14 @@ pub enum FacetError {
     /// A facet-to-simplices index was used with a different TDS than the one that produced it.
     #[error("Facet-to-simplices index belongs to a different TDS")]
     FacetIndexOwnerMismatch,
+    /// A full facet map must cover every simplex facet exactly once.
+    #[error("Facet map covers {found} simplex facets, expected {expected}")]
+    FacetIncidenceCountMismatch {
+        /// Number of local facet slots in the triangulation.
+        expected: usize,
+        /// Number of distinct live slots resolved by the map.
+        found: usize,
+    },
     /// Facet has invalid multiplicity (should be one-sided or two-sided).
     #[error(
         "Facet with key {facet_key:016x} has invalid multiplicity {found}, expected 1 (one-sided) or 2 (two-sided)"
@@ -316,7 +328,7 @@ pub enum FacetError {
 /// constructor is reserved for code paths that have already proven the simplex key is live and the
 /// facet index is in range.
 ///
-/// # Example
+/// # Examples
 ///
 /// ```rust
 /// use delaunay::prelude::{construction::*, tds::*};
@@ -336,10 +348,10 @@ pub enum FacetError {
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 /// let Some((simplex_key, _)) = dt.simplices().next() else {
@@ -386,9 +398,9 @@ impl FacetHandle {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
@@ -454,9 +466,9 @@ impl FacetHandle {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
@@ -490,9 +502,9 @@ impl FacetHandle {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
@@ -539,9 +551,9 @@ impl FacetHandle {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
@@ -602,32 +614,21 @@ impl FacetHandle {
 ///
 /// # Examples
 ///
-/// ```rust,no_run
-/// use delaunay::prelude::tds::{FacetError, FacetView};
-/// use delaunay::prelude::tds::{Tds, SimplexKey};
+/// ```rust
+/// use delaunay::prelude::tds::FacetView;
+/// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
 ///
-/// // This is a conceptual example showing FacetView usage
-/// // In practice, tds and simplex_key would come from your triangulation
-/// fn example_usage<'a>(
-///     tds: &'a Tds<(), (), 3>,
-///     simplex_key: SimplexKey,
-/// ) -> Result<(), FacetError> {
-///     // Create a facet view for the first facet of a simplex
-///     let facet_view = FacetView::try_new(tds, simplex_key, 0)?;
-///
-///     // Access vertices through the view
-///     for vertex in facet_view.vertices() {
-///         println!("Vertex: {:?}", vertex.point());
-///     }
-///
-///     // Get the opposite vertex
-///     let opposite = facet_view.opposite_vertex();
-///
-///     // Compute facet key
-///     let key = facet_view.key();
-///     let _ = (opposite, key);
-///     Ok(())
+/// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+/// let tds = DelaunayTriangulationBuilder::new(&vertices)
+///     .build_triangulation()?
+///     .into_tds();
+/// for key in tds.simplex_keys() {
+///     let edge = FacetView::try_new(&tds, key, 0)?;
+///     assert_eq!(edge.vertices().len(), 2);
+///     let opposite = edge.opposite_vertex().uuid();
+///     assert!(edge.vertices().all(|v| v.uuid() != opposite));
 /// }
+/// # Ok::<(), DelaunayError>(())
 /// ```
 #[must_use]
 pub struct FacetView<'tds, U, V, const D: usize> {
@@ -643,8 +644,6 @@ pub struct FacetView<'tds, U, V, const D: usize> {
     /// (the vertex not included in the facet). For a D-dimensional simplex with D+1
     /// vertices, facet i excludes vertex i and includes all others.
     facet_index: u8,
-    /// Vertex keys that define this facet, excluding the opposite vertex.
-    facet_vertex_keys: SmallBuffer<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE>,
     /// Canonical key matching the TDS facet-to-simplices index.
     key: u64,
     /// Borrowed vertices that define this facet, in containing-simplex order.
@@ -655,6 +654,21 @@ pub struct FacetView<'tds, U, V, const D: usize> {
 
 impl<'tds, U, V, const D: usize> FacetView<'tds, U, V, D> {
     /// Returns the simplex key for this facet.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// for facet in tri.boundary_facets()? {
+    ///     let key = facet?.simplex_key();
+    ///     assert!(tri.contains_simplex(key));
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub const fn simplex_key(&self) -> SimplexKey {
@@ -662,6 +676,20 @@ impl<'tds, U, V, const D: usize> FacetView<'tds, U, V, D> {
     }
 
     /// Returns the facet index within the simplex.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// for facet in tri.boundary_facets()? {
+    ///     assert!(facet?.facet_index() < 3);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub const fn facet_index(&self) -> u8 {
@@ -696,9 +724,9 @@ impl<'tds, U, V, const D: usize> FacetView<'tds, U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
@@ -759,10 +787,10 @@ impl<'tds, U, V, const D: usize> FacetView<'tds, U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -791,8 +819,6 @@ impl<'tds, U, V, const D: usize> FacetView<'tds, U, V, D> {
             });
         }
 
-        let mut facet_vertex_keys: SmallBuffer<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE> =
-            SmallBuffer::with_capacity(vertex_count.saturating_sub(1));
         let mut vertices: SmallBuffer<&'tds Vertex<U, D>, MAX_PRACTICAL_DIMENSION_SIZE> =
             SmallBuffer::with_capacity(vertex_count.saturating_sub(1));
         let mut opposite_vertex = None;
@@ -804,7 +830,6 @@ impl<'tds, U, V, const D: usize> FacetView<'tds, U, V, D> {
             if index == facet_index_usize {
                 opposite_vertex = Some(vertex);
             } else {
-                facet_vertex_keys.push(vertex_key);
                 vertices.push(vertex);
             }
         }
@@ -826,7 +851,6 @@ impl<'tds, U, V, const D: usize> FacetView<'tds, U, V, D> {
             simplex,
             simplex_key,
             facet_index,
-            facet_vertex_keys,
             key,
             vertices,
             opposite_vertex,
@@ -862,10 +886,10 @@ impl<'tds, U, V, const D: usize> FacetView<'tds, U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -906,10 +930,10 @@ impl<'tds, U, V, const D: usize> FacetView<'tds, U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
@@ -952,10 +976,10 @@ impl<'tds, U, V, const D: usize> FacetView<'tds, U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
@@ -1001,10 +1025,10 @@ impl<'tds, U, V, const D: usize> FacetView<'tds, U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
@@ -1060,31 +1084,26 @@ impl FacetIncidence {
     /// contain one handle or two distinct handles. Returns
     /// [`FacetError::FacetHandleKeyMismatch`] or a lower-level handle/view error
     /// when an incident handle does not resolve to the facet key under the TDS
-    /// that produced the index.
+    /// that produced the index. Returns [`FacetError::InsufficientVertices`]
+    /// for a resolved facet with the wrong vertex count.
     fn try_from_index_entry<U, V, const D: usize>(
         tds: &Tds<U, V, D>,
         facet_key: u64,
         handles: &SmallBuffer<FacetHandle, 2>,
     ) -> Result<Self, FacetError> {
         let incidence = Self::try_from_handles(facet_key, handles)?;
-        match incidence.kind {
-            FacetIncidenceKind::OneSided(handle) => {
-                let handle = try_incident_facet_view_for_facet_key(tds, facet_key, handle)
-                    .map(|_| handle)?;
-                Ok(Self {
-                    kind: FacetIncidenceKind::OneSided(handle),
-                })
-            }
-            FacetIncidenceKind::TwoSided([first, second]) => {
-                let first =
-                    try_incident_facet_view_for_facet_key(tds, facet_key, first).map(|_| first)?;
-                let second = try_incident_facet_view_for_facet_key(tds, facet_key, second)
-                    .map(|_| second)?;
-                Ok(Self {
-                    kind: FacetIncidenceKind::TwoSided([first, second]),
-                })
+        for &handle in handles {
+            let facet = try_incident_facet_view_for_facet_key(tds, facet_key, handle)?;
+            let actual = facet.vertices.len();
+            if actual != D {
+                return Err(FacetError::InsufficientVertices {
+                    expected: D,
+                    actual,
+                    dimension: D,
+                });
             }
         }
+        Ok(incidence)
     }
 
     /// Parses raw incident handles into a multiplicity-proof facet incidence.
@@ -1184,16 +1203,38 @@ pub(crate) fn try_incident_facet_view_for_facet_key<U, V, const D: usize>(
     })
 }
 
-/// Verifies that one raw incidence entry resolves under the TDS paired with it.
-///
-/// This keeps lightweight topology proofs owner-bound without allocating the
-/// parsed public [`FacetToSimplicesIndex`].
-pub(crate) fn validate_facet_incidence_entry<U, V, const D: usize>(
+/// Parses each entry against its live owner. A local star may cover only a
+/// subset of slots, so only whole-mesh callers check the returned count.
+pub(crate) fn parse_facet_entries<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
-    facet_key: u64,
-    handles: &SmallBuffer<FacetHandle, 2>,
+    map: &FacetToSimplicesMap,
+    mut visit: impl FnMut(u64, FacetIncidence),
+) -> Result<usize, FacetError> {
+    let mut count = 0;
+    for (&key, handles) in map {
+        let incidence = FacetIncidence::try_from_index_entry(tds, key, handles)?;
+        count += incidence.incident_simplex_count();
+        visit(key, incidence);
+    }
+    Ok(count)
+}
+
+/// Each live handle derives exactly one key and duplicates within a key are
+/// rejected. Counting occurrences therefore proves coverage without a second
+/// traversal or a set, including both sides of periodic self-identifications.
+pub(crate) fn parse_complete_facet_map<U, V, const D: usize>(
+    tds: &Tds<U, V, D>,
+    map: &FacetToSimplicesMap,
+    visit: impl FnMut(u64, FacetIncidence),
 ) -> Result<(), FacetError> {
-    FacetIncidence::try_from_index_entry(tds, facet_key, handles).map(drop)
+    let found = parse_facet_entries(tds, map, visit)?;
+    let expected = tds
+        .number_of_simplices()
+        .saturating_mul(D.saturating_add(1));
+    if found != expected {
+        return Err(FacetError::FacetIncidenceCountMismatch { expected, found });
+    }
+    Ok(())
 }
 
 /// Borrowed view over one parsed facet-incidence entry.
@@ -1201,6 +1242,9 @@ pub(crate) fn validate_facet_incidence_entry<U, V, const D: usize>(
 /// The view borrows the [`FacetToSimplicesIndex`] entry and carries the [`Tds`]
 /// that produced that index. This keeps the parsed multiplicity proof, facet
 /// key, and canonical owner together for the lifetime of the index borrow.
+///
+/// [`FacetToSimplicesIndex::iter`] yields these views. Inspect [`Self::one_sided_handle`]
+/// for a boundary facet or [`Self::two_sided_handles`] for a shared facet.
 #[must_use]
 pub struct FacetIncidenceView<'idx, 'tds, U, V, const D: usize> {
     tds: &'tds Tds<U, V, D>,
@@ -1225,6 +1269,22 @@ impl<'tds, U, V, const D: usize> FacetIncidenceView<'_, 'tds, U, V, D> {
     }
 
     /// Returns the canonical facet key for this incidence entry.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let index = tri.facet_incidence_index()?;
+    /// for incidence in index.iter() {
+    ///     let key = incidence.facet_key();
+    ///     assert!(index.get(&key).is_some());
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub const fn facet_key(self) -> u64 {
@@ -1232,6 +1292,21 @@ impl<'tds, U, V, const D: usize> FacetIncidenceView<'_, 'tds, U, V, D> {
     }
 
     /// Returns true when this facet is incident to exactly one D-simplex.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let index = tri.facet_incidence_index()?;
+    /// for incidence in index.iter() {
+    ///     assert!(incidence.is_one_sided());
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub const fn is_one_sided(self) -> bool {
@@ -1239,6 +1314,21 @@ impl<'tds, U, V, const D: usize> FacetIncidenceView<'_, 'tds, U, V, D> {
     }
 
     /// Returns the number of incident D-simplices.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let index = tri.facet_incidence_index()?;
+    /// for incidence in index.iter() {
+    ///     assert_eq!(incidence.incident_simplex_count(), 1);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub const fn incident_simplex_count(self) -> usize {
@@ -1246,6 +1336,21 @@ impl<'tds, U, V, const D: usize> FacetIncidenceView<'_, 'tds, U, V, D> {
     }
 
     /// Returns the handle when this is a one-sided facet.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let index = tri.facet_incidence_index()?;
+    /// for incidence in index.iter() {
+    ///     assert!(incidence.one_sided_handle().is_some());
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub const fn one_sided_handle(self) -> Option<FacetHandle> {
@@ -1253,6 +1358,20 @@ impl<'tds, U, V, const D: usize> FacetIncidenceView<'_, 'tds, U, V, D> {
     }
 
     /// Returns the handles when this is a two-sided facet.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?, vertex![1.0, 1.5]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let index = tri.facet_incidence_index()?;
+    /// let interior = index.iter().filter_map(|f| f.two_sided_handles());
+    /// assert_eq!(interior.count(), 1);
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub const fn two_sided_handles(self) -> Option<[FacetHandle; 2]> {
@@ -1268,6 +1387,32 @@ impl<'tds, U, V, const D: usize> FacetIncidenceView<'_, 'tds, U, V, D> {
 /// triangulation. It also parses raw multiplicities into borrowed
 /// [`FacetIncidenceView`] entries, so public boundary queries can operate on
 /// proof-bearing incidence without detaching it from the producing index.
+///
+/// # Examples
+///
+/// ```rust
+/// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+///
+/// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?, vertex![1.0, 1.5]?];
+/// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+/// let tri = dt.as_triangulation();
+/// let facets = tri.facet_incidence_index()?;
+/// assert_eq!(facets.len(), 5);
+/// assert_eq!(facets.iter().filter(|f| f.is_one_sided()).count(), 4);
+/// # Ok::<(), DelaunayError>(())
+/// ```
+///
+/// An index keeps its owner borrowed until its last use.
+///
+/// ```compile_fail,E0502
+/// use delaunay::prelude::tds::{SimplexKey, Tds};
+///
+/// fn remove_while_indexed(tds: &mut Tds<(), (), 2>, key: SimplexKey) {
+///     let Ok(facets) = tds.build_facet_to_simplices_index() else { return };
+///     let _ = tds.remove_simplices_by_keys(&[key]);
+///     let _ = facets.len();
+/// }
+/// ```
 #[derive(Debug)]
 #[must_use]
 pub struct FacetToSimplicesIndex<'tds, U, V, const D: usize> {
@@ -1291,17 +1436,16 @@ impl<'tds, U, V, const D: usize> FacetToSimplicesIndex<'tds, U, V, D> {
     ///
     /// Returns [`FacetError`] when any raw incidence entry has invalid
     /// multiplicity, duplicate handles, stale handles, or handles whose live
-    /// facet key does not match the map entry.
+    /// facet key does not match the map entry, or if any slot is missing.
     #[inline]
     pub(crate) fn try_from_map(
         tds: &'tds Tds<U, V, D>,
         map: &FacetToSimplicesMap,
     ) -> Result<Self, FacetError> {
         let mut parsed = fast_hash_map_with_capacity(map.len());
-        for (facet_key, handles) in map {
-            let incidence = FacetIncidence::try_from_index_entry(tds, *facet_key, handles)?;
-            parsed.insert(*facet_key, incidence);
-        }
+        parse_complete_facet_map(tds, map, |key, incidence| {
+            parsed.insert(key, incidence);
+        })?;
         Ok(Self { tds, map: parsed })
     }
 
@@ -1313,6 +1457,22 @@ impl<'tds, U, V, const D: usize> FacetToSimplicesIndex<'tds, U, V, D> {
     }
 
     /// Returns the parsed incident simplex facets for a canonical facet key.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let index = tri.facet_incidence_index()?;
+    /// for incidence in index.iter() {
+    ///     let found = index.get(&incidence.facet_key());
+    ///     assert!(found.is_some_and(|f| f.is_one_sided()));
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub fn get<'idx>(
@@ -1327,6 +1487,21 @@ impl<'tds, U, V, const D: usize> FacetToSimplicesIndex<'tds, U, V, D> {
     }
 
     /// Returns true when `facet_key` has one-sided incidence.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let index = tri.facet_incidence_index()?;
+    /// for incidence in index.iter() {
+    ///     assert!(index.is_one_sided_facet_key(&incidence.facet_key()));
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub fn is_one_sided_facet_key(&self, facet_key: &u64) -> bool {
@@ -1336,6 +1511,19 @@ impl<'tds, U, V, const D: usize> FacetToSimplicesIndex<'tds, U, V, D> {
     }
 
     /// Returns the number of indexed facet keys.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let index = tri.facet_incidence_index()?;
+    /// assert_eq!(index.len(), 3);
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
@@ -1343,6 +1531,19 @@ impl<'tds, U, V, const D: usize> FacetToSimplicesIndex<'tds, U, V, D> {
     }
 
     /// Returns whether the index contains no facet keys.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let index = tri.facet_incidence_index()?;
+    /// assert!(!index.is_empty());
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -1350,6 +1551,19 @@ impl<'tds, U, V, const D: usize> FacetToSimplicesIndex<'tds, U, V, D> {
     }
 
     /// Iterates over borrowed facet-incidence entries.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let index = tri.facet_incidence_index()?;
+    /// assert_eq!(index.iter().filter(|f| f.is_one_sided()).count(), 3);
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     pub fn iter<'idx>(
         &'idx self,
@@ -1437,10 +1651,19 @@ pub(crate) fn classify_one_sided_facet_adjacency<U, V, const D: usize>(
 // Trait implementations for FacetView
 impl<U, V, const D: usize> Debug for FacetView<'_, U, V, D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let keys = self.simplex.vertices();
+        let opposite = usize::from(self.facet_index);
+        let facet_vertex_keys = fmt::from_fn(|formatter| {
+            formatter
+                .debug_list()
+                .entries(&keys[..opposite])
+                .entries(&keys[opposite + 1..])
+                .finish()
+        });
         f.debug_struct("FacetView")
             .field("simplex_key", &self.simplex_key)
             .field("facet_index", &self.facet_index)
-            .field("facet_vertex_keys", &self.facet_vertex_keys)
+            .field("facet_vertex_keys", &facet_vertex_keys)
             .field("key", &self.key)
             .field("dimension", &D)
             .finish()
@@ -1454,7 +1677,6 @@ impl<U, V, const D: usize> Clone for FacetView<'_, U, V, D> {
             simplex: self.simplex,
             simplex_key: self.simplex_key,
             facet_index: self.facet_index,
-            facet_vertex_keys: self.facet_vertex_keys.clone(),
             key: self.key,
             vertices: self.vertices.clone(),
             opposite_vertex: self.opposite_vertex,
@@ -1465,7 +1687,7 @@ impl<U, V, const D: usize> Clone for FacetView<'_, U, V, D> {
 impl<U, V, const D: usize> PartialEq for FacetView<'_, U, V, D> {
     fn eq(&self, other: &Self) -> bool {
         // Two facet views are equal if they reference the same facet
-        std::ptr::eq(self.tds, other.tds)
+        ptr::eq(self.tds, other.tds)
             && self.simplex_key == other.simplex_key
             && self.facet_index == other.facet_index
     }
@@ -1506,10 +1728,10 @@ impl<U, V, const D: usize> Eq for FacetView<'_, U, V, D> {}
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 /// let Some((simplex_key, _)) = dt.simplices().next() else {
@@ -1638,10 +1860,10 @@ impl<U, V, const D: usize> FusedIterator for SimplexFacetsIter<'_, U, V, D> {}
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 ///
@@ -1730,10 +1952,10 @@ impl<'tds, U, V, const D: usize> AllFacetsIter<'tds, U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -1787,10 +2009,10 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
@@ -1838,10 +2060,10 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let facet_count = dt
@@ -1933,10 +2155,10 @@ impl<'tds, U, V, const D: usize> Iterator for AllFacetsIter<'tds, U, V, D> {
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 /// let count = dt.boundary_facets()?
@@ -1947,15 +2169,13 @@ impl<'tds, U, V, const D: usize> Iterator for AllFacetsIter<'tds, U, V, D> {
 /// ```
 #[must_use]
 pub struct BoundaryFacetsIter<'tds, U, V, const D: usize> {
-    tds: &'tds Tds<U, V, D>,
-    boundary_facet_handles: IntoIter<FacetHandle>,
+    facets: OneSidedFacetsIter<'tds, U, V, D>,
 }
 
 impl<U, V, const D: usize> Clone for BoundaryFacetsIter<'_, U, V, D> {
     fn clone(&self) -> Self {
         Self {
-            tds: self.tds,
-            boundary_facet_handles: self.boundary_facet_handles.clone(),
+            facets: self.facets.clone(),
         }
     }
 }
@@ -1991,10 +2211,10 @@ impl<'tds, U, V, const D: usize> BoundaryFacetsIter<'tds, U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let mut iter = dt.boundary_facets()?;
@@ -2004,17 +2224,17 @@ impl<'tds, U, V, const D: usize> BoundaryFacetsIter<'tds, U, V, D> {
     /// ```
     pub(crate) fn try_new(
         facet_to_simplices_index: &FacetToSimplicesIndex<'tds, U, V, D>,
-        mut boundary_facet_handles: Vec<FacetHandle>,
+        boundary_facet_handles: Vec<FacetHandle>,
     ) -> Result<Self, FacetError> {
-        let tds = facet_to_simplices_index.tds();
-        AllFacetsIter::try_new(tds)?;
-        for handle in &mut boundary_facet_handles {
-            *handle = try_one_sided_handle_from_index(facet_to_simplices_index, *handle)?;
+        AllFacetsIter::try_new(facet_to_simplices_index.tds())?;
+        for &handle in &boundary_facet_handles {
+            validate_one_sided_handle(facet_to_simplices_index, handle)?;
         }
-        sort_handles_by_storage_order(&mut boundary_facet_handles);
         Ok(Self {
-            tds,
-            boundary_facet_handles: boundary_facet_handles.into_iter(),
+            facets: OneSidedFacetsIter::from_indexed_handles(
+                facet_to_simplices_index,
+                boundary_facet_handles,
+            ),
         })
     }
 }
@@ -2023,13 +2243,11 @@ impl<'tds, U, V, const D: usize> Iterator for BoundaryFacetsIter<'tds, U, V, D> 
     type Item = Result<FacetView<'tds, U, V, D>, FacetError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.boundary_facet_handles
-            .next()
-            .map(|handle| handle.view(self.tds))
+        self.facets.next()
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.boundary_facet_handles.size_hint()
+        self.facets.size_hint()
     }
 }
 
@@ -2065,10 +2283,10 @@ impl<U, V, const D: usize> FusedIterator for BoundaryFacetsIter<'_, U, V, D> {}
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 ///
@@ -2106,16 +2324,24 @@ impl<'tds, U, V, const D: usize> OneSidedFacetsIter<'tds, U, V, D> {
     pub(crate) fn try_new(
         facet_to_simplices_index: &FacetToSimplicesIndex<'tds, U, V, D>,
     ) -> Result<Self, FacetError> {
-        let tds = facet_to_simplices_index.tds();
-        AllFacetsIter::try_new(tds)?;
-        let mut one_sided_facet_handles = facet_to_simplices_index
-            .one_sided_handles()
-            .collect::<Vec<_>>();
-        sort_handles_by_storage_order(&mut one_sided_facet_handles);
-        Ok(Self {
-            tds,
-            one_sided_facet_handles: one_sided_facet_handles.into_iter(),
-        })
+        AllFacetsIter::try_new(facet_to_simplices_index.tds())?;
+        let handles = facet_to_simplices_index.one_sided_handles().collect();
+        Ok(Self::from_indexed_handles(
+            facet_to_simplices_index,
+            handles,
+        ))
+    }
+
+    /// Retain the owner after the temporary index and its classification data are dropped.
+    fn from_indexed_handles(
+        index: &FacetToSimplicesIndex<'tds, U, V, D>,
+        mut handles: Vec<FacetHandle>,
+    ) -> Self {
+        sort_handles_by_storage_order(&mut handles);
+        Self {
+            tds: index.tds(),
+            one_sided_facet_handles: handles.into_iter(),
+        }
     }
 }
 
@@ -2137,7 +2363,7 @@ impl<U, V, const D: usize> ExactSizeIterator for OneSidedFacetsIter<'_, U, V, D>
 
 impl<U, V, const D: usize> FusedIterator for OneSidedFacetsIter<'_, U, V, D> {}
 
-/// Parses a supplied handle as the indexed one-sided handle for its facet key.
+/// Checks that a supplied handle is the indexed one-sided handle for its facet key.
 ///
 /// # Errors
 ///
@@ -2147,10 +2373,10 @@ impl<U, V, const D: usize> FusedIterator for OneSidedFacetsIter<'_, U, V, D> {}
 /// from the parsed index, [`FacetError::BoundaryFacetHandleNotIndexed`] when a
 /// different one-sided handle is indexed for that key, or
 /// [`FacetError::InvalidAdjacentSimplexCount`] when the key is not one-sided.
-fn try_one_sided_handle_from_index<U, V, const D: usize>(
+fn validate_one_sided_handle<U, V, const D: usize>(
     facet_to_simplices_index: &FacetToSimplicesIndex<'_, U, V, D>,
     handle: FacetHandle,
-) -> Result<FacetHandle, FacetError> {
+) -> Result<(), FacetError> {
     let facet = handle.view(facet_to_simplices_index.tds())?;
     let facet_key = facet.key();
     let Some(incidence) = facet_to_simplices_index.get(&facet_key) else {
@@ -2162,7 +2388,7 @@ fn try_one_sided_handle_from_index<U, V, const D: usize>(
         });
     };
     match incidence.one_sided_handle() {
-        Some(indexed_handle) if indexed_handle == handle => Ok(handle),
+        Some(indexed_handle) if indexed_handle == handle => Ok(()),
         Some(indexed_handle) => Err(FacetError::BoundaryFacetHandleNotIndexed {
             facet_key,
             supplied_handle: handle,
@@ -2215,8 +2441,7 @@ fn sort_handles_by_storage_order(handles: &mut [FacetHandle]) {
 /// # Examples
 ///
 /// ```
-/// use delaunay::prelude::tds::facet_key_from_vertices;
-/// use delaunay::prelude::tds::VertexKey;
+/// use delaunay::prelude::tds::{VertexKey, facet_key_from_vertices};
 /// use slotmap::Key;
 ///
 /// // Create some vertex keys (normally these would come from a TDS)
@@ -2270,13 +2495,39 @@ pub fn facet_key_from_vertices(vertices: &[VertexKey]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::core::tds::TdsBuilder;
     use crate::core::test_support::single_simplex_tds;
-
+    use crate::triangulation::construction::build_initial_simplex;
     use crate::vertex;
+
     use slotmap::{KeyData, SlotMap};
-    use std::assert_matches;
-    use std::{collections::HashSet, mem};
+
+    use std::collections::HashSet;
+    use std::iter::once;
+    use std::{assert_matches, mem};
+
+    impl<'tds, U, V, const D: usize> FacetToSimplicesIndex<'tds, U, V, D> {
+        /// Injects partial one-sided incidence to exercise defensive query checks.
+        pub(in crate::core) fn partial_one_sided_for_test(
+            tds: &'tds Tds<U, V, D>,
+            handles: impl IntoIterator<Item = FacetHandle>,
+        ) -> Result<Self, FacetError> {
+            let map = handles
+                .into_iter()
+                .map(|handle| {
+                    let key = handle.view(tds)?.key();
+                    Ok((
+                        key,
+                        FacetIncidence {
+                            kind: FacetIncidenceKind::OneSided(handle),
+                        },
+                    ))
+                })
+                .collect::<Result<_, FacetError>>()?;
+            Ok(Self { tds, map })
+        }
+    }
 
     fn assert_facet_iterator_clone_sequence<I>(mut iter: I, expected_count: usize)
     where
@@ -2314,7 +2565,7 @@ mod tests {
 
         // Two simplices glued along one facet form a ball with 2D boundary facets.
         let first: Vec<_> = (0..=D).collect();
-        let mut second: Vec<_> = (0..D).chain(std::iter::once(D + 1)).collect();
+        let mut second: Vec<_> = (0..D).chain(once(D + 1)).collect();
         second.swap(0, 1);
         let simplices = [first, second];
         let tds = TdsBuilder::new(&vertices, &simplices)
@@ -2457,7 +2708,13 @@ mod tests {
         let simplex_key = dt.simplices().next().unwrap().0;
 
         // Test invalid facet index (3D simplex has vertices 0-3, facet index 4 is invalid)
-        assert!(FacetView::try_new(&dt, simplex_key, 4).is_err());
+        assert_matches!(
+            FacetView::try_new(&dt, simplex_key, 4),
+            Err(FacetError::InvalidFacetIndex {
+                index: 4,
+                facet_count: 4
+            })
+        );
     }
 
     // =============================================================================
@@ -2531,6 +2788,8 @@ mod tests {
         let debug_str = format!("{facet:?}");
 
         assert!(debug_str.contains("FacetView"));
+        let keys = facet.simplex().vertices();
+        assert!(debug_str.contains(&format!("facet_vertex_keys: {:?}", &keys[1..])));
         assert!(debug_str.contains("simplex_key"));
         assert!(debug_str.contains("facet_index"));
         assert!(debug_str.contains("dimension"));
@@ -2764,9 +3023,7 @@ mod tests {
             vertex!([1.0, 0.0]).unwrap(),
             vertex!([0.0, 1.0]).unwrap(),
         ];
-        let mut tds =
-            crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
-                .unwrap();
+        let mut tds = build_initial_simplex::<(), (), 2>(&vertices).unwrap();
         let simplex_key = tds.simplex_keys().next().unwrap();
         let first_vertex = tds.simplex(simplex_key).unwrap().vertices()[0];
 
@@ -2787,7 +3044,7 @@ mod tests {
             vertex!([0.0, 1.0, 0.0]).unwrap(),
             vertex!([0.0, 0.0, 1.0]).unwrap(),
         ];
-        crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices).unwrap()
+        build_initial_simplex::<(), (), 3>(&vertices).unwrap()
     }
 
     fn first_facet_view(tds: &Tds<(), (), 3>) -> FacetView<'_, (), (), 3> {
@@ -2828,16 +3085,7 @@ mod tests {
     #[test]
     fn boundary_facets_iter_yields_supplied_handles_in_storage_order() {
         let tds = tetrahedron_tds();
-        let mut facet_to_simplices = FacetToSimplicesMap::default();
-        for facet in tds.facets() {
-            let facet = facet.unwrap();
-            let mut incidents = SmallBuffer::new();
-            let handle = FacetHandle::from_validated(facet.simplex_key(), facet.facet_index());
-            incidents.push(handle);
-            facet_to_simplices.insert(facet.key(), incidents);
-        }
-        let facet_to_simplices_index =
-            FacetToSimplicesIndex::try_from_map(&tds, &facet_to_simplices).unwrap();
+        let facet_to_simplices_index = tds.build_facet_to_simplices_index().unwrap();
         let mut boundary_facet_handles = facet_to_simplices_index
             .one_sided_handles()
             .collect::<Vec<_>>();
@@ -2856,16 +3104,7 @@ mod tests {
     #[test]
     fn one_sided_facets_iter_reports_len_and_storage_order() {
         let tds = tetrahedron_tds();
-        let mut facet_to_simplices = FacetToSimplicesMap::default();
-        for facet in tds.facets() {
-            let facet = facet.unwrap();
-            let mut incidents = SmallBuffer::new();
-            let handle = FacetHandle::from_validated(facet.simplex_key(), facet.facet_index());
-            incidents.push(handle);
-            facet_to_simplices.insert(facet.key(), incidents);
-        }
-        let facet_to_simplices_index =
-            FacetToSimplicesIndex::try_from_map(&tds, &facet_to_simplices).unwrap();
+        let facet_to_simplices_index = tds.build_facet_to_simplices_index().unwrap();
         let mut iter = OneSidedFacetsIter::try_new(&facet_to_simplices_index).unwrap();
 
         assert_eq!(iter.len(), 4);
@@ -2879,8 +3118,7 @@ mod tests {
     #[test]
     fn boundary_facets_iter_revalidates_supplied_handles() {
         let tds = tetrahedron_tds();
-        let facet_to_simplices_index =
-            FacetToSimplicesIndex::try_from_map(&tds, &FacetToSimplicesMap::default()).unwrap();
+        let facet_to_simplices_index = tds.build_facet_to_simplices_index().unwrap();
         let stale_handle =
             FacetHandle::from_validated(SimplexKey::from(KeyData::from_ffi(0xDEAD)), 0);
         let Err(error) = BoundaryFacetsIter::try_new(&facet_to_simplices_index, vec![stale_handle])
@@ -2897,7 +3135,7 @@ mod tests {
         let first_facet = first_facet_view(&tds);
         let handle = first_facet.handle();
         let facet_to_simplices_index =
-            FacetToSimplicesIndex::try_from_map(&tds, &FacetToSimplicesMap::default()).unwrap();
+            FacetToSimplicesIndex::partial_one_sided_for_test(&tds, []).unwrap();
         let Err(error) = BoundaryFacetsIter::try_new(&facet_to_simplices_index, vec![handle])
         else {
             panic!("expected missing boundary handle to be rejected");
@@ -2913,27 +3151,46 @@ mod tests {
         );
     }
 
-    #[test]
-    fn boundary_facets_iter_rejects_same_key_handle_not_indexed() {
+    fn tetrahedron_with_repeated_first_vertex() -> (Tds<(), (), 3>, SimplexKey) {
         let mut tds = tetrahedron_tds();
         let simplex_key = tds.simplex_keys().next().unwrap();
         let duplicated_vertex = tds.simplex(simplex_key).unwrap().vertices()[0];
-        {
-            let simplex = tds.simplex_mut(simplex_key).unwrap();
-            simplex.push_vertex_key(duplicated_vertex);
-        }
+        tds.simplex_mut(simplex_key)
+            .unwrap()
+            .push_vertex_key(duplicated_vertex);
+        (tds, simplex_key)
+    }
 
+    #[test]
+    fn facet_index_rejects_wrong_arity_even_when_slot_count_matches() {
+        let (tds, simplex_key) = tetrahedron_with_repeated_first_vertex();
+        let mut map = tds.build_facet_to_simplices_map().unwrap();
+        let key = FacetView::try_new(&tds, simplex_key, 0).unwrap().key();
+        let sides = map.get_mut(&key).unwrap();
+        assert_eq!(sides.len(), 2);
+        let _ = sides.pop().unwrap();
+        assert_eq!(map.values().map(SmallBuffer::len).sum::<usize>(), 4);
+
+        assert_matches!(
+            FacetToSimplicesIndex::try_from_map(&tds, &map),
+            Err(FacetError::InsufficientVertices {
+                expected: 3,
+                actual: 4,
+                dimension: 3
+            })
+        );
+    }
+
+    #[test]
+    fn boundary_facets_iter_rejects_same_key_handle_not_indexed() {
+        let (tds, simplex_key) = tetrahedron_with_repeated_first_vertex();
         let indexed_handle = FacetHandle::from_validated(simplex_key, 0);
         let supplied_handle = FacetHandle::from_validated(simplex_key, 4);
         let facet_key = indexed_handle.view(&tds).unwrap().key();
         assert_eq!(supplied_handle.view(&tds).unwrap().key(), facet_key);
 
-        let mut incidents = SmallBuffer::new();
-        incidents.push(indexed_handle);
-        let mut facet_to_simplices = FacetToSimplicesMap::default();
-        facet_to_simplices.insert(facet_key, incidents);
         let facet_to_simplices_index =
-            FacetToSimplicesIndex::try_from_map(&tds, &facet_to_simplices).unwrap();
+            FacetToSimplicesIndex::partial_one_sided_for_test(&tds, [indexed_handle]).unwrap();
         let Err(error) =
             BoundaryFacetsIter::try_new(&facet_to_simplices_index, vec![supplied_handle])
         else {

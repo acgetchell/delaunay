@@ -12,10 +12,15 @@ use super::{
     TdsMutationError, TdsValidationFailure, TopologyGuarantee, TopologyOwnerId, TriangleHandle,
     TriangulationRealizationValidationError, TriangulationValidationError, VertexKey, fmt,
 };
+
+use crate::core::algorithms::insertion::insertion_error_kind;
 use crate::core::edge::EdgeKeyError;
 use crate::topology::spaces::toroidal::LiftedVertexId;
 use crate::validation_report::InvariantError;
+
 use uuid::Uuid;
+
+use std::error::Error as StdError;
 
 /// Predicate operation being evaluated by flip logic.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
@@ -553,6 +558,9 @@ pub enum FlipNeighborCavityFailureKind {
     /// Cavity boundary was empty.
     #[error("empty boundary")]
     EmptyBoundary,
+    /// Local facet repair could not remove any simplex.
+    #[error("facet repair stalled")]
+    FacetRepairStalled,
     /// Facet sharing remained invalid after repair.
     #[error("invalid facet sharing after repair")]
     InvalidFacetSharingAfterRepair,
@@ -598,6 +606,7 @@ impl From<&CavityFillingError> for FlipNeighborCavityFailureKind {
             CavityFillingError::RebuiltVertexMissing { .. } => Self::RebuiltVertexMissing,
             CavityFillingError::EmptyConflictRegion { .. } => Self::EmptyConflictRegion,
             CavityFillingError::EmptyBoundary { .. } => Self::EmptyBoundary,
+            CavityFillingError::FacetRepairStalled { .. } => Self::FacetRepairStalled,
             CavityFillingError::InvalidFacetSharingAfterRepair { .. } => {
                 Self::InvalidFacetSharingAfterRepair
             }
@@ -1237,14 +1246,15 @@ pub enum FlipVertexAdjacencyError {
 ///
 /// ```rust
 /// use delaunay::flips::{FlipContextError, FlipError};
+/// use std::assert_matches;
 ///
 /// let err = FlipError::UnsupportedDimension { dimension: 1 };
-/// std::assert_matches!(err, FlipError::UnsupportedDimension { .. });
+/// assert_matches!(err, FlipError::UnsupportedDimension { .. });
 ///
 /// let err = FlipError::InvalidFlipContext {
 ///     reason: Box::new(FlipContextError::OverlappingFaces),
 /// };
-/// std::assert_matches!(
+/// assert_matches!(
 ///     err,
 ///     FlipError::InvalidFlipContext { reason }
 ///         if matches!(reason.as_ref(), FlipContextError::OverlappingFaces)
@@ -1655,18 +1665,30 @@ impl From<&FlipError> for FlipFailureKind {
                     Self::WiringValidation
                 }
                 FlipNeighborWiringError::DelaunayRepair { .. } => Self::DelaunayRepairFailed,
-                _ => Self::NeighborWiring,
+                FlipNeighborWiringError::PublishedOwnerBootstrapRequiresBuilder { .. }
+                | FlipNeighborWiringError::BoundaryExtraction { .. }
+                | FlipNeighborWiringError::NeighborWiring { .. }
+                | FlipNeighborWiringError::NonManifoldTopology { .. }
+                | FlipNeighborWiringError::ConflictRegion { .. }
+                | FlipNeighborWiringError::Location { .. }
+                | FlipNeighborWiringError::CavityFilling { .. }
+                | FlipNeighborWiringError::HullExtension { .. }
+                | FlipNeighborWiringError::DuplicateCoordinates { .. }
+                | FlipNeighborWiringError::DuplicateUuid { .. }
+                | FlipNeighborWiringError::MaxSimplicesRemovedExceeded { .. }
+                | FlipNeighborWiringError::SpatialIndexConstruction { .. }
+                | FlipNeighborWiringError::PerturbedCoordinateInvalid { .. } => {
+                    Self::NeighborWiring
+                }
             },
-            FlipError::TdsMutation { reason }
-                if matches!(
-                    reason.as_ref(),
-                    FlipMutationError::TrialValidation { .. }
-                        | FlipMutationError::CoherentOrientationViolation { .. }
-                ) =>
-            {
-                Self::TrialValidation
-            }
-            FlipError::TdsMutation { .. } => Self::TdsMutation,
+            FlipError::TdsMutation { reason } => match reason.as_ref() {
+                FlipMutationError::TrialValidation { .. }
+                | FlipMutationError::CoherentOrientationViolation { .. } => Self::TrialValidation,
+                FlipMutationError::VertexInsertion { .. }
+                | FlipMutationError::VertexRemoval { .. }
+                | FlipMutationError::SimplexInsertion { .. }
+                | FlipMutationError::SimplexRemoval { .. } => Self::TdsMutation,
+            },
         }
     }
 }
@@ -1892,7 +1914,7 @@ impl fmt::Display for DelaunayRepairPostconditionFailure {
     }
 }
 
-impl std::error::Error for DelaunayRepairPostconditionFailure {}
+impl StdError for DelaunayRepairPostconditionFailure {}
 
 /// Structured reason orientation canonicalization failed after repair.
 #[derive(Clone, Debug, Error, PartialEq)]
@@ -2117,45 +2139,6 @@ impl From<&DelaunayRepairHeuristicRebuildFailure> for DelaunayRepairHeuristicReb
     }
 }
 
-pub(super) const fn insertion_error_kind(source: &InsertionError) -> InsertionErrorKind {
-    match source {
-        InsertionError::PublishedOwnerBootstrapRequiresBuilder { .. } => {
-            InsertionErrorKind::PublishedOwnerBootstrapRequiresBuilder
-        }
-        InsertionError::ConflictRegion { source: _ } => InsertionErrorKind::ConflictRegion,
-        InsertionError::Location { source: _ } => InsertionErrorKind::Location,
-        InsertionError::CavityFilling { .. } => InsertionErrorKind::CavityFilling,
-        InsertionError::NeighborWiring { .. } => InsertionErrorKind::NeighborWiring,
-        InsertionError::NonManifoldTopology { .. } => InsertionErrorKind::NonManifoldTopology,
-        InsertionError::HullExtension { .. } => InsertionErrorKind::HullExtension,
-        InsertionError::DelaunayValidationFailed { .. } => {
-            InsertionErrorKind::DelaunayValidationFailed
-        }
-        InsertionError::RealizationValidationFailed { .. } => {
-            InsertionErrorKind::RealizationValidationFailed
-        }
-        InsertionError::OrientationValidationFailed { .. } => {
-            InsertionErrorKind::OrientationValidationFailed
-        }
-        InsertionError::DelaunayRepairFailed { .. } => InsertionErrorKind::DelaunayRepairFailed,
-        InsertionError::DuplicateCoordinates { .. } => InsertionErrorKind::DuplicateCoordinates,
-        InsertionError::DuplicateUuid { .. } => InsertionErrorKind::DuplicateUuid,
-        InsertionError::TopologyValidation { source: _ } => InsertionErrorKind::TopologyValidation,
-        InsertionError::TopologyValidationFailed { .. } => {
-            InsertionErrorKind::TopologyValidationFailed
-        }
-        InsertionError::MaxSimplicesRemovedExceeded { .. } => {
-            InsertionErrorKind::MaxSimplicesRemovedExceeded
-        }
-        InsertionError::SpatialIndexConstruction { .. } => {
-            InsertionErrorKind::SpatialIndexConstruction
-        }
-        InsertionError::PerturbedCoordinateInvalid { .. } => {
-            InsertionErrorKind::PerturbedCoordinateInvalid
-        }
-    }
-}
-
 /// Errors that can occur during flip-based Delaunay repair.
 ///
 /// Large typed payloads are boxed to keep the public enum small and cheap to
@@ -2170,16 +2153,17 @@ pub(super) const fn insertion_error_kind(source: &InsertionError) -> InsertionEr
 ///
 /// ```rust
 /// use delaunay::prelude::repair::{DelaunayRepairError, FlipError, TopologyGuarantee};
+/// use std::assert_matches;
 ///
 /// let err = DelaunayRepairError::InvalidTopology {
 ///     required: TopologyGuarantee::PLManifold,
 ///     found: TopologyGuarantee::Pseudomanifold,
 ///     message: "requires manifold",
 /// };
-/// std::assert_matches!(err, DelaunayRepairError::InvalidTopology { .. });
+/// assert_matches!(err, DelaunayRepairError::InvalidTopology { .. });
 ///
 /// let flip_err = DelaunayRepairError::from(FlipError::DegenerateSimplex);
-/// std::assert_matches!(
+/// assert_matches!(
 ///     flip_err,
 ///     DelaunayRepairError::Flip { source }
 ///         if matches!(source.as_ref(), FlipError::DegenerateSimplex)
@@ -2312,6 +2296,8 @@ impl From<DelaunayRepairError> for FlipNeighborRepairFailure {
 mod tests {
     use super::super::*;
     use super::*;
+    use crate::tests::repair_fixtures::sample_repair_diagnostics;
+
     use crate::core::algorithms::insertion::DelaunayRepairFailureContext;
     use crate::core::algorithms::locate::LocateResult;
     use crate::core::collections::{SimplexVertexKeyBuffer, SimplexVertexUuidBuffer};
@@ -2320,10 +2306,11 @@ mod tests {
     use crate::repair::DelaunayRepairOperation;
     use crate::topology::traits::topological_space::TopologyKind;
     use crate::triangulation::realization::TriangulationRealizationSimplexDetail;
+
     use slotmap::KeyData;
-    use std::assert_matches;
+
     use std::{
-        error::Error as _,
+        assert_matches,
         mem::{align_of, size_of},
     };
 
@@ -2356,21 +2343,6 @@ mod tests {
     fn sample_tds_validation_failure() -> TdsValidationFailure {
         TdsValidationFailure::InconsistentDataStructure {
             message: "synthetic neighbor mismatch".to_string(),
-        }
-    }
-
-    fn sample_repair_diagnostics() -> DelaunayRepairDiagnostics {
-        DelaunayRepairDiagnostics {
-            facets_checked: 7,
-            flips_performed: 3,
-            max_queue_len: 5,
-            ambiguous_predicates: 2,
-            ambiguous_predicate_samples: vec![11, 13],
-            predicate_failures: 1,
-            cycle_detections: 4,
-            cycle_signature_samples: vec![17, 19],
-            attempt: 2,
-            queue_order: RepairQueueOrder::Lifo,
         }
     }
 
@@ -2979,7 +2951,7 @@ mod tests {
 
         let neighbor_repair = FlipNeighborRepairFailure::PostconditionFailed { reason };
         assert_matches!(
-            std::error::Error::source(&neighbor_repair)
+            StdError::source(&neighbor_repair)
                 .and_then(|source| source.downcast_ref::<DelaunayRepairPostconditionFailure>()),
             Some(DelaunayRepairPostconditionFailure::Disconnected { simplex_count: 1 })
         );

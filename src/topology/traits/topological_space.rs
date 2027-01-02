@@ -140,6 +140,8 @@ pub enum TopologyKind {
 /// This distinguishes between:
 /// - image-point quotient construction, and
 /// - explicit quotient connectivity supplied by a caller.
+///
+/// [`GlobalTopology::try_toroidal`] records this choice alongside the validated periods.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToroidalConstructionMode {
     /// Periodic toroidal mode: 3^D image-point construction with periodic quotient
@@ -161,6 +163,21 @@ pub enum ToroidalConstructionMode {
 /// intended space. The metadata does not itself canonicalize coordinates or
 /// rewire adjacency; construction APIs decide whether quotient connectivity
 /// exists.
+///
+/// # Examples
+///
+/// ```rust
+/// use delaunay::prelude::topology::spaces::{
+///     GlobalTopology, ToroidalConstructionMode, ToroidalDomainError,
+/// };
+///
+/// let torus = GlobalTopology::try_toroidal(
+///     [1.0, 2.0], ToroidalConstructionMode::PeriodicImagePoint,
+/// )?;
+/// assert!(torus.is_periodic());
+/// assert!(!torus.allows_boundary());
+/// # Ok::<(), ToroidalDomainError>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlobalTopology<const D: usize> {
     /// Euclidean (flat) space.
@@ -234,6 +251,15 @@ impl<const D: usize> GlobalTopology<D> {
     }
 
     /// Returns the corresponding high-level topology kind.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{GlobalTopology, TopologyKind};
+    ///
+    /// let topology = GlobalTopology::<2>::Euclidean;
+    /// assert_eq!(topology.kind(), TopologyKind::Euclidean);
+    /// ```
     #[must_use]
     pub const fn kind(self) -> TopologyKind {
         match self {

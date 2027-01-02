@@ -5,26 +5,26 @@
 
 #![forbid(unsafe_code)]
 
-use std::assert_matches;
-use std::collections::HashMap;
-use std::f64::consts::TAU;
-
 use delaunay::prelude::construction::{
     ConstructionOptions, DelaunayConstructionFailure, DelaunayResult, DelaunayTriangulation,
     DelaunayTriangulationBuilder, DelaunayTriangulationConstructionError,
     ExplicitConstructionError, InsertionOrderStrategy, TopologyGuarantee, Vertex,
 };
+use delaunay::prelude::delaunayize::DelaunayRefinementBuilder;
 use delaunay::prelude::geometry::{AdaptiveKernel, ExactPredicates, RobustKernel};
 use delaunay::prelude::insertion::InsertionError;
 use delaunay::prelude::tds::{TdsConstructionError, TdsError};
 use delaunay::prelude::topology::spaces::{GlobalTopology, TopologyKind, ToroidalConstructionMode};
 use delaunay::prelude::topology::validation::{TopologyClassification, euler_characteristic};
-use delaunay::prelude::validation::InvariantError;
 use delaunay::prelude::validation::{
-    TriangulationRealizationValidationError, TriangulationValidationError,
-    ValidationConfigurationError, ValidationPolicy,
+    DelaunayTriangulationValidationError, InvariantError, TriangulationRealizationValidationError,
+    TriangulationValidationError, ValidationConfigurationError, ValidationPolicy,
 };
 use delaunay::vertex;
+
+use std::assert_matches;
+use std::collections::HashMap;
+use std::f64::consts::TAU;
 
 // =============================================================================
 // Euclidean path
@@ -742,12 +742,17 @@ where
     assert_eq!(dt.number_of_simplices(), 2);
     dt.validate_realization()
         .expect("relaxed explicit mesh should pass Levels 1-4");
-    assert!(
-        delaunay::DelaunayRefinementBuilder::new(dt)
-            .build()
-            .is_err(),
-        "fixture should still violate Level 5 Delaunay predicates",
+    let failure = DelaunayRefinementBuilder::new(dt)
+        .build()
+        .expect_err("strict certification must fail");
+    let (recovered, reason) = failure.into_parts();
+    assert_matches!(
+        reason,
+        DelaunayTriangulationValidationError::VerificationFailed { .. }
     );
+    assert_eq!(recovered.number_of_vertices(), D + 2);
+    assert_eq!(recovered.number_of_simplices(), 2);
+    recovered.validate_realization().unwrap();
 }
 
 fn assert_strict_explicit_non_delaunay_repairs<const D: usize>()
@@ -1032,122 +1037,61 @@ fn test_explicit_3d_two_tetrahedra() {
     );
 }
 
-/// Round-trip 3D: Build via Delaunay → extract → reconstruct via explicit → same structure.
+/// Extract connectivity independently of the explicit builder's index parser.
+fn assert_explicit_round_trip<const D: usize>(vertices: &[Vertex<(), D>])
+where
+    AdaptiveKernel<f64>: ExactPredicates<D>,
+{
+    let original = DelaunayTriangulation::builder(vertices)
+        .build()
+        .expect("Delaunay build should succeed");
+    let (indices, extracted): (HashMap<_, _>, Vec<_>) = original
+        .vertices()
+        .enumerate()
+        .map(|(index, (key, vertex))| ((key, index), *vertex))
+        .unzip();
+    let specs: Vec<Vec<_>> = original
+        .simplices()
+        .map(|(_, simplex)| simplex.vertices().iter().map(|key| indices[key]).collect())
+        .collect();
+    let reconstructed =
+        DelaunayTriangulationBuilder::try_from_vertices_and_simplices(&extracted, &specs)
+            .unwrap()
+            .build()
+            .expect("explicit reconstruction should succeed");
+
+    assert_eq!(
+        reconstructed.number_of_vertices(),
+        original.number_of_vertices()
+    );
+    assert_eq!(
+        reconstructed.number_of_simplices(),
+        original.number_of_simplices()
+    );
+    reconstructed
+        .is_valid_structure()
+        .expect("reconstructed structure");
+}
+
 #[test]
 fn test_explicit_round_trip_3d() {
-    let vertices = vec![
+    assert_explicit_round_trip(&[
         vertex!([0.0_f64, 0.0, 0.0]).unwrap(),
         vertex!([1.0, 0.0, 0.0]).unwrap(),
         vertex!([0.0, 1.0, 0.0]).unwrap(),
         vertex!([0.0, 0.0, 1.0]).unwrap(),
         vertex!([1.0, 1.0, 1.0]).unwrap(),
-    ];
-
-    let dt_original = DelaunayTriangulation::builder(&vertices)
-        .build()
-        .expect("Delaunay build should succeed");
-    let original_vertex_count = dt_original.number_of_vertices();
-    let original_simplex_count = dt_original.number_of_simplices();
-
-    let vertex_keys: Vec<_> = dt_original.vertices().map(|(key, _)| key).collect();
-    let key_to_index: HashMap<_, _> = vertex_keys
-        .iter()
-        .enumerate()
-        .map(|(idx, &vk)| (vk, idx))
-        .collect();
-
-    let extracted_vertices: Vec<_> = vertex_keys
-        .iter()
-        .map(|&vk| *dt_original.vertex(vk).unwrap())
-        .collect();
-
-    let mut simplex_specs: Vec<Vec<usize>> = Vec::new();
-    for (_, simplex) in dt_original.simplices() {
-        let spec: Vec<usize> = simplex
-            .vertices()
-            .iter()
-            .map(|vk| key_to_index[vk])
-            .collect();
-        simplex_specs.push(spec);
-    }
-
-    let dt_reconstructed = DelaunayTriangulationBuilder::try_from_vertices_and_simplices(
-        &extracted_vertices,
-        &simplex_specs,
-    )
-    .unwrap()
-    .build()
-    .expect("explicit 3D reconstruction should succeed");
-
-    assert_eq!(dt_reconstructed.number_of_vertices(), original_vertex_count);
-    assert_eq!(
-        dt_reconstructed.number_of_simplices(),
-        original_simplex_count
-    );
-    assert!(
-        dt_reconstructed.is_valid_structure().is_ok(),
-        "reconstructed 3D triangulation should be structurally valid"
-    );
+    ]);
 }
 
-/// Round-trip: Build via Delaunay → extract → reconstruct via explicit → same structure.
 #[test]
 fn test_explicit_round_trip_2d() {
-    let vertices = vec![
+    assert_explicit_round_trip(&[
         vertex!([0.0_f64, 0.0]).unwrap(),
         vertex!([1.0, 0.0]).unwrap(),
         vertex!([0.0, 1.0]).unwrap(),
         vertex!([1.0, 1.0]).unwrap(),
-    ];
-
-    // Build via standard Delaunay.
-    let dt_original = DelaunayTriangulation::builder(&vertices)
-        .build()
-        .expect("Delaunay build should succeed");
-    let original_vertex_count = dt_original.number_of_vertices();
-    let original_simplex_count = dt_original.number_of_simplices();
-
-    // Extract vertex keys → index mapping and simplex specifications.
-    let vertex_keys: Vec<_> = dt_original.vertices().map(|(key, _)| key).collect();
-    let key_to_index: HashMap<_, _> = vertex_keys
-        .iter()
-        .enumerate()
-        .map(|(idx, &vk)| (vk, idx))
-        .collect();
-
-    let extracted_vertices: Vec<_> = vertex_keys
-        .iter()
-        .map(|&vk| *dt_original.vertex(vk).unwrap())
-        .collect();
-
-    let mut simplex_specs: Vec<Vec<usize>> = Vec::new();
-    for (_, simplex) in dt_original.simplices() {
-        let spec: Vec<usize> = simplex
-            .vertices()
-            .iter()
-            .map(|vk| key_to_index[vk])
-            .collect();
-        simplex_specs.push(spec);
-    }
-
-    // Reconstruct via explicit.
-    let dt_reconstructed = DelaunayTriangulationBuilder::try_from_vertices_and_simplices(
-        &extracted_vertices,
-        &simplex_specs,
-    )
-    .unwrap()
-    .build()
-    .expect("explicit reconstruction should succeed");
-
-    assert_eq!(dt_reconstructed.number_of_vertices(), original_vertex_count);
-    assert_eq!(
-        dt_reconstructed.number_of_simplices(),
-        original_simplex_count
-    );
-    assert!(
-        dt_reconstructed.is_valid_structure().is_ok(),
-        "reconstructed triangulation should be structurally valid"
-    );
+    ]);
 }
 
 /// Error: empty simplices should fail.

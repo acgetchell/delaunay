@@ -7,9 +7,6 @@
 
 #![forbid(unsafe_code)]
 
-use core::{array::from_fn, hint::cold_path, iter::once};
-use la_stack::rational_dot;
-
 #[cfg(feature = "count-calls")]
 use crate::call_counts::Operation;
 use crate::core::simplex::SimplexValidationError;
@@ -25,6 +22,11 @@ use crate::geometry::traits::coordinate::{
     InvalidCoordinateValue,
 };
 use crate::geometry::util::{CircumcenterError, solve_circumsphere};
+
+use la_stack::rational_dot;
+
+use core::{array::from_fn, hint::cold_path, iter::once};
+use std::cmp::Ordering;
 use std::fmt;
 
 /// Convert an exact determinant sign (from `det_sign_exact`) to an [`Orientation`].
@@ -55,16 +57,6 @@ pub(crate) struct RelativeInsphereSigns {
     pub(crate) relative_orientation: DeterminantSign,
     /// Raw sign of the lifted insphere determinant.
     pub(crate) insphere_determinant: DeterminantSign,
-}
-
-/// Convert relative-coordinate lifted determinant signs into a normalized sign.
-#[inline]
-pub(crate) const fn relative_insphere_effective_sign(signs: RelativeInsphereSigns) -> i32 {
-    match relative_insphere_classification(signs) {
-        InSphere::INSIDE => 1,
-        InSphere::OUTSIDE => -1,
-        InSphere::BOUNDARY => 0,
-    }
 }
 
 /// Convert relative-coordinate lifted determinant signs into an [`InSphere`] result.
@@ -363,7 +355,7 @@ pub(crate) fn exact_lift_orientation<const D: usize>(
 pub(crate) fn exact_lift_insphere<const D: usize>(
     points: &[[BigRational; D]],
     policy: PeriodicTiePolicy,
-) -> Result<i32, CoordinateConversionError> {
+) -> Result<InSphere, CoordinateConversionError> {
     let Some((query, simplex)) = points.split_last() else {
         return Err(CoordinateConversionError::InvalidSimplexPointCount {
             actual: 0,
@@ -376,7 +368,7 @@ pub(crate) fn exact_lift_insphere<const D: usize>(
         Orientation::POSITIVE => 1,
         Orientation::NEGATIVE => -1,
         Orientation::DEGENERATE => match policy {
-            PeriodicTiePolicy::Boundary => return Ok(0),
+            PeriodicTiePolicy::Boundary => return Ok(InSphere::BOUNDARY),
             PeriodicTiePolicy::RejectFlat => {
                 return Err(CoordinateConversionError::DegenerateSimplex {
                     dimension: D,
@@ -401,11 +393,13 @@ pub(crate) fn exact_lift_insphere<const D: usize>(
         }
         Ok(i32::from(matrix.det_sign().as_i8()))
     })?;
-    if sign == 0 && policy == PeriodicTiePolicy::Symbolic {
+    let effective = if sign == 0 && policy == PeriodicTiePolicy::Symbolic {
         // The symbolic helper returns the relative sign, not the homogeneous one.
-        return Ok(orientation * parity * exact_sos_insphere(points)?);
-    }
-    Ok(orientation * sign)
+        orientation * parity * exact_sos_insphere(points)?
+    } else {
+        orientation * sign
+    };
+    InSphere::try_from_sign(effective)
 }
 
 /// Compare spherical directions without rounding a second normalization.
@@ -478,15 +472,15 @@ pub(crate) fn spherical_cap_orientation<const A: usize>(
         };
     }
     Ok(match radical_sign(&coefficients, &radicands) {
-        std::cmp::Ordering::Less => Orientation::NEGATIVE,
-        std::cmp::Ordering::Equal => Orientation::DEGENERATE,
-        std::cmp::Ordering::Greater => Orientation::POSITIVE,
+        Ordering::Less => Orientation::NEGATIVE,
+        Ordering::Equal => Orientation::DEGENERATE,
+        Ordering::Greater => Orientation::POSITIVE,
     })
 }
 
 /// Sign of P + Q sqrt(r). Only square opposite signs, so even dependent
 /// radicals and exact ties are decided without extraneous roots.
-fn radical_sign(coefficients: &[BigRational], roots: &[BigRational]) -> std::cmp::Ordering {
+fn radical_sign(coefficients: &[BigRational], roots: &[BigRational]) -> Ordering {
     let Some((r, rest)) = roots.split_last() else {
         return coefficients[0].cmp(&BigRational::ZERO);
     };
@@ -570,6 +564,27 @@ pub enum InSphere {
     INSIDE,
 }
 
+impl InSphere {
+    /// Decode the integer convention at the kernel boundary.
+    pub(crate) const fn try_from_sign(sign: i32) -> Result<Self, CoordinateConversionError> {
+        match sign {
+            -1 => Ok(Self::OUTSIDE),
+            0 => Ok(Self::BOUNDARY),
+            1 => Ok(Self::INSIDE),
+            _ => Err(CoordinateConversionError::InvalidInsphereSign { sign }),
+        }
+    }
+
+    /// Keep the kernel sign positive inside the sphere and zero on its boundary.
+    pub(crate) const fn sign(self) -> i32 {
+        match self {
+            Self::OUTSIDE => -1,
+            Self::BOUNDARY => 0,
+            Self::INSIDE => 1,
+        }
+    }
+}
+
 impl fmt::Display for InSphere {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -601,6 +616,25 @@ pub enum Orientation {
 }
 
 impl Orientation {
+    /// Decode the integer convention before comparing sides of a facet.
+    pub(crate) const fn try_from_sign(sign: i32) -> Result<Self, CoordinateConversionError> {
+        match sign {
+            -1 => Ok(Self::NEGATIVE),
+            0 => Ok(Self::DEGENERATE),
+            1 => Ok(Self::POSITIVE),
+            _ => Err(CoordinateConversionError::InvalidOrientationSign { sign }),
+        }
+    }
+
+    /// Preserve the signed orientation expected by kernels, including zero for degeneracy.
+    pub(crate) const fn sign(self) -> i32 {
+        match self {
+            Self::NEGATIVE => -1,
+            Self::DEGENERATE => 0,
+            Self::POSITIVE => 1,
+        }
+    }
+
     /// A facet separates two points strictly only when both signs are nonzero.
     pub(crate) const fn is_opposite(self, other: Self) -> bool {
         matches!(
@@ -669,7 +703,7 @@ impl fmt::Display for Orientation {
 ///
 /// Where each row contains the d coordinates of a point and a constant 1.
 ///
-/// # Example
+/// # Examples
 ///
 /// ```
 /// use delaunay::prelude::geometry::{
@@ -770,7 +804,7 @@ pub fn simplex_orientation<const D: usize>(
 /// if the point-to-center distance is not representable as a finite `f64`.
 /// See [`circumcenter`](crate::geometry::util::circumcenter) for details.
 ///
-/// # Example
+/// # Examples
 ///
 /// ```
 /// use delaunay::prelude::geometry::{
@@ -911,7 +945,7 @@ pub fn insphere_distance<const D: usize>(
 /// - Shewchuk, J. R. "Robust Adaptive Floating-Point Geometric Predicates."
 ///   Proceedings of the Twelfth Annual Symposium on Computational Geometry (1996): 141-150.
 ///
-/// # Example
+/// # Examples
 ///
 /// ```
 /// use delaunay::prelude::geometry::{
@@ -1156,13 +1190,13 @@ mod tests {
             assert_eq!(exact_lift_orientation(&lifted[..=D]), Ok(sign));
             assert_eq!(
                 exact_lift_insphere(&lifted, PeriodicTiePolicy::Boundary),
-                Ok(0)
+                Ok(InSphere::BOUNDARY)
             );
             assert_eq!(
                 exact_lift_insphere(&lifted, PeriodicTiePolicy::Symbolic),
-                Ok(expected)
+                InSphere::try_from_sign(expected)
             );
-            for (x, sign) in [(-0.125, 1), (0.25, -1)] {
+            for (x, sign) in [(-0.125, InSphere::INSIDE), (0.25, InSphere::OUTSIDE)] {
                 let mut query = base;
                 query[0] = x;
                 lifted[D + 1] = lift(query);
@@ -1262,14 +1296,63 @@ mod tests {
     }
 
     /// Checks the filter and its exact fallback against independently assembled coefficients.
+    /// Expand along the last row of every column subset. The empty minor
+    /// has determinant one. There are at most 8! terms of magnitude at most
+    /// 6 * 16^8, including the lifted column, so every sum fits in i128.
+    /// No floating-point conversion, interval, or Bareiss step is shared.
+    fn integer_determinant_sign(matrix: &[Vec<i128>]) -> i32 {
+        let mut minors = vec![0_i128; 1 << matrix.len()];
+        minors[0] = 1;
+        for mask in 1..minors.len() {
+            let row = &matrix[mask.count_ones() as usize - 1];
+            let mut columns = mask;
+            let mut sum = 0;
+            while columns != 0 {
+                let column = columns.trailing_zeros() as usize;
+                columns &= columns - 1;
+                // The cofactor sign alternates from + at the rightmost column.
+                let term = row[column] * minors[mask ^ (1 << column)];
+                if columns.count_ones().is_multiple_of(2) {
+                    sum += term;
+                } else {
+                    sum -= term;
+                }
+            }
+            minors[mask] = sum;
+        }
+        i32::try_from(minors[minors.len() - 1].signum()).unwrap()
+    }
+
+    /// A common positive power-of-two scale preserves both absolute signs.
+    /// Build the homogeneous matrices directly from the unscaled integer rows.
+    fn integer_predicate_signs<const D: usize>(rows: &[[i16; D]]) -> (i32, i32) {
+        let mut matrix: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .copied()
+                    .map(i128::from)
+                    .chain(once(1))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let orientation = integer_determinant_sign(&matrix[..=D]);
+        for row in &mut matrix {
+            let norm_squared = row[..D].iter().map(|x| x * x).sum();
+            row.insert(D, norm_squared);
+        }
+        (orientation, integer_determinant_sign(&matrix))
+    }
+
     fn assert_interval_adapter_agreement<const D: usize>(
         raw: &[i16],
         exponent: i32,
     ) -> Result<(), TestCaseError> {
         let scale = 2.0_f64.powi(exponent);
-        let points: Vec<_> = raw
-            .as_chunks::<D>()
-            .0
+        let (rows, remainder) = raw.as_chunks::<D>();
+        prop_assert!(remainder.is_empty());
+        prop_assert_eq!(rows.len(), D + 2);
+        let points: Vec<_> = rows
             .iter()
             .map(|coordinates| {
                 Point::<D>::try_new(from_fn(|axis| f64::from(coordinates[axis]) * scale)).unwrap()
@@ -1277,7 +1360,17 @@ mod tests {
             .collect();
         let simplex = &points[..=D];
         let query = &points[D + 1];
+        let (orientation, lifted) = integer_predicate_signs(rows);
+        prop_assert_eq!(simplex_orientation(simplex).unwrap().sign(), orientation);
+        if orientation != 0 {
+            // For absolute homogeneous matrices the signs agree inside.
+            prop_assert_eq!(
+                insphere_lifted(simplex, *query).unwrap().sign(),
+                orientation * lifted
+            );
+        }
         let exact = augmented_insphere_sign(simplex, query);
+        prop_assert_eq!(exact, if D.is_multiple_of(2) { -lifted } else { lifted });
         if let Some(filtered) = relative_insphere_interval_sign(simplex, query) {
             prop_assert_ne!(filtered, DeterminantSign::Zero);
             prop_assert_eq!(i32::from(filtered.as_i8()), exact);
@@ -1665,9 +1758,34 @@ mod tests {
                 "{signs:?}"
             );
             assert_eq!(
-                relative_insphere_effective_sign(signs),
+                relative_insphere_classification(signs).sign(),
                 integer,
                 "{signs:?}"
+            );
+        }
+    }
+
+    /// Accept exactly the three kernel signs and preserve each through both classifications.
+    #[test]
+    fn kernel_signs_round_trip_only_the_three_classifications() {
+        for (sign, orientation, sphere) in [
+            (-1, Orientation::NEGATIVE, InSphere::OUTSIDE),
+            (0, Orientation::DEGENERATE, InSphere::BOUNDARY),
+            (1, Orientation::POSITIVE, InSphere::INSIDE),
+        ] {
+            assert_eq!(Orientation::try_from_sign(sign), Ok(orientation));
+            assert_eq!(InSphere::try_from_sign(sign), Ok(sphere));
+            assert_eq!(orientation.sign(), sign);
+            assert_eq!(sphere.sign(), sign);
+        }
+        for sign in [i32::MIN, -2, 2, i32::MAX] {
+            assert_eq!(
+                Orientation::try_from_sign(sign),
+                Err(CoordinateConversionError::InvalidOrientationSign { sign })
+            );
+            assert_eq!(
+                InSphere::try_from_sign(sign),
+                Err(CoordinateConversionError::InvalidInsphereSign { sign })
             );
         }
     }

@@ -108,36 +108,73 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(debug_assertions)]
+use crate::core::simplex::Simplex;
 use crate::core::{
     collections::{
         FacetToSimplicesMap, FastHashMap, FastHashSet, SmallBuffer, VertexKeyBuffer,
         VertexSecondaryMap, fast_hash_map_with_capacity, fast_hash_set_with_capacity,
     },
     facet::{
-        FacetHandle, FacetIncidenceView, FacetToSimplicesIndex, OneSidedFacetAdjacency,
-        classify_one_sided_facet_adjacency, facet_key_from_vertices,
-        try_incident_facet_view_for_facet_key, validate_facet_incidence_entry,
+        FacetError, FacetHandle, FacetIncidenceView, FacetToSimplicesIndex, OneSidedFacetAdjacency,
+        classify_one_sided_facet_adjacency, facet_key_from_vertices, parse_complete_facet_map,
+        parse_facet_entries, try_incident_facet_view_for_facet_key,
     },
     tds::{SimplexKey, Tds, TdsError, VertexKey},
 };
-use crate::topology::characteristics::euler::{
-    triangulated_surface_boundary_component_count, triangulated_surface_euler_characteristic,
-};
+#[cfg(debug_assertions)]
+use crate::diagnostics::{RIDGE_SAMPLE_LIMIT, deferred_debug};
+use crate::topology::characteristics::euler::LinkGraph;
 use crate::topology::ridge::{
-    build_ridge_star_map, build_ridge_star_map_for_simplices, ridge_link_edges_from_star,
-    simplex_star_simplices,
+    RidgeStar, build_ridge_star_map, build_ridge_star_map_for_simplices,
+    ridge_link_edges_from_star, simplex_star_simplices,
 };
 use crate::topology::spaces::toroidal::{
     LiftedVertexBuffer, LiftedVertexId, LinkSimplexBuffer, anchored_lifted_simplex_key,
-    lifted_vertex_id, ordered_lifted_edge, periodic_simplex_key,
+    lifted_vertex_id, periodic_simplex_key,
 };
 use crate::topology::traits::topological_space::{GlobalTopology, TopologyKind};
+
 use thiserror::Error;
 use uuid::Uuid;
 
 // =============================================================================
 // Manifold validation errors
 // =============================================================================
+
+/// Structural errors while assembling a ridge star or its link.
+#[derive(Clone, Debug, Eq, PartialEq, Error)]
+#[non_exhaustive]
+pub enum RidgeStarError {
+    /// The simplex does not contain the requested normalized ridge.
+    #[error("Simplex {simplex_key:?} omits lifted ridge {ridge_vertices:?}")]
+    MissingLiftedRidge {
+        /// Candidate simplex.
+        simplex_key: SimplexKey,
+        /// Normalized ridge images.
+        ridge_vertices: Vec<LiftedVertexId>,
+    },
+    /// Both endpoints of a ridge link edge coincide.
+    #[error("Ridge link self-loop at {vertex:?} in simplex {simplex_key:?}")]
+    LinkSelfLoop {
+        /// Simplex contributing the link edge.
+        simplex_key: SimplexKey,
+        /// Repeated endpoint, including its periodic offset.
+        vertex: LiftedVertexId,
+    },
+    /// Filtering by periodic image eliminated every candidate.
+    #[error(
+        "Empty periodic star for ridge {ridge_key:016x} with images {ridge_vertices:?} after filtering {candidate_count} candidates"
+    )]
+    EmptyPeriodicStar {
+        /// Ridge fingerprint.
+        ridge_key: u64,
+        /// Requested lifted images.
+        ridge_vertices: Vec<LiftedVertexId>,
+        /// Number of simplices before offset filtering.
+        candidate_count: usize,
+    },
+}
 
 /// Errors that can occur during manifold (topology) validation.
 ///
@@ -161,6 +198,14 @@ pub enum ManifoldError {
         /// Typed TDS source error.
         #[from]
         source: TdsError,
+    },
+
+    /// An occupied ridge has inconsistent lifted images or link endpoints.
+    #[error("Invalid ridge star: {source}")]
+    InvalidRidgeStar {
+        /// Structured star construction failure.
+        #[source]
+        source: RidgeStarError,
     },
 
     /// A live ridge candidate does not occur in any D-simplex.
@@ -296,7 +341,20 @@ pub(crate) enum HighDimensionalLinkEvidence {
     PreservedByConstruction,
 }
 
-/// Owner-bound proof that a raw facet map has valid one- or two-sided incidence.
+/// Preserves the Level-3 multiplicity diagnostic for both local and global checks.
+fn facet_incidence_error(error: FacetError) -> ManifoldError {
+    match error {
+        FacetError::InvalidFacetMultiplicity { facet_key, found } => {
+            ManifoldError::ManifoldFacetMultiplicity {
+                facet_key,
+                simplex_count: found,
+            }
+        }
+        other => TdsError::from(other).into(),
+    }
+}
+
+/// Owner-bound proof of complete one- or two-sided facet incidence.
 ///
 /// Level-3 validation builds one [`FacetToSimplicesMap`] and reuses it across
 /// topology checks. This wrapper binds that map to the [`Tds`] whose handles it
@@ -324,24 +382,13 @@ impl<'source, U, V, const D: usize> ValidatedFacetDegreeMap<'source, U, V, D> {
     /// Returns [`ManifoldError::ManifoldFacetMultiplicity`] if any facet key is
     /// incident to zero, three, or more simplex facets. Returns
     /// [`ManifoldError::Tds`] if an incident handle is duplicated, stale, or
-    /// derives a different facet key under `tds`.
+    /// derives a different facet key under `tds`, or if any simplex facet is missing.
     pub(crate) fn try_from_facet_map(
         tds: &'source Tds<U, V, D>,
         facet_to_simplices: &'source FacetToSimplicesMap,
     ) -> Result<Self, ManifoldError> {
-        for (facet_key, simplex_facet_pairs) in facet_to_simplices {
-            match simplex_facet_pairs.as_slice() {
-                [_] | [_, _] => {}
-                _ => {
-                    return Err(ManifoldError::ManifoldFacetMultiplicity {
-                        facet_key: *facet_key,
-                        simplex_count: simplex_facet_pairs.len(),
-                    });
-                }
-            }
-            validate_facet_incidence_entry(tds, *facet_key, simplex_facet_pairs)
-                .map_err(TdsError::from)?;
-        }
+        parse_complete_facet_map(tds, facet_to_simplices, |_, _| {})
+            .map_err(facet_incidence_error)?;
 
         Ok(Self {
             tds,
@@ -393,9 +440,6 @@ pub enum BoundaryFacetClassification {
 ///
 /// ```rust
 /// use delaunay::prelude::{construction::*, topology::validation::*};
-/// use delaunay::prelude::topology::validation::{
-///     BoundaryFacetClassification, classify_boundary_facet,
-/// };
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -410,9 +454,9 @@ pub enum BoundaryFacetClassification {
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0]?,
-///     delaunay::vertex![0.5, 1.0]?,
+///     vertex![0.0, 0.0]?,
+///     vertex![1.0, 0.0]?,
+///     vertex![0.5, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 /// let facet_index = dt.facet_incidence_index()?;
@@ -552,7 +596,7 @@ pub(crate) fn boundary_facet_handles_from_index<U, V, const D: usize>(
 /// Returns the same topology-classification errors as
 /// [`boundary_facet_keys_from_index`] when a one-sided facet is incompatible
 /// with the declared topology.
-pub(crate) fn has_boundary_facets_in_validated_facet_map<U, V, const D: usize>(
+pub(crate) fn has_boundary_facets<U, V, const D: usize>(
     facet_to_simplices: ValidatedFacetDegreeMap<'_, U, V, D>,
     global_topology: GlobalTopology<D>,
 ) -> Result<bool, ManifoldError> {
@@ -597,7 +641,7 @@ pub(crate) fn has_boundary_facets_in_validated_facet_map<U, V, const D: usize>(
 /// use delaunay::prelude::geometry::*;
 /// use delaunay::prelude::{construction::*, topology::validation::*};
 /// use delaunay::prelude::topology::spaces::GlobalTopology;
-/// use delaunay::prelude::topology::validation::validate_closed_boundary;
+/// use delaunay::prelude::triangulation::build_initial_simplex;
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -609,12 +653,12 @@ pub(crate) fn has_boundary_facets_in_validated_facet_map<U, V, const D: usize>(
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
-/// let tds = delaunay::prelude::triangulation::build_initial_simplex::<(), (), 3>(&vertices)?;
+/// let tds = build_initial_simplex::<(), (), 3>(&vertices)?;
 /// let facet_to_simplices = tds.build_facet_to_simplices_index()?;
 ///
 /// validate_closed_boundary(&facet_to_simplices, GlobalTopology::Euclidean)?;
@@ -625,132 +669,77 @@ pub fn validate_closed_boundary<U, V, const D: usize>(
     facet_to_simplices: &FacetToSimplicesIndex<'_, U, V, D>,
     global_topology: GlobalTopology<D>,
 ) -> Result<(), ManifoldError> {
-    validate_closed_boundary_index(facet_to_simplices, global_topology)
-}
-
-fn validate_closed_boundary_index<U, V, const D: usize>(
-    facet_to_simplices: &FacetToSimplicesIndex<'_, U, V, D>,
-    global_topology: GlobalTopology<D>,
-) -> Result<(), ManifoldError> {
-    let tds = facet_to_simplices.tds();
-    // The boundary is a (D-1)-complex. Codimension-2 manifoldness is only meaningful for D>=2.
-    if D < 2 {
-        return Ok(());
-    }
-
-    // First count boundary facets so we can reserve reasonably. Periodic
-    // self-neighbor facets are closed quotient identifications, not boundary.
-    let mut boundary_facet_count = 0usize;
-    for incidence in facet_to_simplices.iter() {
-        if matches!(
-            classify_boundary_facet(incidence, global_topology)?,
-            BoundaryFacetClassification::Boundary(_)
-        ) {
-            boundary_facet_count = boundary_facet_count.saturating_add(1);
-        }
-    }
-
-    if boundary_facet_count == 0 {
-        return Ok(());
-    }
-
-    // Each boundary facet contributes D ridges; each boundary ridge is shared by exactly 2
-    // boundary facets in a closed boundary manifold.
-    let estimated_boundary_ridges = boundary_facet_count
-        .saturating_mul(D)
-        .saturating_div(2)
-        .max(1);
-
-    let mut ridge_to_boundary_facet_count: FastHashMap<u64, usize> =
-        fast_hash_map_with_capacity(estimated_boundary_ridges);
-
-    let mut facet_vertices: VertexKeyBuffer = VertexKeyBuffer::with_capacity(D);
-    let mut ridge_vertices: VertexKeyBuffer = VertexKeyBuffer::with_capacity(D.saturating_sub(1));
-
-    for incidence in facet_to_simplices.iter() {
-        let BoundaryFacetClassification::Boundary(handle) =
-            classify_boundary_facet(incidence, global_topology)?
-        else {
-            continue;
-        };
-
-        count_boundary_facet_ridges(
-            tds,
-            handle,
-            &mut facet_vertices,
-            &mut ridge_vertices,
-            &mut ridge_to_boundary_facet_count,
-        )?;
-    }
-
-    validate_boundary_ridge_counts(ridge_to_boundary_facet_count)
+    validate_boundary_ridges(facet_to_simplices.tds(), global_topology, || {
+        facet_to_simplices.iter().filter_map(|incidence| {
+            incidence
+                .one_sided_handle()
+                .map(|handle| (incidence.facet_key(), handle))
+        })
+    })
 }
 
 /// Validates closed-boundary invariants from a validated facet-degree map.
-pub(crate) fn validate_closed_boundary_from_validated_facet_map<U, V, const D: usize>(
+pub(crate) fn validate_closed_boundary_from_facets<U, V, const D: usize>(
     facet_to_simplices: ValidatedFacetDegreeMap<'_, U, V, D>,
     global_topology: GlobalTopology<D>,
 ) -> Result<(), ManifoldError> {
-    let tds = facet_to_simplices.tds();
-    let facet_to_simplices = facet_to_simplices.as_map();
-    // The boundary is a (D-1)-complex. Codimension-2 manifoldness is only meaningful for D>=2.
+    validate_boundary_ridges(facet_to_simplices.tds(), global_topology, || {
+        facet_to_simplices
+            .as_map()
+            .iter()
+            .filter_map(|(&key, handles)| match handles.as_slice() {
+                [handle] => Some((key, *handle)),
+                _ => None,
+            })
+    })
+}
+
+/// Classify all one-sided incidences before counting ridges. Replaying the
+/// borrowed iterator preserves error order and avoids storing a boundary copy.
+fn validate_boundary_ridges<U, V, const D: usize, I>(
+    tds: &Tds<U, V, D>,
+    global_topology: GlobalTopology<D>,
+    one_sided: impl Fn() -> I,
+) -> Result<(), ManifoldError>
+where
+    I: Iterator<Item = (u64, FacetHandle)>,
+{
     if D < 2 {
         return Ok(());
     }
 
-    // First count boundary facets so we can reserve reasonably. Periodic
-    // self-neighbor facets are closed quotient identifications, not boundary.
-    let mut boundary_facet_count = 0usize;
-    for (facet_key, simplex_facet_pairs) in facet_to_simplices {
-        let [handle] = simplex_facet_pairs.as_slice() else {
-            continue;
-        };
-        if matches!(
-            classify_boundary_facet_handle(tds, global_topology, *facet_key, *handle)?,
-            BoundaryFacetClassification::Boundary(_)
-        ) {
+    // Periodic self-identifications are closed in the quotient.
+    let classified = || {
+        one_sided()
+            .map(|(key, handle)| classify_boundary_facet_handle(tds, global_topology, key, handle))
+    };
+    let mut boundary_facet_count = 0_usize;
+    for incidence in classified() {
+        if matches!(incidence?, BoundaryFacetClassification::Boundary(_)) {
             boundary_facet_count = boundary_facet_count.saturating_add(1);
         }
     }
-
     if boundary_facet_count == 0 {
         return Ok(());
     }
 
-    // Each boundary facet contributes D ridges; each boundary ridge is shared by exactly 2
-    // boundary facets in a closed boundary manifold.
-    let estimated_boundary_ridges = boundary_facet_count
-        .saturating_mul(D)
-        .saturating_div(2)
-        .max(1);
-
-    let mut ridge_to_boundary_facet_count: FastHashMap<u64, usize> =
-        fast_hash_map_with_capacity(estimated_boundary_ridges);
-
-    let mut facet_vertices: VertexKeyBuffer = VertexKeyBuffer::with_capacity(D);
-    let mut ridge_vertices: VertexKeyBuffer = VertexKeyBuffer::with_capacity(D.saturating_sub(1));
-
-    for (facet_key, simplex_facet_pairs) in facet_to_simplices {
-        // Only boundary facets (exactly one incident simplex).
-        let [handle] = simplex_facet_pairs.as_slice() else {
-            continue;
-        };
-
-        let BoundaryFacetClassification::Boundary(handle) =
-            classify_boundary_facet_handle(tds, global_topology, *facet_key, *handle)?
-        else {
-            continue;
-        };
-        count_boundary_facet_ridges(
-            tds,
-            handle,
-            &mut facet_vertices,
-            &mut ridge_vertices,
-            &mut ridge_to_boundary_facet_count,
-        )?;
+    // Each facet contributes D ridges and each ridge must occur twice.
+    let estimate = boundary_facet_count.saturating_mul(D) / 2;
+    let mut counts = fast_hash_map_with_capacity(estimate);
+    let mut facet_vertices = VertexKeyBuffer::with_capacity(D);
+    let mut ridge_vertices = VertexKeyBuffer::with_capacity(D - 1);
+    for incidence in classified() {
+        if let BoundaryFacetClassification::Boundary(handle) = incidence? {
+            count_boundary_facet_ridges(
+                tds,
+                handle,
+                &mut facet_vertices,
+                &mut ridge_vertices,
+                &mut counts,
+            )?;
+        }
     }
-
-    validate_boundary_ridge_counts(ridge_to_boundary_facet_count)
+    validate_boundary_ridge_counts(counts)
 }
 
 fn count_boundary_facet_ridges<U, V, const D: usize>(
@@ -824,28 +813,6 @@ fn validate_boundary_ridge_counts(
     }
 
     Ok(())
-}
-
-/// Validates pseudomanifold conditions for facets and boundary ridges touched
-/// by `simplices`.
-///
-/// This is the local counterpart to facet-index construction plus
-/// [`validate_closed_boundary`]. It expands each touched facet to its full
-/// incident-simplex star, then checks only boundary ridges incident to those
-/// touched facets. This keeps post-insertion checks local while preserving the
-/// same codimension-1 and codimension-2 invariants for the mutated region.
-pub(crate) fn validate_local_pseudomanifold_for_simplices<U, V, const D: usize>(
-    tds: &Tds<U, V, D>,
-    global_topology: GlobalTopology<D>,
-    simplices: &[SimplexKey],
-) -> Result<(), ManifoldError> {
-    if D == 0 || simplices.is_empty() {
-        return Ok(());
-    }
-
-    let facet_to_simplices = build_local_facet_star_map(tds, simplices)?;
-    let facet_to_simplices = ValidatedFacetDegreeMap::try_from_facet_map(tds, &facet_to_simplices)?;
-    validate_closed_boundary_for_validated_local_facets(global_topology, facet_to_simplices)
 }
 
 /// Builds full facet-incidence entries for facets owned by the supplied simplices.
@@ -964,18 +931,32 @@ fn facet_incident_handles<U, V, const D: usize>(
     Ok(handles)
 }
 
-/// Validates boundary closure for boundary facets present in a local facet map.
-fn validate_closed_boundary_for_validated_local_facets<U, V, const D: usize>(
+/// Validates pseudomanifold conditions for facets and boundary ridges touched
+/// by `simplices`.
+///
+/// This is the local counterpart to facet-index construction plus
+/// [`validate_closed_boundary`]. It expands each touched facet to its full
+/// incident-simplex star, then checks only boundary ridges incident to those
+/// touched facets. This keeps post-insertion checks local while preserving the
+/// same codimension-1 and codimension-2 invariants for the mutated region.
+pub(crate) fn validate_local_pseudomanifold<U, V, const D: usize>(
+    tds: &Tds<U, V, D>,
     global_topology: GlobalTopology<D>,
-    facet_to_simplices: ValidatedFacetDegreeMap<'_, U, V, D>,
+    simplices: &[SimplexKey],
 ) -> Result<(), ManifoldError> {
-    let tds = facet_to_simplices.tds();
+    if D == 0 || simplices.is_empty() {
+        return Ok(());
+    }
+
+    let facet_to_simplices = build_local_facet_star_map(tds, simplices)?;
+    // Check only the touched stars. They cannot certify a whole-mesh facet map.
+    parse_facet_entries(tds, &facet_to_simplices, |_, _| {}).map_err(facet_incidence_error)?;
     if D < 2 {
         return Ok(());
     }
 
     let mut checked_ridges: FastHashSet<u64> = FastHashSet::default();
-    for (facet_key, simplex_facet_pairs) in facet_to_simplices.as_map() {
+    for (facet_key, simplex_facet_pairs) in &facet_to_simplices {
         let [handle] = simplex_facet_pairs.as_slice() else {
             continue;
         };
@@ -1258,7 +1239,7 @@ fn simplex_link_simplices_from_star<U, V, const D: usize>(
 /// ```rust
 /// use delaunay::prelude::geometry::*;
 /// use delaunay::prelude::{construction::*, topology::validation::*};
-/// use delaunay::prelude::topology::validation::validate_ridge_links;
+/// use delaunay::prelude::triangulation::build_initial_simplex;
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -1269,29 +1250,29 @@ fn simplex_link_simplices_from_star<U, V, const D: usize>(
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
-/// let tds = delaunay::prelude::triangulation::build_initial_simplex::<(), (), 3>(&vertices)?;
+/// let tds = build_initial_simplex::<(), (), 3>(&vertices)?;
 ///
 /// validate_ridge_links(&tds)?;
 /// # Ok(())
 /// # }
 /// ```
 pub fn validate_ridge_links<U, V, const D: usize>(tds: &Tds<U, V, D>) -> Result<(), ManifoldError> {
-    // Ridge links are only meaningful for D>=2.
-    if D < 2 {
-        return Ok(());
-    }
+    validate_ridge_stars(tds, build_ridge_star_map(tds)?, "global")
+}
 
-    if tds.number_of_simplices() == 0 {
-        return Ok(());
-    }
+fn validate_ridge_stars<U, V, const D: usize>(
+    tds: &Tds<U, V, D>,
+    ridge_to_star: FastHashMap<u64, RidgeStar>,
+    scope: &'static str,
+) -> Result<(), ManifoldError> {
+    #[cfg(not(debug_assertions))]
+    let _ = scope;
 
-    // Algorithm: ridge -> star (incident simplices) -> link (edges) -> validate link graph.
-    let ridge_to_star = build_ridge_star_map(tds)?;
     for (ridge_key, star) in ridge_to_star {
         let link_edges =
             ridge_link_edges_from_star(tds, &star.ridge_vertices, &star.star_simplices)?;
@@ -1303,7 +1284,7 @@ pub fn validate_ridge_links<U, V, const D: usize>(tds: &Tds<U, V, D>) -> Result<
                 &star.ridge_vertices,
                 &star.star_simplices,
                 &link_edges,
-                "global",
+                scope,
             );
             return Err(err);
         }
@@ -1321,21 +1302,21 @@ fn trace_ridge_link_failure<U, V, const D: usize>(
     edges: &[(LiftedVertexId, LiftedVertexId)],
     scope: &'static str,
 ) {
-    const LIMIT: usize = crate::diagnostics::RIDGE_SAMPLE_LIMIT;
+    const LIMIT: usize = RIDGE_SAMPLE_LIMIT;
     let simplices = &star[..star.len().min(LIMIT)];
     let link_edges = &edges[..edges.len().min(LIMIT)];
-    let vertices = std::cell::LazyCell::new(|| {
+    let vertices = deferred_debug(|| {
         simplices
             .iter()
             .map(|&key| {
-                let vertices = tds.simplex_vertices(key).unwrap_or_default();
+                let vertices = tds.simplex(key).map(Simplex::vertices);
                 (key, vertices)
             })
             .collect::<Vec<_>>()
     });
     tracing::trace!(target: "delaunay::ridge_link",
         scope, ridge_key, ?ridge_vertices, star_simplices = ?simplices,
-        star_simplex_vertices = ?std::fmt::from_fn(|f| std::fmt::Debug::fmt(&*vertices, f)),
+        star_simplex_vertices = ?vertices,
         ?link_edges,
         star_omitted = star.len() - simplices.len(),
         edges_omitted = edges.len() - link_edges.len(),
@@ -1361,8 +1342,8 @@ fn trace_ridge_link_failure<U, V, const D: usize>(
 /// ```rust
 /// use delaunay::prelude::geometry::*;
 /// use delaunay::prelude::{construction::*, topology::validation::*};
-/// use delaunay::prelude::topology::validation::validate_ridge_links_for_simplices;
 /// use delaunay::prelude::collections::SimplexKeyBuffer;
+/// use delaunay::prelude::triangulation::build_initial_simplex;
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -1373,12 +1354,12 @@ fn trace_ridge_link_failure<U, V, const D: usize>(
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
-/// let tds = delaunay::prelude::triangulation::build_initial_simplex::<(), (), 3>(&vertices)?;
+/// let tds = build_initial_simplex::<(), (), 3>(&vertices)?;
 /// let simplices: SimplexKeyBuffer = tds.simplices().map(|(k, _)| k).collect();
 ///
 /// validate_ridge_links_for_simplices(&tds, simplices.iter().copied())?;
@@ -1389,32 +1370,11 @@ pub fn validate_ridge_links_for_simplices<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     simplices: impl IntoIterator<Item = SimplexKey>,
 ) -> Result<(), ManifoldError> {
-    // Ridge links are only meaningful for D>=2.
-    if D < 2 {
-        return Ok(());
-    }
-
-    // Build ridge -> star map only for ridges touching the specified simplices.
-    let ridge_to_star = build_ridge_star_map_for_simplices(tds, simplices)?;
-
-    for (ridge_key, star) in ridge_to_star {
-        let link_edges =
-            ridge_link_edges_from_star(tds, &star.ridge_vertices, &star.star_simplices)?;
-        if let Err(err) = validate_ridge_link_graph(ridge_key, &link_edges) {
-            #[cfg(debug_assertions)]
-            trace_ridge_link_failure(
-                tds,
-                ridge_key,
-                &star.ridge_vertices,
-                &star.star_simplices,
-                &link_edges,
-                "local",
-            );
-            return Err(err);
-        }
-    }
-
-    Ok(())
+    validate_ridge_stars(
+        tds,
+        build_ridge_star_map_for_simplices(tds, simplices)?,
+        "local",
+    )
 }
 
 /// Validates the vertex-link condition for PL-manifoldness (with boundary).
@@ -1449,9 +1409,7 @@ pub fn validate_ridge_links_for_simplices<U, V, const D: usize>(
 /// use delaunay::prelude::geometry::*;
 /// use delaunay::prelude::{construction::*, topology::validation::*};
 /// use delaunay::prelude::topology::spaces::GlobalTopology;
-/// use delaunay::prelude::topology::validation::{
-///     validate_closed_boundary, validate_vertex_links,
-/// };
+/// use delaunay::prelude::triangulation::build_initial_simplex;
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -1463,12 +1421,12 @@ pub fn validate_ridge_links_for_simplices<U, V, const D: usize>(
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
-/// let tds = delaunay::prelude::triangulation::build_initial_simplex::<(), (), 3>(&vertices)?;
+/// let tds = build_initial_simplex::<(), (), 3>(&vertices)?;
 /// let facet_to_simplices = tds.build_facet_to_simplices_index()?;
 ///
 /// validate_closed_boundary(&facet_to_simplices, GlobalTopology::Euclidean)?;
@@ -1477,13 +1435,6 @@ pub fn validate_ridge_links_for_simplices<U, V, const D: usize>(
 /// # }
 /// ```
 pub fn validate_vertex_links<U, V, const D: usize>(
-    facet_to_simplices: &FacetToSimplicesIndex<'_, U, V, D>,
-    global_topology: GlobalTopology<D>,
-) -> Result<(), ManifoldError> {
-    validate_vertex_links_index(facet_to_simplices, global_topology)
-}
-
-fn validate_vertex_links_index<U, V, const D: usize>(
     facet_to_simplices: &FacetToSimplicesIndex<'_, U, V, D>,
     global_topology: GlobalTopology<D>,
 ) -> Result<(), ManifoldError> {
@@ -1497,8 +1448,7 @@ fn validate_vertex_links_index<U, V, const D: usize>(
         return Ok(());
     }
 
-    let boundary_vertices =
-        build_boundary_vertex_labels_from_index(facet_to_simplices, global_topology)?;
+    let boundary_vertices = boundary_labels_from_index(facet_to_simplices, global_topology)?;
 
     for (vertex_key, _vertex) in tds.vertices() {
         let interior_vertex = !boundary_vertices.contains_key(vertex_key);
@@ -1514,11 +1464,11 @@ fn validate_vertex_links_index<U, V, const D: usize>(
 }
 
 /// Validates vertex links from a validated facet-degree map.
-pub(crate) fn validate_vertex_links_from_validated_facet_map<U, V, const D: usize>(
+pub(crate) fn validate_vertex_links_from_facets<U, V, const D: usize>(
     facet_to_simplices: ValidatedFacetDegreeMap<'_, U, V, D>,
     global_topology: GlobalTopology<D>,
 ) -> Result<(), ManifoldError> {
-    validate_vertex_links_from_validated_facet_map_with_evidence(
+    validate_vertex_links_with_evidence(
         facet_to_simplices,
         global_topology,
         HighDimensionalLinkEvidence::Unproven,
@@ -1526,7 +1476,7 @@ pub(crate) fn validate_vertex_links_from_validated_facet_map<U, V, const D: usiz
 }
 
 /// Validates vertex links while consuming owner-held construction evidence.
-pub(crate) fn validate_vertex_links_from_validated_facet_map_with_evidence<U, V, const D: usize>(
+pub(crate) fn validate_vertex_links_with_evidence<U, V, const D: usize>(
     facet_to_simplices: ValidatedFacetDegreeMap<'_, U, V, D>,
     global_topology: GlobalTopology<D>,
     evidence: HighDimensionalLinkEvidence,
@@ -1541,8 +1491,7 @@ pub(crate) fn validate_vertex_links_from_validated_facet_map_with_evidence<U, V,
         return Ok(());
     }
 
-    let boundary_vertices =
-        build_boundary_vertex_labels_from_validated_facet_map(facet_to_simplices, global_topology)?;
+    let boundary_vertices = boundary_labels_from_facets(facet_to_simplices, global_topology)?;
 
     for (vertex_key, _vertex) in tds.vertices() {
         let interior_vertex = !boundary_vertices.contains_key(vertex_key);
@@ -1552,7 +1501,7 @@ pub(crate) fn validate_vertex_links_from_validated_facet_map_with_evidence<U, V,
     Ok(())
 }
 
-fn build_boundary_vertex_labels_from_validated_facet_map<U, V, const D: usize>(
+fn boundary_labels_from_facets<U, V, const D: usize>(
     facet_to_simplices: ValidatedFacetDegreeMap<'_, U, V, D>,
     global_topology: GlobalTopology<D>,
 ) -> Result<VertexSecondaryMap<()>, ManifoldError> {
@@ -1579,7 +1528,7 @@ fn build_boundary_vertex_labels_from_validated_facet_map<U, V, const D: usize>(
     Ok(boundary_vertices)
 }
 
-fn build_boundary_vertex_labels_from_index<U, V, const D: usize>(
+fn boundary_labels_from_index<U, V, const D: usize>(
     facet_to_simplices: &FacetToSimplicesIndex<'_, U, V, D>,
     global_topology: GlobalTopology<D>,
 ) -> Result<VertexSecondaryMap<()>, ManifoldError> {
@@ -1682,8 +1631,6 @@ fn validate_vertex_link_d2(
     vertex_key: VertexKey,
     interior_vertex: bool,
     link_simplices: &LinkSimplexBuffer,
-    link_vertex_count: usize,
-    link_simplex_count: usize,
 ) -> Result<(), ManifoldError> {
     // In D=2, the link is a 1-manifold.
     //
@@ -1692,9 +1639,10 @@ fn validate_vertex_link_d2(
     // - Boundary vertex:  Lk(v) is a path (I)             ⇒ degree-1 vertices = 2.
     let boundary_facet_count = 0; // not used for 1D links
 
-    let Some((connected, max_degree, degree_one_vertices, _vertex_count)) =
-        link_1d_graph_stats(link_simplices)
-    else {
+    let graph = LinkGraph::from_simplices(link_simplices);
+    let link_vertex_count = graph.vertex_count;
+    let link_simplex_count = link_simplices.len();
+    if link_simplex_count == 0 || link_simplices.iter().any(|edge| edge.len() != 2) {
         return Err(ManifoldError::VertexLinkNotManifold {
             vertex_key,
             link_vertex_count,
@@ -1704,8 +1652,14 @@ fn validate_vertex_link_d2(
             connected: false,
             interior_vertex,
         });
-    };
+    }
 
+    let LinkGraph {
+        connected,
+        max_degree,
+        degree_one_vertices,
+        ..
+    } = graph;
     let expected_degree_one_vertices = if interior_vertex { 0 } else { 2 };
     let ok_1d = connected && max_degree <= 2 && degree_one_vertices == expected_degree_one_vertices;
 
@@ -1752,31 +1706,15 @@ fn validate_single_vertex_link<U, V, const D: usize>(
         return validate_vertex_link_d1(vertex_key, interior_vertex, &link_simplices);
     }
 
-    let mut link_vertex_set: FastHashSet<LiftedVertexId> =
-        fast_hash_set_with_capacity(link_simplices.len().saturating_mul(D).max(1));
-
-    for simplex in &link_simplices {
-        for vk in simplex {
-            link_vertex_set.insert(vk.clone());
-        }
-    }
-
-    let link_simplex_count = link_simplices.len();
-    let link_vertex_count = link_vertex_set.len();
-
-    // D=2: the link is a 1-manifold.
     if D == 2 {
-        return validate_vertex_link_d2(
-            vertex_key,
-            interior_vertex,
-            &link_simplices,
-            link_vertex_count,
-            link_simplex_count,
-        );
+        return validate_vertex_link_d2(vertex_key, interior_vertex, &link_simplices);
     }
 
-    // Connectivity + max-degree in the link 1-skeleton.
-    let (connected, max_degree) = link_1_skeleton_connectivity_and_max_degree(&link_simplices);
+    let graph = LinkGraph::from_simplices(&link_simplices);
+    let link_simplex_count = link_simplices.len();
+    let link_vertex_count = graph.vertex_count;
+    let connected = graph.connected;
+    let max_degree = graph.max_degree;
 
     // D>=3: validate the (D-1)-dimensional link via facet degrees and boundary closure.
     let (boundary_facet_count, link_is_manifold) =
@@ -1806,18 +1744,8 @@ fn validate_single_vertex_link<U, V, const D: usize>(
     // directly recognizable; every larger complex requires proof from a
     // construction that preserves the link type.
     let link_topology_ok = if D == 3 {
-        let (chi, boundary_components) = if link_simplices_are_base(&link_simplices) {
-            let bare_simplices = bare_link_simplices(&link_simplices);
-            (
-                triangulated_surface_euler_characteristic(&bare_simplices),
-                triangulated_surface_boundary_component_count(&bare_simplices),
-            )
-        } else {
-            (
-                triangulated_surface_euler_characteristic_for_link(&link_simplices),
-                triangulated_surface_boundary_component_count_for_link(&link_simplices),
-            )
-        };
+        let chi = graph.surface_euler_characteristic(link_simplex_count);
+        let boundary_components = graph.surface_boundary_component_count();
         if interior_vertex {
             chi == 2 && boundary_components == 0
         } else {
@@ -1849,417 +1777,81 @@ fn validate_single_vertex_link<U, V, const D: usize>(
     }
 }
 
-fn link_1_skeleton_connectivity_and_max_degree(
-    link_simplices: &LinkSimplexBuffer,
-) -> (bool, usize) {
-    // Build adjacency from the 1-skeleton of the link.
-    let mut unique_edges: FastHashSet<(LiftedVertexId, LiftedVertexId)> =
-        fast_hash_set_with_capacity(link_simplices.len().max(1));
-    let mut adjacency: FastHashMap<LiftedVertexId, LiftedVertexBuffer> =
-        fast_hash_map_with_capacity(link_simplices.len().saturating_mul(2).max(1));
+type LinkFace<'a> = SmallBuffer<&'a LiftedVertexId, 8>;
 
-    for simplex in link_simplices {
-        // Add all edges in the simplex.
-        for i in 0..simplex.len() {
-            for j in (i + 1)..simplex.len() {
-                let edge = ordered_lifted_edge(&simplex[i], &simplex[j]);
-                if !unique_edges.insert(edge.clone()) {
-                    continue;
-                }
-                let (a, b) = edge;
-                adjacency.entry(a.clone()).or_default().push(b.clone());
-                adjacency.entry(b).or_default().push(a);
-            }
-        }
-
-        // Ensure isolated vertices are present in adjacency.
-        for vk in simplex {
-            adjacency.entry(vk.clone()).or_default();
-        }
+/// Each face of a sorted simplex inherits the same canonical order. Keep the
+/// complete anchored identities as keys so equality includes all offsets.
+fn count_link_faces<'a>(
+    vertices: &[&'a LiftedVertexId],
+    counts: &mut FastHashMap<LinkFace<'a>, usize>,
+) {
+    for omit in 0..vertices.len() {
+        let mut face = LinkFace::with_capacity(vertices.len() - 1);
+        face.extend(&vertices[..omit]);
+        face.extend(&vertices[omit + 1..]);
+        *counts.entry(face).or_default() += 1;
     }
-
-    let mut max_degree = 0usize;
-    for neighbors in adjacency.values() {
-        max_degree = max_degree.max(neighbors.len());
-    }
-
-    // Connectivity check.
-    let connected = match adjacency.iter().next() {
-        None => true,
-        Some((start, _)) => {
-            let mut visited: FastHashSet<LiftedVertexId> =
-                fast_hash_set_with_capacity(adjacency.len().max(1));
-            let mut stack: LiftedVertexBuffer =
-                LiftedVertexBuffer::with_capacity(adjacency.len().max(1));
-            stack.push(start.clone());
-
-            while let Some(v) = stack.pop() {
-                if !visited.insert(v.clone()) {
-                    continue;
-                }
-                let Some(neigh) = adjacency.get(&v) else {
-                    continue;
-                };
-                for n in neigh {
-                    if !visited.contains(n) {
-                        stack.push(n.clone());
-                    }
-                }
-            }
-
-            visited.len() == adjacency.len()
-        }
-    };
-
-    (connected, max_degree)
-}
-
-fn link_1d_graph_stats(link_simplices: &LinkSimplexBuffer) -> Option<(bool, usize, usize, usize)> {
-    // In D=2, link simplices are edges (2 vertices). Build an undirected graph and compute:
-    // - connectivity
-    // - max degree
-    // - number of degree-1 vertices
-    // - vertex count
-    let mut unique_edges: FastHashSet<(LiftedVertexId, LiftedVertexId)> =
-        fast_hash_set_with_capacity(link_simplices.len().max(1));
-    let mut adjacency: FastHashMap<LiftedVertexId, SmallBuffer<LiftedVertexId, 2>> =
-        fast_hash_map_with_capacity(link_simplices.len().saturating_mul(2).max(1));
-
-    for e in link_simplices {
-        if e.len() != 2 {
-            return None;
-        }
-        let edge = ordered_lifted_edge(&e[0], &e[1]);
-        if !unique_edges.insert(edge.clone()) {
-            continue;
-        }
-        let (a, b) = edge;
-        adjacency.entry(a.clone()).or_default().push(b.clone());
-        adjacency.entry(b).or_default().push(a);
-    }
-
-    let vertex_count = adjacency.len();
-    if vertex_count == 0 {
-        return None;
-    }
-
-    let mut max_degree = 0usize;
-    let mut degree_one_vertices = 0usize;
-    for neighbors in adjacency.values() {
-        max_degree = max_degree.max(neighbors.len());
-        if neighbors.len() == 1 {
-            degree_one_vertices += 1;
-        }
-    }
-
-    // Connectivity.
-    let connected = match adjacency.iter().next() {
-        None => true,
-        Some((start, _)) => {
-            let mut visited: FastHashSet<LiftedVertexId> =
-                fast_hash_set_with_capacity(vertex_count);
-            let mut stack: LiftedVertexBuffer = LiftedVertexBuffer::with_capacity(vertex_count);
-            stack.push(start.clone());
-
-            while let Some(v) = stack.pop() {
-                if !visited.insert(v.clone()) {
-                    continue;
-                }
-                let Some(neigh) = adjacency.get(&v) else {
-                    continue;
-                };
-                for n in neigh {
-                    if !visited.contains(n) {
-                        stack.push(n.clone());
-                    }
-                }
-            }
-
-            visited.len() == vertex_count
-        }
-    };
-
-    Some((connected, max_degree, degree_one_vertices, vertex_count))
 }
 
 fn validate_link_facets_and_boundary<const D: usize>(
     link_simplices: &LinkSimplexBuffer,
     interior_vertex: bool,
 ) -> (usize, bool) {
-    // For a vertex link in D>=3, the link dimension is (D-1) >= 2.
-    // Validate that every (D-2)-facet has degree 1 or 2 (manifold-with-boundary), and
-    // that the boundary (if present) has empty boundary (∂² = ∅).
-
-    #[derive(Clone, Debug)]
-    struct FacetInfo {
-        vertices: LiftedVertexBuffer,
-        count: usize,
-    }
-
-    let mut facet_map: FastHashMap<u64, FacetInfo> =
-        fast_hash_map_with_capacity(link_simplices.len().saturating_mul(D).max(1));
-
-    let mut facet_vertices: LiftedVertexBuffer =
-        LiftedVertexBuffer::with_capacity(D.saturating_sub(1));
-
+    // For D >= 3 each link facet must have degree one or two.
+    let mut facets = fast_hash_map_with_capacity(link_simplices.len().saturating_mul(D));
     for simplex in link_simplices {
         if simplex.len() != D {
             return (0, false);
         }
-
-        for omit in 0..simplex.len() {
-            facet_vertices.clear();
-            for (j, vk) in simplex.iter().enumerate() {
-                if j == omit {
-                    continue;
-                }
-                facet_vertices.push(vk.clone());
-            }
-
-            if facet_vertices.len() != D.saturating_sub(1) {
-                return (0, false);
-            }
-
-            let key = anchored_lifted_simplex_key(&facet_vertices);
-            let entry = facet_map.entry(key).or_insert_with(|| FacetInfo {
-                vertices: facet_vertices.clone(),
-                count: 0,
-            });
-            entry.count += 1;
-        }
+        let mut vertices: LinkFace<'_> = simplex.iter().collect();
+        vertices.sort_unstable();
+        count_link_faces(&vertices, &mut facets);
     }
 
-    let mut boundary_facet_count = 0usize;
-    for info in facet_map.values() {
-        match info.count {
+    let mut boundary_facet_count = 0_usize;
+    let mut valid_degrees = true;
+    for &degree in facets.values() {
+        match degree {
             1 => boundary_facet_count += 1,
             2 => {}
-            _ => return (boundary_facet_count, false),
+            _ => valid_degrees = false,
         }
     }
-
-    // Interior vertex => link must be closed (no boundary facets).
-    if interior_vertex && boundary_facet_count != 0 {
+    if !valid_degrees || (interior_vertex && boundary_facet_count != 0) {
         return (boundary_facet_count, false);
     }
 
-    // If boundary exists in the link, validate that boundary is closed: every (D-3)-ridge
-    // on the boundary is incident to exactly 2 boundary facets.
+    // The boundary must itself be closed. Every boundary ridge must have
+    // exactly two incident boundary facets.
     if boundary_facet_count > 0 {
-        // Only meaningful when (D-1) >= 2 => D>=3, which is our caller contract.
-        let mut ridge_map: FastHashMap<u64, usize> = fast_hash_map_with_capacity(
-            boundary_facet_count
-                .saturating_mul(D.saturating_sub(1))
-                .max(1),
-        );
-
-        let mut ridge_vertices: LiftedVertexBuffer =
-            LiftedVertexBuffer::with_capacity(D.saturating_sub(2));
-
-        for info in facet_map.values() {
-            if info.count != 1 {
-                continue;
-            }
-
-            let f = &info.vertices;
-            for omit in 0..f.len() {
-                ridge_vertices.clear();
-                for (j, vk) in f.iter().enumerate() {
-                    if j == omit {
-                        continue;
-                    }
-                    ridge_vertices.push(vk.clone());
-                }
-                if ridge_vertices.len() != D.saturating_sub(2) {
-                    return (boundary_facet_count, false);
-                }
-                let ridge_key = anchored_lifted_simplex_key(&ridge_vertices);
-                *ridge_map.entry(ridge_key).or_insert(0) += 1;
+        let mut ridges =
+            fast_hash_map_with_capacity(boundary_facet_count.saturating_mul(D.saturating_sub(1)));
+        for (facet, degree) in facets {
+            if degree == 1 {
+                count_link_faces(&facet, &mut ridges);
             }
         }
-
-        for c in ridge_map.values() {
-            if *c != 2 {
-                return (boundary_facet_count, false);
-            }
+        if ridges.values().any(|&degree| degree != 2) {
+            return (boundary_facet_count, false);
         }
     }
 
     (boundary_facet_count, true)
 }
 
-fn link_simplices_are_base(link_simplices: &LinkSimplexBuffer) -> bool {
-    link_simplices
-        .iter()
-        .flat_map(|simplex| simplex.iter())
-        .all(LiftedVertexId::is_base)
-}
-
-fn bare_link_simplices(link_simplices: &LinkSimplexBuffer) -> SmallBuffer<VertexKeyBuffer, 8> {
-    link_simplices
-        .iter()
-        .map(|simplex| {
-            simplex
-                .iter()
-                .map(|vertex| vertex.vertex_key)
-                .collect::<VertexKeyBuffer>()
-        })
-        .collect()
-}
-
-fn triangulated_surface_euler_characteristic_for_link(link_simplices: &LinkSimplexBuffer) -> i128 {
-    let mut vertices: FastHashSet<LiftedVertexId> =
-        fast_hash_set_with_capacity(link_simplices.len().saturating_mul(3).max(1));
-    let mut edges: FastHashSet<(LiftedVertexId, LiftedVertexId)> =
-        fast_hash_set_with_capacity(link_simplices.len().saturating_mul(3).max(1));
-
-    for simplex in link_simplices {
-        for vertex in simplex {
-            vertices.insert(vertex.clone());
-        }
-        for i in 0..simplex.len() {
-            for j in (i + 1)..simplex.len() {
-                edges.insert(ordered_lifted_edge(&simplex[i], &simplex[j]));
-            }
-        }
-    }
-
-    vertices.len() as i128 - edges.len() as i128 + link_simplices.len() as i128
-}
-
-fn triangulated_surface_boundary_component_count_for_link(
-    link_simplices: &LinkSimplexBuffer,
-) -> usize {
-    let mut edge_counts: FastHashMap<(LiftedVertexId, LiftedVertexId), usize> =
-        fast_hash_map_with_capacity(link_simplices.len().saturating_mul(3).max(1));
-
-    for simplex in link_simplices {
-        if simplex.len() < 2 {
-            continue;
-        }
-        for i in 0..simplex.len() {
-            for j in (i + 1)..simplex.len() {
-                *edge_counts
-                    .entry(ordered_lifted_edge(&simplex[i], &simplex[j]))
-                    .or_insert(0) += 1;
-            }
-        }
-    }
-
-    let mut adjacency: FastHashMap<LiftedVertexId, LiftedVertexBuffer> =
-        fast_hash_map_with_capacity(edge_counts.len().saturating_mul(2));
-    for ((a, b), count) in edge_counts {
-        if count != 1 {
-            continue;
-        }
-        adjacency.entry(a.clone()).or_default().push(b.clone());
-        adjacency.entry(b).or_default().push(a);
-    }
-    if adjacency.is_empty() {
-        return 0;
-    }
-
-    let mut visited: FastHashSet<LiftedVertexId> = fast_hash_set_with_capacity(adjacency.len());
-    let mut components = 0usize;
-    for start in adjacency.keys() {
-        if visited.contains(start) {
-            continue;
-        }
-        components += 1;
-        let mut stack: LiftedVertexBuffer = LiftedVertexBuffer::with_capacity(adjacency.len());
-        stack.push(start.clone());
-        while let Some(vertex) = stack.pop() {
-            if !visited.insert(vertex.clone()) {
-                continue;
-            }
-            let Some(neighbors) = adjacency.get(&vertex) else {
-                continue;
-            };
-            for neighbor in neighbors {
-                if !visited.contains(neighbor) {
-                    stack.push(neighbor.clone());
-                }
-            }
-        }
-    }
-
-    components
-}
-
 fn validate_ridge_link_graph(
     ridge_key: u64,
     link_edges: &[(LiftedVertexId, LiftedVertexId)],
 ) -> Result<(), ManifoldError> {
-    // De-duplicate parallel edges defensively: if the underlying TDS contains duplicate
-    // simplices/edges, the ridge link can contain repeated edges which would otherwise inflate
-    // degrees and edge counts.
-    let mut unique_edges: FastHashSet<(LiftedVertexId, LiftedVertexId)> =
-        fast_hash_set_with_capacity(link_edges.len().max(1));
-
-    // Build adjacency lists for the (simple) link graph.
-    let estimated_link_vertices = link_edges.len().saturating_mul(2).max(1);
-    let mut adjacency: FastHashMap<LiftedVertexId, SmallBuffer<LiftedVertexId, 2>> =
-        fast_hash_map_with_capacity(estimated_link_vertices);
-
-    let mut max_degree = 0usize;
-    let mut link_edge_count = 0usize;
-
-    for (a, b) in link_edges {
-        let edge = ordered_lifted_edge(a, b);
-        if !unique_edges.insert(edge.clone()) {
-            continue;
-        }
-        link_edge_count += 1;
-
-        let (a, b) = edge;
-
-        let a_neighbors = adjacency.entry(a.clone()).or_default();
-        a_neighbors.push(b.clone());
-        max_degree = max_degree.max(a_neighbors.len());
-
-        let b_neighbors = adjacency.entry(b).or_default();
-        b_neighbors.push(a);
-        max_degree = max_degree.max(b_neighbors.len());
-    }
-
-    let link_vertex_count = adjacency.len();
-
-    let degree_one_vertices = adjacency.values().filter(|n| n.len() == 1).count();
-
-    // Connectivity check: traverse the link graph.
-    let connected = match adjacency.iter().next() {
-        None => true,
-        Some((start, _)) => {
-            let mut visited: FastHashSet<LiftedVertexId> =
-                fast_hash_set_with_capacity(link_vertex_count);
-            let mut stack: LiftedVertexBuffer =
-                LiftedVertexBuffer::with_capacity(link_vertex_count);
-            stack.push(start.clone());
-
-            while let Some(v) = stack.pop() {
-                if !visited.insert(v.clone()) {
-                    continue;
-                }
-
-                let Some(neighbors) = adjacency.get(&v) else {
-                    continue;
-                };
-
-                for n in neighbors {
-                    if !visited.contains(n) {
-                        stack.push(n.clone());
-                    }
-                }
-            }
-
-            visited.len() == link_vertex_count
-        }
-    };
-
-    // A 1-manifold graph is a connected union of cycles and paths.
-    // For a connected graph with max degree <=2, that reduces to:
-    // - degree_one_vertices == 0  => cycle
-    // - degree_one_vertices == 2  => path
+    let graph = LinkGraph::from_edges(link_edges);
+    let link_vertex_count = graph.vertex_count;
+    let link_edge_count = graph.edge_count();
+    let LinkGraph {
+        connected,
+        max_degree,
+        degree_one_vertices,
+        ..
+    } = graph;
     let ok = connected && max_degree <= 2 && (degree_one_vertices == 0 || degree_one_vertices == 2);
 
     if ok {
@@ -2279,14 +1871,28 @@ fn validate_ridge_link_graph(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vertex;
-    use std::{assert_matches, iter};
+    #[cfg(feature = "count-allocations")]
+    use crate::core::util::measure_with_result;
 
-    use crate::core::facet::{FacetError, FacetView};
+    use crate::core::facet::FacetView;
     use crate::core::simplex::Simplex;
+    use crate::core::test_support::{
+        build_wedge_two_s2_complexes_share_vertex_tds, tds_with_square_vertices,
+        tds_with_triangle_vertices, triangle_tds,
+    };
+    #[cfg(debug_assertions)]
+    use crate::tests::{capture_filtered_trace, capture_trace};
     use crate::topology::traits::topological_space::ToroidalConstructionMode;
+    use crate::triangulation::construction::build_initial_simplex;
+    use crate::vertex;
 
     use slotmap::KeyData;
+    #[cfg(debug_assertions)]
+    use tracing::Level;
+    #[cfg(debug_assertions)]
+    use tracing_subscriber::filter::filter_fn;
+
+    use std::{assert_matches, iter};
 
     fn vk(id: u64) -> VertexKey {
         VertexKey::from(KeyData::from_ffi(id))
@@ -2306,16 +1912,7 @@ mod tests {
     }
 
     fn build_single_triangle_tds(periodic_self_neighbor: bool) -> (Tds<(), (), 2>, SimplexKey) {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [v0, v1, v2]) = tds_with_triangle_vertices();
 
         let mut simplex = Simplex::try_new(vec![v0, v1, v2]).unwrap();
         if periodic_self_neighbor {
@@ -2345,20 +1942,7 @@ mod tests {
 
     fn build_closed_surface_s2_tds_2d() -> (Tds<(), (), 2>, [VertexKey; 4]) {
         // Closed 2D simplicial complex (topologically S²): boundary of a tetrahedron.
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-        let v3 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [v0, v1, v2, v3]) = tds_with_square_vertices();
 
         for tri in [[v0, v1, v2], [v0, v1, v3], [v0, v2, v3], [v1, v2, v3]] {
             tds.insert_simplex_with_mapping(
@@ -2427,8 +2011,7 @@ mod tests {
             vertex!([0.0, 0.0, 1.0]).unwrap(),
         ];
 
-        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices)
-            .unwrap();
+        let tds = build_initial_simplex::<(), (), 3>(&vertices).unwrap();
         let facet_to_simplices = tds.build_facet_to_simplices_map().unwrap();
 
         assert!(ValidatedFacetDegreeMap::try_from_facet_map(&tds, &facet_to_simplices).is_ok());
@@ -2538,17 +2121,62 @@ mod tests {
             vertex!([0.0, 0.0, 1.0]).unwrap(),
         ];
 
-        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices)
-            .unwrap();
+        let tds = build_initial_simplex::<(), (), 3>(&vertices).unwrap();
         let facet_to_simplices = tds.build_facet_to_simplices_map().unwrap();
         let facet_to_simplices = validated_facet_map(&tds, &facet_to_simplices);
 
         assert!(
-            validate_closed_boundary_from_validated_facet_map(
-                facet_to_simplices,
-                GlobalTopology::Euclidean
-            )
-            .is_ok()
+            validate_closed_boundary_from_facets(facet_to_simplices, GlobalTopology::Euclidean)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn local_facet_stars_cannot_certify_the_whole_surface() {
+        let (tds, _) = build_closed_surface_s2_tds_2d();
+        let touched = [tds.simplex_keys().next().unwrap()];
+        let local = build_local_facet_star_map(&tds, &touched).unwrap();
+        assert_eq!(local.len(), 3);
+        assert!(local.values().all(|sides| sides.len() == 2));
+        validate_local_pseudomanifold(&tds, GlobalTopology::Spherical, &touched).unwrap();
+        assert_incomplete_facet_map(&tds, &local, 12, 6);
+    }
+
+    #[test]
+    fn validated_facet_map_rejects_an_omitted_facet() {
+        let (tds, simplex_key) = build_single_triangle_tds(false);
+        let mut facets = tds.build_facet_to_simplices_map().unwrap();
+        let key = facet_key_for_simplex_facet(&tds, simplex_key, 0);
+        facets.remove(&key).unwrap();
+
+        assert_incomplete_facet_map(&tds, &facets, 3, 2);
+    }
+
+    #[test]
+    fn validated_facet_map_rejects_an_omitted_side() {
+        let (tds, _) = build_closed_surface_s2_tds_2d();
+        let mut facets = tds.build_facet_to_simplices_map().unwrap();
+        let sides = facets.values_mut().next().unwrap();
+        assert_eq!(sides.len(), 2);
+        let _ = sides.pop().unwrap();
+
+        assert_incomplete_facet_map(&tds, &facets, 12, 11);
+    }
+
+    fn assert_incomplete_facet_map(
+        tds: &Tds<(), (), 2>,
+        facets: &FacetToSimplicesMap,
+        expected: usize,
+        found: usize,
+    ) {
+        let error = ValidatedFacetDegreeMap::try_from_facet_map(tds, facets).unwrap_err();
+        assert_eq!(
+            error,
+            ManifoldError::Tds {
+                source: TdsError::FacetError {
+                    source: FacetError::FacetIncidenceCountMismatch { expected, found },
+                },
+            }
         );
     }
 
@@ -2561,8 +2189,7 @@ mod tests {
             vertex!([0.0, 0.0, 1.0]).unwrap(),
         ];
 
-        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices)
-            .unwrap();
+        let tds = build_initial_simplex::<(), (), 3>(&vertices).unwrap();
         let simplex_key = tds.simplices().next().unwrap().0;
 
         // Synthesize an invalid boundary facet handle: facet indices must be < D+1.
@@ -2670,7 +2297,7 @@ mod tests {
         link_simplices.push(simplex(&[b, c]));
         link_simplices.push(simplex(&[c, a]));
 
-        validate_vertex_link_d2(vertex_key, true, &link_simplices, 3, 3).unwrap();
+        validate_vertex_link_d2(vertex_key, true, &link_simplices).unwrap();
     }
 
     #[test]
@@ -2684,7 +2311,7 @@ mod tests {
         link_simplices.push(simplex(&[a, b]));
         link_simplices.push(simplex(&[b, c]));
 
-        validate_vertex_link_d2(vertex_key, false, &link_simplices, 3, 2).unwrap();
+        validate_vertex_link_d2(vertex_key, false, &link_simplices).unwrap();
     }
 
     #[test]
@@ -2698,7 +2325,7 @@ mod tests {
         link_simplices.push(simplex(&[a, b]));
         link_simplices.push(simplex(&[b, c]));
 
-        match validate_vertex_link_d2(vertex_key, true, &link_simplices, 3, 2) {
+        match validate_vertex_link_d2(vertex_key, true, &link_simplices) {
             Err(ManifoldError::VertexLinkNotManifold {
                 vertex_key: got,
                 link_vertex_count,
@@ -2733,7 +2360,7 @@ mod tests {
         link_simplices.push(simplex(&[c, a]));
 
         assert_matches!(
-            validate_vertex_link_d2(vertex_key, false, &link_simplices, 3, 3),
+            validate_vertex_link_d2(vertex_key, false, &link_simplices),
             Err(ManifoldError::VertexLinkNotManifold { .. })
         );
     }
@@ -2746,7 +2373,7 @@ mod tests {
         link_simplices.push(simplex(&[vk(1)]));
 
         assert_matches!(
-            validate_vertex_link_d2(vertex_key, true, &link_simplices, 1, 1),
+            validate_vertex_link_d2(vertex_key, true, &link_simplices),
             Err(ManifoldError::VertexLinkNotManifold { .. })
         );
     }
@@ -2800,22 +2427,7 @@ mod tests {
 
     #[test]
     fn test_validate_single_vertex_link_d2_accepts_boundary_vertex_in_single_triangle() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-
-        tds.insert_simplex_with_mapping(
-            Simplex::try_new_with_data(vec![v0, v1, v2], None).unwrap(),
-        )
-        .unwrap();
+        let (tds, [v0, _, _], _) = triangle_tds();
 
         validate_single_vertex_link(&tds, v0, false, HighDimensionalLinkEvidence::Unproven)
             .unwrap();
@@ -2876,17 +2488,11 @@ mod tests {
         let facet_to_simplices = validated_facet_map(&tds, &facet_to_simplices);
 
         // Sanity: pseudomanifold-with-boundary checks pass.
-        validate_closed_boundary_from_validated_facet_map(
-            facet_to_simplices,
-            GlobalTopology::Euclidean,
-        )
-        .unwrap();
+        validate_closed_boundary_from_facets(facet_to_simplices, GlobalTopology::Euclidean)
+            .unwrap();
 
-        let boundary_vertices = build_boundary_vertex_labels_from_validated_facet_map(
-            facet_to_simplices,
-            GlobalTopology::Euclidean,
-        )
-        .unwrap();
+        let boundary_vertices =
+            boundary_labels_from_facets(facet_to_simplices, GlobalTopology::Euclidean).unwrap();
         for boundary_vertex in [va, vb, vc, vd] {
             assert!(boundary_vertices.contains_key(boundary_vertex));
         }
@@ -2895,11 +2501,14 @@ mod tests {
         // Boundary vertex link is a path (two degree-1 vertices).
         let star_a = simplex_star_simplices(&tds, &[va]).unwrap();
         let link_a = simplex_link_simplices_from_star(&tds, &[va], &star_a).unwrap();
-        let Some((connected, max_degree, degree_one_vertices, vertex_count)) =
-            link_1d_graph_stats(&link_a)
-        else {
-            panic!("Expected 1D link stats for boundary vertex");
-        };
+        assert!(link_a.iter().all(|edge| edge.len() == 2));
+        let LinkGraph {
+            connected,
+            max_degree,
+            degree_one_vertices,
+            vertex_count,
+            ..
+        } = LinkGraph::from_simplices(&link_a);
         assert!(connected);
         assert_eq!(max_degree, 2);
         assert_eq!(degree_one_vertices, 2);
@@ -2908,22 +2517,21 @@ mod tests {
         // Interior vertex link is a cycle (no degree-1 vertices).
         let star_o = simplex_star_simplices(&tds, &[center]).unwrap();
         let link_o = simplex_link_simplices_from_star(&tds, &[center], &star_o).unwrap();
-        let Some((connected, max_degree, degree_one_vertices, vertex_count)) =
-            link_1d_graph_stats(&link_o)
-        else {
-            panic!("Expected 1D link stats for interior vertex");
-        };
+        assert!(link_o.iter().all(|edge| edge.len() == 2));
+        let LinkGraph {
+            connected,
+            max_degree,
+            degree_one_vertices,
+            vertex_count,
+            ..
+        } = LinkGraph::from_simplices(&link_o);
         assert!(connected);
         assert_eq!(max_degree, 2);
         assert_eq!(degree_one_vertices, 0);
         assert_eq!(vertex_count, 4);
 
         // Full vertex-link validation should succeed.
-        validate_vertex_links_from_validated_facet_map(
-            facet_to_simplices,
-            GlobalTopology::Euclidean,
-        )
-        .unwrap();
+        validate_vertex_links_from_facets(facet_to_simplices, GlobalTopology::Euclidean).unwrap();
 
         // And misclassifications should be rejected (guards the interior/boundary distinction).
         assert_matches!(
@@ -2940,18 +2548,14 @@ mod tests {
     fn test_validate_closed_boundary_noop_for_d_lt_2() {
         let vertices = vec![vertex!([0.0]).unwrap(), vertex!([1.0]).unwrap()];
 
-        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 1>(&vertices)
-            .unwrap();
+        let tds = build_initial_simplex::<(), (), 1>(&vertices).unwrap();
         let facet_to_simplices = tds.build_facet_to_simplices_map().unwrap();
         let facet_to_simplices = validated_facet_map(&tds, &facet_to_simplices);
 
         // Codimension-2 boundary manifoldness is only meaningful for D>=2.
         assert!(
-            validate_closed_boundary_from_validated_facet_map(
-                facet_to_simplices,
-                GlobalTopology::Euclidean
-            )
-            .is_ok()
+            validate_closed_boundary_from_facets(facet_to_simplices, GlobalTopology::Euclidean)
+                .is_ok()
         );
     }
 
@@ -2968,7 +2572,7 @@ mod tests {
         );
 
         assert!(
-            validate_closed_boundary_from_validated_facet_map(
+            validate_closed_boundary_from_facets(
                 validated_facet_map(&tds, &facet_to_simplices),
                 GlobalTopology::Euclidean
             )
@@ -2983,11 +2587,8 @@ mod tests {
         // Sanity: pseudomanifold checks pass.
         let facet_to_simplices = tds.build_facet_to_simplices_map().unwrap();
         let facet_to_simplices = validated_facet_map(&tds, &facet_to_simplices);
-        validate_closed_boundary_from_validated_facet_map(
-            facet_to_simplices,
-            GlobalTopology::Euclidean,
-        )
-        .unwrap();
+        validate_closed_boundary_from_facets(facet_to_simplices, GlobalTopology::Euclidean)
+            .unwrap();
 
         assert!(validate_ridge_links(&tds).is_ok());
     }
@@ -3025,10 +2626,9 @@ mod tests {
         assert_eq!(link.len(), 6);
         let vertices: FastHashSet<_> = link.iter().flatten().cloned().collect();
         assert_eq!(vertices.len(), 6);
-        assert_eq!(
-            link_1_skeleton_connectivity_and_max_degree(&link),
-            (true, 2)
-        );
+        let graph = LinkGraph::from_simplices(&link);
+        assert!(graph.connected);
+        assert_eq!(graph.max_degree, 2);
         validate_vertex_links(
             &tds.build_facet_to_simplices_index().unwrap(),
             GlobalTopology::try_toroidal([1.0; 2], ToroidalConstructionMode::PeriodicImagePoint)
@@ -3045,11 +2645,9 @@ mod tests {
         assert_eq!(link.len(), 24);
         let vertices: FastHashSet<_> = link.iter().flatten().cloned().collect();
         assert_eq!(vertices.len(), 14);
-        assert_eq!(triangulated_surface_euler_characteristic_for_link(&link), 2);
-        assert_eq!(
-            triangulated_surface_boundary_component_count_for_link(&link),
-            0
-        );
+        let graph = LinkGraph::from_simplices(&link);
+        assert_eq!(graph.surface_euler_characteristic(link.len()), 2);
+        assert_eq!(graph.surface_boundary_component_count(), 0);
         validate_vertex_links(
             &tds.build_facet_to_simplices_index().unwrap(),
             GlobalTopology::try_toroidal([1.0; 3], ToroidalConstructionMode::PeriodicImagePoint)
@@ -3080,17 +2678,7 @@ mod tests {
         // Defensive: a simplex vertex that exists in the TDS but is not part of a star simplex should
         // trigger a link-size mismatch (this should not happen when star simplices are produced by
         // `simplex_star_simplices`, but is a robustness check for corrupted inputs).
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [v0, v1, v2]) = tds_with_triangle_vertices();
         let v3 = tds
             .insert_vertex_with_mapping(vertex!([10.0, 10.0]).unwrap())
             .unwrap();
@@ -3117,6 +2705,77 @@ mod tests {
     }
 
     #[test]
+    fn ridge_graph_preserves_lifted_identity_and_failure_counts() {
+        let image = |offset| lifted_vertex_id(vk(1), [offset; 9]);
+        let edges = [
+            (image(1), image(2)),
+            (image(2), image(1)),
+            (image(3), image(4)),
+        ];
+        assert_matches!(
+            validate_ridge_link_graph(13, &edges),
+            Err(ManifoldError::RidgeLinkNotManifold {
+                ridge_key: 13,
+                link_vertex_count: 4,
+                link_edge_count: 2,
+                max_degree: 1,
+                degree_one_vertices: 4,
+                connected: false,
+            })
+        );
+    }
+
+    #[cfg(feature = "count-allocations")]
+    #[test]
+    fn ridge_graph_borrows_lifted_offsets() {
+        // Beyond the inline capacity, each endpoint clone would allocate.
+        let image = |offset| lifted_vertex_id(vk(1), [offset; 9]);
+        let edges = [
+            (image(1), image(2)),
+            (image(2), image(3)),
+            (image(3), image(1)),
+        ];
+        let (result, info) = measure_with_result(|| validate_ridge_link_graph(7, &edges));
+        result.unwrap();
+        assert!(info.count_total <= 2, "{info:?}");
+    }
+
+    #[test]
+    fn overfull_link_facet_reports_all_boundary_facets() {
+        // The shared edge occurs three times. All six other edges are exposed.
+        let link: LinkSimplexBuffer = [3, 4, 5]
+            .map(|other| simplex(&[vk(1), vk(2), vk(other)]))
+            .into_iter()
+            .collect();
+        assert_eq!(
+            validate_link_facets_and_boundary::<3>(&link, false),
+            (6, false)
+        );
+    }
+
+    #[cfg(feature = "count-allocations")]
+    #[test]
+    fn vertex_link_facets_borrow_lifted_offsets() {
+        // Two triangles meeting along a reversed edge, with four distinct
+        // lifts of one vertex. Cloning any of the nine-axis offsets allocates.
+        let image = |offset| lifted_vertex_id(vk(1), [offset; 9]);
+        let link: LinkSimplexBuffer = [[1, 2, 3], [3, 2, 4]]
+            .map(|face| face.map(image).into_iter().collect())
+            .into_iter()
+            .collect();
+        let (key, key_info) = measure_with_result(|| anchored_lifted_simplex_key(&link[0]));
+        assert_eq!(
+            key,
+            anchored_lifted_simplex_key(&[image(3), image(2), image(1)])
+        );
+        assert_eq!(key_info.count_total, 0, "{key_info:?}");
+        let (result, info) =
+            measure_with_result(|| validate_link_facets_and_boundary::<3>(&link, false));
+        assert_eq!(result, (4, true));
+        assert!(info.count_total <= 2, "{info:?}");
+    }
+
+    #[test]
     fn test_validate_ridge_link_graph_deduplicates_parallel_edges() {
         // Triangle cycle a-b-c-a, but with a duplicated edge.
         let a = VertexKey::from(KeyData::from_ffi(1));
@@ -3136,23 +2795,7 @@ mod tests {
     fn test_validate_ridge_links_errors_on_corrupted_simplex_with_duplicate_vertices() {
         // This is a defensive robustness test: a corrupted simplex with duplicate vertices can
         // produce a malformed ridge link (wrong number of link vertices).
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-
-        let simplex_key = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v1, v2], None).unwrap(),
-            )
-            .unwrap();
+        let (mut tds, [v0, _, _], simplex_key) = triangle_tds();
 
         // Corrupt the simplex in-place: keep length == D+1 but introduce a duplicate vertex.
         {
@@ -3188,10 +2831,7 @@ mod tests {
             build_non_manifold_boundary_ridge_tds_3d();
         let facet_to_simplices = tds.build_facet_to_simplices_map().unwrap();
         let facet_to_simplices = validated_facet_map(&tds, &facet_to_simplices);
-        match validate_closed_boundary_from_validated_facet_map(
-            facet_to_simplices,
-            GlobalTopology::Euclidean,
-        ) {
+        match validate_closed_boundary_from_facets(facet_to_simplices, GlobalTopology::Euclidean) {
             Err(ManifoldError::BoundaryRidgeMultiplicity {
                 ridge_key,
                 boundary_facet_count,
@@ -3207,11 +2847,7 @@ mod tests {
     fn test_validate_local_pseudomanifold_for_simplices_errors_on_non_manifold_boundary_ridge() {
         let (tds, touched_simplex, expected_ridge_key) = build_non_manifold_boundary_ridge_tds_3d();
 
-        match validate_local_pseudomanifold_for_simplices(
-            &tds,
-            GlobalTopology::Euclidean,
-            &[touched_simplex],
-        ) {
+        match validate_local_pseudomanifold(&tds, GlobalTopology::Euclidean, &[touched_simplex]) {
             Err(ManifoldError::BoundaryRidgeMultiplicity {
                 ridge_key,
                 boundary_facet_count,
@@ -3231,17 +2867,11 @@ mod tests {
             vertex!([0.0, 1.0, 0.0]).unwrap(),
             vertex!([0.0, 0.0, 1.0]).unwrap(),
         ];
-        let mut tds =
-            crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices)
-                .unwrap();
+        let mut tds = build_initial_simplex::<(), (), 3>(&vertices).unwrap();
         let simplex_key = tds.simplex_keys().next().unwrap();
         assert_eq!(tds.remove_simplices_by_keys(&[simplex_key]).unwrap(), 1);
 
-        match validate_local_pseudomanifold_for_simplices(
-            &tds,
-            GlobalTopology::Euclidean,
-            &[simplex_key],
-        ) {
+        match validate_local_pseudomanifold(&tds, GlobalTopology::Euclidean, &[simplex_key]) {
             Err(ManifoldError::Tds {
                 source:
                     TdsError::SimplexNotFound {
@@ -3262,8 +2892,7 @@ mod tests {
             vertex!([0.0, 0.0, 1.0]).unwrap(),
         ];
 
-        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices)
-            .unwrap();
+        let tds = build_initial_simplex::<(), (), 3>(&vertices).unwrap();
 
         assert!(validate_ridge_links(&tds).is_ok());
     }
@@ -3280,10 +2909,9 @@ mod tests {
         let (tds, vertex, incident, _) = build_wedge_two_s2_complexes_share_vertex_tds();
         let v = LiftedVertexId::base(vertex);
         let edges = vec![(v.clone(), v.clone()); 21];
-        let ((), output) =
-            crate::tests::capture_trace("delaunay::ridge_link", tracing::Level::TRACE, || {
-                trace_ridge_link_failure(&tds, 1, &[v], &[incident; 20], &edges, "local");
-            });
+        let ((), output) = capture_trace("delaunay::ridge_link", Level::TRACE, || {
+            trace_ridge_link_failure(&tds, 1, &[v], &[incident; 20], &edges, "local");
+        });
         assert!(output.contains("star_omitted=4"), "{output}");
         assert!(output.contains("edges_omitted=5"), "{output}");
         assert_eq!(output.matches(&format!("{incident:?}")).count(), 32);
@@ -3293,10 +2921,10 @@ mod tests {
     #[test]
     fn ridge_link_trace_includes_witness_for_field_only_filter() {
         let (tds, ..) = build_wedge_two_s2_complexes_share_vertex_tds();
-        let witness_only = tracing_subscriber::filter::filter_fn(|meta| {
+        let witness_only = filter_fn(|meta| {
             meta.target() == "delaunay::ridge_link" && meta.fields().field("link_edges").is_some()
         });
-        let ((), output) = crate::tests::capture_filtered_trace(witness_only, || {
+        let ((), output) = capture_filtered_trace(witness_only, || {
             assert!(validate_ridge_links(&tds).is_err());
         });
         assert!(output.contains("link_edges="), "{output}");
@@ -3310,11 +2938,8 @@ mod tests {
         // Sanity: pseudomanifold-with-boundary checks pass (in fact, this complex is closed).
         let facet_to_simplices = tds.build_facet_to_simplices_map().unwrap();
         let facet_to_simplices = validated_facet_map(&tds, &facet_to_simplices);
-        validate_closed_boundary_from_validated_facet_map(
-            facet_to_simplices,
-            GlobalTopology::Euclidean,
-        )
-        .unwrap();
+        validate_closed_boundary_from_facets(facet_to_simplices, GlobalTopology::Euclidean)
+            .unwrap();
 
         let expected_ridge_key = facet_key_from_vertices(&[v0]);
 
@@ -3335,85 +2960,6 @@ mod tests {
         }
     }
 
-    fn build_wedge_two_s2_complexes_share_vertex_tds()
-    -> (Tds<(), (), 2>, VertexKey, SimplexKey, SimplexKey) {
-        // Two closed S^2 complexes (boundaries of tetrahedra) that share a single vertex.
-        // This is a pseudomanifold (every edge has degree 2), but not a PL 2-manifold:
-        // the shared vertex has a disconnected link (two disjoint cycles).
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-
-        // Shared vertex.
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-
-        // First tetrahedron boundary (4 triangles on 4 vertices).
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-        let v3 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 1.0]).unwrap())
-            .unwrap();
-
-        let c012 = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v1, v2], None).unwrap(),
-            )
-            .unwrap();
-        let _c013 = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v1, v3], None).unwrap(),
-            )
-            .unwrap();
-        let _c023 = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v2, v3], None).unwrap(),
-            )
-            .unwrap();
-        let c123 = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v1, v2, v3], None).unwrap(),
-            )
-            .unwrap();
-
-        // Second tetrahedron boundary (shares only v0).
-        let v4 = tds
-            .insert_vertex_with_mapping(vertex!([10.0, 10.0]).unwrap())
-            .unwrap();
-        let v5 = tds
-            .insert_vertex_with_mapping(vertex!([11.0, 10.0]).unwrap())
-            .unwrap();
-        let v6 = tds
-            .insert_vertex_with_mapping(vertex!([10.0, 11.0]).unwrap())
-            .unwrap();
-
-        let _c045 = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v4, v5], None).unwrap(),
-            )
-            .unwrap();
-        let _c046 = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v4, v6], None).unwrap(),
-            )
-            .unwrap();
-        let _c056 = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v5, v6], None).unwrap(),
-            )
-            .unwrap();
-        let _c456 = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v4, v5, v6], None).unwrap(),
-            )
-            .unwrap();
-
-        (tds, v0, c012, c123)
-    }
-
     #[test]
     fn test_validate_ridge_links_for_simplices_ok_for_single_tetrahedron_in_3d() {
         let vertices = vec![
@@ -3423,8 +2969,7 @@ mod tests {
             vertex!([0.0, 0.0, 1.0]).unwrap(),
         ];
 
-        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices)
-            .unwrap();
+        let tds = build_initial_simplex::<(), (), 3>(&vertices).unwrap();
 
         let simplices: Vec<SimplexKey> = tds.simplices().map(|(k, _)| k).collect();
         validate_ridge_links_for_simplices(&tds, simplices.iter().copied()).unwrap();
@@ -3559,20 +3104,14 @@ mod tests {
 
         let facet_to_simplices = tds.build_facet_to_simplices_map().unwrap();
         let facet_to_simplices = validated_facet_map(&tds, &facet_to_simplices);
-        validate_closed_boundary_from_validated_facet_map(
-            facet_to_simplices,
-            GlobalTopology::Euclidean,
-        )
-        .unwrap();
+        validate_closed_boundary_from_facets(facet_to_simplices, GlobalTopology::Euclidean)
+            .unwrap();
 
         // Ridge-link validation should *not* detect this singularity.
         assert!(validate_ridge_links(&tds).is_ok());
 
         // Vertex-link validation MUST reject it: apex link is T^2, not S^2.
-        match validate_vertex_links_from_validated_facet_map(
-            facet_to_simplices,
-            GlobalTopology::Euclidean,
-        ) {
+        match validate_vertex_links_from_facets(facet_to_simplices, GlobalTopology::Euclidean) {
             Err(ManifoldError::VertexLinkNotManifold {
                 vertex_key,
                 interior_vertex,
@@ -3836,19 +3375,12 @@ mod tests {
         let facet_to_simplices = validated_facet_map(&tds, &facet_to_simplices);
 
         // Sanity: pseudomanifold + ridge links pass
-        validate_closed_boundary_from_validated_facet_map(
-            facet_to_simplices,
-            GlobalTopology::Euclidean,
-        )
-        .unwrap();
+        validate_closed_boundary_from_facets(facet_to_simplices, GlobalTopology::Euclidean)
+            .unwrap();
         validate_ridge_links(&tds).unwrap();
 
         // Vertex-link validation should ACCEPT this complex
-        validate_vertex_links_from_validated_facet_map(
-            facet_to_simplices,
-            GlobalTopology::Euclidean,
-        )
-        .unwrap();
+        validate_vertex_links_from_facets(facet_to_simplices, GlobalTopology::Euclidean).unwrap();
     }
 
     #[test]
@@ -3897,23 +3429,15 @@ mod tests {
             vertex!([0.0, 0.0, 1.0]).unwrap(),
         ];
 
-        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices)
-            .unwrap();
+        let tds = build_initial_simplex::<(), (), 3>(&vertices).unwrap();
         let facet_to_simplices = tds.build_facet_to_simplices_map().unwrap();
         let facet_to_simplices = validated_facet_map(&tds, &facet_to_simplices);
 
         // All vertices are boundary vertices in a single tetrahedron
-        validate_closed_boundary_from_validated_facet_map(
-            facet_to_simplices,
-            GlobalTopology::Euclidean,
-        )
-        .unwrap();
+        validate_closed_boundary_from_facets(facet_to_simplices, GlobalTopology::Euclidean)
+            .unwrap();
 
         // Vertex-link validation must succeed (links are 2-balls)
-        validate_vertex_links_from_validated_facet_map(
-            facet_to_simplices,
-            GlobalTopology::Euclidean,
-        )
-        .unwrap();
+        validate_vertex_links_from_facets(facet_to_simplices, GlobalTopology::Euclidean).unwrap();
     }
 }

@@ -16,6 +16,8 @@
 //!
 //! For deterministic tests with known configurations, see `euler_characteristic.rs`.
 
+#![forbid(unsafe_code)]
+
 #[path = "common/full_dimensional_vertices.rs"]
 mod full_dimensional_vertices;
 

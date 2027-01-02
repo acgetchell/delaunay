@@ -3,6 +3,8 @@
 //! Manual diagnostics extracted from `profiling_suite`; excluded from release signals.
 //! Fixtures are initialized inside selected Criterion callbacks, before timing.
 
+#![forbid(unsafe_code)]
+
 use bench_utils::{OrAbort, abort_benchmark, retry_attempts};
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use delaunay::prelude::construction::{
@@ -13,9 +15,9 @@ use std::{hint::black_box, sync::OnceLock};
 #[path = "common/bench_utils.rs"]
 pub mod bench_utils;
 #[path = "common/profiling_fixtures.rs"]
-mod profiling_fixtures;
+pub mod profiling_fixtures;
 use profiling_fixtures::{
-    DEFAULT_SEED, PointDistribution, bench_time, criterion_config, gen_points, scale_cases,
+    PointDistribution, bench_time, benchmark_seed, criterion_config, gen_points, scale_cases,
     seed_for_case, validated_fixture, vertices_from_points,
 };
 
@@ -60,7 +62,7 @@ macro_rules! benchmark_validation_components_dimension {
                 PointDistribution::Random
             };
             let suffix = if is_adversarial { "_adversarial" } else { "" };
-            let seed = DEFAULT_SEED;
+            let seed = benchmark_seed();
             let fixture = OnceLock::new();
             let prepare = || {
                 let points = gen_points::<$dim>($count, distribution, seed);

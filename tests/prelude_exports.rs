@@ -10,18 +10,12 @@
     reason = "tests preserve typed construction, repair, and delaunayize errors"
 )]
 
-use std::{
-    assert_matches, collections::HashSet, error::Error, iter, mem::size_of, num::NonZeroUsize,
-};
-
-use approx::{abs_diff_eq, assert_relative_eq};
-use slotmap::KeyData;
-
 use delaunay::builder::DelaunayTriangulationBuilder as BuilderModuleBuilder;
 use delaunay::construction::{
     ConstructionOptions as ConstructionModuleOptions,
     InsertionOrderStrategy as ConstructionModuleInsertionOrderStrategy,
     PeriodicQuotientFacetKeyDerivationFailure as ConstructionModulePeriodicFacetFailure,
+    dedup_vertices_epsilon,
 };
 use delaunay::delaunayize::{
     DelaunayRefinementBuilder as ModuleDelaunayRefinementBuilder,
@@ -45,7 +39,6 @@ use delaunay::incremental_builder::{
     DelaunayIncrementalBuilderError as ModuleDelaunayIncrementalBuilderError,
 };
 use delaunay::pachner::PachnerMoves as DirectPachnerMoves;
-use delaunay::prelude::DelaunayValidationError;
 use delaunay::prelude::algorithms::{ConflictError, LocateResult};
 use delaunay::prelude::collections::{
     SecureHashMap as ScopedSecureHashMap, SecureHashSet as ScopedSecureHashSet,
@@ -87,9 +80,11 @@ use delaunay::prelude::deletion::{
     DeleteVertexError as FocusedDeleteVertexError, TriangulationRepairOperation,
     VertexKey as DeletionVertexKey,
 };
-use delaunay::prelude::diagnostics::ConstructionTelemetry;
 #[cfg(feature = "diagnostics")]
 use delaunay::prelude::diagnostics::debug_print_first_delaunay_violation;
+use delaunay::prelude::diagnostics::{
+    ConstructionTelemetry, DuplicateDetectionCollector, DuplicateDetectionMetrics,
+};
 use delaunay::prelude::export::{
     InvalidCoordinateValue as ExportPreludeInvalidCoordinateValue,
     PeriodicVisualizationData as ExportPreludePeriodicVisualizationData,
@@ -111,12 +106,12 @@ use delaunay::prelude::geometry::{
     AdaptiveKernel, ArrayConversionFailureReason, CircumcenterError, CircumcenterFailureReason,
     CoordinateConversionError, CoordinateConversionValue, CoordinateValidationError,
     CoordinateValues, DegenerateGeometry, DegenerateMeasure, DegenerateSimplexReason,
-    ExactPredicates, FiniteCoordinateValue, InvalidCoordinateValue, LaError,
+    ExactPredicates, FiniteCoordinateValue, InvalidCoordinateValue, Kernel, LaError,
     LabeledSimplexRealization, LabeledSimplexRealizationError, MatrixError, PeriodicSimplexSpan,
-    Point, QualitySimplexVerticesError, SimplexIntersectionFailure, SimplexIntersectionWitness,
-    SimplexRealizationBuffer, SurfaceMeasureError, ValueConversionError,
-    ValueConversionFailureReason, axis_aligned_bounding_boxes_overlap, coordinate_range_for_axis,
-    periodic_simplex_span, validate_simplex_intersection,
+    PeriodicTiePolicy, Point, QualitySimplexVerticesError, SimplexIntersectionFailure,
+    SimplexIntersectionWitness, SimplexRealizationBuffer, SurfaceMeasureError,
+    ValueConversionError, ValueConversionFailureReason, axis_aligned_bounding_boxes_overlap,
+    coordinate_range_for_axis, periodic_simplex_span, validate_simplex_intersection,
 };
 use delaunay::prelude::insertion::{
     InitialSimplexConstructionError, InitialSimplexUnexpectedInsertionStage, InsertionError,
@@ -130,8 +125,9 @@ use delaunay::prelude::operations::{
     TopologicalOperation,
 };
 use delaunay::prelude::ordering::{
-    HilbertBitDepth, HilbertError, HilbertQuantizedBatch, MAX_HILBERT_BITS, hilbert_index_in_range,
-    hilbert_indices_for_quantized_batch, hilbert_indices_prequantized, hilbert_quantize_in_range,
+    CoordinateRange as OrderingRange, CoordinateRangeError as OrderingRangeError, HilbertBitDepth,
+    HilbertError, HilbertQuantizedBatch, MAX_HILBERT_BITS, hilbert_index_in_range,
+    hilbert_indices_prequantized, hilbert_quantize_batch_in_range, hilbert_quantize_in_range,
     hilbert_sort_by_stable_in_range, hilbert_sort_by_unstable_in_range,
     hilbert_sorted_indices_in_range, try_hilbert_index, try_hilbert_quantize,
     try_hilbert_sort_by_stable, try_hilbert_sort_by_unstable, try_hilbert_sorted_indices,
@@ -178,8 +174,9 @@ use delaunay::prelude::repair::{
     PlManifoldRepairStats, PlManifoldTdsRepairResult, RepairQueueOrder, repair_pl_manifold_tds,
 };
 use delaunay::prelude::tds::{
-    AllFacetsIter as TdsAllFacetsIter, BoundaryFacetsIter as TdsBoundaryFacetsIter, EdgeKeyError,
-    EdgeView, FacetError, FacetIncidenceView as TdsFacetIncidenceView, FacetView, NeighborSlot,
+    AllFacetsIter as TdsAllFacetsIter, BoundaryFacetsIter as TdsBoundaryFacetsIter,
+    DataType as TdsDataType, EdgeKeyError, EdgeView, FacetError,
+    FacetIncidenceView as TdsFacetIncidenceView, FacetView, NeighborSlot,
     OneSidedFacetsIter as TdsOneSidedFacetsIter, SimplexFacetsIter as TdsSimplexFacetsIter,
     SimplexKey, Tds, TdsBuilder, TdsConstructionError, TdsDraft, TdsDraftError,
     TdsDraftInsertionError, TdsError, TdsMutationError, TopologyOwner as TdsTopologyOwner,
@@ -215,14 +212,15 @@ use delaunay::prelude::triangulation::{
     TriangulationBuildFailure as GenericTriangulationBuildFailure,
     TriangulationBuilder as GenericTriangulationBuilder,
     TriangulationConstructionError as GenericTriangulationConstructionError,
+    TriangulationEditError, TriangulationValidationErrorKind,
     ValidationConfigurationError as TriangulationValidationConfigurationError,
-    ValidationPolicy as TriangulationValidationPolicy, vertex as triangulation_vertex,
+    ValidationPolicy as TriangulationValidationPolicy, VertexRemovalError,
+    vertex as triangulation_vertex,
 };
-use delaunay::prelude::validation::InvariantError;
 use delaunay::prelude::validation::{
     DelaunayValidationError as FocusedDelaunayValidationError,
     DelaunayViolationDetail as FocusedDelaunayViolationDetail,
-    DelaunayViolationReport as FocusedDelaunayViolationReport,
+    DelaunayViolationReport as FocusedDelaunayViolationReport, InvariantError,
     InvariantKind as FocusedInvariantKind, InvariantViolation as FocusedInvariantViolation,
     ManifoldError as FocusedValidationManifoldError,
     SphericalDelaunayValidationError as FocusedSphericalDelaunayValidationError,
@@ -234,7 +232,6 @@ use delaunay::prelude::validation::{
     delaunay_violation_report as focused_delaunay_violation_report,
     find_delaunay_violations as focused_find_delaunay_violations,
 };
-use delaunay::prelude::vertices_from_points as prelude_vertices_from_points;
 use delaunay::prelude::{
     ConstructionStatistics as RootPreludeConstructionStatistics,
     CoordinateRange as RootCoordinateRange, DelaunayError as RootDelaunayError,
@@ -243,7 +240,7 @@ use delaunay::prelude::{
     DelaunayResult as RootDelaunayResult, DelaunayTriangulation as RootDelaunayTriangulation,
     DelaunayTriangulationBuilder as RootDelaunayTriangulationBuilder,
     DelaunayTriangulationConstructionErrorWithStatistics as RootPreludeConstructionErrorWithStatistics,
-    DelaunayViolationDetail as RootDelaunayViolationDetail,
+    DelaunayValidationError, DelaunayViolationDetail as RootDelaunayViolationDetail,
     DelaunayViolationReport as RootDelaunayViolationReport, EdgeIndex as RootEdgeIndex,
     FacetIncidenceView as RootFacetIncidenceView, FlipFailureKind as RootFlipFailureKind,
     FlipOrientationCheckStage as RootFlipOrientationCheckStage,
@@ -267,7 +264,8 @@ use delaunay::prelude::{
     TriangulationValidationReport as RootTriangulationValidationReport,
     ValidationConfigurationError as RootValidationConfigurationError,
     ValidationPolicy as RootValidationPolicy,
-    delaunay_violation_report as root_delaunay_violation_report, vertex as root_vertex,
+    delaunay_violation_report as root_delaunay_violation_report, query as focused,
+    vertex as root_vertex, vertices_from_points as prelude_vertices_from_points,
 };
 use delaunay::query::{
     AllFacetsIter as QueryFacadeAllFacetsIter, BoundaryFacetsIter as QueryFacadeBoundaryFacetsIter,
@@ -298,6 +296,8 @@ use delaunay::validation::{
 use delaunay::{
     ConstructionOptions as RootConstructionOptions,
     DelaunayConstructionRetryFailure as RootConstructionRetryFailure,
+    DelaunayIncrementalBuilder as RootDelaunayIncrementalBuilder,
+    DelaunayIncrementalBuilderError as RootDelaunayIncrementalBuilderError,
     DelaunayTriangulationConstructionError as RootDelaunayTriangulationConstructionError,
     DelaunayTriangulationValidationError as RootDelaunayTriangulationValidationError,
     PeriodicQuotientFacetKeyDerivationFailure as RootPeriodicFacetFailure,
@@ -305,20 +305,23 @@ use delaunay::{
     PlManifoldRepairStage as RootPlManifoldRepairStage,
     SimplexBarycenterError as RootSimplexBarycenterError,
     SimplexDataFillError as RootSimplexDataFillError,
+    TriangulationValidationErrorKind as RootValidationKind,
     VISUALIZATION_SCHEMA as RootVisualizationSchema,
     ValidatedVisualizationData as RootValidatedVisualizationData,
-    VisualizationData as RootVisualizationData,
+    VertexRemovalError as RootRemovalError, VisualizationData as RootVisualizationData,
     VisualizationDataValidationError as RootVisualizationDataValidationError,
     VisualizationExportError as RootVisualizationExportError,
     VisualizationTopologyGuarantee as RootVisualizationTopologyGuarantee,
-    VisualizationTopologyKind as RootVisualizationTopologyKind,
+    VisualizationTopologyKind as RootVisualizationTopologyKind, build_initial_simplex, prelude,
+    query, vertices_from_points as root_vertices_from_points,
 };
-use delaunay::{
-    DelaunayIncrementalBuilder as RootDelaunayIncrementalBuilder,
-    DelaunayIncrementalBuilderError as RootDelaunayIncrementalBuilderError,
-};
-use delaunay::{
-    prelude, prelude::query as focused, query, vertices_from_points as root_vertices_from_points,
+
+use approx::{abs_diff_eq, assert_relative_eq};
+use slotmap::KeyData;
+
+use std::f64::consts::FRAC_PI_2;
+use std::{
+    assert_matches, collections::HashSet, error::Error, iter, mem::size_of, num::NonZeroUsize, ptr,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -447,6 +450,16 @@ impl From<InvalidCoordinateValue> for PreludeExportTestError {
 
 /// Proves the direct flips module keeps the expert trait bound available.
 const fn assert_bistellar_flips(_: &impl BistellarFlips<3, VertexData = ()>) {}
+
+#[test]
+fn query_payloads_satisfy_the_same_tds_bounds() {
+    const fn accepts_tds_payload<T: TdsDataType>() {}
+    const fn accepts_query_payload<T: query::DataType>() {
+        accepts_tds_payload::<T>();
+    }
+
+    accepts_query_payload::<u32>();
+}
 
 /// Proves explicit topology edits are available on kernel-backed triangulations.
 const fn assert_bistellar_flips_for_kernel<T: BistellarFlips<2, VertexData = ()>>() {}
@@ -1006,8 +1019,18 @@ fn construction_prelude_covers_dedup_policy() -> Result<(), PreludeExportTestErr
         DedupTolerance::try_new(-1.0),
         Err(DeduplicationError::NegativeEpsilon)
     );
-    let dedup_policy = DedupPolicy::epsilon(DedupTolerance::try_new(0.0)?);
+    let tolerance = DedupTolerance::try_new(0.0)?;
+    let dedup_policy = DedupPolicy::epsilon(tolerance);
     assert_matches!(dedup_policy, DedupPolicy::Epsilon { .. });
+    let duplicates = [vertex![0.0, 0.0]?, vertex![0.0, 0.0]?];
+    assert_eq!(dedup_vertices_epsilon(&duplicates, tolerance).len(), 2);
+    assert_eq!(
+        prelude::try_dedup_vertices_epsilon(&duplicates, 0.0)?.len(),
+        2
+    );
+    assert_eq!(prelude::dedup_vertices_exact(&duplicates).len(), 1);
+    let filtered = prelude::filter_vertices_excluding(&duplicates, &duplicates[..1]);
+    assert_eq!(filtered, [] as [Vertex<(), 2>; 0]);
     Ok(())
 }
 
@@ -1609,6 +1632,9 @@ fn assert_misc_bench_prelude_exports() {
 fn diagnostics_prelude_covers_default_telemetry() {
     let telemetry = ConstructionTelemetry::default();
     assert!(!telemetry.has_data());
+    let collector = DuplicateDetectionCollector::default();
+    let snapshot: DuplicateDetectionMetrics = collector.snapshot();
+    assert_eq!(snapshot, DuplicateDetectionMetrics::default());
 }
 
 #[test]
@@ -1835,6 +1861,12 @@ fn insertion_prelude_covers_initial_simplex_stage_errors() {
                 }
             )
     );
+}
+
+#[test]
+fn geometry_prelude_names_the_periodic_kernel_policy() {
+    let policy: PeriodicTiePolicy = <AdaptiveKernel<f64> as Kernel<2>>::PERIODIC_TIE_POLICY;
+    assert_eq!(policy, PeriodicTiePolicy::Symbolic);
 }
 
 #[test]
@@ -2341,7 +2373,7 @@ where
             })?;
     let simplex: TriangulationConflictSimplexView<'_, (), D> = simplex;
     assert_eq!(simplex.key(), start);
-    assert!(std::ptr::eq(simplex.simplex(), stored_simplex));
+    assert!(ptr::eq(simplex.simplex(), stored_simplex));
 
     let boundary: QueryCavityBoundary<'_, (), (), D> = region.boundary()?;
     let boundary: TriangulationCavityBoundary<'_, (), (), D> = boundary;
@@ -2635,11 +2667,7 @@ fn topology_spaces_prelude_covers_spherical_backend_api() -> Result<(), PreludeE
     let metric = SphericalMetric::<2>::unit();
     let x = SphericalPoint::<2>::try_new([1.0, 0.0, 0.0])?;
     let y = SphericalPoint::<2>::try_new([0.0, 1.0, 0.0])?;
-    assert_relative_eq!(
-        metric.try_distance(&x, &y)?,
-        std::f64::consts::FRAC_PI_2,
-        epsilon = 1.0e-12
-    );
+    assert_relative_eq!(metric.try_distance(&x, &y)?, FRAC_PI_2, epsilon = 1.0e-12);
     assert_matches!(
         SphericalMetric::<2>::try_new(0.0),
         Err(SphericalPointError::InvalidRadius { radius }) if radius == 0.0
@@ -2650,6 +2678,26 @@ fn topology_spaces_prelude_covers_spherical_backend_api() -> Result<(), PreludeE
 }
 
 #[test]
+fn triangulation_error_paths_share_the_same_diagnostics() {
+    let kind: RootValidationKind = TriangulationValidationErrorKind::Disconnected;
+    assert_eq!(
+        kind,
+        prelude::validation::TriangulationValidationErrorKind::Disconnected
+    );
+
+    let source: RootRemovalError = VertexRemovalError::from(TdsError::InconsistentDataStructure {
+        message: "rejected removal".to_owned(),
+    });
+    let error = TriangulationEditError::Deletion { source };
+    assert_matches!(
+        error,
+        TriangulationEditError::Deletion {
+            source: VertexRemovalError::Invariant { .. }
+        }
+    );
+}
+
+#[test]
 fn triangulation_prelude_covers_generic_layer() -> Result<(), PreludeExportTestError> {
     let _recoverable_failure: Option<GenericTriangulationBuildFailure<(), (), 2>> = None;
     let vertices = [
@@ -2657,6 +2705,9 @@ fn triangulation_prelude_covers_generic_layer() -> Result<(), PreludeExportTestE
         triangulation_vertex![1.0, 0.0]?,
         triangulation_vertex![0.0, 1.0]?,
     ];
+    let initial: Tds<(), (), 2> = build_initial_simplex(&vertices)?;
+    assert_eq!(initial.number_of_simplices(), 1);
+
     let mut tds_draft: TdsDraft<(), (), 2> = TdsDraft::new();
     let mut vertex_keys = Vec::with_capacity(vertices.len());
     for vertex in &vertices {
@@ -2934,7 +2985,8 @@ fn ordering_prelude_covers_hilbert_apis() -> Result<(), PreludeExportTestError> 
     let bits = HilbertBitDepth::try_new(8)?;
     let order = try_hilbert_sorted_indices(&coords, (0.0, 1.0), bits)?;
     assert_eq!(order.len(), coords.len());
-    let bounds = CoordinateRange::try_new(0.0_f64, 1.0)?;
+    let bounds: Result<OrderingRange<f64>, OrderingRangeError> = OrderingRange::try_new(0.0, 1.0);
+    let bounds = bounds?;
     let range_order = hilbert_sorted_indices_in_range(&coords, bounds, bits)?;
     assert_eq!(range_order, order);
 
@@ -2951,7 +3003,7 @@ fn ordering_prelude_covers_hilbert_apis() -> Result<(), PreludeExportTestError> 
     assert_eq!(quantized_batch.bits(), bits);
     assert_eq!(quantized_batch.indices(), indices);
     assert_eq!(
-        hilbert_indices_for_quantized_batch(quantized_batch),
+        hilbert_quantize_batch_in_range(&coords, bounds, bits, |point| *point)?.indices(),
         indices
     );
 

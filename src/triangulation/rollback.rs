@@ -22,10 +22,6 @@ impl<K, U, V, const D: usize> TdsRollbackOwner<U, V, D> for Triangulation<K, U, 
 /// the higher owner's rollback journal instead of opening a separate savepoint.
 /// The higher owner remains responsible for commit versus rollback
 /// and for restoring any state coupled to the TDS.
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "explicit crate visibility documents sharing with higher owner layers"
-)]
 pub(crate) trait TriangulationRollbackWindow<K, U, V, const D: usize>:
     TdsRollbackWindow<U, V, D>
 {
@@ -37,7 +33,7 @@ pub(crate) trait TriangulationRollbackWindow<K, U, V, const D: usize>:
 /// TDS and snapshots topology configuration and provenance while allowing
 /// method-level mutation through the owner.
 #[must_use = "rollback transactions restore on drop unless explicitly committed or rolled back"]
-pub struct TriangulationRollbackTransaction<'tri, K, U, V, const D: usize> {
+pub(crate) struct TriangulationRollbackTransaction<'tri, K, U, V, const D: usize> {
     inner: TdsOwnerRollbackTransaction<'tri, Triangulation<K, U, V, D>, U, V, D>,
     topology_construction_provenance_snapshot: TopologyConstructionProvenance,
     topology_guarantee_snapshot: TopologyGuarantee,
@@ -69,13 +65,17 @@ impl<'tri, K, U, V, const D: usize> TriangulationRollbackTransaction<'tri, K, U,
     /// Restores the TDS, configuration, and provenance while keeping the
     /// transaction open for another attempt.
     pub(crate) fn restore(&mut self) {
-        // Restore owner metadata before the journal can release user payloads.
+        self.restore_metadata();
+        self.inner.restore();
+    }
+
+    /// Restore owner metadata before the journal can release user payloads.
+    const fn restore_metadata(&mut self) {
         let owner = self.inner.owner_mut();
         owner.topology_construction_provenance = self.topology_construction_provenance_snapshot;
         owner.topology_guarantee = self.topology_guarantee_snapshot;
         owner.global_topology = self.global_topology_snapshot;
         owner.validation_policy = self.validation_policy_snapshot;
-        self.inner.restore();
     }
 
     /// Commits the mutation, preventing the drop guard from restoring the snapshot.
@@ -84,17 +84,16 @@ impl<'tri, K, U, V, const D: usize> TriangulationRollbackTransaction<'tri, K, U,
     }
 
     /// Restores the snapshot and closes the transaction.
-    pub(crate) fn rollback(mut self) {
-        self.restore();
-        self.inner.commit_in_place();
+    pub(crate) fn rollback(self) {
+        drop(self);
     }
 }
 
 impl<K, U, V, const D: usize> Drop for TriangulationRollbackTransaction<'_, K, U, V, D> {
     fn drop(&mut self) {
         if !self.inner.is_finished() {
-            self.restore();
-            self.inner.commit_in_place();
+            // The inner guard rolls the journal back after this method returns.
+            self.restore_metadata();
         }
     }
 }

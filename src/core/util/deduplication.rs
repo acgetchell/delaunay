@@ -2,12 +2,12 @@
 
 #![forbid(unsafe_code)]
 
-use core::{array::from_fn, cmp::Ordering};
+use core::cmp::Ordering;
 
 use thiserror::Error;
 
 use crate::core::vertex::Vertex;
-use crate::geometry::matrix::{LaError, LaVector};
+use crate::geometry::point::{DistanceRequirement, compare_distance};
 use crate::geometry::traits::coordinate::OrderedEq;
 
 /// Errors returned by fallible vertex deduplication helpers.
@@ -21,6 +21,91 @@ pub enum DeduplicationError {
     /// Epsilon must be finite for distance-based deduplication.
     #[error("epsilon must be finite")]
     NonFiniteEpsilon,
+}
+
+/// Non-negative finite Euclidean tolerance for epsilon deduplication.
+///
+/// This is the proof-carrying value stored by [`DedupPolicy::Epsilon`](crate::DedupPolicy::Epsilon).
+/// Construct it with [`Self::try_new`] at raw numeric boundaries; after
+/// construction, [`Self::get`] is infallible.
+///
+/// # Examples
+///
+/// ```rust
+/// use delaunay::prelude::construction::{DedupPolicy, DedupTolerance};
+///
+/// # fn main() -> Result<(), delaunay::prelude::construction::DeduplicationError> {
+/// let tolerance = DedupTolerance::try_new(1.0e-9)?;
+/// let policy = DedupPolicy::epsilon(tolerance);
+///
+/// assert_eq!(tolerance.get(), 1.0e-9);
+/// std::assert_matches!(policy, DedupPolicy::Epsilon { .. });
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+#[must_use]
+pub struct DedupTolerance(f64);
+
+impl DedupTolerance {
+    /// Relative length-scale threshold for incremental duplicate detection.
+    pub(crate) const DEFAULT_RELATIVE: Self = Self(1.0e-10);
+
+    /// Parses a raw `f64` into a non-negative finite deduplication tolerance.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DeduplicationError::NonFiniteEpsilon`] for NaN or infinite
+    /// values, and [`DeduplicationError::NegativeEpsilon`] for negative values.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DeduplicationError, DedupTolerance};
+    ///
+    /// std::assert_matches!(
+    ///     DedupTolerance::try_new(-1.0),
+    ///     Err(DeduplicationError::NegativeEpsilon)
+    /// );
+    /// ```
+    #[inline]
+    pub fn try_new(tolerance: f64) -> Result<Self, DeduplicationError> {
+        if !tolerance.is_finite() {
+            return Err(DeduplicationError::NonFiniteEpsilon);
+        }
+
+        if tolerance < 0.0 {
+            return Err(DeduplicationError::NegativeEpsilon);
+        }
+
+        Ok(Self(if tolerance == 0.0 { 0.0 } else { tolerance }))
+    }
+
+    /// Returns the validated non-negative finite tolerance.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::DedupTolerance;
+    ///
+    /// # fn main() -> Result<(), delaunay::prelude::construction::DeduplicationError> {
+    /// let tolerance = DedupTolerance::try_new(0.25)?;
+    /// assert_eq!(tolerance.get(), 0.25);
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl TryFrom<f64> for DedupTolerance {
+    type Error = DeduplicationError;
+
+    fn try_from(tolerance: f64) -> Result<Self, Self::Error> {
+        Self::try_new(tolerance)
+    }
 }
 
 /// Filters vertices to remove exact coordinate duplicates.
@@ -47,13 +132,12 @@ pub enum DeduplicationError {
 /// # Examples
 ///
 /// ```
-/// use delaunay::prelude::dedup_vertices_exact;
-/// use delaunay::prelude::{Vertex};
+/// use delaunay::prelude::construction::{Vertex, dedup_vertices_exact, vertex};
 ///
 /// # fn main() -> Result<(), delaunay::prelude::geometry::CoordinateConversionError> {
-/// let v1: Vertex<(), 2> = delaunay::vertex![0.0, 0.0]?;
-/// let v2: Vertex<(), 2> = delaunay::vertex![0.0, 0.0]?; // Duplicate
-/// let v3: Vertex<(), 2> = delaunay::vertex![1.0, 1.0]?;
+/// let v1: Vertex<(), 2> = vertex![0.0, 0.0]?;
+/// let v2: Vertex<(), 2> = vertex![0.0, 0.0]?; // Duplicate
+/// let v3: Vertex<(), 2> = vertex![1.0, 1.0]?;
 ///
 /// let vertices = vec![v1, v2, v3];
 /// let unique = dedup_vertices_exact(&vertices);
@@ -87,8 +171,8 @@ where
 /// Uses Euclidean distance to detect vertices within `epsilon` of each other.
 /// This is more lenient than exact comparison and helps prevent numerical issues
 /// from near-duplicate insertions.
-/// Comparisons use rounded `f64` arithmetic, falling back to stable lengths when
-/// squared quantities overflow or lose precision in the subnormal range.
+/// Distance is compared exactly for the stored binary64 coordinates and
+/// threshold. A distance equal to the threshold keeps the vertex.
 ///
 /// # Complexity
 ///
@@ -101,7 +185,7 @@ where
 /// * `vertices` - Slice of vertices to deduplicate
 /// * `epsilon` - Distance threshold below which vertices are considered duplicates
 ///
-/// Rejects negative, NaN, and infinite epsilon values with a typed error.
+/// Use [`dedup_vertices_epsilon`] if you already have a [`DedupTolerance`].
 ///
 /// # Errors
 ///
@@ -112,7 +196,9 @@ where
 /// # Examples
 ///
 /// ```rust
-/// use delaunay::prelude::{DeduplicationError, try_dedup_vertices_epsilon};
+/// use delaunay::prelude::construction::{
+///     DeduplicationError, try_dedup_vertices_epsilon, vertex,
+/// };
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -123,9 +209,9 @@ where
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0]?,
+///     vertex![0.0, 0.0]?,
+///     vertex![0.0, 0.0]?,
+///     vertex![1.0, 0.0]?,
 /// ];
 ///
 /// let deduped = try_dedup_vertices_epsilon(&vertices, 1e-9)?;
@@ -145,20 +231,48 @@ pub fn try_dedup_vertices_epsilon<U, const D: usize>(
 where
     U: Clone,
 {
-    if !epsilon.is_finite() {
-        return Err(DeduplicationError::NonFiniteEpsilon);
-    }
-
-    if epsilon < 0.0 {
-        return Err(DeduplicationError::NegativeEpsilon);
-    }
-
-    Ok(dedup_vertices_epsilon_nonnegative(vertices, epsilon))
+    let tolerance = DedupTolerance::try_new(epsilon)?;
+    Ok(dedup_vertices_epsilon(vertices, tolerance))
 }
 
-fn dedup_vertices_epsilon_nonnegative<U, const D: usize>(
+/// Removes near-duplicate vertices using a validated Euclidean tolerance.
+///
+/// Visits vertices in input order, cloning a vertex and its payload only if
+/// its distance from every retained vertex is at least `epsilon`. A zero
+/// tolerance keeps all vertices, including exact duplicates. To remove those
+/// by coordinate equality, use [`dedup_vertices_exact`].
+///
+/// This quadratic scan uses the same exact distance comparison as
+/// [`try_dedup_vertices_epsilon`], which accepts a raw threshold.
+///
+/// # Examples
+///
+/// ```rust
+/// use delaunay::prelude::construction::{
+///     DedupPolicy, DedupTolerance, dedup_vertices_epsilon, vertex,
+/// };
+///
+/// # #[derive(Debug, thiserror::Error)]
+/// # enum ExampleError {
+/// #     #[error(transparent)]
+/// #     Tolerance(#[from] delaunay::prelude::construction::DeduplicationError),
+/// #     #[error(transparent)]
+/// #     Coordinate(#[from] delaunay::prelude::geometry::CoordinateConversionError),
+/// # }
+/// # fn main() -> Result<(), ExampleError> {
+/// let vertices = [vertex![0.0, 0.0]?, vertex![0.1, 0.0]?];
+/// let tolerance = DedupTolerance::try_new(0.5)?;
+/// let unique = dedup_vertices_epsilon(&vertices, tolerance);
+/// assert_eq!(unique.len(), 1);
+/// let policy = DedupPolicy::epsilon(tolerance);
+/// std::assert_matches!(policy, DedupPolicy::Epsilon { .. });
+/// # Ok(())
+/// # }
+/// ```
+#[must_use]
+pub fn dedup_vertices_epsilon<U, const D: usize>(
     vertices: &[Vertex<U, D>],
-    epsilon: f64,
+    epsilon: DedupTolerance,
 ) -> Vec<Vertex<U, D>>
 where
     U: Clone,
@@ -203,12 +317,11 @@ where
 /// # Examples
 ///
 /// ```
-/// use delaunay::prelude::filter_vertices_excluding;
-/// use delaunay::prelude::{Vertex};
+/// use delaunay::prelude::construction::{Vertex, filter_vertices_excluding, vertex};
 ///
 /// # fn main() -> Result<(), delaunay::prelude::geometry::CoordinateConversionError> {
-/// let v1: Vertex<(), 2> = delaunay::vertex![0.0, 0.0]?;
-/// let v2: Vertex<(), 2> = delaunay::vertex![1.0, 1.0]?;
+/// let v1: Vertex<(), 2> = vertex![0.0, 0.0]?;
+/// let v2: Vertex<(), 2> = vertex![1.0, 1.0]?;
 ///
 /// let reference = vec![v1]; // Exclude origin
 /// let vertices = vec![v1, v2];
@@ -250,8 +363,8 @@ pub(crate) fn coords_equal_exact<const D: usize>(a: &[f64; D], b: &[f64; D]) -> 
     a.iter().zip(b.iter()).all(|(x, y)| x.ordered_eq(y))
 }
 
-/// Compares Euclidean distance with a non-negative finite threshold without
-/// losing their scale when squared values overflow or become subnormal.
+/// Reject distant pairs without forming a squared norm. Rounding is monotone
+/// and the threshold is representable, so only a strict gap certifies separation.
 #[expect(
     clippy::inline_always,
     reason = "measured 2D–5D deduplication kernels avoid a comparison call for every vertex pair"
@@ -260,95 +373,61 @@ pub(crate) fn coords_equal_exact<const D: usize>(a: &[f64; D], b: &[f64; D]) -> 
 fn compare_coordinate_distance_to_threshold<const D: usize>(
     a: &[f64; D],
     b: &[f64; D],
-    threshold: f64,
-) -> Option<Ordering> {
-    if !threshold.is_finite() || threshold < 0.0 {
-        return None;
+    tolerance: DedupTolerance,
+) -> Ordering {
+    let threshold = tolerance.get();
+    if a.iter().zip(b).any(|(&x, &y)| (x - y).abs() > threshold) {
+        return Ordering::Greater;
     }
-
-    let differences = from_fn(|axis| a[axis] - b[axis]);
-    let Ok(difference) = LaVector::<D>::try_new(differences) else {
-        // Finite endpoints whose subtraction overflows are farther apart
-        // than any finite threshold. Non-finite inputs have no ordering.
-        return a
-            .iter()
-            .chain(b)
-            .all(|value| value.is_finite())
-            .then_some(Ordering::Greater);
-    };
-    let threshold_squared = threshold * threshold;
-    match difference.norm_squared() {
-        Ok(distance_squared)
-            if distance_squared >= f64::MIN_POSITIVE && threshold_squared >= f64::MIN_POSITIVE =>
-        {
-            return distance_squared.partial_cmp(&threshold_squared);
-        }
-        Ok(_) | Err(LaError::NonFinite { .. }) => {}
-        Err(_) => return None,
+    if coords_equal_exact(a, b) {
+        return if threshold == 0.0 {
+            Ordering::Equal
+        } else {
+            Ordering::Less
+        };
     }
-
-    compare_length_to_threshold(&difference, threshold)
-}
-
-/// Keeps the stable-length fallback out of ordinary squared-distance comparisons.
-#[cold]
-fn compare_length_to_threshold<const D: usize>(
-    difference: &LaVector<D>,
-    threshold: f64,
-) -> Option<Ordering> {
-    // Even nonzero subnormal squares can lose enough relative precision to
-    // change the ordering. For a finite vector, norm overflow proves the
-    // distance exceeds every finite threshold.
-    match difference.norm() {
-        Ok(distance) => distance.partial_cmp(&threshold),
-        Err(LaError::NonFinite { .. }) => Some(Ordering::Greater),
-        Err(_) => None,
-    }
+    compare_distance(a, b, threshold, DistanceRequirement::OrderingOnly).expect(
+        "finite coordinates and tolerance form valid rationals without requiring a finite norm",
+    )
 }
 
 /// Checks whether Euclidean distance is strictly less than epsilon.
-///
-/// Returns `false` when epsilon is negative or non-finite.
 #[inline]
 pub(crate) fn coords_within_epsilon<const D: usize>(
     a: &[f64; D],
     b: &[f64; D],
-    epsilon: f64,
+    epsilon: DedupTolerance,
 ) -> bool {
     let comparison = compare_coordinate_distance_to_threshold(a, b, epsilon);
 
     #[cfg(debug_assertions)]
-    if comparison == Some(Ordering::Equal) {
-        tracing::debug!(
-            "[try_dedup_vertices_epsilon] distance equals epsilon; keeping point (strict < epsilon)"
-        );
+    if comparison == Ordering::Equal {
+        tracing::debug!(target: "delaunay::dedup", "distance equals epsilon; keeping point (strict < epsilon)");
     }
 
-    comparison == Some(Ordering::Less)
+    comparison == Ordering::Less
 }
 
 /// Checks whether Euclidean distance is less than or equal to epsilon.
-///
-/// Returns `false` when epsilon is negative or non-finite.
 #[inline]
 pub(crate) fn coords_within_epsilon_inclusive<const D: usize>(
     a: &[f64; D],
     b: &[f64; D],
-    epsilon: f64,
+    tolerance: DedupTolerance,
 ) -> bool {
     matches!(
-        compare_coordinate_distance_to_threshold(a, b, epsilon),
-        Some(Ordering::Less | Ordering::Equal)
+        compare_coordinate_distance_to_threshold(a, b, tolerance),
+        Ordering::Less | Ordering::Equal
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vertex;
 
-    use crate::geometry::point::Point;
-    use crate::vertices_from_points;
+    use crate::geometry::point::{Point, test_support::assert_nonfinite_point};
+    use crate::{vertex, vertices_from_points};
+
     use approx::assert_relative_eq;
 
     fn vertex(coords: [f64; 2]) -> Vertex<(), 2> {
@@ -365,7 +444,7 @@ mod tests {
         let unique = dedup_vertices_exact(&vertices);
         assert_eq!(unique.len(), 2, "Should remove exact duplicate");
 
-        assert!(Point::<2>::try_new([f64::NAN, f64::NAN]).is_err());
+        assert_nonfinite_point::<2>([f64::NAN, f64::NAN], 0);
 
         // Sub-test: Zero handling - +0.0 should equal -0.0
         let v1_pos_zero = vertex([0.0, 0.0]);
@@ -420,8 +499,9 @@ mod tests {
         let a = [0.0, 0.0];
         let b = [1.0, 0.0];
 
-        assert!(!coords_within_epsilon(&a, &b, 1.0));
-        assert!(coords_within_epsilon_inclusive(&a, &b, 1.0));
+        let tolerance = DedupTolerance::try_new(1.0).unwrap();
+        assert!(!coords_within_epsilon(&a, &b, tolerance));
+        assert!(coords_within_epsilon_inclusive(&a, &b, tolerance));
     }
 
     #[test]
@@ -429,41 +509,63 @@ mod tests {
         let a = [0.0, 0.0];
         let b = [1.0e308, 1.0e308];
 
-        assert!(coords_within_epsilon(&a, &b, 1.5e308));
-        assert!(!coords_within_epsilon(&a, &b, 1.3e308));
+        assert!(coords_within_epsilon(
+            &a,
+            &b,
+            DedupTolerance::try_new(1.5e308).unwrap()
+        ));
+        assert!(!coords_within_epsilon(
+            &a,
+            &b,
+            DedupTolerance::try_new(1.3e308).unwrap()
+        ));
 
         let subnormal = [1.0e-310, 0.0];
-        assert!(coords_within_epsilon(&a, &subnormal, 2.0e-310));
-        assert!(!coords_within_epsilon(&a, &subnormal, 5.0e-311));
+        assert!(coords_within_epsilon(
+            &a,
+            &subnormal,
+            DedupTolerance::try_new(2.0e-310).unwrap()
+        ));
+        assert!(!coords_within_epsilon(
+            &a,
+            &subnormal,
+            DedupTolerance::try_new(5.0e-311).unwrap()
+        ));
 
         let positive_extreme = [f64::MAX, f64::MAX];
         let negative_extreme = [-f64::MAX, -f64::MAX];
+        let maximum = DedupTolerance::try_new(f64::MAX).unwrap();
         assert!(!coords_within_epsilon_inclusive(
             &a,
             &positive_extreme,
-            f64::MAX
+            maximum
         ));
         assert!(!coords_within_epsilon(
             &positive_extreme,
             &negative_extreme,
-            f64::MAX
+            maximum
         ));
         assert!(!coords_within_epsilon_inclusive(
             &positive_extreme,
             &negative_extreme,
-            f64::MAX
+            maximum
         ));
     }
 
     #[test]
     fn test_coordinate_distance_comparison_rejects_invalid_thresholds() {
-        let coords = [0.0, 0.0];
-
         for threshold in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            assert!(!coords_within_epsilon(&coords, &coords, threshold));
-            assert!(!coords_within_epsilon_inclusive(
-                &coords, &coords, threshold
-            ));
+            let reason = if threshold.is_finite() {
+                DeduplicationError::NegativeEpsilon
+            } else {
+                DeduplicationError::NonFiniteEpsilon
+            };
+            assert_eq!(DedupTolerance::try_new(threshold), Err(reason.clone()));
+            let vertices: [Vertex<(), 2>; 0] = [];
+            assert_eq!(
+                try_dedup_vertices_epsilon(&vertices, threshold),
+                Err(reason)
+            );
         }
     }
 
@@ -485,17 +587,18 @@ mod tests {
                 point[0] = x * unit;
                 point[1] = y * unit;
                 let threshold = threshold * unit;
+                let tolerance = DedupTolerance::try_new(threshold).unwrap();
                 assert_eq!(
-                    compare_coordinate_distance_to_threshold(&origin, &point, threshold),
-                    Some(expected),
+                    compare_coordinate_distance_to_threshold(&origin, &point, tolerance),
+                    expected,
                     "{D}D displacement ({x}, {y}) at threshold {threshold:e}"
                 );
                 assert_eq!(
-                    coords_within_epsilon(&origin, &point, threshold),
+                    coords_within_epsilon(&origin, &point, tolerance),
                     expected == Ordering::Less
                 );
                 assert_eq!(
-                    coords_within_epsilon_inclusive(&origin, &point, threshold),
+                    coords_within_epsilon_inclusive(&origin, &point, tolerance),
                     expected != Ordering::Greater
                 );
             }
@@ -504,6 +607,53 @@ mod tests {
         check::<3>();
         check::<4>();
         check::<5>();
+    }
+
+    #[test]
+    fn strict_dedup_preserves_the_side_of_a_rounded_tie() {
+        for radius in [2.0_f64.powi(-600), 1.0, 2.0_f64.powi(600)] {
+            let first = vertex([radius, 0.0]);
+            // The exact gap is r(1 - 2^-55), but subtraction rounds it to r.
+            let inside = vertex([radius * 2.0_f64.powi(-55), 0.0]);
+            let tied = vertex([0.0, 0.0]);
+            let sites = [first, inside, tied];
+            assert_eq!(
+                try_dedup_vertices_epsilon(&sites, radius).unwrap(),
+                [first, tied],
+                "strict threshold {radius:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn inclusive_distance_rejects_a_lost_transverse_component() {
+        fn check<const D: usize>() {
+            for radius in [
+                f64::from_bits(1),
+                2.0_f64.powi(-600),
+                1.0,
+                2.0_f64.powi(600),
+                f64::MAX,
+            ] {
+                let mut point = [0.0; D];
+                point[0] = radius;
+                let tolerance = DedupTolerance::try_new(radius).unwrap();
+                assert!(coords_within_epsilon_inclusive(
+                    &point, &[0.0; D], tolerance
+                ));
+                // r² + h² > r² for every nonzero h, even below the smallest square.
+                point[D - 1] = (radius * 2.0_f64.powi(-27)).max(f64::from_bits(1));
+                assert!(
+                    !coords_within_epsilon_inclusive(&point, &[0.0; D], tolerance),
+                    "{D}D, r={radius:e}"
+                );
+            }
+        }
+        check::<2>();
+        check::<3>();
+        check::<4>();
+        check::<5>();
+        check::<6>();
     }
 
     #[test]
@@ -584,7 +734,7 @@ mod tests {
             "Should exclude vertex matching reference"
         );
 
-        assert!(Point::<2>::try_new([f64::NAN, f64::NAN]).is_err());
+        assert_nonfinite_point::<2>([f64::NAN, f64::NAN], 0);
 
         // Sub-test: Zero exclusion - +0.0 reference should match -0.0 vertices
         let v_pos_zero = vertex([0.0, 0.0]);

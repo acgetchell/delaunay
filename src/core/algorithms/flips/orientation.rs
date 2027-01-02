@@ -2,10 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::LazyCell;
-use std::fmt::{self, Debug};
-use std::iter::repeat_n;
-
+use super::repair_queue::FACET_TRACE_TARGET;
 use super::{
     FacetHandle, FastHashSet, FlipContext, FlipContextError, FlipError, FlipPredicateOperation,
     GlobalTopologyModelAdapter, Key, LastAppliedFlip, MAX_PRACTICAL_DIMENSION_SIZE, Orientation,
@@ -16,8 +13,13 @@ use super::{
     ridge_vertices_from_simplex, should_emit_postcondition_facet_debug, should_emit_ridge_debug,
     validate_periodic_offset_len,
 };
+
 use crate::core::util::{facet_keys::simplex_face_key, permutation::permutation_odd};
-use crate::diagnostics::RIDGE_SAMPLE_LIMIT;
+use crate::diagnostics::{RIDGE_SAMPLE_LIMIT, TraceOptions, count_diagnostic_work, deferred_debug};
+
+use tracing::Level;
+
+use std::iter::repeat_n;
 
 /// Chooses replacement-simplex parity from the oriented cavity boundary.
 pub(super) fn orient_replacement_simplices<U, V, const D: usize>(
@@ -26,7 +28,6 @@ pub(super) fn orient_replacement_simplices<U, V, const D: usize>(
     periodic_offsets: &mut [Option<PeriodicOffsetBuffer<D>>],
     external_facets: &[FacetHandle],
 ) -> Result<(), FlipError> {
-    let mut flips = SmallBuffer::from_iter(repeat_n(None, simplices.len()));
     if periodic_offsets.len() != simplices.len() {
         return Err(FlipContextError::ReplacementPeriodicOffsetCountMismatch {
             simplex_count: simplices.len(),
@@ -35,6 +36,7 @@ pub(super) fn orient_replacement_simplices<U, V, const D: usize>(
         .into());
     }
 
+    let mut flips = SmallBuffer::from_iter(repeat_n(None, simplices.len()));
     assign_external_replacement_orientation(
         tds,
         simplices,
@@ -84,14 +86,10 @@ pub(super) fn orient_replacement_simplices<U, V, const D: usize>(
             }
         }
 
-        if flips.iter().all(Option::is_some) {
+        let Some(root_idx) = flips.iter().position(Option::is_none) else {
             break;
-        }
-
+        };
         if !changed {
-            let Some(root_idx) = flips.iter().position(Option::is_none) else {
-                break;
-            };
             flips[root_idx] = Some(false);
         }
     }
@@ -635,7 +633,7 @@ fn ridge_snapshot_walk<U, V, const D: usize>(
 ) -> Option<Result<SimplexKeyBuffer, FlipError>> {
     // The k=3 repair walk stops at four. For a higher minimum, let the
     // diagnostic walk establish eligibility before spending a sample.
-    let options = crate::diagnostics::TraceOptions::current();
+    let options = TraceOptions::current();
     let minimum = options.ridge_min_multiplicity;
     let refine = reported_multiplicity == Some(4) && minimum > 4;
     if refine {
@@ -685,15 +683,15 @@ pub(super) fn debug_ridge_context<U, V, const D: usize>(
     // Classify the handle before spending a sample. A filter can accept the
     // invalid-index event without requesting a global incidence snapshot.
     let missing = tracing::event_enabled!(
-        target: "delaunay::repair::ridge", tracing::Level::TRACE,
+        target: "delaunay::repair::ridge", Level::TRACE,
         message, ridge, reported_multiplicity,
     );
     let invalid = tracing::event_enabled!(
-        target: "delaunay::repair::ridge", tracing::Level::TRACE,
+        target: "delaunay::repair::ridge", Level::TRACE,
         message, ridge, omit_a, omit_b, vertex_count, reported_multiplicity,
     );
     let snapshot = tracing::event_enabled!(
-        target: "delaunay::repair::ridge", tracing::Level::TRACE,
+        target: "delaunay::repair::ridge", Level::TRACE,
         message, ridge, ridge_vertices, reported_multiplicity, neighbor_walk,
         global_count, global_simplices, global_simplex_details, predecessor,
         simplex_neighbors, global_omitted, neighbor_walk_truncated,
@@ -869,13 +867,6 @@ pub(super) fn simplex_vertex_summary<U, V, const D: usize>(
     format!("{simplex_key:?}: vertices={:?}", simplex.vertices())
 }
 
-/// A cached callsite may evaluate fields on an unobserved thread. Only a
-/// formatter needs the value, and several layers can format the same event.
-fn deferred_debug<T: Debug>(collect: impl FnOnce() -> T) -> impl Debug {
-    let value = LazyCell::new(collect);
-    fmt::from_fn(move |formatter| Debug::fmt(&*value, formatter))
-}
-
 /// Emit the failing facet independently of the optional predecessor snapshot.
 pub(super) fn debug_postcondition_facet_context<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
@@ -885,20 +876,20 @@ pub(super) fn debug_postcondition_facet_context<U, V, const D: usize>(
     last_applied_flip: Option<&LastAppliedFlip>,
 ) {
     tracing::debug!(
-        target: super::repair_queue::FACET_TRACE_TARGET,
+        target: FACET_TRACE_TARGET,
         ?facet,
         removed_face = ?context.removed_face_vertices,
         inserted_face = ?context.inserted_face_vertices,
         "local k=2 violation remains after repair"
     );
     let coordinates = |keys: &[VertexKey]| {
-        crate::diagnostics::count_diagnostic_work!(FACE_COLLECTIONS);
+        count_diagnostic_work!(FACE_COLLECTIONS);
         keys.iter()
-            .filter_map(|&key| tds.vertex(key).map(|vertex| (key, *vertex.point())))
+            .map(|&key| (key, tds.vertex(key).map(|vertex| *vertex.point())))
             .collect::<Vec<_>>()
     };
     tracing::trace!(
-        target: super::repair_queue::FACET_TRACE_TARGET,
+        target: FACET_TRACE_TARGET,
         ?facet,
         removed_face = ?deferred_debug(|| coordinates(&context.removed_face_vertices)),
         inserted_face = ?deferred_debug(|| coordinates(&context.inserted_face_vertices)),
@@ -998,28 +989,27 @@ pub(super) fn postcondition_facet_predecessor_summary<U, V, const D: usize>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::init_tracing;
     use super::super::*;
     use super::*;
+
     use crate::core::algorithms::insertion::test_support::repair_neighbor_pointers;
-    use crate::core::test_support::tds_from_specs;
-    use crate::diagnostics::TraceOptions;
+    use crate::core::test_support::{insert_standard_simplex_vertices, tds_from_specs};
+    use crate::tests::{capture_filtered_trace, capture_trace, test_tracing};
     use crate::vertex;
+
     use slotmap::KeyData;
-    use std::assert_matches;
-    use std::iter::once;
-    use tracing_subscriber::filter::filter_fn;
+    use tracing::subscriber::{NoSubscriber, with_default};
+    use tracing_subscriber::filter::{Targets, filter_fn};
     use tracing_subscriber::prelude::*;
+    use tracing_subscriber::{fmt as tracing_fmt, registry};
+
+    use std::cell::Cell;
+    use std::io::sink;
+    use std::iter::once;
+    use std::{assert_matches, thread};
 
     thread_local! {
-        pub(super) static FACE_COLLECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-
-    /// Builds a simplex-basis vertex coordinate for dimension-generic flip tests.
-    fn unit_vector<const D: usize>(index: usize) -> [f64; D] {
-        let mut coords = [0.0; D];
-        coords[index] = 1.0;
-        coords
+        pub(super) static FACE_COLLECTIONS: Cell<usize> = const { Cell::new(0) };
     }
 
     /// Places a test vertex on a chosen coordinate axis to create degenerate simplices.
@@ -1027,23 +1017,6 @@ mod tests {
         let mut coords = [0.0; D];
         coords[index] = scale;
         coords
-    }
-
-    fn insert_standard_simplex_vertices<const D: usize>(
-        tds: &mut Tds<(), (), D>,
-    ) -> Vec<VertexKey> {
-        let mut vertices = Vec::with_capacity(D + 1);
-        vertices.push(
-            tds.insert_vertex_with_mapping(vertex!([0.0; D]).unwrap())
-                .unwrap(),
-        );
-        for axis in 0..D {
-            vertices.push(
-                tds.insert_vertex_with_mapping(vertex!(unit_vector::<D>(axis)).unwrap())
-                    .unwrap(),
-            );
-        }
-        vertices
     }
 
     /// Creates distinct periodic offsets so tests can verify slot-preserving swaps.
@@ -1206,7 +1179,7 @@ mod tests {
 
     #[test]
     fn test_ridge_diagnostic_helpers_format_valid_missing_and_invalid_simplices() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let fixture = RidgeDiagnosticFixture3d::new();
         let ridge = fixture.ridge_ab();
         let simplex = fixture.tds.simplex(fixture.upper_tetrahedron).unwrap();
@@ -1275,7 +1248,7 @@ mod tests {
 
     #[test]
     fn test_predecessor_diagnostic_summaries_include_flip_overlap() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let fixture = RidgeDiagnosticFixture3d::new();
         let last = fixture.last_applied_flip();
 
@@ -1316,16 +1289,15 @@ mod tests {
             .unwrap();
         offsets[slot][0] = 1;
         lower.set_periodic_vertex_offsets(offsets).unwrap();
-        let ((), output) =
-            crate::tests::capture_trace("delaunay::repair::ridge", tracing::Level::TRACE, || {
-                debug_ridge_context(
-                    &fixture.tds,
-                    fixture.ridge_handle_abcd(),
-                    Some(1),
-                    &mut RepairDiagnostics::default(),
-                    None,
-                );
-            });
+        let ((), output) = capture_trace("delaunay::repair::ridge", Level::TRACE, || {
+            debug_ridge_context(
+                &fixture.tds,
+                fixture.ridge_handle_abcd(),
+                Some(1),
+                &mut RepairDiagnostics::default(),
+                None,
+            );
+        });
         assert!(output.contains("global_count=1"), "{output}");
     }
 
@@ -1369,13 +1341,9 @@ mod tests {
         // facet shared with across_one. Slot 3 is opposite both ridges.
         for (omit, neighbors) in [(1, vec![across_one, across_three]), (0, vec![across_three])] {
             let ridge = RidgeHandle::try_new(&tds, center, omit, 3).unwrap();
-            let ((), output) = crate::tests::capture_trace(
-                "delaunay::repair::ridge",
-                tracing::Level::TRACE,
-                || {
-                    debug_ridge_context(&tds, ridge, None, &mut RepairDiagnostics::default(), None);
-                },
-            );
+            let ((), output) = capture_trace("delaunay::repair::ridge", Level::TRACE, || {
+                debug_ridge_context(&tds, ridge, None, &mut RepairDiagnostics::default(), None);
+            });
             let detail = format!("{center:?}: extras=[{a:?}, {c:?}] ridge_neighbors={neighbors:?}");
             assert!(output.contains(&detail), "missing {detail} in {output}");
             // The adjacent tetrahedron has its own slot order.
@@ -1408,20 +1376,19 @@ mod tests {
         };
         assert_eq!(found, 4);
         let mut diagnostics = RepairDiagnostics::default();
-        let ((), output) =
-            crate::tests::capture_trace("delaunay::repair::ridge", tracing::Level::TRACE, || {
-                for minimum in [7, 6] {
-                    let options = TraceOptions {
-                        ridge_min_multiplicity: minimum,
-                        ridge_limit: 1,
-                        ..TraceOptions::default()
-                    };
-                    options.scope(|| {
-                        debug_ridge_context(&tds, ridge, Some(found), &mut diagnostics, None);
-                    });
-                    assert_eq!(diagnostics.ridge_debug_emitted, usize::from(minimum == 6));
-                }
-            });
+        let ((), output) = capture_trace("delaunay::repair::ridge", Level::TRACE, || {
+            for minimum in [7, 6] {
+                let options = TraceOptions {
+                    ridge_min_multiplicity: minimum,
+                    ridge_limit: 1,
+                    ..TraceOptions::default()
+                };
+                options.scope(|| {
+                    debug_ridge_context(&tds, ridge, Some(found), &mut diagnostics, None);
+                });
+                assert_eq!(diagnostics.ridge_debug_emitted, usize::from(minimum == 6));
+            }
+        });
         assert!(output.contains("global_count=6"), "{output}");
     }
 
@@ -1455,56 +1422,54 @@ mod tests {
         assert_eq!(total, 20);
         assert_eq!(sample.len(), RIDGE_SAMPLE_LIMIT);
         assert_eq!(details.len(), RIDGE_SAMPLE_LIMIT);
-        let ((), output) =
-            crate::tests::capture_trace("delaunay::repair::ridge", tracing::Level::TRACE, || {
-                debug_ridge_context(
-                    &fixture.tds,
-                    fixture.ridge_handle_abcd(),
-                    Some(total),
-                    &mut RepairDiagnostics::default(),
-                    None,
-                );
-            });
+        let ((), output) = capture_trace("delaunay::repair::ridge", Level::TRACE, || {
+            debug_ridge_context(
+                &fixture.tds,
+                fixture.ridge_handle_abcd(),
+                Some(total),
+                &mut RepairDiagnostics::default(),
+                None,
+            );
+        });
         assert!(output.contains("global_count=20"), "{output}");
         assert!(output.contains("global_omitted=4"), "{output}");
     }
 
     #[test]
     fn test_debug_ridge_context_exercises_valid_missing_and_invalid_paths() {
-        let ((), output) =
-            crate::tests::capture_trace("delaunay::repair::ridge", tracing::Level::TRACE, || {
-                let fixture = RidgeDiagnosticFixture3d::new();
-                let last = fixture.last_applied_flip();
-                let mut diagnostics = RepairDiagnostics::default();
+        let ((), output) = capture_trace("delaunay::repair::ridge", Level::TRACE, || {
+            let fixture = RidgeDiagnosticFixture3d::new();
+            let last = fixture.last_applied_flip();
+            let mut diagnostics = RepairDiagnostics::default();
 
-                debug_ridge_context(
-                    &fixture.tds,
-                    fixture.ridge_handle_abcd(),
-                    Some(2),
-                    &mut diagnostics,
-                    Some(&last),
-                );
-                assert_eq!(diagnostics.ridge_debug_emitted, 1);
+            debug_ridge_context(
+                &fixture.tds,
+                fixture.ridge_handle_abcd(),
+                Some(2),
+                &mut diagnostics,
+                Some(&last),
+            );
+            assert_eq!(diagnostics.ridge_debug_emitted, 1);
 
-                let missing_simplex = SimplexKey::from(KeyData::from_ffi(999_903));
-                debug_ridge_context(
-                    &fixture.tds,
-                    RidgeHandle::from_validated(missing_simplex, 0, 1),
-                    None,
-                    &mut diagnostics,
-                    None,
-                );
-                assert_eq!(diagnostics.ridge_debug_emitted, 2);
+            let missing_simplex = SimplexKey::from(KeyData::from_ffi(999_903));
+            debug_ridge_context(
+                &fixture.tds,
+                RidgeHandle::from_validated(missing_simplex, 0, 1),
+                None,
+                &mut diagnostics,
+                None,
+            );
+            assert_eq!(diagnostics.ridge_debug_emitted, 2);
 
-                debug_ridge_context(
-                    &fixture.tds,
-                    RidgeHandle::from_validated(fixture.upper_tetrahedron, 0, 0),
-                    None,
-                    &mut diagnostics,
-                    None,
-                );
-                assert_eq!(diagnostics.ridge_debug_emitted, 3);
-            });
+            debug_ridge_context(
+                &fixture.tds,
+                RidgeHandle::from_validated(fixture.upper_tetrahedron, 0, 0),
+                None,
+                &mut diagnostics,
+                None,
+            );
+            assert_eq!(diagnostics.ridge_debug_emitted, 3);
+        });
         assert!(output.contains("global_count="), "{output}");
         assert!(output.contains("simplex missing"), "{output}");
         assert!(output.contains("invalid indices"), "{output}");
@@ -1514,14 +1479,14 @@ mod tests {
     fn ridge_trace_filters_preserve_budget_for_the_matching_handle() {
         let fixture = RidgeDiagnosticFixture3d::new();
         let mut diagnostics = RepairDiagnostics::default();
-        let options = crate::diagnostics::TraceOptions {
+        let options = TraceOptions {
             ridge_limit: 1,
             ..Default::default()
         };
         let invalid_only = filter_fn(|meta| {
             meta.target() == "delaunay::repair::ridge" && meta.fields().field("omit_a").is_some()
         });
-        let ((), output) = crate::tests::capture_filtered_trace(invalid_only, || {
+        let ((), output) = capture_filtered_trace(invalid_only, || {
             options.scope(|| {
                 debug_ridge_context(
                     &fixture.tds,
@@ -1610,19 +1575,15 @@ mod tests {
             assert_eq!(diagnostics.postcondition_facet_debug_emitted, 0);
         };
         let before = FACE_COLLECTIONS.get();
-        let filter = tracing_subscriber::filter::Targets::new()
-            .with_target("delaunay::repair::facets", tracing::Level::TRACE);
-        let subscriber = tracing_subscriber::registry()
+        let filter = Targets::new().with_target("delaunay::repair::facets", Level::TRACE);
+        let subscriber = registry()
             .with(filter)
-            .with(tracing_subscriber::fmt::layer().with_writer(std::io::sink))
-            .with(tracing_subscriber::fmt::layer().with_writer(std::io::sink));
-        tracing::subscriber::with_default(subscriber, || {
-            std::thread::scope(|scope| {
+            .with(tracing_fmt::layer().with_writer(sink))
+            .with(tracing_fmt::layer().with_writer(sink));
+        with_default(subscriber, || {
+            thread::scope(|scope| {
                 let off = scope.spawn(|| {
-                    tracing::subscriber::with_default(
-                        tracing::subscriber::NoSubscriber::default(),
-                        emit,
-                    );
+                    with_default(NoSubscriber::default(), emit);
                     assert_eq!(FACE_COLLECTIONS.get(), 0);
                 });
                 emit();
@@ -1630,7 +1591,7 @@ mod tests {
             });
         });
         assert_eq!(FACE_COLLECTIONS.get() - before, 2);
-        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), emit);
+        with_default(NoSubscriber::default(), emit);
         assert_eq!(FACE_COLLECTIONS.get() - before, 2);
     }
 
@@ -2040,7 +2001,7 @@ mod tests {
         reason = "Test constructs an explicit k=3 ridge-flip fixture and checks neighbor rewiring"
     )]
     fn test_k3_flip_rewires_external_neighbors_across_cavity_boundary() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let mut tds: Tds<(), (), 3> = Tds::empty();
 
         // NOTE: keep `v_edge_start` off the plane of (v_cycle_0, v_cycle_1, v_cycle_2)

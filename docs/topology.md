@@ -239,7 +239,7 @@ Level 3 always checks:
 - **Connectedness**: a single connected component in the simplex neighbor graph.
 - **No isolated vertices**: every vertex is incident to at least one simplex.
 - **Euler characteristic** for the full D-dimensional simplicial complex.
-  (`topology::characteristics::validation::validate_triangulation_euler_from_validated_facet_map`)
+  (`topology::characteristics::validation::validate_euler_from_facets_with_evidence`)
 
 ### `TopologyGuarantee`-dependent checks
 
@@ -307,8 +307,8 @@ Implementation pointers:
 - Internal raw-map reuse helpers: `src/topology/manifold.rs`
   (`ValidatedFacetDegreeMap::try_from_facet_map`, which binds and verifies both
   the source TDS and raw map,
-  `validate_closed_boundary_from_validated_facet_map`,
-  `validate_vertex_links_from_validated_facet_map`)
+  `validate_closed_boundary_from_facets`,
+  `validate_vertex_links_from_facets`)
 - Euler characteristic helpers: `src/topology/characteristics/{euler.rs,validation.rs}`
 
 ## Boundary semantics

@@ -5,21 +5,28 @@
 #[path = "../shared/cli_output.rs"]
 mod shared;
 
-pub use shared::{ArtifactOutputError, ArtifactPath, write_json_output};
+pub use shared::{ArtifactOutputError, ArtifactPath, exit_with_error, write_json_output};
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    use std::os::unix::{
-        fs::{PermissionsExt, symlink},
-        net::UnixListener,
-    };
-    use std::{fs, path::Path};
-
-    use serde::{Serialize, Serializer, ser::SerializeSeq};
-
     use super::{
         ArtifactOutputError, ArtifactPath, shared::ArtifactDestination, write_json_output,
+    };
+
+    use serde::{
+        Serialize, Serializer,
+        ser::{self, SerializeSeq},
+    };
+    use tempfile::tempdir;
+
+    use std::{assert_matches, fs, path::Path};
+    #[cfg(unix)]
+    use std::{
+        io::ErrorKind,
+        os::unix::{
+            fs::{PermissionsExt, symlink},
+            net::UnixListener,
+        },
     };
 
     struct FailingJson;
@@ -30,7 +37,7 @@ mod tests {
             // Exceed BufWriter's capacity so bytes reach the temporary file before
             // the later serialization failure.
             sequence.serialize_element(&"x".repeat(32 * 1024))?;
-            Err(serde::ser::Error::custom("injected serialization failure"))
+            Err(ser::Error::custom("injected serialization failure"))
         }
     }
 
@@ -47,20 +54,20 @@ mod tests {
     fn empty_artifact_path_is_rejected_before_storage() {
         let error = ArtifactPath::try_new(Path::new("").to_owned())
             .expect_err("empty artifact path should fail validation");
-        std::assert_matches!(error, ArtifactOutputError::EmptyPath);
+        assert_matches!(error, ArtifactOutputError::EmptyPath);
     }
 
     #[test]
     fn serialization_failure_preserves_destination_and_cleans_temporary_file() {
         for existing in [false, true] {
-            let directory = tempfile::tempdir().unwrap();
+            let directory = tempdir().unwrap();
             let path = ArtifactPath::try_new(directory.path().join("output.json")).unwrap();
             if existing {
                 fs::write(path.as_path(), b"original artifact").unwrap();
             }
 
             let error = write_json_output(&FailingJson, Some(&path)).unwrap_err();
-            std::assert_matches!(
+            assert_matches!(
                 error,
                 ArtifactOutputError::Serialize {
                     destination: ArtifactDestination::Path(ref requested),
@@ -81,7 +88,7 @@ mod tests {
 
     #[test]
     fn json_publication_creates_parents_and_replaces_only_the_named_file() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir().unwrap();
         let parent = directory.path().join("new").join("nested");
         let path = ArtifactPath::try_new(parent.join("output.json")).unwrap();
         write_json_output(&[1, 2], Some(&path)).unwrap();
@@ -99,13 +106,13 @@ mod tests {
 
     #[test]
     fn destination_is_rechecked_after_serialization() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir().unwrap();
         let path = ArtifactPath::try_new(directory.path().join("output.json")).unwrap();
         let value = JsonWithSideEffect(|| fs::create_dir(path.as_path()).unwrap());
 
         let error = write_json_output(&value, Some(&path)).unwrap_err();
 
-        std::assert_matches!(error, ArtifactOutputError::UnsupportedDestination { .. });
+        assert_matches!(error, ArtifactOutputError::UnsupportedDestination { .. });
         assert!(path.as_path().is_dir());
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
@@ -113,7 +120,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn publication_failure_preserves_destination_and_cleans_temporary_file() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir().unwrap();
         let path = ArtifactPath::try_new(directory.path().join("output.json")).unwrap();
         fs::write(path.as_path(), b"original artifact").unwrap();
         let value = JsonWithSideEffect(|| {
@@ -129,10 +136,10 @@ mod tests {
 
         let error = write_json_output(&value, Some(&path)).unwrap_err();
 
-        std::assert_matches!(
+        assert_matches!(
             error,
             ArtifactOutputError::Publish { ref path, ref source }
-                if path.ends_with("output.json") && source.kind() == std::io::ErrorKind::NotFound
+                if path.ends_with("output.json") && source.kind() == ErrorKind::NotFound
         );
         assert_eq!(fs::read(path.as_path()).unwrap(), b"original artifact");
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
@@ -141,7 +148,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn json_publication_preserves_existing_permissions() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir().unwrap();
         let path = ArtifactPath::try_new(directory.path().join("output.json")).unwrap();
         fs::write(path.as_path(), b"original artifact").unwrap();
         fs::set_permissions(path.as_path(), fs::Permissions::from_mode(0o640)).unwrap();
@@ -157,7 +164,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn json_rejects_destination_symlinks_but_allows_symlinked_parents() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir().unwrap();
         let file = directory.path().join("target.json");
         fs::write(&file, b"original artifact").unwrap();
         let subdirectory = directory.path().join("directory");
@@ -167,7 +174,7 @@ mod tests {
         for target in [&file, &subdirectory, &missing] {
             symlink(target, path.as_path()).unwrap();
             let error = write_json_output(&[3], Some(&path)).unwrap_err();
-            std::assert_matches!(error, ArtifactOutputError::UnsupportedDestination { .. });
+            assert_matches!(error, ArtifactOutputError::UnsupportedDestination { .. });
             assert_eq!(fs::read_link(path.as_path()).unwrap(), *target);
             fs::remove_file(path.as_path()).unwrap();
         }
@@ -187,13 +194,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn json_rejects_other_nonregular_files_before_serializing() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir().unwrap();
         let path = ArtifactPath::try_new(directory.path().join("socket")).unwrap();
         let _listener = UnixListener::bind(path.as_path()).unwrap();
 
         let error = write_json_output(&FailingJson, Some(&path)).unwrap_err();
 
-        std::assert_matches!(error, ArtifactOutputError::UnsupportedDestination { .. });
+        assert_matches!(error, ArtifactOutputError::UnsupportedDestination { .. });
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 }

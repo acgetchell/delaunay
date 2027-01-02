@@ -19,10 +19,10 @@
 //! # }
 //! # fn main() -> Result<(), ExampleError> {
 //! let vertices = vec![
-//!     delaunay::vertex![0.0, 0.0, 0.0]?,
-//!     delaunay::vertex![1.0, 0.0, 0.0]?,
-//!     delaunay::vertex![0.0, 1.0, 0.0]?,
-//!     delaunay::vertex![0.0, 0.0, 1.0]?,
+//!     vertex![0.0, 0.0, 0.0]?,
+//!     vertex![1.0, 0.0, 0.0]?,
+//!     vertex![0.0, 1.0, 0.0]?,
+//!     vertex![0.0, 0.0, 1.0]?,
 //! ];
 //! let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 //!
@@ -36,16 +36,17 @@
 
 use crate::core::{
     collections::{
-        FacetToSimplicesMap, FastHashMap, FastHashSet, MAX_PRACTICAL_DIMENSION_SIZE, SmallBuffer,
-        VertexKeyBuffer, fast_hash_map_with_capacity, fast_hash_set_with_capacity,
+        FastHashMap, FastHashSet, SimplexVertexBuffer, SmallBuffer, VertexKeyBuffer,
+        fast_hash_map_with_capacity,
     },
     tds::{Tds, VertexKey},
+    util::permutation::for_each_combination,
 };
-use crate::topology::manifold::boundary_facet_keys_from_index;
+use crate::topology::manifold::{ValidatedFacetDegreeMap, boundary_facet_keys_from_index};
 use crate::topology::traits::topological_space::{GlobalTopology, TopologyError};
+use std::hash::Hash;
 
-type LiftedCellVertex = (VertexKey, SmallBuffer<i16, MAX_PRACTICAL_DIMENSION_SIZE>);
-type LiftedCellKey = SmallBuffer<LiftedCellVertex, MAX_PRACTICAL_DIMENSION_SIZE>;
+type LiftedCellKey<const D: usize> = SimplexVertexBuffer<(VertexKey, [i16; D])>;
 
 /// Counts of k-simplices for all dimensions 0 ≤ k ≤ D.
 ///
@@ -222,9 +223,9 @@ pub enum TopologyClassification {
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0]?,
-///     delaunay::vertex![0.5, 1.0]?,
+///     vertex![0.0, 0.0]?,
+///     vertex![1.0, 0.0]?,
+///     vertex![0.5, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 ///
@@ -240,59 +241,42 @@ pub enum TopologyClassification {
 ///
 /// Returns [`TopologyError::FacetMapBuild`] if simplex enumeration fails.
 pub fn count_simplices<U, V, const D: usize>(tds: &Tds<U, V, D>) -> Result<FVector, TopologyError> {
-    // Handle empty triangulation without building any facet map.
-    let mut by_dim = vec![0usize; D + 1];
-    by_dim[0] = tds.number_of_vertices();
-
-    // In D=0 the stored vertices are the maximal simplices. Keep their canonical
-    // count instead of overwriting f₀ with the number of explicit simplex records.
-    if D == 0 {
-        return Ok(FVector { by_dim });
-    }
-
-    by_dim[D] = tds.number_of_simplices();
-    // In D=1, f₀ is the total stored vertex count, including isolated vertices
-    // admitted by Levels 1–2. The facet map contains only incident endpoints and
-    // therefore cannot replace that canonical count.
-    if D == 1 || by_dim[D] == 0 {
-        return Ok(FVector { by_dim });
-    }
-
-    // Build the facet map once, then compute counts from it.
-    let facet_to_simplices = tds
-        .build_facet_to_simplices_map()
-        .map_err(|source| TopologyError::FacetMapBuild { source })?;
-
-    Ok(count_simplices_with_facet_to_simplices_map(
-        tds,
-        &facet_to_simplices,
-    ))
+    // Raw counts are also defined for non-manifold TDSs. Only dimensions
+    // above one need a facet map, and we can drop it before counting faces.
+    let facet_count = if D > 1 && tds.number_of_simplices() != 0 {
+        tds.build_facet_to_simplices_map()
+            .map_err(|source| TopologyError::FacetMapBuild { source })?
+            .len()
+    } else {
+        0
+    };
+    Ok(count_simplices_with_facet_count(tds, facet_count))
 }
 
-pub(crate) fn count_simplices_with_facet_to_simplices_map<U, V, const D: usize>(
-    tds: &Tds<U, V, D>,
-    facet_to_simplices: &FacetToSimplicesMap,
+/// Reuses the complete map and its owner as a single input during Level 3.
+pub(crate) fn count_simplices_from_facets<U, V, const D: usize>(
+    facets: ValidatedFacetDegreeMap<'_, U, V, D>,
 ) -> FVector {
+    count_simplices_with_facet_count(facets.tds(), facets.as_map().len())
+}
+
+/// Use the same face counts whether the caller built a facet index or supplied one.
+fn count_simplices_with_facet_count<U, V, const D: usize>(
+    tds: &Tds<U, V, D>,
+    facet_count: usize,
+) -> FVector {
+    // Stored vertices include isolated vertices. In D=0 they are maximal
+    // simplices and in D=1 they can outnumber the incident endpoints.
     let mut by_dim = vec![0usize; D + 1];
-
-    // f₀: vertices (O(1))
     by_dim[0] = tds.number_of_vertices();
-
     if D == 0 {
         return FVector { by_dim };
     }
-
-    // f_D: D-simplices (O(1))
     by_dim[D] = tds.number_of_simplices();
-
-    // Preserve the canonical vertex count in D=1; the facet map excludes
-    // isolated vertices that remain valid at the TDS layer.
     if D == 1 || by_dim[D] == 0 {
         return FVector { by_dim };
     }
-
-    // f_{D-1}: (D-1)-facets from precomputed map
-    by_dim[D - 1] = facet_to_simplices.len();
+    by_dim[D - 1] = facet_count;
 
     // Intermediate dimensions (1 ≤ k ≤ D-2): enumerate combinations.
     //
@@ -300,7 +284,7 @@ pub(crate) fn count_simplices_with_facet_to_simplices_map<U, V, const D: usize>(
     // re-iterating all simplices once per k.
     // Skip if D <= 2 (no intermediate dimensions)
     if D > 2 {
-        let mut intermediate_simplex_sets: Vec<FastHashSet<LiftedCellKey>> =
+        let mut intermediate_simplex_sets: Vec<FastHashSet<LiftedCellKey<D>>> =
             (0..(D - 2)).map(|_| FastHashSet::default()).collect();
 
         for (_simplex_key, simplex) in tds.simplices() {
@@ -330,126 +314,39 @@ fn insert_lifted_simplices_of_size<const D: usize>(
     vertex_keys: &[VertexKey],
     periodic_offsets: Option<&[[i8; D]]>,
     simplex_size: usize,
-    simplex_set: &mut FastHashSet<LiftedCellKey>,
+    simplex_set: &mut FastHashSet<LiftedCellKey<D>>,
 ) {
-    let n = vertex_keys.len();
-    if n < simplex_size {
-        return;
-    }
-
-    // Generate all C(n, simplex_size) combinations using the standard lexicographic algorithm.
-    //
-    // We maintain `indices[0..simplex_size]` as strictly increasing positions into `vertex_keys`.
-    // To advance to the next combination:
-    // 1) Find the rightmost index that can be incremented without running out of room (the pivot).
-    // 2) Increment it.
-    // 3) Reset all subsequent indices to consecutive values.
-    let mut indices: SmallBuffer<usize, MAX_PRACTICAL_DIMENSION_SIZE> = (0..simplex_size).collect();
-
-    'outer: loop {
-        let mut simplex_vertices: LiftedCellKey = SmallBuffer::new();
-        for &vertex_index in &indices {
-            let offset: SmallBuffer<i16, MAX_PRACTICAL_DIMENSION_SIZE> = periodic_offsets
-                .map_or_else(
-                    || [0; D].into_iter().collect(),
-                    |offsets| {
-                        offsets[vertex_index]
-                            .iter()
-                            .map(|&component| i16::from(component))
-                            .collect()
-                    },
-                );
-            simplex_vertices.push((vertex_keys[vertex_index], offset));
-        }
-        normalize_lifted_cell_key(&mut simplex_vertices);
-        simplex_set.insert(simplex_vertices);
-
-        // Generate next combination.
-        // The maximum valid value at position `i` is `i + n - simplex_size`.
-        //
-        // Find the rightmost index that can be incremented.
-        let mut pivot = simplex_size;
-        loop {
-            if pivot == 0 {
-                break 'outer;
-            }
-            pivot -= 1;
-            if indices[pivot] < pivot + n - simplex_size {
-                break;
+    for_each_combination(vertex_keys.len(), simplex_size, |indices| {
+        let mut cell: LiftedCellKey<D> = indices
+            .iter()
+            .map(|&index| {
+                let offset =
+                    periodic_offsets.map_or([0; D], |offsets| offsets[index].map(i16::from));
+                (vertex_keys[index], offset)
+            })
+            .collect();
+        // Sort by key and then image. A common translation preserves that
+        // order, and every difference of two i8 components fits in i16.
+        cell.sort_unstable();
+        if let Some(&(_, anchor)) = cell.first() {
+            for (_, offset) in &mut cell {
+                for (component, shift) in offset.iter_mut().zip(anchor) {
+                    *component -= shift;
+                }
             }
         }
-
-        indices[pivot] += 1;
-        for position in (pivot + 1)..simplex_size {
-            indices[position] = indices[position - 1] + 1;
-        }
-    }
-}
-
-fn normalize_lifted_cell_key(simplex_vertices: &mut LiftedCellKey) {
-    simplex_vertices.sort_unstable_by(|(vertex_a, offset_a), (vertex_b, offset_b)| {
-        vertex_a.cmp(vertex_b).then_with(|| offset_a.cmp(offset_b))
-    });
-    let anchor_offset = simplex_vertices
-        .first()
-        .map_or_else(SmallBuffer::new, |(_, offset)| offset.clone());
-    let axes = simplex_vertices
-        .iter()
-        .map(|(_, offset)| offset.len())
-        .max()
-        .unwrap_or(0)
-        .max(anchor_offset.len());
-    for (_, offset) in simplex_vertices.iter_mut() {
-        let mut normalized: SmallBuffer<i16, MAX_PRACTICAL_DIMENSION_SIZE> =
-            SmallBuffer::with_capacity(axes);
-        for axis in 0..axes {
-            let component = offset.get(axis).copied().unwrap_or(0)
-                - anchor_offset.get(axis).copied().unwrap_or(0);
-            normalized.push(component);
-        }
-        *offset = normalized;
-    }
-    simplex_vertices.sort_unstable_by(|(vertex_a, offset_a), (vertex_b, offset_b)| {
-        vertex_a.cmp(vertex_b).then_with(|| offset_a.cmp(offset_b))
+        simplex_set.insert(cell);
     });
 }
 
 fn insert_simplices_of_size(
     vertex_keys: &[VertexKey],
     simplex_size: usize,
-    simplex_set: &mut FastHashSet<SmallBuffer<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE>>,
+    simplex_set: &mut FastHashSet<VertexKeyBuffer>,
 ) {
-    let n = vertex_keys.len();
-    if n < simplex_size {
-        return;
-    }
-
-    let mut indices: SmallBuffer<usize, MAX_PRACTICAL_DIMENSION_SIZE> = (0..simplex_size).collect();
-
-    'outer: loop {
-        let mut simplex_vertices: SmallBuffer<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE> =
-            SmallBuffer::new();
-        for &vertex_index in &indices {
-            simplex_vertices.push(vertex_keys[vertex_index]);
-        }
-        simplex_set.insert(simplex_vertices);
-
-        let mut pivot = simplex_size;
-        loop {
-            if pivot == 0 {
-                break 'outer;
-            }
-            pivot -= 1;
-            if indices[pivot] < pivot + n - simplex_size {
-                break;
-            }
-        }
-
-        indices[pivot] += 1;
-        for position in (pivot + 1)..simplex_size {
-            indices[position] = indices[position - 1] + 1;
-        }
-    }
+    for_each_combination(vertex_keys.len(), simplex_size, |indices| {
+        simplex_set.insert(indices.iter().map(|&index| vertex_keys[index]).collect());
+    });
 }
 
 /// Count simplices on the boundary defined by the declared global topology.
@@ -480,7 +377,6 @@ fn insert_simplices_of_size(
 ///
 /// ```rust
 /// use delaunay::prelude::{construction::*, topology::validation::*};
-/// use delaunay::prelude::topology::validation::euler;
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -494,10 +390,10 @@ fn insert_simplices_of_size(
 /// # fn main() -> Result<(), ExampleError> {
 /// // 3D tetrahedron - boundary is S² (sphere)
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 ///
@@ -532,9 +428,8 @@ pub fn count_boundary_simplices<U, V, const D: usize>(
     // surfaces as BoundaryFacetSimplexAccess.
     let mut num_boundary_facets = 0_usize;
     let mut boundary_vertices = FastHashSet::default();
-    let mut intermediate_simplex_sets: Option<
-        Vec<FastHashSet<SmallBuffer<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE>>>,
-    > = (D > 2).then(|| (0..(D - 2)).map(|_| FastHashSet::default()).collect());
+    let mut intermediate_simplex_sets: Option<Vec<FastHashSet<VertexKeyBuffer>>> =
+        (D > 2).then(|| (0..(D - 2)).map(|_| FastHashSet::default()).collect());
 
     for facet in tds.facets() {
         let facet = facet.map_err(|source| TopologyError::BoundaryFacetSimplexAccess { source })?;
@@ -545,8 +440,7 @@ pub fn count_boundary_simplices<U, V, const D: usize>(
         num_boundary_facets += 1;
         let simplex = facet.simplex();
         let facet_index = usize::from(facet.facet_index());
-        let mut facet_vertex_keys: SmallBuffer<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE> =
-            SmallBuffer::new();
+        let mut facet_vertex_keys = VertexKeyBuffer::new();
 
         for (vertex_position, &vertex_key) in simplex.vertices().iter().enumerate() {
             if vertex_position != facet_index {
@@ -657,113 +551,134 @@ pub(in crate::topology) fn euler_characteristic_wide(counts: &[usize]) -> i128 {
         .sum()
 }
 
-pub(crate) fn triangulated_surface_euler_characteristic(
-    triangles: &SmallBuffer<VertexKeyBuffer, 8>,
-) -> i128 {
-    // For a triangulated 2D complex: χ = V - E + F.
-    let mut vertices: FastHashSet<VertexKey> =
-        fast_hash_set_with_capacity(triangles.len().saturating_mul(3).max(1));
-    let mut edges: FastHashSet<[VertexKey; 2]> =
-        fast_hash_set_with_capacity(triangles.len().saturating_mul(3).max(1));
-
-    let mut face_count = 0usize;
-
-    for tri in triangles {
-        // Expect triangles.
-        if tri.len() != 3 {
-            continue;
-        }
-        face_count += 1;
-
-        let a = tri[0];
-        let b = tri[1];
-        let c = tri[2];
-
-        vertices.insert(a);
-        vertices.insert(b);
-        vertices.insert(c);
-
-        for mut edge in [[a, b], [b, c], [c, a]] {
-            edge.sort_unstable();
-            edges.insert(edge);
-        }
-    }
-
-    euler_characteristic_wide(&[vertices.len(), edges.len(), face_count])
+/// Borrow complete vertex identities, including any periodic offsets, for the
+/// duration of one link check. A repeated edge contributes to incidence but
+/// contributes only once to the degrees and Euler characteristic.
+pub(in crate::topology) struct LinkGraph<'a, V> {
+    edges: FastHashMap<[&'a V; 2], usize>,
+    pub(in crate::topology) vertex_count: usize,
+    pub(in crate::topology) max_degree: usize,
+    pub(in crate::topology) degree_one_vertices: usize,
+    pub(in crate::topology) connected: bool,
 }
 
-pub(crate) fn triangulated_surface_boundary_component_count(
-    triangles: &SmallBuffer<VertexKeyBuffer, 8>,
-) -> usize {
-    // Count boundary edges (edges incident to exactly 1 triangle), then count connected components
-    // in the boundary 1-skeleton.
-    let mut edge_counts: FastHashMap<[VertexKey; 2], usize> =
-        fast_hash_map_with_capacity(triangles.len().saturating_mul(3).max(1));
+type LinkAdjacency<'a, V> = FastHashMap<&'a V, SmallBuffer<&'a V, 4>>;
 
-    for tri in triangles {
-        if tri.len() != 3 {
-            continue;
+impl<'a, V: Ord + Hash> LinkGraph<'a, V> {
+    /// Include isolated vertices when deriving link connectivity from maximal faces.
+    pub(in crate::topology) fn from_simplices<const N: usize>(
+        simplices: &'a [SmallBuffer<V, N>],
+    ) -> Self {
+        let edges = simplices.iter().flat_map(|simplex| {
+            simplex
+                .iter()
+                .enumerate()
+                .flat_map(|(i, a)| simplex[i + 1..].iter().map(move |b| (a, b)))
+        });
+        let isolated = simplices
+            .iter()
+            .filter_map(|simplex| match simplex.as_slice() {
+                [v] => Some(v),
+                _ => None,
+            });
+        Self::build(simplices.len(), edges, isolated)
+    }
+
+    /// Let explicit link edges use the same degree and connectivity checks as simplex links.
+    pub(in crate::topology) fn from_edges(edges: &'a [(V, V)]) -> Self {
+        Self::build(
+            edges.len(),
+            edges.iter().map(|(a, b)| (a, b)),
+            std::iter::empty(),
+        )
+    }
+
+    /// Track edge multiplicity for boundary detection while counting each neighbor once.
+    fn build(
+        capacity: usize,
+        edges: impl Iterator<Item = (&'a V, &'a V)>,
+        isolated: impl Iterator<Item = &'a V>,
+    ) -> Self {
+        let mut counts = fast_hash_map_with_capacity(capacity);
+        let mut adjacency: LinkAdjacency<'a, V> =
+            fast_hash_map_with_capacity(capacity.saturating_mul(2));
+        for (a, b) in edges {
+            let edge = if b < a { [b, a] } else { [a, b] };
+            let count = counts.entry(edge).or_insert(0_usize);
+            *count += 1;
+            if *count == 1 {
+                adjacency.entry(a).or_default().push(b);
+                adjacency.entry(b).or_default().push(a);
+            }
+        }
+        for vertex in isolated {
+            adjacency.entry(vertex).or_default();
         }
 
-        let a = tri[0];
-        let b = tri[1];
-        let c = tri[2];
-
-        for mut e in [[a, b], [b, c], [c, a]] {
-            e.sort_unstable();
-            *edge_counts.entry(e).or_insert(0) += 1;
+        let vertex_count = adjacency.len();
+        let mut max_degree = 0;
+        let mut degree_one_vertices = 0;
+        for neighbors in adjacency.values() {
+            max_degree = max_degree.max(neighbors.len());
+            degree_one_vertices += usize::from(neighbors.len() == 1);
+        }
+        if let Some(&start) = adjacency.keys().next() {
+            Self::drain_component(&mut adjacency, start, &mut SmallBuffer::new());
+        }
+        Self {
+            edges: counts,
+            vertex_count,
+            max_degree,
+            degree_one_vertices,
+            connected: adjacency.is_empty(),
         }
     }
 
-    let mut boundary_adjacency: FastHashMap<VertexKey, SmallBuffer<VertexKey, 2>> =
-        FastHashMap::default();
-
-    for (e, count) in edge_counts {
-        if count != 1 {
-            continue;
-        }
-
-        let [u, v] = e;
-        boundary_adjacency.entry(u).or_default().push(v);
-        boundary_adjacency.entry(v).or_default().push(u);
-    }
-
-    if boundary_adjacency.is_empty() {
-        return 0;
-    }
-
-    let mut visited: FastHashSet<VertexKey> =
-        fast_hash_set_with_capacity(boundary_adjacency.len().max(1));
-    let mut components = 0usize;
-
-    for &start in boundary_adjacency.keys() {
-        if visited.contains(&start) {
-            continue;
-        }
-
-        components += 1;
-
-        let mut stack: VertexKeyBuffer = VertexKeyBuffer::with_capacity(16);
+    /// Removing each reached vertex doubles as the visited set. The caller
+    /// consumes the graph only after it has recorded all degrees.
+    fn drain_component(
+        adjacency: &mut LinkAdjacency<'a, V>,
+        start: &'a V,
+        stack: &mut SmallBuffer<&'a V, 16>,
+    ) {
         stack.push(start);
-
-        while let Some(v) = stack.pop() {
-            if !visited.insert(v) {
-                continue;
-            }
-
-            let Some(neigh) = boundary_adjacency.get(&v) else {
-                continue;
-            };
-
-            for &n in neigh {
-                if !visited.contains(&n) {
-                    stack.push(n);
-                }
+        while let Some(vertex) = stack.pop() {
+            if let Some(neighbors) = adjacency.remove(vertex) {
+                stack.extend(neighbors);
             }
         }
     }
 
-    components
+    /// Count each undirected edge once for the Euler characteristic, even when faces share it.
+    pub(in crate::topology) fn edge_count(&self) -> usize {
+        self.edges.len()
+    }
+
+    /// The caller has established that each maximal face is a triangle.
+    pub(in crate::topology) fn surface_euler_characteristic(&self, faces: usize) -> i128 {
+        euler_characteristic_wide(&[self.vertex_count, self.edge_count(), faces])
+    }
+
+    /// Count separate boundary loops using only edges incident to a single triangle.
+    pub(in crate::topology) fn surface_boundary_component_count(&self) -> usize {
+        let mut boundary = LinkAdjacency::default();
+        for (&[a, b], &count) in &self.edges {
+            if count == 1 {
+                boundary.entry(a).or_default().push(b);
+                boundary.entry(b).or_default().push(a);
+            }
+        }
+        let starts: SmallBuffer<_, 16> = boundary.keys().copied().collect();
+        let mut stack = SmallBuffer::new();
+        let mut components = 0;
+        for start in starts {
+            if boundary.contains_key(start) {
+                components += 1;
+                Self::drain_component(&mut boundary, start, &mut stack);
+            }
+        }
+        components
+    }
 }
 
 /// Classifies a triangulation for Euler-characteristic compatibility checks.
@@ -788,7 +703,6 @@ pub(crate) fn triangulated_surface_boundary_component_count(
 ///
 /// ```rust
 /// use delaunay::prelude::{construction::*, topology::validation::*};
-/// use delaunay::prelude::topology::validation::TopologyClassification;
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -801,10 +715,10 @@ pub(crate) fn triangulated_surface_boundary_component_count(
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 ///
@@ -893,7 +807,7 @@ pub fn expected_chi_for(classification: &TopologyClassification) -> Option<isize
 mod tests {
     use super::*;
     use crate::core::tds::TdsBuilder;
-    use crate::core::test_support::single_simplex_tds;
+    use crate::core::test_support::{single_simplex_tds, tds_with_square_vertices};
     use crate::vertex;
     use std::assert_matches;
 
@@ -933,6 +847,22 @@ mod tests {
         assert_eq!(cells.len(), 3);
         insert_lifted_simplices_of_size(&keys, Some(&[[0; 3], [1, 0, 0], [0; 3]]), 2, &mut cells);
         assert_eq!(cells.len(), 5);
+    }
+
+    /// Preserve the difference between extreme image offsets in either vertex order.
+    #[test]
+    fn lifted_cell_offsets_preserve_the_full_signed_image_span() {
+        let mut slots: SlotMap<VertexKey, ()> = SlotMap::default();
+        let key = slots.insert(());
+        let mut cells = FastHashSet::default();
+        for offsets in [[[i8::MIN], [i8::MAX]], [[i8::MAX], [i8::MIN]]] {
+            insert_lifted_simplices_of_size(&[key, key], Some(&offsets), 2, &mut cells);
+        }
+        assert_eq!(cells.len(), 1);
+        assert_eq!(
+            cells.iter().next().unwrap().as_slice(),
+            &[(key, [0]), (key, [255])]
+        );
     }
 
     #[test]
@@ -1045,7 +975,7 @@ mod tests {
         insert_simplices_of_size(&keys, 3, &mut simplex_set);
         assert_eq!(simplex_set.len(), 1);
 
-        let mut expected: SmallBuffer<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE> = SmallBuffer::new();
+        let mut expected = VertexKeyBuffer::new();
         expected.push(v0);
         expected.push(v1);
         expected.push(v2);
@@ -1060,8 +990,7 @@ mod tests {
         assert_eq!(simplex_set.len(), keys.len());
 
         for &vk in &keys {
-            let mut singleton: SmallBuffer<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE> =
-                SmallBuffer::new();
+            let mut singleton = VertexKeyBuffer::new();
             singleton.push(vk);
             assert!(simplex_set.contains(&singleton));
         }
@@ -1075,7 +1004,7 @@ mod tests {
 
         let expected_pairs = [(v0, v1), (v0, v2), (v1, v2)];
         for (a, b) in expected_pairs {
-            let mut pair: SmallBuffer<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE> = SmallBuffer::new();
+            let mut pair = VertexKeyBuffer::new();
             pair.push(a);
             pair.push(b);
             pair.sort();
@@ -1149,7 +1078,10 @@ mod tests {
         let mut triangles: SmallBuffer<VertexKeyBuffer, 8> = SmallBuffer::new();
         triangles.push(tri(a, b, c));
 
-        assert_eq!(triangulated_surface_euler_characteristic(&triangles), 1);
+        assert_eq!(
+            LinkGraph::from_simplices(&triangles).surface_euler_characteristic(triangles.len()),
+            1
+        );
     }
 
     #[test]
@@ -1161,7 +1093,10 @@ mod tests {
         let mut triangles: SmallBuffer<VertexKeyBuffer, 8> = SmallBuffer::new();
         triangles.push(tri(a, b, c));
 
-        assert_eq!(triangulated_surface_boundary_component_count(&triangles), 1);
+        assert_eq!(
+            LinkGraph::from_simplices(&triangles).surface_boundary_component_count(),
+            1
+        );
     }
 
     #[test]
@@ -1177,8 +1112,9 @@ mod tests {
         triangles.push(tri(a, b, c));
         triangles.push(tri(a, c, d));
 
-        assert_eq!(triangulated_surface_euler_characteristic(&triangles), 1);
-        assert_eq!(triangulated_surface_boundary_component_count(&triangles), 1);
+        let graph = LinkGraph::from_simplices(&triangles);
+        assert_eq!(graph.surface_euler_characteristic(triangles.len()), 1);
+        assert_eq!(graph.surface_boundary_component_count(), 1);
     }
 
     #[test]
@@ -1195,8 +1131,9 @@ mod tests {
         triangles.push(tri(a, c, d));
         triangles.push(tri(b, c, d));
 
-        assert_eq!(triangulated_surface_euler_characteristic(&triangles), 2);
-        assert_eq!(triangulated_surface_boundary_component_count(&triangles), 0);
+        let graph = LinkGraph::from_simplices(&triangles);
+        assert_eq!(graph.surface_euler_characteristic(triangles.len()), 2);
+        assert_eq!(graph.surface_boundary_component_count(), 0);
     }
 
     #[test]
@@ -1214,8 +1151,9 @@ mod tests {
         triangles.push(tri(a0, a1, a2));
         triangles.push(tri(b0, b1, b2));
 
-        assert_eq!(triangulated_surface_euler_characteristic(&triangles), 2);
-        assert_eq!(triangulated_surface_boundary_component_count(&triangles), 2);
+        let graph = LinkGraph::from_simplices(&triangles);
+        assert_eq!(graph.surface_euler_characteristic(triangles.len()), 2);
+        assert_eq!(graph.surface_boundary_component_count(), 2);
     }
 
     #[test]
@@ -1247,8 +1185,9 @@ mod tests {
             }
         }
 
-        assert_eq!(triangulated_surface_euler_characteristic(&triangles), 0);
-        assert_eq!(triangulated_surface_boundary_component_count(&triangles), 0);
+        let graph = LinkGraph::from_simplices(&triangles);
+        assert_eq!(graph.surface_euler_characteristic(triangles.len()), 0);
+        assert_eq!(graph.surface_boundary_component_count(), 0);
     }
 
     #[test]
@@ -1285,20 +1224,7 @@ mod tests {
     fn build_closed_2d_surface_tds() -> Tds<(), (), 2> {
         // Build the boundary of a tetrahedron as a 2D simplicial complex (a closed S^2):
         // 4 triangles on 4 vertices, with every edge shared by exactly 2 triangles.
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-        let v3 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [v0, v1, v2, v3]) = tds_with_square_vertices();
 
         let _ = tds
             .insert_simplex_with_mapping(

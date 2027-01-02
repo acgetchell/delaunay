@@ -20,7 +20,6 @@
 //! cargo bench --profile perf --bench locate
 //! ```
 
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use delaunay::prelude::algorithms::LocateResult;
 use delaunay::prelude::construction::{
     DelaunayTriangulation, DelaunayTriangulationBuilder, Vertex,
@@ -28,15 +27,18 @@ use delaunay::prelude::construction::{
 use delaunay::prelude::generators::generate_random_points_in_range_seeded;
 use delaunay::prelude::geometry::{AdaptiveKernel, CoordinateRange, ExactPredicates, Point};
 use delaunay::prelude::tds::SimplexKey;
+
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+
+use std::array::from_fn;
 use std::hint::black_box;
 use std::time::Duration;
 
 /// Shared benchmark setup error helpers.
 #[path = "common/bench_utils.rs"]
 pub mod bench_utils;
-use bench_utils::{OrAbort, abort_benchmark};
+use bench_utils::{OrAbort, SEED_SALT, abort_benchmark, seed_for_case};
 
-const SEED_SALT: u64 = 0x9E37_79B9_7F4A_7C15;
 const QUERY_COUNT: usize = 64;
 const SAMPLE_SIZE: usize = 10;
 const WARM_UP_TIME: Duration = Duration::from_millis(500);
@@ -51,13 +53,6 @@ struct LocateSource<const D: usize> {
     triangulation: BenchTriangulation<D>,
     /// Interior queries paired with their containing simplex for the hint fast path.
     hinted_queries: Vec<(Point<D>, SimplexKey)>,
-}
-
-/// Derive a deterministic, dimension-specific seed for one benchmark case.
-fn seed_for_case<const D: usize>(requested_vertices: usize, seed_base: u64) -> u64 {
-    let vertices = u64::try_from(requested_vertices).or_abort();
-    let dimension = u64::try_from(D).or_abort();
-    seed_base ^ vertices.wrapping_mul(SEED_SALT) ^ dimension.rotate_left(32)
 }
 
 /// Coordinate range used for triangulation points.
@@ -110,7 +105,7 @@ where
     for (query_index, weights) in weights.into_iter().enumerate() {
         let target = points[query_index % points.len()].coords();
         let weight = weights.coords()[0];
-        let query = Point::try_from(std::array::from_fn(|axis| {
+        let query = Point::try_from(from_fn(|axis| {
             weight.mul_add(target[axis] - centroid[axis], centroid[axis])
         }))
         .or_abort();

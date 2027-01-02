@@ -69,9 +69,12 @@
 use crate::geometry::matrix::{LaError, MatrixError, StackMatrixDispatchError};
 use crate::geometry::robust_predicates::InsphereConsistencyError;
 use crate::geometry::util::circumsphere::CircumcenterError;
+
 use num_traits::ToPrimitive;
 use ordered_float::OrderedFloat;
 use serde::{Serialize, de::DeserializeOwned};
+
+use std::cmp::Ordering;
 use std::{
     fmt::{self, Debug, Display},
     hash::{Hash, Hasher},
@@ -523,6 +526,18 @@ pub enum CoordinateConversionError {
         /// Structured reason the simplex was classified as degenerate.
         reason: DegenerateSimplexReason,
     },
+    /// A kernel returned a value outside the orientation sign convention.
+    #[error("Invalid orientation sign {sign}, expected -1, 0 or 1")]
+    InvalidOrientationSign {
+        /// Unmodified sign returned by the kernel.
+        sign: i32,
+    },
+    /// A kernel returned a value outside the in-sphere sign convention.
+    #[error("Invalid in-sphere sign {sign}, expected -1, 0 or 1")]
+    InvalidInsphereSign {
+        /// Unmodified sign returned by the kernel.
+        sign: i32,
+    },
     /// Strict robust-insphere consistency check failed.
     #[error(
         "Insphere consistency check failed: {source}; simplex_points={simplex_points}; test_point={test_point}"
@@ -863,7 +878,7 @@ pub trait OrderedCmp {
     /// // Zero comparisons
     /// assert_eq!(0.0f64.ordered_partial_cmp(&(-0.0f64)), Some(Ordering::Equal)); // 0.0 == -0.0
     /// ```
-    fn ordered_partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering>;
+    fn ordered_partial_cmp(&self, other: &Self) -> Option<Ordering>;
 }
 
 // Unified macro for implementing OrderedCmp
@@ -893,8 +908,7 @@ impl_ordered_cmp!(float: f64);
 ///
 /// ```
 /// use delaunay::prelude::geometry::HashCoordinate;
-/// use std::collections::hash_map::DefaultHasher;
-/// use std::hash::Hasher;
+/// use std::hash::{DefaultHasher, Hasher};
 ///
 ///     // NaN values hash consistently
 ///     let mut hasher1 = DefaultHasher::new();
@@ -922,8 +936,7 @@ pub trait HashCoordinate {
     ///
     /// ```
     /// use delaunay::prelude::geometry::HashCoordinate;
-    /// use std::collections::hash_map::DefaultHasher;
-    /// use std::hash::Hasher;
+    /// use std::hash::{DefaultHasher, Hasher};
     ///
     ///     // Hash a normal floating-point value
     ///     let mut hasher = DefaultHasher::new();
@@ -1086,6 +1099,17 @@ pub trait Coordinate<const D: usize>: Sized {
     ///
     /// Returns [`CoordinateValidationError`] if the raw coordinate values violate
     /// the coordinate type's storage invariants.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::geometry::{Coordinate, CoordinateValidationError, Point};
+    ///
+    /// let point = <Point<2> as Coordinate<2>>::try_new([1.0, -2.0])?;
+    /// assert_eq!(point.to_array(), [1.0, -2.0]);
+    /// assert!(<Point<2> as Coordinate<2>>::try_new([f64::NAN, 0.0]).is_err());
+    /// # Ok::<(), CoordinateValidationError>(())
+    /// ```
     fn try_new(coords: [f64; D]) -> Result<Self, CoordinateValidationError>;
 
     /// Convert the coordinate to an array of scalar values.
@@ -1093,6 +1117,18 @@ pub trait Coordinate<const D: usize>: Sized {
     /// # Returns
     ///
     /// An array containing the coordinate values.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::geometry::{Coordinate, CoordinateValidationError, Point};
+    ///
+    /// let point = <Point<2> as Coordinate<2>>::try_new([1.0, 2.0])?;
+    /// let mut copy = point.to_array();
+    /// copy[0] = 3.0;
+    /// assert_ne!(copy, point.to_array());
+    /// # Ok::<(), CoordinateValidationError>(())
+    /// ```
     #[must_use]
     fn to_array(&self) -> [f64; D];
 
@@ -1176,6 +1212,24 @@ pub trait Coordinate<const D: usize>: Sized {
     /// # Arguments
     ///
     /// * `state` - The hasher state to write to
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::geometry::{Coordinate, CoordinateValidationError, Point};
+    ///
+    /// use std::hash::{DefaultHasher, Hasher};
+    ///
+    /// let hash = |p: Point<2>| {
+    ///     let mut state = DefaultHasher::new();
+    ///     p.hash_coordinate(&mut state);
+    ///     state.finish()
+    /// };
+    /// let p = <Point<2> as Coordinate<2>>::try_new([-0.0, 2.0])?;
+    /// let q = <Point<2> as Coordinate<2>>::try_new([0.0, 2.0])?;
+    /// assert_eq!(hash(p), hash(q));
+    /// # Ok::<(), CoordinateValidationError>(())
+    /// ```
     fn hash_coordinate<H: Hasher>(&self, state: &mut H);
 
     /// Test equality with another coordinate using ordered comparison.
@@ -1191,6 +1245,17 @@ pub trait Coordinate<const D: usize>: Sized {
     /// # Returns
     ///
     /// True if coordinates are equal using ordered comparison.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::geometry::{Coordinate, CoordinateValidationError, Point};
+    ///
+    /// let p = <Point<2> as Coordinate<2>>::try_new([-0.0, 2.0])?;
+    /// let q = <Point<2> as Coordinate<2>>::try_new([0.0, 2.0])?;
+    /// assert!(p.ordered_equals(&q));
+    /// # Ok::<(), CoordinateValidationError>(())
+    /// ```
     #[must_use]
     fn ordered_equals(&self, other: &Self) -> bool;
 }
@@ -1198,11 +1263,15 @@ pub trait Coordinate<const D: usize>: Sized {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geometry::point::Point;
+
+    use crate::geometry::point::{Point, test_support::assert_nonfinite_point};
+
     use approx::assert_relative_eq;
+
     use std::assert_matches;
-    use std::collections::{HashSet, hash_map::DefaultHasher};
+    use std::collections::HashSet;
     use std::error::Error;
+    use std::hash::DefaultHasher;
 
     // Use the global tolerance constants
 
@@ -1540,8 +1609,8 @@ mod tests {
             "Different coordinates should have different hash"
         );
 
-        assert!(Point::<2>::try_new([f64::NAN, 1.0]).is_err());
-        assert!(Point::<2>::try_new([f64::INFINITY, 1.0]).is_err());
+        assert_nonfinite_point::<2>([f64::NAN, 1.0], 0);
+        assert_nonfinite_point::<2>([f64::INFINITY, 1.0], 0);
     }
 
     #[test]
@@ -1554,9 +1623,9 @@ mod tests {
         assert!(coord2.ordered_equals(&coord1));
         assert!(!coord1.ordered_equals(&coord3));
 
-        assert!(Point::<3>::try_new([f64::NAN, 2.0, 3.0]).is_err());
-        assert!(Point::<2>::try_new([f64::INFINITY, 2.0]).is_err());
-        assert!(Point::<4>::try_new([f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.0]).is_err());
+        assert_nonfinite_point::<3>([f64::NAN, 2.0, 3.0], 0);
+        assert_nonfinite_point::<2>([f64::INFINITY, 2.0], 0);
+        assert_nonfinite_point::<4>([f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.0], 0);
     }
 
     #[test]

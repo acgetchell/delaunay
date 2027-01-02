@@ -31,13 +31,18 @@ use crate::core::util::canonical_points::{
     CanonicalFacetPointError, CanonicalSimplexPointError, sorted_facet_points_with_extra,
     sorted_simplex_points,
 };
-use crate::diagnostics::RIDGE_SAMPLE_LIMIT;
-use crate::geometry::kernel::{Kernel, RobustKernel};
+use crate::diagnostics::{RIDGE_SAMPLE_LIMIT, TraceOptions};
+use crate::geometry::kernel::{Kernel, RobustKernel, kernel_insphere, kernel_orientation};
 use crate::geometry::point::Point;
+use crate::geometry::predicates::{InSphere, Orientation};
 use crate::geometry::traits::coordinate::CoordinateConversionError;
 use crate::topology::traits::topological_space::TopologyKind;
+
+use tracing::Level;
+
 use std::fmt::{self, Write as _};
 use std::hash::{Hash, Hasher};
+use std::iter::once;
 #[cfg(debug_assertions)]
 use std::time::Instant;
 
@@ -353,6 +358,28 @@ pub enum ConflictError {
     },
 }
 
+impl ConflictError {
+    /// Only a geometric boundary degeneracy permits retry or local fallback.
+    pub(crate) const fn is_boundary_degeneracy(&self) -> bool {
+        match self {
+            Self::NonManifoldFacet { .. }
+            | Self::RidgeFan { .. }
+            | Self::DisconnectedBoundary { .. }
+            | Self::OpenBoundary { .. } => true,
+            Self::UnsupportedTopology { .. }
+            | Self::InvalidStartSimplex { .. }
+            | Self::InvalidBoundaryFacet { .. }
+            | Self::PredicateError { .. }
+            | Self::ConflictSimplexNotFound { .. }
+            | Self::FacetIndexOutOfBounds { .. }
+            | Self::CanonicalFacetCacheEntryMissing { .. }
+            | Self::InvalidSimplexArity { .. }
+            | Self::MissingSimplexVertex { .. }
+            | Self::InternalInconsistency { .. } => false,
+        }
+    }
+}
+
 /// Typed site of a [`ConflictError::InternalInconsistency`] violation.
 ///
 /// Each variant describes one specific invariant that `extract_cavity_boundary`
@@ -461,10 +488,10 @@ impl fmt::Display for InternalInconsistencySite {
 
 /// Ridge incidence information used for cavity-boundary validation.
 #[derive(Debug, Clone)]
-struct RidgeInfo {
-    ridge_vertex_count: usize,
-    /// Canonical vertex keys for the shared ridge.
-    ridge_vertices: SmallBuffer<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE>,
+struct RidgeInfo<'a> {
+    /// Canonical keys on either side of the omitted vertex in the first facet.
+    prefix: &'a [VertexKey],
+    suffix: &'a [VertexKey],
     facet_count: usize,
     first_facet: usize,
     second_facet: Option<usize>,
@@ -473,20 +500,28 @@ struct RidgeInfo {
     extra_facets: Vec<usize>,
 }
 
-fn format_vertex_refs<U, V, const D: usize>(
+impl RidgeInfo<'_> {
+    /// Count both slices of the ridge without rebuilding the facet around the omitted vertex.
+    const fn ridge_vertex_count(&self) -> usize {
+        self.prefix.len() + self.suffix.len()
+    }
+}
+
+fn format_vertex_refs<'a, U, V, const D: usize>(
     tds: &Tds<U, V, D>,
-    vertex_keys: &[VertexKey],
+    vertex_keys: impl IntoIterator<Item = &'a VertexKey>,
 ) -> String {
     let mut refs = String::new();
-    for (idx, &vertex_key) in vertex_keys.iter().enumerate() {
+    for (idx, &vertex_key) in vertex_keys.into_iter().enumerate() {
         if idx != 0 {
             refs.push_str(", ");
         }
-        let uuid = tds.vertex(vertex_key).map_or_else(
-            || String::from("missing"),
-            |vertex| vertex.uuid().to_string(),
-        );
-        let _ = write!(&mut refs, "{vertex_key:?}/{uuid}");
+        let _ = write!(&mut refs, "{vertex_key:?}/");
+        if let Some(vertex) = tds.vertex(vertex_key) {
+            let _ = write!(&mut refs, "{}", vertex.uuid());
+        } else {
+            refs.push_str("missing");
+        }
     }
     refs
 }
@@ -497,13 +532,12 @@ fn format_facet_vertices<U, V, const D: usize>(tds: &Tds<U, V, D>, handle: Facet
     };
 
     let facet_index = usize::from(handle.facet_index());
-    let vertex_keys: Vec<VertexKey> = simplex
+    let vertex_keys = simplex
         .vertices()
         .iter()
         .enumerate()
-        .filter_map(|(idx, &vertex_key)| (idx != facet_index).then_some(vertex_key))
-        .collect();
-    format_vertex_refs(tds, &vertex_keys)
+        .filter_map(|(idx, key)| (idx != facet_index).then_some(key));
+    format_vertex_refs(tds, vertex_keys)
 }
 
 fn format_simplex_vertices<U, V, const D: usize>(
@@ -524,21 +558,21 @@ fn log_first_ridge_fan_dump<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     conflict_simplices: &SimplexKeyBuffer,
     boundary_facets: &CavityBoundaryBuffer,
-    info: &RidgeInfo,
+    info: &RidgeInfo<'_>,
     extra_simplices: &[SimplexKey],
 ) {
     if !tracing::event_enabled!(
-        target: "delaunay::ridge_fan_dump", tracing::Level::TRACE,
+        target: "delaunay::ridge_fan_dump", Level::TRACE,
         message, D, conflict_simplices, boundary_facets, facet_count,
         ridge_vertex_count, extra_simplices, conflict_preview, ridge_vertices,
         participating_boundary_indices, participating_facets, extra_simplex_details,
         omitted_facets, omitted_simplices,
-    ) || !crate::diagnostics::TraceOptions::claim_ridge_fan()
+    ) || !TraceOptions::claim_ridge_fan()
     {
         return;
     }
 
-    let participating_indices: Vec<_> = std::iter::once(info.first_facet)
+    let participating_indices: Vec<_> = once(info.first_facet)
         .chain(info.second_facet)
         .chain(info.extra_facets.iter().copied())
         .take(RIDGE_SAMPLE_LIMIT)
@@ -551,7 +585,7 @@ fn log_first_ridge_fan_dump<U, V, const D: usize>(
         .copied()
         .take(RIDGE_SAMPLE_LIMIT)
         .collect();
-    let ridge_vertices = format_vertex_refs(tds, info.ridge_vertices.as_slice());
+    let ridge_vertices = format_vertex_refs(tds, info.prefix.iter().chain(info.suffix));
 
     let participating_facets: Vec<String> = participating_indices
         .iter()
@@ -589,7 +623,7 @@ fn log_first_ridge_fan_dump<U, V, const D: usize>(
         conflict_simplices = conflict_simplices.len(),
         boundary_facets = boundary_facets.len(),
         facet_count = info.facet_count,
-        ridge_vertex_count = info.ridge_vertex_count,
+        ridge_vertex_count = info.ridge_vertex_count(),
         extra_simplices = ?extra_simplices,
         conflict_preview = ?conflict_preview,
         ridge_vertices = %ridge_vertices,
@@ -603,7 +637,7 @@ fn log_first_ridge_fan_dump<U, V, const D: usize>(
 
 fn collect_ridge_fan_extra_simplices(
     boundary_facets: &CavityBoundaryBuffer,
-    info: &RidgeInfo,
+    info: &RidgeInfo<'_>,
 ) -> Result<Vec<SimplexKey>, ConflictError> {
     // Deduplicate: multiple extra facets can come from the same simplex. Downstream code
     // expects unique simplex keys when shrinking the conflict region.
@@ -708,6 +742,21 @@ pub struct LocateStats {
 
 impl LocateStats {
     /// Returns `true` if point location fell back to a brute-force scan.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::algorithms::{LocateFallback, LocateFallbackReason, LocateStats};
+    /// use delaunay::prelude::tds::SimplexKey;
+    ///
+    /// let stats = LocateStats {
+    ///     start_simplex: SimplexKey::default(),
+    ///     used_hint: false,
+    ///     walk_steps: 3,
+    ///     fallback: Some(LocateFallback { reason: LocateFallbackReason::CycleDetected, steps: 3 }),
+    /// };
+    /// assert!(stats.fell_back_to_scan());
+    /// ```
     #[must_use]
     pub const fn fell_back_to_scan(&self) -> bool {
         self.fallback.is_some()
@@ -765,12 +814,13 @@ pub(crate) struct LocateTrace {
 /// Basic point location in a 4D simplex:
 ///
 /// ```rust
-/// use delaunay::prelude::{algorithms::*, construction::*, geometry::*};
+/// use delaunay::prelude::{algorithms::*, construction::vertex, geometry::*, tds::TdsBuilder};
+/// use std::assert_matches;
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
 /// #     #[error(transparent)]
-/// #     Construction(#[from] delaunay::DelaunayTriangulationConstructionError),
+/// #     Construction(#[from] delaunay::prelude::tds::TdsBuilderError),
 /// #     #[error(transparent)]
 /// #     Locate(#[from] delaunay::prelude::algorithms::LocateError),
 /// #     #[error(transparent)]
@@ -779,20 +829,19 @@ pub(crate) struct LocateTrace {
 /// # fn main() -> Result<(), ExampleError> {
 /// // Create a 4D simplex (5 vertices)
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 0.0, 1.0]?,
 /// ];
-/// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
-/// let tds = dt.into_triangulation().into_tds();
+/// let tds = TdsBuilder::new(&vertices, &[vec![0, 1, 2, 3, 4]]).build()?;
 /// let kernel = FastKernel::<f64>::new();
 ///
 /// // Point inside the 4-simplex
 /// let inside_point = Point::try_from([0.2, 0.2, 0.2, 0.2])?;
 /// let inside = locate(&tds, &kernel, &inside_point, None)?;
-/// std::assert_matches!(
+/// assert_matches!(
 ///     inside,
 ///     LocateResult::InsideSimplex(simplex_key) if tds.contains_simplex(simplex_key)
 /// );
@@ -800,7 +849,7 @@ pub(crate) struct LocateTrace {
 /// // Point outside the convex hull
 /// let outside_point = Point::try_from([2.0, 2.0, 2.0, 2.0])?;
 /// let outside = locate(&tds, &kernel, &outside_point, None)?;
-/// std::assert_matches!(outside, LocateResult::Outside);
+/// assert_matches!(outside, LocateResult::Outside);
 /// # Ok(())
 /// # }
 /// ```
@@ -808,12 +857,12 @@ pub(crate) struct LocateTrace {
 /// Using a hint simplex for faster location:
 ///
 /// ```rust
-/// use delaunay::prelude::{algorithms::*, construction::*, geometry::*};
+/// use delaunay::prelude::{algorithms::*, construction::vertex, geometry::*, tds::TdsBuilder};
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
 /// #     #[error(transparent)]
-/// #     Construction(#[from] delaunay::DelaunayTriangulationConstructionError),
+/// #     Construction(#[from] delaunay::prelude::tds::TdsBuilderError),
 /// #     #[error(transparent)]
 /// #     Locate(#[from] delaunay::prelude::algorithms::LocateError),
 /// #     #[error(transparent)]
@@ -822,14 +871,13 @@ pub(crate) struct LocateTrace {
 /// # fn main() -> Result<(), ExampleError> {
 /// // Create a 4D simplex
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 0.0, 1.0]?,
 /// ];
-/// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
-/// let tds = dt.into_triangulation().into_tds();
+/// let tds = TdsBuilder::new(&vertices, &[vec![0, 1, 2, 3, 4]]).build()?;
 /// let kernel = RobustKernel::<f64>::default();
 ///
 /// // Get a simplex to use as hint (spatially close to query point)
@@ -869,12 +917,12 @@ where
 /// # Examples
 ///
 /// ```rust
-/// use delaunay::prelude::{algorithms::*, construction::*, geometry::*};
+/// use delaunay::prelude::{algorithms::*, construction::vertex, geometry::*, tds::TdsBuilder};
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
 /// #     #[error(transparent)]
-/// #     Construction(#[from] delaunay::DelaunayTriangulationConstructionError),
+/// #     Construction(#[from] delaunay::prelude::tds::TdsBuilderError),
 /// #     #[error(transparent)]
 /// #     Locate(#[from] delaunay::prelude::algorithms::LocateError),
 /// #     #[error(transparent)]
@@ -882,13 +930,11 @@ where
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0]?,
+///     vertex![0.0, 0.0]?,
+///     vertex![1.0, 0.0]?,
+///     vertex![0.0, 1.0]?,
 /// ];
-/// let dt: DelaunayTriangulation<_, (), (), 2> =
-///     DelaunayTriangulationBuilder::new(&vertices).build()?;
-/// let tds = dt.into_triangulation().into_tds();
+/// let tds = TdsBuilder::new(&vertices, &[vec![0, 1, 2]]).build()?;
 /// let kernel = FastKernel::<f64>::new();
 ///
 /// let query_point = Point::try_from([0.3, 0.3])?;
@@ -937,20 +983,32 @@ enum LocationMode {
 
 /// Track vanishing barycentric coordinates while walking or scanning.
 #[derive(Default)]
-struct Incidence {
-    first: Option<u8>,
-    multiple: bool,
+enum Incidence {
+    #[default]
+    Interior,
+    Facet(u8),
+    Multiple,
 }
 
 impl Incidence {
+    /// Each facet is visited once. Only a single zero needs its facet index.
+    const fn record(&mut self, index: u8) {
+        *self = match self {
+            Self::Interior => Self::Facet(index),
+            Self::Facet(_) | Self::Multiple => Self::Multiple,
+        };
+    }
+
     fn classify<U, V, const D: usize>(
         self,
         tds: &Tds<U, V, D>,
         key: SimplexKey,
         point: &Point<D>,
     ) -> Result<LocateResult, LocateError> {
-        let Some(facet) = self.first else {
-            return Ok(LocateResult::InsideSimplex(key));
+        let boundary = match self {
+            Self::Interior => return Ok(LocateResult::InsideSimplex(key)),
+            Self::Facet(facet) => LocateResult::OnFacet(key, facet),
+            Self::Multiple => LocateResult::OnEdge(key),
         };
         let simplex = tds
             .simplex(key)
@@ -966,11 +1024,7 @@ impl Incidence {
                 return Ok(LocateResult::OnVertex(vertex_key));
             }
         }
-        Ok(if self.multiple {
-            LocateResult::OnEdge(key)
-        } else {
-            LocateResult::OnFacet(key, facet)
-        })
+        Ok(boundary)
     }
 }
 
@@ -1216,7 +1270,7 @@ where
     let canonical_simplex = sorted_facet_points_with_extra(tds, &facet_keys, opposite_point)
         .map_err(|error| locate_facet_points_error(simplex_key, error))?;
 
-    let simplex_orientation = kernel.orientation(&canonical_simplex)?;
+    let simplex_orientation = kernel_orientation(kernel, &canonical_simplex)?;
 
     // Build query simplex by reusing the canonical facet ordering:
     // replace the last element (opposite → query point).
@@ -1227,26 +1281,23 @@ where
     // Symbolic tie-breaking selects an insertion cavity, but a geometric
     // query needs the unperturbed sign to detect exact incidence.
     let query_orientation = match mode {
-        LocationMode::Insertion => kernel.orientation(&query_simplex)?,
+        LocationMode::Insertion => kernel_orientation(kernel, &query_simplex)?,
         LocationMode::Geometric => {
-            let sign = RobustKernel::new().orientation(&query_simplex)?;
-            if sign == 0 {
+            let orientation = kernel_orientation(&RobustKernel::new(), &query_simplex)?;
+            if orientation == Orientation::DEGENERATE {
                 let index =
                     u8::try_from(facet_idx).map_err(|_| LocateError::InvalidFacetIndex {
                         simplex_key,
                         facet_index: facet_idx,
                         facet_count: vertex_count,
                     })?;
-                incidence.multiple |= incidence.first.replace(index).is_some();
+                incidence.record(index);
             }
-            sign
+            orientation
         }
     };
 
-    // If orientations differ, query point and opposite vertex are on
-    // opposite sides of the facet → point is "outside" (should cross)
-    // If orientations match, they're on the same side → point is "inside" (should not cross)
-    Ok(simplex_orientation * query_orientation < 0)
+    Ok(simplex_orientation.is_opposite(query_orientation))
 }
 
 const fn ensure_locate_simplex_arity<const D: usize>(
@@ -1343,8 +1394,8 @@ const fn conflict_simplex_points_error(
 /// ```rust
 /// use delaunay::prelude::algorithms::LocateResult;
 /// use delaunay::prelude::{DelaunayTriangulation, DelaunayTriangulationBuilder};
-/// use delaunay::prelude::geometry::Point;
-/// use delaunay::prelude::geometry::Coordinate;
+/// use delaunay::prelude::geometry::{Coordinate, Point};
+/// use delaunay::prelude::construction::vertex;
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -1360,11 +1411,11 @@ const fn conflict_simplex_points_error(
 /// # fn main() -> Result<(), ExampleError> {
 /// // Create a 4D simplex (5 vertices forming a 4-simplex)
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 0.0, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 ///
@@ -1395,12 +1446,12 @@ where
     K: Kernel<D, Scalar = f64>,
 {
     #[cfg(debug_assertions)]
-    let progress_every = crate::diagnostics::TraceOptions::current().conflict_progress_every;
+    let progress_every = TraceOptions::current().conflict_progress_every;
     #[cfg(debug_assertions)]
     let start_time = (progress_every > 0
         && diagnostic_events_enabled!(
             "delaunay::progress::conflict",
-            tracing::Level::DEBUG,
+            Level::DEBUG,
             [
                 visited_count,
                 conflict_count,
@@ -1484,7 +1535,7 @@ where
         );
 
         // Test if point is inside/on circumsphere
-        let sign = match kernel.in_sphere(&simplex_points, point) {
+        let classification = match kernel_insphere(kernel, &simplex_points, point) {
             Ok(value) => value,
             Err(err) => {
                 #[cfg(debug_assertions)]
@@ -1498,16 +1549,17 @@ where
                 return Err(err.into());
             }
         };
+        let in_conflict = in_conflict_region(classification);
 
         #[cfg(debug_assertions)]
         tracing::trace!(target: "delaunay::conflict",
             simplex_key = ?simplex_key,
-            sign,
-            in_conflict = sign >= 0,
+            sign = classification.sign(),
+            in_conflict,
             "find_conflict_region: in_sphere classification"
         );
 
-        if sign >= 0 {
+        if in_conflict {
             // Point is inside or on circumsphere - simplex is in conflict
             conflict_simplices.push(simplex_key);
 
@@ -1536,7 +1588,7 @@ where
             // and why the DFS stopped expanding.
             #[cfg(debug_assertions)]
             if tracing::event_enabled!(
-                target: "delaunay::conflict", tracing::Level::TRACE,
+                target: "delaunay::conflict", Level::TRACE,
                 message, simplex_key, vertex_keys, sign, neighbors,
             ) {
                 let neighbor_keys: SmallBuffer<Option<SimplexKey>, MAX_PRACTICAL_DIMENSION_SIZE> =
@@ -1544,7 +1596,7 @@ where
                 tracing::trace!(target: "delaunay::conflict",
                     simplex_key = ?simplex_key,
                     vertex_keys = ?simplex.vertices(),
-                    sign,
+                    sign = classification.sign(),
                     neighbors = ?neighbor_keys,
                     "find_conflict_region: DFS boundary (non-conflict)"
                 );
@@ -1582,11 +1634,19 @@ pub(crate) fn all_conflicts<K: Kernel<D, Scalar = f64>, U, V, const D: usize>(
     for (key, simplex) in tds.simplices() {
         let points = sorted_simplex_points(tds, simplex)
             .map_err(|error| conflict_simplex_points_error(key, error))?;
-        if kernel.in_sphere(&points, point)? >= 0 {
+        if in_conflict_region(kernel_insphere(kernel, &points, point)?) {
             conflicts.push(key);
         }
     }
     Ok(conflicts)
+}
+
+/// Both the adjacency walk and the full scan include cospherical simplices.
+const fn in_conflict_region(classification: InSphere) -> bool {
+    match classification {
+        InSphere::INSIDE | InSphere::BOUNDARY => true,
+        InSphere::OUTSIDE => false,
+    }
 }
 
 /// Encodes one conflict-facet index without losing its simplex and range context.
@@ -1664,7 +1724,7 @@ pub(crate) fn extract_cavity_boundary<U, V, const D: usize>(
     #[cfg(debug_assertions)]
     let start_time = diagnostic_events_enabled!(
         "delaunay::cavity",
-        tracing::Level::TRACE,
+        Level::TRACE,
         [
             facet_hash,
             simplex_count,
@@ -1781,7 +1841,7 @@ pub(crate) fn extract_cavity_boundary<U, V, const D: usize>(
     // ridge must be incident to exactly 2 boundary facets.
 
     // Map: ridge_hash -> RidgeInfo
-    let mut ridge_map: FastHashMap<u64, RidgeInfo> = FastHashMap::default();
+    let mut ridge_map: FastHashMap<u64, RidgeInfo<'_>> = FastHashMap::default();
 
     for (facet_hash, simplex_facet_pairs) in &facet_to_conflict {
         match simplex_facet_pairs.as_slice() {
@@ -1807,17 +1867,12 @@ pub(crate) fn extract_cavity_boundary<U, V, const D: usize>(
 
                 // A ridge is a (D-2)-simplex: remove one more vertex from this (D-1)-facet.
                 if facet_vkeys.len() >= 2 {
-                    let ridge_vertex_count = facet_vkeys.len() - 1;
-
                     for ridge_idx in 0..facet_vkeys.len() {
-                        let mut ridge_vertices =
-                            SmallBuffer::<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE>::new();
+                        let prefix = &facet_vkeys[..ridge_idx];
+                        let suffix = &facet_vkeys[ridge_idx + 1..];
                         let mut ridge_hasher = FastHasher::default();
-                        for (i, &vkey) in facet_vkeys.iter().enumerate() {
-                            if i != ridge_idx {
-                                ridge_vertices.push(vkey);
-                                vkey.hash(&mut ridge_hasher);
-                            }
+                        for key in prefix.iter().chain(suffix) {
+                            key.hash(&mut ridge_hasher);
                         }
                         let ridge_hash = ridge_hasher.finish();
 
@@ -1833,8 +1888,8 @@ pub(crate) fn extract_cavity_boundary<U, V, const D: usize>(
                                 }
                             })
                             .or_insert(RidgeInfo {
-                                ridge_vertex_count,
-                                ridge_vertices,
+                                prefix,
+                                suffix,
                                 facet_count: 1,
                                 first_facet: boundary_facet_idx,
                                 second_facet: None,
@@ -1889,7 +1944,7 @@ pub(crate) fn extract_cavity_boundary<U, V, const D: usize>(
 
     #[cfg(debug_assertions)]
     if tracing::event_enabled!(
-        target: "delaunay::cavity", tracing::Level::TRACE,
+        target: "delaunay::cavity", Level::TRACE,
         message, conflict_simplices, boundary_facets, ridge_count, ridge_facet_one,
         ridge_facet_two, ridge_facet_many, ridge_vertex_count_min,
         ridge_vertex_count_max,
@@ -1900,8 +1955,8 @@ pub(crate) fn extract_cavity_boundary<U, V, const D: usize>(
         let mut ridge_vertex_count_min = usize::MAX;
         let mut ridge_vertex_count_max = 0usize;
         for info in ridge_map.values() {
-            ridge_vertex_count_min = ridge_vertex_count_min.min(info.ridge_vertex_count);
-            ridge_vertex_count_max = ridge_vertex_count_max.max(info.ridge_vertex_count);
+            ridge_vertex_count_min = ridge_vertex_count_min.min(info.ridge_vertex_count());
+            ridge_vertex_count_max = ridge_vertex_count_max.max(info.ridge_vertex_count());
             match info.facet_count {
                 1 => ridge_facet_one += 1,
                 2 => ridge_facet_two += 1,
@@ -1939,7 +1994,7 @@ pub(crate) fn extract_cavity_boundary<U, V, const D: usize>(
                 if let Some(start_time) = start_time {
                     tracing::trace!(target: "delaunay::cavity",
                         facet_count = info.facet_count,
-                        ridge_vertex_count = info.ridge_vertex_count,
+                        ridge_vertex_count = info.ridge_vertex_count(),
                         boundary_facets = boundary_facets.len(),
                         ridge_count = ridge_map.len(),
                         elapsed = ?start_time.elapsed(),
@@ -1958,13 +2013,13 @@ pub(crate) fn extract_cavity_boundary<U, V, const D: usize>(
                             first_facet: info.first_facet,
                             boundary_facets_len: boundary_facets.len(),
                             facet_count: info.facet_count,
-                            ridge_vertex_count: info.ridge_vertex_count,
+                            ridge_vertex_count: info.ridge_vertex_count(),
                         },
                     })
                     .map(FacetHandle::simplex_key)?;
                 return Err(ConflictError::OpenBoundary {
                     facet_count: info.facet_count,
-                    ridge_vertex_count: info.ridge_vertex_count,
+                    ridge_vertex_count: info.ridge_vertex_count(),
                     open_simplex,
                 });
             }
@@ -1979,7 +2034,7 @@ pub(crate) fn extract_cavity_boundary<U, V, const D: usize>(
                     site: InternalInconsistencySite::RidgeInfoMissingSecondFacet {
                         first_facet: info.first_facet,
                         boundary_facets_len: boundary_facets.len(),
-                        ridge_vertex_count: info.ridge_vertex_count,
+                        ridge_vertex_count: info.ridge_vertex_count(),
                     },
                 });
             }
@@ -1991,7 +2046,7 @@ pub(crate) fn extract_cavity_boundary<U, V, const D: usize>(
                 if let Some(start_time) = start_time {
                     tracing::trace!(target: "delaunay::cavity",
                         facet_count = info.facet_count,
-                        ridge_vertex_count = info.ridge_vertex_count,
+                        ridge_vertex_count = info.ridge_vertex_count(),
                         extra_facets = info.extra_facets.len(),
                         boundary_facets = boundary_facets.len(),
                         ridge_count = ridge_map.len(),
@@ -2010,7 +2065,8 @@ pub(crate) fn extract_cavity_boundary<U, V, const D: usize>(
                     info,
                     &extra_simplices,
                 );
-                first_ridge_fan.get_or_insert((info.facet_count, info.ridge_vertex_count));
+                first_ridge_fan
+                    .get_or_insert_with(|| (info.facet_count, info.ridge_vertex_count()));
                 for simplex_key in extra_simplices {
                     if ridge_fan_seen_simplices.insert(simplex_key) {
                         ridge_fan_extra_simplices.push(simplex_key);
@@ -2027,7 +2083,7 @@ pub(crate) fn extract_cavity_boundary<U, V, const D: usize>(
                     site: InternalInconsistencySite::RidgeInfoMissingSecondFacet {
                         first_facet: a,
                         boundary_facets_len: boundary_facets.len(),
-                        ridge_vertex_count: info.ridge_vertex_count,
+                        ridge_vertex_count: info.ridge_vertex_count(),
                     },
                 })?;
             adjacency[a].push(b);
@@ -2109,12 +2165,29 @@ pub(crate) fn extract_cavity_boundary<U, V, const D: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::core::collections::NeighborBuffer;
     use crate::core::simplex::Simplex;
-    use crate::core::test_support::single_simplex_tds;
     #[cfg(any(debug_assertions, feature = "diagnostics"))]
     use crate::core::test_support::tds_from_specs;
+    use crate::core::test_support::{
+        InvalidSignKernel, single_simplex_tds, standard_simplex_vertices, tds_with_square_vertices,
+        tds_with_triangle_vertices, triangle_tds,
+    };
     use crate::geometry::kernel::{AdaptiveKernel, FastKernel};
+    use crate::tests::capture_trace;
+
+    /// Keep the simplex live while forcing a single facet vertex lookup to fail.
+    fn triangle_with_missing_facet_vertex() -> (Tds<(), (), 2>, SimplexKey, VertexKey) {
+        let (mut tds, [v0, v1, _], simplex_key) = triangle_tds();
+        let missing = VertexKey::from(KeyData::from_ffi(999_999));
+        let simplex = tds.simplex_mut(simplex_key).unwrap();
+        simplex.clear_vertex_keys();
+        simplex.push_vertex_key(v0);
+        simplex.push_vertex_key(v1);
+        simplex.push_vertex_key(missing);
+        (tds, simplex_key, missing)
+    }
 
     fn is_point_outside_facet<K: Kernel<D, Scalar = f64>, U, V, const D: usize>(
         tds: &Tds<U, V, D>,
@@ -2197,6 +2270,18 @@ mod tests {
         let facet = FacetHandle::from_validated(simplex_key, 0);
         let formatted_facet = format_facet_vertices(tds, facet);
         assert!(formatted_facet.contains("VertexKey"));
+        let keys = simplex.vertices();
+        let mixed = format_vertex_refs(tds, &[keys[0], missing_vertex, keys[2]]);
+        assert_eq!(
+            mixed,
+            format!(
+                "{:?}/{}, {missing_vertex:?}/missing, {:?}/{}",
+                keys[0],
+                vertices[0].uuid(),
+                keys[2],
+                vertices[2].uuid()
+            )
+        );
 
         let formatted_simplex = format_simplex_vertices(tds, simplex_key);
         assert!(formatted_simplex.contains("VertexKey"));
@@ -2218,30 +2303,34 @@ mod tests {
         let boundary: CavityBoundaryBuffer = (1..=40)
             .map(|i| FacetHandle::from_validated(SimplexKey::from(KeyData::from_ffi(i)), 0))
             .collect();
+        let ridge_vertex = VertexKey::from(KeyData::from_ffi(123));
         let info = RidgeInfo {
-            ridge_vertex_count: 1,
-            ridge_vertices: SmallBuffer::new(),
+            prefix: &[],
+            suffix: &[ridge_vertex],
             facet_count: boundary.len(),
             first_facet: 0,
             second_facet: Some(1),
             extra_facets: (2..boundary.len()).collect(),
         };
         let extra = collect_ridge_fan_extra_simplices(&boundary, &info).unwrap();
-        let ((), output) =
-            crate::tests::capture_trace("delaunay::ridge_fan_dump", tracing::Level::TRACE, || {
-                crate::diagnostics::TraceOptions::default().scope(|| {
-                    for _ in 0..2 {
-                        log_first_ridge_fan_dump(
-                            &tds,
-                            &SimplexKeyBuffer::new(),
-                            &boundary,
-                            &info,
-                            &extra,
-                        );
-                    }
-                });
+        let ((), output) = capture_trace("delaunay::ridge_fan_dump", Level::TRACE, || {
+            TraceOptions::default().scope(|| {
+                for _ in 0..2 {
+                    log_first_ridge_fan_dump(
+                        &tds,
+                        &SimplexKeyBuffer::new(),
+                        &boundary,
+                        &info,
+                        &extra,
+                    );
+                }
             });
+        });
         assert_eq!(extra.len(), 38);
+        assert!(
+            output.contains(&format!("ridge_vertices={ridge_vertex:?}/missing")),
+            "{output}"
+        );
         assert_eq!(
             output.matches("boundary_idx=").count(),
             RIDGE_SAMPLE_LIMIT,
@@ -2269,8 +2358,8 @@ mod tests {
         .collect();
 
         let info = RidgeInfo {
-            ridge_vertex_count: 2,
-            ridge_vertices: SmallBuffer::new(),
+            prefix: &[VertexKey::from(KeyData::from_ffi(10))],
+            suffix: &[VertexKey::from(KeyData::from_ffi(11))],
             facet_count: 5,
             first_facet: 0,
             second_facet: Some(1),
@@ -2283,16 +2372,7 @@ mod tests {
 
     #[test]
     fn test_extract_cavity_boundary_accumulates_multiple_ridge_fans_2d() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let center_a = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let a0 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let a1 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [center_a, a0, a1]) = tds_with_triangle_vertices();
         let a2 = tds
             .insert_vertex_with_mapping(vertex!([-1.0, 0.0]).unwrap())
             .unwrap();
@@ -2575,6 +2655,42 @@ mod tests {
                 steps: 2,
             })
         );
+    }
+
+    /// Reject invalid orientation signs before they can steer the location walk.
+    #[test]
+    fn location_rejects_invalid_kernel_sign_before_comparing_sides() {
+        let tds = single_simplex_tds(&standard_simplex_vertices::<2>());
+        let key = tds.simplex_keys().next().unwrap();
+        let query = Point::try_new([0.25, 0.25]).unwrap();
+        for sign in [i32::MIN, -2, 2, i32::MAX] {
+            let kernel = InvalidSignKernel(sign);
+            assert_eq!(
+                is_point_outside_facet(&tds, &kernel, key, 0, &query),
+                Err(LocateError::PredicateError {
+                    source: CoordinateConversionError::InvalidOrientationSign { sign }
+                })
+            );
+        }
+    }
+
+    /// Require both local and exhaustive conflict searches to reject invalid predicate signs.
+    #[test]
+    fn conflict_scans_reject_invalid_kernel_sign() {
+        let tds = single_simplex_tds(&standard_simplex_vertices::<2>());
+        let key = tds.simplex_keys().next().unwrap();
+        let query = Point::try_new([0.25, 0.25]).unwrap();
+        for sign in [-2, 2] {
+            let kernel = InvalidSignKernel(sign);
+            for scan in [find_conflict_region, all_conflicts] {
+                assert_eq!(
+                    scan(&tds, &kernel, &query, key),
+                    Err(ConflictError::PredicateError {
+                        source: CoordinateConversionError::InvalidInsphereSign { sign }
+                    })
+                );
+            }
+        }
     }
 
     #[test]
@@ -2890,8 +3006,7 @@ mod tests {
         let query = Point::try_new([0.2, 0.3]).unwrap();
         let search =
             || find_conflict_region(&tds, &FastKernel::<f64>::new(), &query, start).unwrap();
-        let (region, output) =
-            crate::tests::capture_trace("delaunay::conflict", tracing::Level::TRACE, search);
+        let (region, output) = capture_trace("delaunay::conflict", Level::TRACE, search);
         let boundary = output
             .lines()
             .find(|line| line.contains("find_conflict_region: DFS boundary (non-conflict)"))
@@ -2901,17 +3016,12 @@ mod tests {
             "boundary diagnostic did not report a shared neighbor\n{output}"
         );
         for (interval, expected) in [(0, 0), (1, 2), (2, 1)] {
-            let options = crate::diagnostics::TraceOptions {
+            let options = TraceOptions {
                 conflict_progress_every: interval,
-                ..crate::diagnostics::TraceOptions::default()
+                ..TraceOptions::default()
             };
-            let (observed, progress) = options.scope(|| {
-                crate::tests::capture_trace(
-                    "delaunay::progress::conflict",
-                    tracing::Level::DEBUG,
-                    search,
-                )
-            });
+            let (observed, progress) = options
+                .scope(|| capture_trace("delaunay::progress::conflict", Level::DEBUG, search));
             assert_eq!(region, observed);
             assert_eq!(
                 progress.matches("find_conflict_region: progress").count(),
@@ -3107,19 +3217,7 @@ mod tests {
 
     #[test]
     fn test_extract_cavity_boundary_rejects_nonmanifold_facet_2d() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let origin = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let x_axis = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let y_axis = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-        let upper_right = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [origin, x_axis, y_axis, upper_right]) = tds_with_square_vertices();
         let top_apex = tds
             .insert_vertex_with_mapping(vertex!([0.5, 1.5]).unwrap())
             .unwrap();
@@ -3157,16 +3255,7 @@ mod tests {
 
     #[test]
     fn test_extract_cavity_boundary_detects_disconnected_boundary_2d() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let left_origin = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let left_x = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let left_y = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [left_origin, left_x, left_y]) = tds_with_triangle_vertices();
         let right_origin = tds
             .insert_vertex_with_mapping(vertex!([3.0, 0.0]).unwrap())
             .unwrap();
@@ -3271,22 +3360,7 @@ mod tests {
     /// A simplex with fewer than D+1 vertex keys is rejected before orientation.
     #[test]
     fn test_is_point_outside_facet_underdimensioned_simplex_returns_invalid_arity() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-
-        let simplex_key = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v1, v2], None).unwrap(),
-            )
-            .unwrap();
+        let (mut tds, [v0, v1, _], simplex_key) = triangle_tds();
 
         // Shrink simplex to only 2 vertices (D+1 = 3 required for D=2).
         {
@@ -3314,22 +3388,7 @@ mod tests {
 
     #[test]
     fn test_is_point_outside_facet_invalid_facet_index_returns_invalid_facet_index() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-
-        let simplex_key = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v1, v2], None).unwrap(),
-            )
-            .unwrap();
+        let (tds, _, simplex_key) = triangle_tds();
 
         let kernel = FastKernel::<f64>::new();
         let point = Point::try_new([0.3, 0.3]).expect("finite point coordinates");
@@ -3353,22 +3412,7 @@ mod tests {
     /// canonical ordering helpers.
     #[test]
     fn test_is_point_outside_facet_unresolvable_opposite_vertex_returns_missing_vertex() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-
-        let simplex_key = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v1, v2], None).unwrap(),
-            )
-            .unwrap();
+        let (mut tds, [_, v1, v2], simplex_key) = triangle_tds();
 
         // Replace vertex at index 0 (the opposite vertex for facet_idx=0)
         // with a missing key, keeping the simplex at D+1 vertex keys.
@@ -3403,32 +3447,7 @@ mod tests {
     /// which the function preserves as a typed locate error.
     #[test]
     fn test_is_point_outside_facet_degenerate_simplex_missing_vertex_returns_missing_vertex() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-
-        // Build a valid simplex first, then mutate its vertex list to include a missing key.
-        let simplex_key = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v1, v2], None).unwrap(),
-            )
-            .unwrap();
-        let existing_vertices = tds.simplex(simplex_key).unwrap().vertices().to_vec();
-        let missing = VertexKey::from(KeyData::from_ffi(999_999));
-        {
-            let simplex = tds.simplex_mut(simplex_key).unwrap();
-            simplex.clear_vertex_keys();
-            simplex.push_vertex_key(existing_vertices[0]);
-            simplex.push_vertex_key(existing_vertices[1]);
-            simplex.push_vertex_key(missing);
-        }
+        let (tds, simplex_key, missing) = triangle_with_missing_facet_vertex();
 
         let kernel = FastKernel::<f64>::new();
         let point = Point::try_new([0.3_f64, 0.3_f64]).expect("finite point coordinates");
@@ -3452,22 +3471,7 @@ mod tests {
     /// simplex, returning its typed missing-simplex identity.
     #[test]
     fn test_find_conflict_region_vanished_neighbor_returns_conflict_simplex_not_found() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-
-        let simplex_key = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v1, v2], None).unwrap(),
-            )
-            .unwrap();
+        let (mut tds, _, simplex_key) = triangle_tds();
 
         // Wire a neighbor that doesn't exist in the TDS.
         let ghost = SimplexKey::from(KeyData::from_ffi(777_777));
@@ -3526,22 +3530,7 @@ mod tests {
     /// collection rejects it before predicate evaluation.
     #[test]
     fn test_find_conflict_region_underdimensioned_simplex_returns_invalid_simplex_arity() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-
-        let simplex_key = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v1, v2], None).unwrap(),
-            )
-            .unwrap();
+        let (mut tds, [v0, v1, _], simplex_key) = triangle_tds();
 
         // Shrink simplex to only 2 vertices (both valid).
         {
@@ -3572,32 +3561,7 @@ mod tests {
     /// causes the helper to return an error, yielding `Err(MissingSimplexVertex)`.
     #[test]
     fn test_find_conflict_region_degenerate_simplex_returns_missing_simplex_vertex() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-
-        // Build valid simplex then mutate one vertex to a missing key.
-        let simplex_key = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v1, v2], None).unwrap(),
-            )
-            .unwrap();
-        let existing_vertices = tds.simplex(simplex_key).unwrap().vertices().to_vec();
-        let missing = VertexKey::from(KeyData::from_ffi(999_999));
-        {
-            let simplex = tds.simplex_mut(simplex_key).unwrap();
-            simplex.clear_vertex_keys();
-            simplex.push_vertex_key(existing_vertices[0]);
-            simplex.push_vertex_key(existing_vertices[1]);
-            simplex.push_vertex_key(missing);
-        }
+        let (tds, simplex_key, missing) = triangle_with_missing_facet_vertex();
 
         let kernel = FastKernel::<f64>::new();
         let point = Point::try_new([0.3_f64, 0.3_f64]).expect("finite point coordinates");
@@ -3857,16 +3821,7 @@ mod tests {
 
     #[test]
     fn test_extract_cavity_boundary_rejects_ridge_fan_2d() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let center = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let axis_x = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let axis_y = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [center, axis_x, axis_y]) = tds_with_triangle_vertices();
         let axis_neg_x = tds
             .insert_vertex_with_mapping(vertex!([-1.0, 0.0]).unwrap())
             .unwrap();

@@ -4,12 +4,13 @@
 //! validation, matrix-path checks, and reusable indexes stay outside timed work.
 //! Every unexpected outcome aborts. Singular rejection has its own labeled case.
 
-use approx::assert_relative_eq;
-use criterion::{
-    BenchmarkGroup, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
-    measurement::WallTime,
+#![forbid(unsafe_code)]
+
+use delaunay::prelude::construction::{
+    DelaunayTriangulationBuilder, try_dedup_vertices_epsilon, vertices_from_points,
 };
-use delaunay::prelude::construction::DelaunayTriangulationBuilder;
+#[cfg(feature = "count-allocations")]
+use delaunay::prelude::diagnostics::measure_with_result;
 use delaunay::prelude::geometry::{
     AdaptiveKernel, CircumcenterError, ExactPredicates, Matrix, Orientation, Point, circumcenter,
     circumradius, facet_measure, inradius, normalized_volume, radius_ratio, safe_usize_to_scalar,
@@ -20,9 +21,16 @@ use delaunay::prelude::topology::validation::{
     count_boundary_simplices, count_simplices, euler_characteristic, validate_closed_boundary,
     validate_ridge_links, validate_vertex_links,
 };
-use delaunay::prelude::try_dedup_vertices_epsilon;
-use delaunay::vertices_from_points;
+
+use approx::assert_relative_eq;
+use criterion::{
+    BenchmarkGroup, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
+    measurement::WallTime,
+};
 use la_stack::{DeterminantSign, DeterminantWithErrorBound, LaError, VectorAngle};
+
+use std::assert_matches;
+use std::f64::consts::{FRAC_PI_2, PI};
 use std::{array::from_fn, hint::black_box, time::Duration};
 
 /// Shared fatal-error adapters keep failed operations out of timing evidence.
@@ -374,19 +382,14 @@ fn bench_spherical_distance<const D: usize>(group: &mut BenchmarkGroup<'_, WallT
     for (case, radius, direction, expected) in [
         ("dense", 1.0, [1.0, -1.0], dense_angle),
         ("near_coincident", 1.0, [1.0, slope], slope.atan()),
-        (
-            "near_antipodal",
-            1.0,
-            [-1.0, slope],
-            std::f64::consts::PI - slope.atan(),
-        ),
+        ("near_antipodal", 1.0, [-1.0, slope], PI - slope.atan()),
         ("subnormal_angle", 1.0, [1.0, tiny], tiny),
         ("maximum_radius", f64::MAX, [1.0, slope], slope.atan()),
         (
             "subnormal_radius",
             f64::MIN_POSITIVE / 2.0,
             [0.0, 1.0],
-            std::f64::consts::FRAC_PI_2,
+            FRAC_PI_2,
         ),
     ] {
         let mut left = vec![0.0; D + 1];
@@ -417,8 +420,6 @@ fn bench_spherical_distance<const D: usize>(group: &mut BenchmarkGroup<'_, WallT
         );
         #[cfg(feature = "count-allocations")]
         {
-            use delaunay::prelude::query::measure_with_result;
-
             let (angle, angle_allocations) = measure_with_result(|| a.coords().angle(b.coords()));
             let (distance, adapter_allocations) =
                 measure_with_result(|| metric.try_distance(&a, &b));
@@ -538,7 +539,7 @@ fn bench_center_limits(c: &mut Criterion) {
     });
     let line = [[0., 0.], [1., 0.], [2., 0.]].map(|p| Point::try_new(p).or_abort());
     let reject = |points: &[Point<2>]| {
-        std::assert_matches!(
+        assert_matches!(
             circumcenter(points),
             Err(CircumcenterError::LinearAlgebraFailure {
                 source: LaError::Singular { .. }

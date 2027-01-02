@@ -1,5 +1,7 @@
 //! Prototype spherical Delaunay construction fixtures.
 
+#![forbid(unsafe_code)]
+
 use std::{
     assert_matches,
     f64::consts::{FRAC_PI_2, PI},

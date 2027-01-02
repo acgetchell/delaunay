@@ -4,9 +4,10 @@
 //! installs the allocation-counting global allocator. Hot-path allocation
 //! budgets live in `benches/allocation_hot_paths.rs`.
 
+#![forbid(unsafe_code)]
 #![cfg(feature = "count-allocations")]
 
-use delaunay::prelude::query::measure_with_result;
+use delaunay::prelude::diagnostics::measure_with_result;
 
 #[test]
 fn measure_with_result_reports_zero_for_stack_only_work() {

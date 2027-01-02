@@ -8,10 +8,10 @@
 use crate::core::{collections::FacetToSimplicesMap, tds::Tds};
 use crate::topology::{
     characteristics::euler::{
-        FVector, TopologyClassification, count_simplices_with_facet_to_simplices_map,
-        euler_characteristic, expected_chi_for,
+        FVector, TopologyClassification, count_simplices_from_facets, euler_characteristic,
+        expected_chi_for,
     },
-    manifold::{ValidatedFacetDegreeMap, has_boundary_facets_in_validated_facet_map},
+    manifold::{ValidatedFacetDegreeMap, has_boundary_facets},
     traits::topological_space::{GlobalTopology, TopologyError},
 };
 
@@ -50,10 +50,10 @@ pub(crate) enum EulerClassificationEvidence {
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 ///
@@ -147,9 +147,9 @@ impl TopologyCheckResult {
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0]?,
-///     delaunay::vertex![0.5, 1.0]?,
+///     vertex![0.0, 0.0]?,
+///     vertex![1.0, 0.0]?,
+///     vertex![0.5, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 ///
@@ -212,15 +212,16 @@ pub(crate) fn validate_euler_from_facets_with_evidence<U, V, const D: usize>(
     evidence: EulerClassificationEvidence,
 ) -> Result<TopologyCheckResult, TopologyError> {
     let tds = facet_to_simplices.tds();
-    let counts = count_simplices_with_facet_to_simplices_map(tds, facet_to_simplices.as_map());
+    let counts = count_simplices_from_facets(facet_to_simplices);
     let chi = euler_characteristic(&counts)?;
 
     let num_simplices = tds.number_of_simplices();
     let has_boundary = num_simplices != 0
-        && has_boundary_facets_in_validated_facet_map(facet_to_simplices, global_topology)
-            .map_err(|source| TopologyError::BoundaryClassification {
+        && has_boundary_facets(facet_to_simplices, global_topology).map_err(|source| {
+            TopologyError::BoundaryClassification {
                 source: Box::new(source),
-            })?;
+            }
+        })?;
 
     let classification = if num_simplices == 0 {
         TopologyClassification::Empty

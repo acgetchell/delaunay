@@ -1,4 +1,6 @@
 /target*
+# Cargo debugger maps contain local paths, even when copied out of target/.
+*.trim-paths.json
 /.vscode
 /.idea
 .DS_Store

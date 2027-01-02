@@ -16,6 +16,8 @@ use crate::geometry::coordinate_range::{
 };
 use core::fmt;
 use num_traits::ToPrimitive;
+use std::alloc::{Layout, LayoutError};
+use std::collections::TryReserveError;
 use std::num::NonZeroU32;
 
 /// Maximum supported Hilbert bit depth per coordinate accepted by [`HilbertBitDepth`].
@@ -25,6 +27,24 @@ pub const MAX_HILBERT_BITS: u32 = 31;
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HilbertError {
+    /// The batch's coordinates, sort keys or output order could not be reserved.
+    #[error("could not reserve Hilbert storage for {item_count} items: {source}")]
+    BatchReservation {
+        /// Number of items to quantize or order.
+        item_count: usize,
+        /// Allocation or capacity failure.
+        #[source]
+        source: TryReserveError,
+    },
+    /// The validated batch could not produce one Hilbert index per item.
+    #[error("cannot represent a buffer of {item_count} Hilbert indices: {source}")]
+    IndexBatchTooLarge {
+        /// Number of indices in the requested batch.
+        item_count: usize,
+        /// The layout of the index array exceeds the platform limit.
+        #[source]
+        source: LayoutError,
+    },
     /// The `bits` parameter is out of valid range [1, 31].
     #[error("bits parameter {bits} is out of valid range [1, 31]")]
     InvalidBitsParameter {
@@ -248,7 +268,7 @@ impl fmt::Display for HilbertBitDepth {
 ///
 /// This borrowed wrapper carries the validation evidence for a batch of
 /// caller-supplied quantized coordinates. Use [`Self::try_new`] at the boundary,
-/// then call [`Self::indices`] or [`hilbert_indices_for_quantized_batch`] for an
+/// then call [`Self::indices`] for an
 /// infallible mapping to Hilbert indices.
 ///
 /// # Examples
@@ -280,6 +300,7 @@ impl<'a, const D: usize> HilbertQuantizedBatch<'a, D> {
     ///
     /// Returns [`HilbertError::IndexOverflow`] if `D * bits > 128` (index would not fit in `u128`).
     /// Returns [`HilbertError::DimensionTooLarge`] if the dimension `D` exceeds `u32::MAX`.
+    /// Returns [`HilbertError::IndexBatchTooLarge`] if the index buffer would overflow.
     /// Returns [`HilbertError::PrequantizedCoordinateOutOfRange`] if any pre-quantized
     /// coordinate exceeds `2^bits - 1`.
     ///
@@ -298,7 +319,7 @@ impl<'a, const D: usize> HilbertQuantizedBatch<'a, D> {
     /// # Ok::<(), HilbertError>(())
     /// ```
     pub fn try_new(quantized: &'a [[u32; D]], bits: HilbertBitDepth) -> Result<Self, HilbertError> {
-        let index_mode = HilbertIndexMode::try_new(bits)?;
+        let index_mode = HilbertIndexMode::try_for_batch(bits, quantized.len())?;
 
         if D != 0 {
             validate_prequantized_coordinates(quantized, bits)?;
@@ -370,7 +391,7 @@ impl<'a, const D: usize> HilbertQuantizedBatch<'a, D> {
     /// ```
     #[must_use]
     pub fn indices(self) -> Vec<u128> {
-        hilbert_indices_for_quantized_batch(self)
+        indices_for_mode(self.quantized, self.index_mode)
     }
 }
 
@@ -387,9 +408,9 @@ impl<'a, const D: usize> HilbertQuantizedBatch<'a, D> {
 /// # Examples
 ///
 /// ```rust
-/// use delaunay::prelude::geometry::{CoordinateRange, CoordinateRangeError};
 /// use delaunay::prelude::ordering::{
-///     HilbertBitDepth, HilbertError, hilbert_quantize_batch_in_range,
+///     CoordinateRange, CoordinateRangeError, HilbertBitDepth, HilbertError,
+///     hilbert_quantize_batch_in_range,
 /// };
 ///
 /// # #[derive(Debug, thiserror::Error)]
@@ -418,23 +439,95 @@ pub struct HilbertQuantizedVec<const D: usize> {
 
 impl<const D: usize> HilbertQuantizedVec<D> {
     /// Returns the validated pre-quantized coordinates.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::ordering::{
+    ///     CoordinateRange, HilbertBitDepth, HilbertError, hilbert_quantize_batch_in_range,
+    /// };
+    ///
+    /// let points = [[0.0, 0.0], [1.0, 1.0]];
+    /// let bounds = CoordinateRange::try_new(0.0, 1.0);
+    /// assert!(bounds.is_ok());
+    /// let bits = HilbertBitDepth::try_new(2)?;
+    /// if let Ok(bounds) = bounds {
+    ///     let batch = hilbert_quantize_batch_in_range(&points, bounds, bits, |p| *p)?;
+    ///     assert_eq!(batch.coordinates(), &[[0, 0], [3, 3]]);
+    /// }
+    /// # Ok::<(), HilbertError>(())
+    /// ```
     #[must_use]
     pub fn coordinates(&self) -> &[[u32; D]] {
         &self.quantized
     }
 
     /// Returns the bit depth whose grid the coordinates were quantized to.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::ordering::{
+    ///     CoordinateRange, HilbertBitDepth, HilbertError, hilbert_quantize_batch_in_range,
+    /// };
+    ///
+    /// let points = [[0.0, 0.0], [1.0, 1.0]];
+    /// let bounds = CoordinateRange::try_new(0.0, 1.0);
+    /// assert!(bounds.is_ok());
+    /// let bits = HilbertBitDepth::try_new(2)?;
+    /// if let Ok(bounds) = bounds {
+    ///     let batch = hilbert_quantize_batch_in_range(&points, bounds, bits, |p| *p)?;
+    ///     assert_eq!(batch.bits(), bits);
+    /// }
+    /// # Ok::<(), HilbertError>(())
+    /// ```
     pub const fn bits(&self) -> HilbertBitDepth {
         self.index_mode.bits()
     }
 
     /// Returns the number of quantized points in the batch.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::ordering::{
+    ///     CoordinateRange, HilbertBitDepth, HilbertError, hilbert_quantize_batch_in_range,
+    /// };
+    ///
+    /// let points = [[0.0, 0.0], [1.0, 1.0]];
+    /// let bounds = CoordinateRange::try_new(0.0, 1.0);
+    /// assert!(bounds.is_ok());
+    /// let bits = HilbertBitDepth::try_new(2)?;
+    /// if let Ok(bounds) = bounds {
+    ///     let batch = hilbert_quantize_batch_in_range(&points, bounds, bits, |p| *p)?;
+    ///     assert_eq!(batch.len(), points.len());
+    /// }
+    /// # Ok::<(), HilbertError>(())
+    /// ```
     #[must_use]
     pub const fn len(&self) -> usize {
         self.quantized.len()
     }
 
     /// Returns `true` when the batch contains no points.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::ordering::{
+    ///     CoordinateRange, HilbertBitDepth, HilbertError, hilbert_quantize_batch_in_range,
+    /// };
+    ///
+    /// let points = [[0.0, 0.0], [1.0, 1.0]];
+    /// let bounds = CoordinateRange::try_new(0.0, 1.0);
+    /// assert!(bounds.is_ok());
+    /// let bits = HilbertBitDepth::try_new(2)?;
+    /// if let Ok(bounds) = bounds {
+    ///     let batch = hilbert_quantize_batch_in_range(&points, bounds, bits, |p| *p)?;
+    ///     assert!(!batch.is_empty());
+    /// }
+    /// # Ok::<(), HilbertError>(())
+    /// ```
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.quantized.is_empty()
@@ -444,6 +537,26 @@ impl<const D: usize> HilbertQuantizedVec<D> {
     ///
     /// This is infallible: the constructor already validated the index width
     /// and clamped every coordinate into the selected bit-depth grid.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::ordering::{
+    ///     CoordinateRange, HilbertBitDepth, HilbertError, hilbert_quantize_batch_in_range,
+    /// };
+    ///
+    /// let points = [[0.0, 0.0], [1.0, 1.0]];
+    /// let bounds = CoordinateRange::try_new(0.0, 1.0);
+    /// assert!(bounds.is_ok());
+    /// let bits = HilbertBitDepth::try_new(2)?;
+    /// if let Ok(bounds) = bounds {
+    ///     let batch = hilbert_quantize_batch_in_range(&points, bounds, bits, |p| *p)?;
+    ///     let keys = batch.indices();
+    ///     assert_eq!(keys.len(), points.len());
+    ///     assert_ne!(keys[0], keys[1]);
+    /// }
+    /// # Ok::<(), HilbertError>(())
+    /// ```
     #[must_use]
     pub fn indices(&self) -> Vec<u128> {
         indices_for_mode(&self.quantized, self.index_mode)
@@ -455,6 +568,26 @@ impl<const D: usize> HilbertQuantizedVec<D> {
     /// This fuses the two products batch callers usually need — the per-point
     /// Hilbert index and the quantized cell used as a sort tie-break — without
     /// an extra allocation or a per-coordinate revalidation pass.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::ordering::{
+    ///     CoordinateRange, HilbertBitDepth, HilbertError, hilbert_quantize_batch_in_range,
+    /// };
+    ///
+    /// let points = [[0.0, 0.0], [1.0, 1.0]];
+    /// let bounds = CoordinateRange::try_new(0.0, 1.0);
+    /// assert!(bounds.is_ok());
+    /// let bits = HilbertBitDepth::try_new(2)?;
+    /// if let Ok(bounds) = bounds {
+    ///     let batch = hilbert_quantize_batch_in_range(&points, bounds, bits, |p| *p)?;
+    ///     let (keys, grid) = batch.into_indices_and_coordinates();
+    ///     assert_eq!(keys.len(), grid.len());
+    ///     assert_eq!(grid[1], [3, 3]);
+    /// }
+    /// # Ok::<(), HilbertError>(())
+    /// ```
     #[must_use]
     pub fn into_indices_and_coordinates(self) -> (Vec<u128>, Vec<[u32; D]>) {
         let indices = self.indices();
@@ -462,6 +595,24 @@ impl<const D: usize> HilbertQuantizedVec<D> {
     }
 
     /// Consumes the batch, returning only the owned quantized coordinates.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::ordering::{
+    ///     CoordinateRange, HilbertBitDepth, HilbertError, hilbert_quantize_batch_in_range,
+    /// };
+    ///
+    /// let points = [[0.0, 0.0], [1.0, 1.0]];
+    /// let bounds = CoordinateRange::try_new(0.0, 1.0);
+    /// assert!(bounds.is_ok());
+    /// let bits = HilbertBitDepth::try_new(2)?;
+    /// if let Ok(bounds) = bounds {
+    ///     let batch = hilbert_quantize_batch_in_range(&points, bounds, bits, |p| *p)?;
+    ///     assert_eq!(batch.into_coordinates(), [[0, 0], [3, 3]]);
+    /// }
+    /// # Ok::<(), HilbertError>(())
+    /// ```
     #[must_use]
     pub fn into_coordinates(self) -> Vec<[u32; D]> {
         self.quantized
@@ -474,15 +625,17 @@ impl<const D: usize> HilbertQuantizedVec<D> {
 /// (already parsed at an upstream boundary), and clamped into the
 /// `0..=2^bits - 1` grid. The index width and quantization scale are validated
 /// once for the whole batch, after which [`HilbertQuantizedVec::indices`] is
-/// infallible.
+/// infallible. For `D > 0`, the width must be finite even for an empty batch.
+/// This check precedes the first call to `coords_of`. For `D == 0`, every
+/// index is zero and the callback is never called.
 ///
-/// This is the single-pass bulk entry point preferred by construction
-/// preprocessing: it avoids both the per-item bound parsing of
-/// [`try_hilbert_quantize`] and the per-coordinate revalidation that
-/// [`hilbert_indices_prequantized`] performs on caller-supplied grids.
+/// Use this entry point when retaining the quantized coordinates. Sorting
+/// helpers project the same checked grids directly into index keys.
 ///
 /// # Errors
 ///
+/// Returns [`HilbertError::IndexBatchTooLarge`] if the index buffer would overflow.
+/// Returns [`HilbertError::BatchReservation`] if the quantized coordinates cannot be reserved.
 /// Returns [`HilbertError::IndexOverflow`] if `D * bits > 128` (index would not fit in `u128`).
 /// Returns [`HilbertError::DimensionTooLarge`] if the dimension `D` exceeds `u32::MAX`.
 /// Returns [`HilbertError::NonFiniteBoundsExtent`], [`HilbertError::NonFiniteCoordinate`],
@@ -493,9 +646,9 @@ impl<const D: usize> HilbertQuantizedVec<D> {
 /// # Examples
 ///
 /// ```rust
-/// use delaunay::prelude::geometry::{CoordinateRange, CoordinateRangeError};
 /// use delaunay::prelude::ordering::{
-///     HilbertBitDepth, HilbertError, hilbert_quantize_batch_in_range,
+///     CoordinateRange, CoordinateRangeError, HilbertBitDepth, HilbertError,
+///     hilbert_quantize_batch_in_range,
 /// };
 ///
 /// # #[derive(Debug, thiserror::Error)]
@@ -525,7 +678,7 @@ pub fn hilbert_quantize_batch_in_range<Item, const D: usize>(
 ) -> Result<HilbertQuantizedVec<D>, HilbertError> {
     #[cfg(feature = "count-calls")]
     Operation::HilbertBatch.record(Some(D));
-    let index_mode = HilbertIndexMode::try_new(bits)?;
+    let index_mode = HilbertIndexMode::try_for_batch(bits, items.len())?;
 
     if D == 0 {
         return Ok(HilbertQuantizedVec {
@@ -534,26 +687,12 @@ pub fn hilbert_quantize_batch_in_range<Item, const D: usize>(
         });
     }
 
-    let (max_val_u32, max_val_t) = quantization_scale(bits);
-
-    let quantized = items
-        .iter()
-        .map(|item| {
-            let coords = coords_of(item);
-            quantize_with_scale(&coords, bounds, bits, max_val_u32, max_val_t)
-        })
-        .collect::<Result<Vec<[u32; D]>, HilbertError>>()?;
+    let quantized = map_quantized(items, bounds, bits, &mut coords_of, |_, grid| grid)?;
 
     Ok(HilbertQuantizedVec {
         quantized,
         index_mode,
     })
-}
-
-/// Converts a validated bit depth into the exact f64 grid maximum.
-fn quantization_scale(bits: HilbertBitDepth) -> (u32, f64) {
-    let max_grid_value = max_quantized_coordinate(bits);
-    (max_grid_value, f64::from(max_grid_value))
 }
 
 /// Returns the largest coordinate accepted by Hilbert APIs for the selected grid.
@@ -599,6 +738,15 @@ impl<const D: usize> HilbertIndexMode<D> {
         }
     }
 
+    /// A batch promises an infallible index conversion. In particular, a
+    /// zero-sized input can be longer than any representable u128 array.
+    fn try_for_batch(bits: HilbertBitDepth, item_count: usize) -> Result<Self, HilbertError> {
+        let mode = Self::try_new(bits)?;
+        Layout::array::<u128>(item_count)
+            .map_err(|source| HilbertError::IndexBatchTooLarge { item_count, source })?;
+        Ok(mode)
+    }
+
     const fn bits(self) -> HilbertBitDepth {
         match self {
             Self::ZeroDimensional { bits } => bits,
@@ -624,13 +772,10 @@ fn validate_index_width<const D: usize>(bits: HilbertBitDepth) -> Result<(), Hil
 fn parse_hilbert_bounds(bounds: (f64, f64)) -> Result<CoordinateRange<f64>, HilbertError> {
     #[cfg(feature = "count-calls")]
     Operation::HilbertBounds.record(None);
-    let lower_bound_finite = bounds.0.is_finite();
-    let upper_bound_finite = bounds.1.is_finite();
-
     CoordinateRange::try_from(bounds).map_err(|error| match error {
         CoordinateRangeError::NonFiniteBound { .. } => HilbertError::NonFiniteBounds {
-            lower_bound_finite,
-            upper_bound_finite,
+            lower_bound_finite: bounds.0.is_finite(),
+            upper_bound_finite: bounds.1.is_finite(),
         },
         CoordinateRangeError::NonIncreasing { ordering, .. } => {
             HilbertError::NonIncreasingBounds { ordering }
@@ -673,15 +818,7 @@ pub fn try_hilbert_quantize<const D: usize>(
 ) -> Result<[u32; D], HilbertError> {
     #[cfg(feature = "count-calls")]
     Operation::HilbertQuantize.record(Some(D));
-    let bounds = parse_hilbert_bounds(bounds)?;
-
-    if D == 0 {
-        return Ok([0_u32; D]);
-    }
-
-    let (max_val_u32, max_val_t) = quantization_scale(bits);
-
-    quantize_with_scale(coords, bounds, bits, max_val_u32, max_val_t)
+    hilbert_quantize_in_range(coords, parse_hilbert_bounds(bounds)?, bits)
 }
 
 /// Quantizes coordinates against bounds already parsed by an upstream boundary.
@@ -698,9 +835,9 @@ pub fn try_hilbert_quantize<const D: usize>(
 /// # Examples
 ///
 /// ```rust
-/// use delaunay::prelude::geometry::{CoordinateRange, CoordinateRangeError};
 /// use delaunay::prelude::ordering::{
-///     HilbertBitDepth, HilbertError, hilbert_quantize_in_range,
+///     CoordinateRange, CoordinateRangeError, HilbertBitDepth, HilbertError,
+///     hilbert_quantize_in_range,
 /// };
 ///
 /// # #[derive(Debug, thiserror::Error)]
@@ -726,58 +863,87 @@ pub fn hilbert_quantize_in_range<const D: usize>(
         return Ok([0_u32; D]);
     }
 
-    let (max_val_u32, max_val_t) = quantization_scale(bits);
-    quantize_with_scale(coords, bounds, bits, max_val_u32, max_val_t)
+    QuantizationRange::try_new(bounds)?.quantize(coords, GridScale::new(bits))
 }
 
-/// Quantizes coordinates with a precomputed scalar grid maximum so hot callers
-/// can validate conversion once before sorting or batch index generation.
-#[inline]
-fn quantize_with_scale<const D: usize>(
-    coords: &[f64; D],
-    bounds: CoordinateRange<f64>,
+/// Integer and floating-point representations of the same inclusive grid limit.
+#[derive(Clone, Copy)]
+struct GridScale {
     bits: HilbertBitDepth,
-    max_val_u32: u32,
-    max_val_t: f64,
-) -> Result<[u32; D], HilbertError> {
-    let min = bounds.min();
-    let max = bounds.max();
-    let extent = max - min;
-    if !extent.is_finite() {
-        return Err(HilbertError::NonFiniteBoundsExtent {});
+    max_grid_value: u32,
+    scale: f64,
+}
+
+impl GridScale {
+    /// Derive the integer endpoint and floating scale from the same validated bit depth.
+    fn new(bits: HilbertBitDepth) -> Self {
+        let max_grid_value = max_quantized_coordinate(bits);
+        Self {
+            bits,
+            max_grid_value,
+            scale: f64::from(max_grid_value),
+        }
+    }
+}
+
+/// A positive-dimensional grid needs a representable width even when both
+/// endpoints are finite. Prepare it before allocating or inspecting any items.
+#[derive(Clone, Copy)]
+struct QuantizationRange {
+    min: f64,
+    extent: f64,
+}
+
+impl QuantizationRange {
+    /// Reject an overflowing span before it can become the normalization denominator.
+    fn try_new(bounds: CoordinateRange<f64>) -> Result<Self, HilbertError> {
+        let extent = bounds
+            .finite_width()
+            .ok_or(HilbertError::NonFiniteBoundsExtent {})?;
+        Ok(Self {
+            min: bounds.min(),
+            extent,
+        })
     }
 
-    let mut quantized = [0_u32; D];
-    for (i, &coord) in coords.iter().enumerate() {
-        if !coord.is_finite() {
-            return Err(HilbertError::NonFiniteCoordinate {
-                coordinate_index: i,
-            });
+    /// Clamp finite normalized coordinates before rounding them to the nearest grid point.
+    #[inline]
+    fn quantize<const D: usize>(
+        self,
+        coords: &[f64; D],
+        grid: GridScale,
+    ) -> Result<[u32; D], HilbertError> {
+        let mut quantized = [0_u32; D];
+        for (i, &coord) in coords.iter().enumerate() {
+            if !coord.is_finite() {
+                return Err(HilbertError::NonFiniteCoordinate {
+                    coordinate_index: i,
+                });
+            }
+
+            let t = (coord - self.min) / self.extent;
+            let normalized = if t.is_finite() {
+                t.clamp(0.0, 1.0)
+            } else {
+                return Err(HilbertError::NonFiniteNormalizedCoordinate {
+                    coordinate_index: i,
+                });
+            };
+
+            let scaled = normalized * grid.scale;
+            // Round to nearest grid cell (instead of truncating) for fairer distribution.
+            let Some(value) = scaled.round().to_u32() else {
+                return Err(HilbertError::QuantizedCoordinateConversionFailed {
+                    bits: grid.bits.get(),
+                    max_grid_value: grid.max_grid_value,
+                    coordinate_index: i,
+                });
+            };
+            quantized[i] = value.min(grid.max_grid_value);
         }
 
-        let t = (coord - min) / extent;
-        let normalized = if t.is_finite() {
-            t.clamp(0.0, 1.0)
-        } else {
-            return Err(HilbertError::NonFiniteNormalizedCoordinate {
-                coordinate_index: i,
-            });
-        };
-
-        let scaled = normalized * max_val_t;
-        // Round to nearest grid cell (instead of truncating) for fairer distribution.
-        let Some(value) = scaled.round().to_u32() else {
-            return Err(HilbertError::QuantizedCoordinateConversionFailed {
-                bits: bits.get(),
-                max_grid_value: max_val_u32,
-                coordinate_index: i,
-            });
-        };
-        let q = value.min(max_val_u32);
-        quantized[i] = q;
+        Ok(quantized)
     }
-
-    Ok(quantized)
 }
 
 /// Applies a prevalidated permutation after key construction succeeds so sort
@@ -894,8 +1060,10 @@ pub fn try_hilbert_index<const D: usize>(
 /// # Examples
 ///
 /// ```rust
-/// use delaunay::prelude::geometry::{CoordinateRange, CoordinateRangeError};
-/// use delaunay::prelude::ordering::{HilbertBitDepth, HilbertError, hilbert_index_in_range};
+/// use delaunay::prelude::ordering::{
+///     CoordinateRange, CoordinateRangeError, HilbertBitDepth, HilbertError,
+///     hilbert_index_in_range,
+/// };
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -941,8 +1109,7 @@ fn index_from_quantized<const D: usize>(coords: &[u32; D], params: HilbertIndexP
 
     // See: J. Skilling, "Programming the Hilbert curve", AIP Conference Proceedings 707 (2004).
     // Step 1: transform axes to 'transpose' form.
-    let highest_bit_mask = max_quantized_coordinate(params.bits).isolate_highest_one();
-    let mut bit_mask: u32 = highest_bit_mask;
+    let mut bit_mask = 1_u32 << (bits - 1);
     while bit_mask > 1 {
         let mask_minus_one = bit_mask - 1;
 
@@ -974,32 +1141,93 @@ fn index_from_quantized<const D: usize>(coords: &[u32; D], params: HilbertIndexP
         prev = *coord;
     }
 
-    let mut gray_mask: u32 = 0;
-    bit_mask = highest_bit_mask;
-    while bit_mask > 1 {
-        if (transposed[D - 1] & bit_mask) != 0 {
-            gray_mask ^= bit_mask - 1;
-        }
-        bit_mask >>= 1;
+    // Each set bit of the last axis toggles every lower bit. Compute all
+    // suffix parities together, doubling the covered distance at each step.
+    let mut gray_mask = transposed[D - 1] >> 1;
+    for shift in [1, 2, 4, 8, 16] {
+        gray_mask ^= gray_mask >> shift;
     }
 
     for coord in &mut transposed {
         *coord ^= gray_mask;
     }
 
-    // Step 3: interleave the transposed bits into the final index.
-    let mut index: u128 = 0;
-    for bit_pos in (0..bits).rev() {
-        for &coord in &transposed {
-            let bit_value = (coord >> bit_pos) & 1;
-            index = (index << 1) | u128::from(bit_value);
-        }
+    // Append one bit plane per shift. The checked width permits D == 128
+    // only for a single plane, which never enters the shift loop.
+    let plane = |bit| {
+        transposed.iter().fold(0_u128, |word, &coord| {
+            (word << 1) | u128::from((coord >> bit) & 1_u32)
+        })
+    };
+    let mut index = plane(bits - 1);
+    for bit in (0..bits - 1).rev() {
+        index = (index << D) | plane(bit);
     }
 
     index
 }
 
-/// Stable sort helper: sort items by Hilbert index + quantized-coordinate tie-break.
+/// Reserve the whole output before projection, including for zero-sized inputs.
+fn batch_buffer<T>(item_count: usize) -> Result<Vec<T>, HilbertError> {
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(item_count)
+        .map_err(|source| HilbertError::BatchReservation { item_count, source })?;
+    Ok(output)
+}
+
+/// Quantize in input order, writing each projection directly to its final buffer.
+/// A zero-sized input can have a count that overflows the output layout.
+fn map_quantized<Item, Output, const D: usize>(
+    items: &[Item],
+    bounds: CoordinateRange<f64>,
+    bits: HilbertBitDepth,
+    coords_of: &mut impl FnMut(&Item) -> [f64; D],
+    project: impl Fn(usize, [u32; D]) -> Output,
+) -> Result<Vec<Output>, HilbertError> {
+    let range = QuantizationRange::try_new(bounds)?;
+    let scale = GridScale::new(bits);
+    let mut output = batch_buffer(items.len())?;
+    for (i, item) in items.iter().enumerate() {
+        let grid = range.quantize(&coords_of(item), scale)?;
+        output.push(project(i, grid));
+    }
+    Ok(output)
+}
+
+/// The Skilling transform is reversible and the checked width retains every bit.
+/// Equal indices therefore identify the same cell, even at the full 128-bit width.
+fn hilbert_sort_keys<Item, const D: usize>(
+    items: &[Item],
+    bounds: CoordinateRange<f64>,
+    params: HilbertIndexParams<D>,
+    coords_of: &mut impl FnMut(&Item) -> [f64; D],
+) -> Result<Vec<(u128, usize)>, HilbertError> {
+    map_quantized(items, bounds, params.bits, coords_of, |i, grid| {
+        (index_from_quantized(&grid, params), i)
+    })
+}
+
+/// Apply the chosen sort only after every coordinate has yielded a valid key.
+/// Return the sorted keys for callers that coalesce equal cells. In zero
+/// dimensions there is no grid, so leave the input alone and return no keys.
+pub(crate) fn hilbert_sort_in_place<Item, const D: usize>(
+    items: &mut [Item],
+    bounds: CoordinateRange<f64>,
+    bits: HilbertBitDepth,
+    mut coords_of: impl FnMut(&Item) -> [f64; D],
+    sort: impl FnOnce(&[Item], &mut [(u128, usize)]),
+) -> Result<Vec<(u128, usize)>, HilbertError> {
+    let HilbertIndexMode::Positive(params) = HilbertIndexMode::try_new(bits)? else {
+        return Ok(Vec::new());
+    };
+    let mut keyed = hilbert_sort_keys(items, bounds, params, &mut coords_of)?;
+    sort(items, &mut keyed);
+    apply_order(items, keyed.iter().map(|&(_, index)| index))?;
+    Ok(keyed)
+}
+
+/// Sort items by Hilbert index, preserving input order within each quantized cell.
 ///
 /// This is a generic helper that does not depend on triangulation types.
 ///
@@ -1008,6 +1236,7 @@ fn index_from_quantized<const D: usize>(coords: &[u32; D], params: HilbertIndexP
 ///
 /// # Errors
 ///
+/// Returns [`HilbertError::BatchReservation`] if the sort keys cannot be reserved.
 /// Returns [`HilbertError::IndexOverflow`] if `D * bits > 128` (index would not fit in `u128`).
 ///
 /// Returns [`HilbertError::DimensionTooLarge`] if the dimension `D` exceeds `u32::MAX`
@@ -1055,6 +1284,7 @@ pub fn try_hilbert_sort_by_stable<Item, const D: usize>(
 ///
 /// # Errors
 ///
+/// Returns [`HilbertError::BatchReservation`] if the sort keys cannot be reserved.
 /// Returns [`HilbertError::IndexOverflow`] if `D * bits > 128` (index would not fit in `u128`).
 /// Returns [`HilbertError::DimensionTooLarge`] if the dimension `D` exceeds `u32::MAX`.
 /// Returns [`HilbertError::NonFiniteBoundsExtent`], [`HilbertError::NonFiniteCoordinate`],
@@ -1070,9 +1300,9 @@ pub fn try_hilbert_sort_by_stable<Item, const D: usize>(
 /// # Examples
 ///
 /// ```rust
-/// use delaunay::prelude::geometry::{CoordinateRange, CoordinateRangeError};
 /// use delaunay::prelude::ordering::{
-///     HilbertBitDepth, HilbertError, hilbert_sort_by_stable_in_range,
+///     CoordinateRange, CoordinateRangeError, HilbertBitDepth, HilbertError,
+///     hilbert_sort_by_stable_in_range,
 /// };
 ///
 /// # #[derive(Debug, thiserror::Error)]
@@ -1094,33 +1324,16 @@ pub fn hilbert_sort_by_stable_in_range<Item, const D: usize>(
     items: &mut [Item],
     bounds: CoordinateRange<f64>,
     bits: HilbertBitDepth,
-    mut coords_of: impl FnMut(&Item) -> [f64; D],
+    coords_of: impl FnMut(&Item) -> [f64; D],
 ) -> Result<(), HilbertError> {
-    let index_mode = HilbertIndexMode::try_new(bits)?;
-    let HilbertIndexMode::Positive(index_params) = index_mode else {
-        return Ok(());
-    };
-
-    let (max_val_u32, max_val_t) = quantization_scale(bits);
-
-    let mut keyed: Vec<((u128, [u32; D]), usize)> = items
-        .iter()
-        .enumerate()
-        .map(|(i, item)| {
-            let c = coords_of(item);
-            let q = quantize_with_scale(&c, bounds, bits, max_val_u32, max_val_t)?;
-            let idx = index_from_quantized(&q, index_params);
-            Ok(((idx, q), i))
-        })
-        .collect::<Result<_, HilbertError>>()?;
-
-    keyed.sort_by_key(|(key, _)| *key);
-    apply_order(items, keyed.into_iter().map(|(_, i)| i))?;
-
-    Ok(())
+    // Original indices break ties stably without a second sort buffer.
+    hilbert_sort_in_place(items, bounds, bits, coords_of, |_, keys| {
+        keys.sort_unstable();
+    })
+    .map(drop)
 }
 
-/// Unstable sort helper: sort items by Hilbert index + quantized-coordinate tie-break.
+/// Sort items by Hilbert index without promising an order within a quantized cell.
 ///
 /// This precomputes fallible Hilbert keys once, then applies an unstable ordering.
 /// Prefer [`try_hilbert_sort_by_stable`] when equal-key items must preserve their
@@ -1131,6 +1344,7 @@ pub fn hilbert_sort_by_stable_in_range<Item, const D: usize>(
 ///
 /// # Errors
 ///
+/// Returns [`HilbertError::BatchReservation`] if the sort keys cannot be reserved.
 /// Returns [`HilbertError::IndexOverflow`] if `D * bits > 128` (index would not fit in `u128`).
 ///
 /// Returns [`HilbertError::DimensionTooLarge`] if the dimension `D` exceeds `u32::MAX`
@@ -1178,6 +1392,7 @@ pub fn try_hilbert_sort_by_unstable<Item, const D: usize>(
 ///
 /// # Errors
 ///
+/// Returns [`HilbertError::BatchReservation`] if the sort keys cannot be reserved.
 /// Returns [`HilbertError::IndexOverflow`] if `D * bits > 128` (index would not fit in `u128`).
 /// Returns [`HilbertError::DimensionTooLarge`] if the dimension `D` exceeds `u32::MAX`.
 /// Returns [`HilbertError::NonFiniteBoundsExtent`], [`HilbertError::NonFiniteCoordinate`],
@@ -1193,9 +1408,9 @@ pub fn try_hilbert_sort_by_unstable<Item, const D: usize>(
 /// # Examples
 ///
 /// ```rust
-/// use delaunay::prelude::geometry::{CoordinateRange, CoordinateRangeError};
 /// use delaunay::prelude::ordering::{
-///     HilbertBitDepth, HilbertError, hilbert_sort_by_unstable_in_range,
+///     CoordinateRange, CoordinateRangeError, HilbertBitDepth, HilbertError,
+///     hilbert_sort_by_unstable_in_range,
 /// };
 ///
 /// # #[derive(Debug, thiserror::Error)]
@@ -1217,30 +1432,12 @@ pub fn hilbert_sort_by_unstable_in_range<Item, const D: usize>(
     items: &mut [Item],
     bounds: CoordinateRange<f64>,
     bits: HilbertBitDepth,
-    mut coords_of: impl FnMut(&Item) -> [f64; D],
+    coords_of: impl FnMut(&Item) -> [f64; D],
 ) -> Result<(), HilbertError> {
-    let index_mode = HilbertIndexMode::try_new(bits)?;
-    let HilbertIndexMode::Positive(index_params) = index_mode else {
-        return Ok(());
-    };
-
-    let (max_val_u32, max_val_t) = quantization_scale(bits);
-
-    let mut keyed: Vec<((u128, [u32; D]), usize)> = items
-        .iter()
-        .enumerate()
-        .map(|(i, item)| {
-            let c = coords_of(item);
-            let q = quantize_with_scale(&c, bounds, bits, max_val_u32, max_val_t)?;
-            let idx = index_from_quantized(&q, index_params);
-            Ok(((idx, q), i))
-        })
-        .collect::<Result<_, HilbertError>>()?;
-
-    keyed.sort_unstable_by_key(|(key, _)| *key);
-    apply_order(items, keyed.into_iter().map(|(_, i)| i))?;
-
-    Ok(())
+    hilbert_sort_in_place(items, bounds, bits, coords_of, |_, keys| {
+        keys.sort_unstable_by_key(|(key, _)| *key);
+    })
+    .map(drop)
 }
 
 /// Validates that caller-supplied pre-quantized coordinates fit the selected grid.
@@ -1294,6 +1491,8 @@ fn validate_prequantized_coordinates<const D: usize>(
 /// Returns [`HilbertError::DimensionTooLarge`] if the dimension `D` exceeds `u32::MAX`
 /// (extremely unlikely in practice).
 ///
+/// Returns [`HilbertError::IndexBatchTooLarge`] if the index buffer would overflow.
+///
 /// Returns [`HilbertError::PrequantizedCoordinateOutOfRange`] if any pre-quantized
 /// coordinate exceeds `2^bits - 1`.
 ///
@@ -1326,12 +1525,13 @@ fn validate_prequantized_coordinates<const D: usize>(
 /// use delaunay::prelude::ordering::{
 ///     HilbertBitDepth, HilbertError, hilbert_indices_prequantized,
 /// };
+/// use std::assert_matches;
 ///
 /// # fn main() -> Result<(), HilbertError> {
 /// let quantized = vec![[1_u32, 2]];
 ///
 /// // Zero cannot cross the typed API boundary.
-/// std::assert_matches!(
+/// assert_matches!(
 ///     HilbertBitDepth::try_new(0),
 ///     Err(HilbertError::InvalidBitsParameter { bits: 0 })
 /// );
@@ -1339,12 +1539,12 @@ fn validate_prequantized_coordinates<const D: usize>(
 /// // Overflow (D=5, bits=26 => 130 > 128)
 /// let quantized_5d = vec![[1_u32, 2, 3, 4, 5]];
 /// let result = hilbert_indices_prequantized(&quantized_5d, HilbertBitDepth::try_new(26)?);
-/// std::assert_matches!(result, Err(HilbertError::IndexOverflow { .. }));
+/// assert_matches!(result, Err(HilbertError::IndexOverflow { .. }));
 ///
 /// // Pre-quantized coordinates must fit the selected grid.
 /// let out_of_range = vec![[4_u32, 1]];
 /// let result = hilbert_indices_prequantized(&out_of_range, HilbertBitDepth::try_new(2)?);
-/// std::assert_matches!(
+/// assert_matches!(
 ///     result,
 ///     Err(HilbertError::PrequantizedCoordinateOutOfRange { .. })
 /// );
@@ -1356,35 +1556,6 @@ pub fn hilbert_indices_prequantized<const D: usize>(
     bits: HilbertBitDepth,
 ) -> Result<Vec<u128>, HilbertError> {
     Ok(HilbertQuantizedBatch::try_new(quantized, bits)?.indices())
-}
-
-/// Computes Hilbert indices from a validated pre-quantized batch.
-///
-/// This is the infallible companion to [`hilbert_indices_prequantized`]. The
-/// [`HilbertQuantizedBatch`] constructor has already checked both the Hilbert
-/// index width and every coordinate against the selected bit-depth grid.
-///
-/// # Examples
-///
-/// ```rust
-/// use delaunay::prelude::ordering::{
-///     HilbertBitDepth, HilbertError, HilbertQuantizedBatch,
-///     hilbert_indices_for_quantized_batch,
-/// };
-///
-/// let quantized = [[0_u32, 0], [3, 3]];
-/// let bits = HilbertBitDepth::try_new(2)?;
-/// let batch = HilbertQuantizedBatch::try_new(&quantized, bits)?;
-///
-/// let indices = hilbert_indices_for_quantized_batch(batch);
-/// assert_eq!(indices.len(), quantized.len());
-/// # Ok::<(), HilbertError>(())
-/// ```
-#[must_use]
-pub fn hilbert_indices_for_quantized_batch<const D: usize>(
-    batch: HilbertQuantizedBatch<'_, D>,
-) -> Vec<u128> {
-    indices_for_mode(batch.quantized, batch.index_mode)
 }
 
 /// Maps validated quantized coordinates to Hilbert indices for a known index
@@ -1413,6 +1584,7 @@ fn indices_for_mode<const D: usize>(
 ///
 /// # Errors
 ///
+/// Returns [`HilbertError::BatchReservation`] if the sort keys or output order cannot be reserved.
 /// Returns [`HilbertError::IndexOverflow`] if `D * bits > 128` (index would not fit in `u128`).
 ///
 /// Returns [`HilbertError::DimensionTooLarge`] if the dimension `D` exceeds `u32::MAX`
@@ -1454,6 +1626,7 @@ pub fn try_hilbert_sorted_indices<const D: usize>(
 ///
 /// # Errors
 ///
+/// Returns [`HilbertError::BatchReservation`] if the sort keys or output order cannot be reserved.
 /// Returns [`HilbertError::IndexOverflow`] if `D * bits > 128` (index would not fit in `u128`).
 /// Returns [`HilbertError::DimensionTooLarge`] if the dimension `D` exceeds `u32::MAX`.
 /// Returns [`HilbertError::NonFiniteBoundsExtent`], [`HilbertError::NonFiniteCoordinate`],
@@ -1464,9 +1637,9 @@ pub fn try_hilbert_sorted_indices<const D: usize>(
 /// # Examples
 ///
 /// ```rust
-/// use delaunay::prelude::geometry::{CoordinateRange, CoordinateRangeError};
 /// use delaunay::prelude::ordering::{
-///     HilbertBitDepth, HilbertError, hilbert_sorted_indices_in_range,
+///     CoordinateRange, CoordinateRangeError, HilbertBitDepth, HilbertError,
+///     hilbert_sorted_indices_in_range,
 /// };
 ///
 /// # #[derive(Debug, thiserror::Error)]
@@ -1491,31 +1664,26 @@ pub fn hilbert_sorted_indices_in_range<const D: usize>(
 ) -> Result<Vec<usize>, HilbertError> {
     let index_mode = HilbertIndexMode::try_new(bits)?;
     let HilbertIndexMode::Positive(index_params) = index_mode else {
-        return Ok((0..coords.len()).collect());
+        let mut order = batch_buffer(coords.len())?;
+        order.extend(0..coords.len());
+        return Ok(order);
     };
 
-    let (max_val_u32, max_val_t) = quantization_scale(bits);
+    let mut keyed = hilbert_sort_keys(coords, bounds, index_params, &mut |point| *point)?;
 
-    let mut keyed: Vec<((u128, [u32; D]), usize)> = coords
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let q = quantize_with_scale(c, bounds, bits, max_val_u32, max_val_t)?;
-            let idx = index_from_quantized(&q, index_params);
-            Ok(((idx, q), i))
-        })
-        .collect::<Result<_, HilbertError>>()?;
-
-    keyed.sort_by(|(ka, ia), (kb, ib)| ka.cmp(kb).then_with(|| ia.cmp(ib)));
+    // The original position breaks ties uniquely, so no stable-sort scratch is needed.
+    keyed.sort_unstable();
     Ok(keyed.into_iter().map(|(_, i)| i).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::assert_matches;
 
     use crate::geometry::point::Point;
+
+    use std::assert_matches;
+    use std::vec::IntoIter;
 
     fn bit_depth(value: u32) -> HilbertBitDepth {
         HilbertBitDepth::try_new(value).expect("test bit depth must be valid")
@@ -1530,8 +1698,64 @@ mod tests {
         params
     }
 
+    /// Invert Skilling's transpose, Gray code and exchanges independently of
+    /// the forward implementation. A dropped high bit would merge two cells.
+    fn decode_index<const D: usize>(mut index: u128, bits: u32) -> [u32; D] {
+        let mut axes = [0; D];
+        for bit in 0..bits {
+            for axis in axes.iter_mut().rev() {
+                *axis |= u32::from(index & 1 != 0) << bit;
+                index >>= 1;
+            }
+        }
+        let correction = axes[D - 1] >> 1;
+        for i in (1..D).rev() {
+            axes[i] ^= axes[i - 1];
+        }
+        axes[0] ^= correction;
+        for bit in 1..bits {
+            let mask = 1 << bit;
+            for i in (0..D).rev() {
+                if axes[i] & mask == 0 {
+                    let exchange = (axes[0] ^ axes[i]) & (mask - 1);
+                    axes[0] ^= exchange;
+                    axes[i] ^= exchange;
+                } else {
+                    axes[0] ^= mask - 1;
+                }
+            }
+        }
+        axes
+    }
+
+    #[test]
+    fn hilbert_index_preserves_cells_at_every_supported_depth() {
+        fn check<const D: usize>() {
+            for bits in 1..=31.min(128 / u32::try_from(D).unwrap()) {
+                let params = positive_index_params::<D>(bit_depth(bits));
+                let limit = (1_u32 << bits) - 1;
+                for seed in [0, u32::MAX, 0xA537_C94B, 0x8000_0001] {
+                    for shift in 0..32 {
+                        let grid = std::array::from_fn(|i| {
+                            seed.rotate_left(shift + u32::try_from(i).unwrap()) & limit
+                        });
+                        let index = index_from_quantized(&grid, params);
+                        assert_eq!(decode_index::<D>(index, bits), grid, "{D}D at {bits} bits");
+                    }
+                }
+            }
+        }
+        check::<1>();
+        check::<2>();
+        check::<3>();
+        check::<4>();
+        check::<5>();
+        check::<8>();
+        check::<128>();
+    }
+
     struct LyingOrder {
-        values: std::vec::IntoIter<usize>,
+        values: IntoIter<usize>,
         reported_len: usize,
     }
 
@@ -1794,13 +2018,15 @@ mod tests {
 
     #[test]
     fn test_scaled_quantize_reports_conversion_error() {
-        let result = quantize_with_scale(
-            &[1.0_f64],
-            CoordinateRange::try_new(0.0, 1.0).unwrap(),
-            bit_depth(31),
-            u32::MAX,
-            f64::INFINITY,
-        );
+        // Inject a scale that a validated grid cannot produce.
+        let range =
+            QuantizationRange::try_new(CoordinateRange::try_new(0.0, 1.0).unwrap()).unwrap();
+        let grid = GridScale {
+            bits: bit_depth(31),
+            max_grid_value: u32::MAX,
+            scale: f64::INFINITY,
+        };
+        let result = range.quantize(&[1.0_f64], grid);
 
         assert_matches!(
             result,
@@ -1842,8 +2068,11 @@ mod tests {
                     assert_eq!(batch.bits(), bits);
 
                     let checked = hilbert_indices_prequantized(&quantized, bits).unwrap();
+                    assert_eq!(checked.len(), points.len());
                     assert_eq!(batch.indices(), checked);
-                    assert_eq!(hilbert_indices_for_quantized_batch(batch), checked);
+                    for (point, &index) in points.iter().zip(&checked) {
+                        assert_eq!(hilbert_index_in_range(point, range, bits).unwrap(), index);
+                    }
                 }
 
                 #[test]
@@ -1952,7 +2181,7 @@ mod tests {
         assert_eq!(batch.bits(), bits);
         assert_eq!(batch.indices(), vec![0_u128, 0_u128, 0_u128]);
         assert_eq!(
-            hilbert_indices_for_quantized_batch(batch),
+            hilbert_indices_prequantized(&quantized, bits).unwrap(),
             vec![0_u128, 0_u128, 0_u128]
         );
     }
@@ -2023,6 +2252,63 @@ mod tests {
     }
 
     #[test]
+    fn zero_dimensional_hilbert_needs_no_extent() {
+        let bounds = CoordinateRange::try_new(-f64::MAX, f64::MAX).unwrap();
+        let bits = bit_depth(8);
+        assert_eq!(hilbert_quantize_in_range(&[], bounds, bits), Ok([]));
+        let batch = hilbert_quantize_batch_in_range::<_, 0>(&[()], bounds, bits, |()| {
+            panic!("zero-dimensional grids never access coordinates")
+        })
+        .unwrap();
+        assert_eq!(batch.indices(), [0]);
+    }
+
+    #[test]
+    fn empty_hilbert_batches_reject_nonfinite_extent() {
+        let bounds = CoordinateRange::try_new(-f64::MAX, f64::MAX).unwrap();
+        let bits = bit_depth(8);
+        let mut empty: [[f64; 2]; 0] = [];
+        assert_matches!(
+            hilbert_quantize_batch_in_range(&empty, bounds, bits, |point| *point),
+            Err(HilbertError::NonFiniteBoundsExtent {})
+        );
+        assert_eq!(
+            try_hilbert_sorted_indices(&empty, bounds.bounds(), bits),
+            Err(HilbertError::NonFiniteBoundsExtent {})
+        );
+        assert_eq!(
+            try_hilbert_sort_by_stable(&mut empty, bounds.bounds(), bits, |point| *point),
+            Err(HilbertError::NonFiniteBoundsExtent {})
+        );
+        assert_eq!(
+            try_hilbert_sort_by_unstable(&mut empty, bounds.bounds(), bits, |point| *point),
+            Err(HilbertError::NonFiniteBoundsExtent {})
+        );
+    }
+
+    #[test]
+    fn hilbert_rejects_nonfinite_extent_before_observing_items() {
+        let bounds = CoordinateRange::try_new(-f64::MAX, f64::MAX).unwrap();
+        let bits = bit_depth(8);
+        let mut items = [2_u8, 1];
+        let mut calls = 0;
+        let mut observe = |&item: &u8| {
+            calls += 1;
+            [f64::from(item); 2]
+        };
+        assert_matches!(
+            hilbert_quantize_batch_in_range(&items, bounds, bits, &mut observe),
+            Err(HilbertError::NonFiniteBoundsExtent {})
+        );
+        assert_eq!(
+            hilbert_sort_by_stable_in_range(&mut items, bounds, bits, &mut observe),
+            Err(HilbertError::NonFiniteBoundsExtent {})
+        );
+        assert_eq!(items, [2, 1]);
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
     fn test_quantize_rejects_nonfinite_extent() {
         let result = try_hilbert_quantize(&[0.0_f64], (-f64::MAX, f64::MAX), bit_depth(8));
 
@@ -2057,18 +2343,105 @@ mod tests {
     #[test]
     fn test_sort_error_keeps_order() {
         let coords = [[0.5_f64], [f64::NAN], [0.25]];
-        let mut payload = vec![0_usize, 1, 2];
+        for stable in [true, false] {
+            let mut payload = vec![0_usize, 1, 2];
+            let mut visited = Vec::new();
+            let coords_of = |&index: &usize| {
+                visited.push(index);
+                coords[index]
+            };
+            let result = if stable {
+                try_hilbert_sort_by_stable(&mut payload, (0.0, 1.0), bit_depth(8), coords_of)
+            } else {
+                try_hilbert_sort_by_unstable(&mut payload, (0.0, 1.0), bit_depth(8), coords_of)
+            };
+            assert_eq!(
+                result,
+                Err(HilbertError::NonFiniteCoordinate {
+                    coordinate_index: 0
+                })
+            );
+            assert_eq!(visited, [0, 1]);
+            assert_eq!(payload, [0, 1, 2]);
+        }
+    }
 
-        let result =
-            try_hilbert_sort_by_stable(&mut payload, (0.0, 1.0), bit_depth(8), |&i| coords[i]);
-
-        assert_eq!(
-            result,
-            Err(HilbertError::NonFiniteCoordinate {
-                coordinate_index: 0
+    #[test]
+    fn oversized_zero_dimensional_sort_rejects_an_unrepresentable_order() {
+        let points = &[[0.0; 0]; usize::MAX];
+        assert_matches!(
+            try_hilbert_sorted_indices(points, (0.0, 1.0), bit_depth(2)),
+            Err(HilbertError::BatchReservation {
+                item_count: usize::MAX,
+                ..
             })
         );
-        assert_eq!(payload, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn oversized_zero_dimensional_batches_cannot_promise_infallible_indices() {
+        let bits = bit_depth(2);
+        let bounds = CoordinateRange::try_new(0.0, 1.0).unwrap();
+        assert_matches!(
+            HilbertQuantizedBatch::try_new(&[[0_u32; 0]; usize::MAX], bits),
+            Err(HilbertError::IndexBatchTooLarge {
+                item_count: usize::MAX,
+                ..
+            })
+        );
+        assert_matches!(
+            hilbert_quantize_batch_in_range(&[(); usize::MAX], bounds, bits, |()| []),
+            Err(HilbertError::IndexBatchTooLarge {
+                item_count: usize::MAX,
+                ..
+            })
+        );
+    }
+
+    #[test]
+    fn oversized_batch_fails_before_calling_the_projection() {
+        let bounds = CoordinateRange::try_new(0.0, 1.0).unwrap();
+        let items = &[(); usize::MAX];
+        assert_matches!(
+            hilbert_quantize_batch_in_range::<_, 2>(items, bounds, bit_depth(2), |()| {
+                panic!("unrepresentable buffer reached the projection")
+            }),
+            Err(HilbertError::IndexBatchTooLarge {
+                item_count: usize::MAX,
+                ..
+            })
+        );
+    }
+
+    #[test]
+    fn full_width_hilbert_keys_keep_all_grid_bits() {
+        let params = positive_index_params::<8>(bit_depth(16));
+        let mut cells = vec![[0_u32; 8]];
+        for bit in 0..128 {
+            let mut cell = [0_u32; 8];
+            cell[bit / 16] = 1 << (bit % 16);
+            cells.push(cell);
+        }
+        let mut keys: Vec<_> = cells
+            .iter()
+            .map(|q| index_from_quantized(q, params))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), cells.len());
+    }
+
+    #[test]
+    fn stable_sort_and_indices_keep_quantized_ties_in_input_order() {
+        let coords = [[1.0], [0.01], [0.0], [0.99]];
+        let bits = bit_depth(2);
+        let mut order = [0, 1, 2, 3];
+        try_hilbert_sort_by_stable(&mut order, (0.0, 1.0), bits, |&i| coords[i]).unwrap();
+        assert_eq!(order, [1, 2, 0, 3]);
+        assert_eq!(
+            try_hilbert_sorted_indices(&coords, (0.0, 1.0), bits).unwrap(),
+            order
+        );
     }
 
     #[test]
@@ -2154,10 +2527,22 @@ mod tests {
         assert_eq!(q, [(1_u32 << 31) - 1]);
     }
 
+    /// Require consecutive Hilbert indices to cover the grid without gaps or jumps.
+    fn assert_hilbert_grid_continuity<const D: usize>(points: &mut [([u32; D], u128)]) {
+        points.sort_by_key(|(_, index)| *index);
+        for (expected, (_, index)) in (0_u128..).zip(points.iter()) {
+            assert_eq!(*index, expected);
+        }
+
+        // Successive indices must visit adjacent grid cells.
+        for [(a, _), (b, _)] in points.array_windows::<2>() {
+            let distance: u32 = a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).sum();
+            assert_eq!(distance, 1, "Non-adjacent step: a={a:?}, b={b:?}");
+        }
+    }
+
     #[test]
     fn test_hilbert_curve_is_continuous_on_2d_grid() {
-        // A defining property of the (discrete) Hilbert curve is continuity:
-        // successive indices correspond to adjacent grid cells.
         let bits: u32 = 4;
         let n: u32 = 1_u32 << bits;
 
@@ -2171,28 +2556,11 @@ mod tests {
             }
         }
 
-        points.sort_by_key(|(_, idx)| *idx);
-
-        // Indices should form a permutation of 0..n^2.
-        for (i, (_, idx)) in points.iter().enumerate() {
-            let i_u128 = u128::from(u32::try_from(i).expect("grid size should fit in u32"));
-            assert_eq!(*idx, i_u128);
-        }
-
-        // Continuity: successive points differ by Manhattan distance exactly 1.
-        for window in points.windows(2) {
-            let a = window[0].0;
-            let b = window[1].0;
-            let dx = a[0].abs_diff(b[0]);
-            let dy = a[1].abs_diff(b[1]);
-            assert_eq!(dx + dy, 1, "Non-adjacent step: a={a:?}, b={b:?}");
-        }
+        assert_hilbert_grid_continuity(&mut points);
     }
 
     #[test]
     fn test_hilbert_curve_is_continuous_on_4d_grid() {
-        // A defining property of the (discrete) Hilbert curve is continuity:
-        // successive indices correspond to adjacent grid cells.
         let bits: u32 = 2;
         let n: u32 = 1_u32 << bits;
 
@@ -2210,24 +2578,7 @@ mod tests {
             }
         }
 
-        points.sort_by_key(|(_, idx)| *idx);
-
-        // Indices should form a permutation of 0..n^4.
-        for (i, (_, idx)) in points.iter().enumerate() {
-            let i_u128 = u128::from(u32::try_from(i).expect("grid size should fit in u32"));
-            assert_eq!(*idx, i_u128);
-        }
-
-        // Continuity: successive points differ by Manhattan distance exactly 1.
-        for window in points.windows(2) {
-            let a = window[0].0;
-            let b = window[1].0;
-            let dx = a[0].abs_diff(b[0]);
-            let dy = a[1].abs_diff(b[1]);
-            let dz = a[2].abs_diff(b[2]);
-            let dw = a[3].abs_diff(b[3]);
-            assert_eq!(dx + dy + dz + dw, 1, "Non-adjacent step: a={a:?}, b={b:?}");
-        }
+        assert_hilbert_grid_continuity(&mut points);
     }
 
     #[test]

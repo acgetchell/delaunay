@@ -34,6 +34,7 @@ use super::{
     SimplexKey, Tds, TdsError, TdsMutationError, TriangulationConstructionState, VertexKey,
     incidence::VertexIncidenceIndex, model::UnverifiedTds,
 };
+
 use crate::core::{
     collections::{
         Entry, FastHashMap, FastHashSet, NeighborBuffer, PeriodicOffsetBuffer,
@@ -41,13 +42,14 @@ use crate::core::{
         fast_hash_map_with_capacity, fast_hash_set_with_capacity,
     },
     simplex::{Simplex, SimplexValidationError},
-    traits::{DataDeserialize, DataSerialize},
+    traits::DataSerialize,
     util::validate_uuid,
     vertex::Vertex,
 };
+
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
-    de::{self, MapAccess, Visitor},
+    de::{self, MapAccess, SeqAccess, Visitor},
     ser::{self, SerializeStruct},
 };
 use thiserror::Error;
@@ -57,7 +59,7 @@ use std::{
     fmt,
     marker::PhantomData,
     ops::{Deref, DerefMut},
-    sync::{Arc, atomic::AtomicU64},
+    sync::Arc,
 };
 
 /// Ciborium's reader allows 256 nested containers. Reserve eight for the
@@ -245,6 +247,19 @@ impl<T> RawBoundedSlots<T> {
     }
 }
 
+impl<T: Serialize> Serialize for RawBoundedSlots<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.actual_len != self.values.len() {
+            return Err(ser::Error::custom(format_args!(
+                "cannot serialize truncated snapshot row (retained {} of {} slots)",
+                self.values.len(),
+                self.actual_len
+            )));
+        }
+        self.values.serialize(serializer)
+    }
+}
+
 fn deserialize_bounded_slots<'de, De, T>(
     deserializer: De,
     retained_limit: usize,
@@ -274,7 +289,7 @@ where
 
         fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
         where
-            A: serde::de::SeqAccess<'de>,
+            A: SeqAccess<'de>,
         {
             let mut values = Vec::with_capacity(self.retained_limit);
             while values.len() < self.retained_limit {
@@ -302,7 +317,8 @@ where
 }
 
 /// Raw sequence with the `D + 1` arity of simplex-local relationships.
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
 struct RawSimplexSlots<T, const D: usize>(RawBoundedSlots<T>);
 
 impl<T, const D: usize> RawSimplexSlots<T, D> {
@@ -329,18 +345,6 @@ impl<T, const D: usize> DerefMut for RawSimplexSlots<T, D> {
     }
 }
 
-impl<T, const D: usize> Serialize for RawSimplexSlots<T, D>
-where
-    T: Serialize,
-{
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        self.0.values.serialize(serializer)
-    }
-}
-
 impl<'de, T, const D: usize> Deserialize<'de> for RawSimplexSlots<T, D>
 where
     T: Deserialize<'de>,
@@ -357,36 +361,28 @@ where
 }
 
 /// Raw sequence with an exact const-generic coordinate arity.
-#[derive(Debug)]
-struct RawExactSlots<T, const N: usize>(RawBoundedSlots<T>);
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+pub(crate) struct RawExactSlots<T, const N: usize>(RawBoundedSlots<T>);
 
 impl<T, const N: usize> RawExactSlots<T, N> {
     const fn from_values(values: Vec<T>) -> Self {
         Self(RawBoundedSlots::from_values(values))
     }
 
-    const fn actual_len(&self) -> usize {
-        self.0.actual_len()
+    /// Check the original length before exposing the retained entries as an array.
+    pub(crate) fn try_as_array(&self) -> Result<&[T; N], usize> {
+        let actual = self.0.actual_len();
+        if actual != N {
+            return Err(actual);
+        }
+        self.0.as_slice().try_into().map_err(|_| actual)
     }
 }
 
-impl<T, const N: usize> Deref for RawExactSlots<T, N> {
-    type Target = [T];
-
-    fn deref(&self) -> &Self::Target {
-        self.0.as_slice()
-    }
-}
-
-impl<T, const N: usize> Serialize for RawExactSlots<T, N>
-where
-    T: Serialize,
-{
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        self.0.values.serialize(serializer)
+impl<T, const N: usize> From<[T; N]> for RawExactSlots<T, N> {
+    fn from(values: [T; N]) -> Self {
+        Self::from_values(values.into())
     }
 }
 
@@ -412,11 +408,12 @@ where
 #[serde(
     bound(
         serialize = "U: DataSerialize, V: DataSerialize",
-        deserialize = "U: DataDeserialize, V: DataDeserialize"
+        deserialize = "U: Deserialize<'de>, V: Deserialize<'de>"
     ),
     deny_unknown_fields
 )]
 pub(crate) struct RawTdsSnapshot<U, V, const D: usize> {
+    #[serde(deserialize_with = "deserialize_snapshot_vertices")]
     vertices: Vec<Vertex<U, D>>,
     simplices: Vec<RawSnapshotSimplex<V>>,
     #[serde(deserialize_with = "deserialize_simplex_vertices_no_duplicates")]
@@ -428,6 +425,23 @@ pub(crate) struct RawTdsSnapshot<U, V, const D: usize> {
         deserialize_with = "deserialize_simplex_vertex_offsets_no_duplicates"
     )]
     simplex_vertex_offsets: FastHashMap<Uuid, RawSimplexSlots<RawExactSlots<i8, D>, D>>,
+}
+
+fn deserialize_snapshot_vertices<'de, De, U, const D: usize>(
+    deserializer: De,
+) -> Result<Vec<Vertex<U, D>>, De::Error>
+where
+    De: Deserializer<'de>,
+    U: Deserialize<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(transparent, bound(deserialize = "U: Deserialize<'de>"))]
+    struct SnapshotVertex<U, const D: usize>(
+        #[serde(deserialize_with = "Vertex::deserialize_snapshot")] Vertex<U, D>,
+    );
+
+    let records = Vec::<SnapshotVertex<U, D>>::deserialize(deserializer)?;
+    Ok(records.into_iter().map(|record| record.0).collect())
 }
 
 fn deserialize_simplex_vertices_no_duplicates<'de, De, const D: usize>(
@@ -583,9 +597,29 @@ impl<const D: usize> SnapshotVertexUuidSlots<D> {
         periodic_offsets: Option<&SnapshotPeriodicOffsetSlots<D>>,
     ) -> Result<Self, TdsSnapshotError> {
         validate_snapshot_vertex_slot_arity::<D>(simplex_uuid, slots.actual_len())?;
+        Self::try_from_slots(simplex_uuid, slots, periodic_offsets, Some(vertex_uuids))
+    }
 
+    /// Runtime slots were resolved from vertex keys in the same TDS.
+    fn try_from_runtime(
+        simplex_uuid: Uuid,
+        slots: &[Uuid],
+        periodic_offsets: Option<&SnapshotPeriodicOffsetSlots<D>>,
+    ) -> Result<Self, TdsSnapshotError> {
+        validate_snapshot_vertex_slot_arity::<D>(simplex_uuid, slots.len())?;
+        Self::try_from_slots(simplex_uuid, slots, periodic_offsets, None)
+    }
+
+    /// Check distinct lifted identities after arity is known. Wire references
+    /// must also resolve against the snapshot's vertex table.
+    fn try_from_slots(
+        simplex_uuid: Uuid,
+        slots: &[Uuid],
+        periodic_offsets: Option<&SnapshotPeriodicOffsetSlots<D>>,
+        vertex_uuids: Option<&SnapshotUuidSet>,
+    ) -> Result<Self, TdsSnapshotError> {
         for (index, &vertex_uuid) in slots.iter().enumerate() {
-            if !vertex_uuids.contains(&vertex_uuid) {
+            if vertex_uuids.is_some_and(|ids| !ids.contains(&vertex_uuid)) {
                 return Err(TdsSnapshotError::DanglingSimplexVertexUuid {
                     simplex_uuid,
                     vertex_uuid,
@@ -603,40 +637,9 @@ impl<const D: usize> SnapshotVertexUuidSlots<D> {
             }
         }
 
-        Ok(Self::from_validated_slice(slots))
-    }
-
-    /// Builds vertex UUID slots from validated runtime state before serialization.
-    fn try_from_runtime(
-        simplex_uuid: Uuid,
-        slots: &[Uuid],
-        periodic_offsets: Option<&SnapshotPeriodicOffsetSlots<D>>,
-    ) -> Result<Self, TdsSnapshotError> {
-        validate_snapshot_vertex_slot_arity::<D>(simplex_uuid, slots.len())?;
-
-        for (index, &vertex_uuid) in slots.iter().enumerate() {
-            if (0..index).any(|earlier| {
-                slots[earlier] == vertex_uuid
-                    && periodic_offsets
-                        .is_none_or(|offsets| offsets.slots[earlier] == offsets.slots[index])
-            }) {
-                return Err(TdsSnapshotError::InvalidSimplex {
-                    simplex_uuid,
-                    source: SimplexValidationError::DuplicateVertices,
-                });
-            }
-        }
-
-        Ok(Self::from_validated_slice(slots))
-    }
-
-    /// Stores an already checked vertex UUID slice in the snapshot buffer type.
-    fn from_validated_slice(slots: &[Uuid]) -> Self {
-        let mut checked_slots = SimplexVertexUuidBuffer::with_capacity(slots.len());
-        checked_slots.extend(slots.iter().copied());
-        Self {
-            slots: checked_slots,
-        }
+        Ok(Self {
+            slots: slots.iter().copied().collect(),
+        })
     }
 
     /// Exposes checked vertex UUID slots without reopening raw parse validation.
@@ -720,71 +723,44 @@ impl<const D: usize> SnapshotPeriodicOffsetSlots<D> {
     ) -> Result<Self, TdsSnapshotError> {
         let mut slots = PeriodicOffsetBuffer::new();
         for (offset_index, offset) in offsets.iter().enumerate() {
-            if offset.actual_len() != D {
-                return Err(TdsSnapshotError::PeriodicOffsetDimensionMismatch {
-                    simplex_uuid,
-                    offset_index,
-                    expected: D,
-                    actual: offset.actual_len(),
-                });
-            }
-            let parsed_offset = offset.as_ref().try_into().map_err(|_| {
+            let parsed_offset = offset.try_as_array().map_err(|actual| {
                 TdsSnapshotError::PeriodicOffsetDimensionMismatch {
                     simplex_uuid,
                     offset_index,
                     expected: D,
-                    actual: offset.actual_len(),
+                    actual,
                 }
             })?;
-            slots.push(parsed_offset);
+            slots.push(*parsed_offset);
         }
-        if offsets.actual_len() != D + 1 {
-            return Err(TdsSnapshotError::InvalidSimplex {
-                simplex_uuid,
-                source: SimplexValidationError::PeriodicOffsetLengthMismatch {
-                    expected: D + 1,
-                    found: offsets.actual_len(),
-                },
-            });
-        }
-        Self::try_from_parsed_offsets(simplex_uuid, slots)
+        Self::check_len(simplex_uuid, offsets.actual_len())?;
+        Ok(Self { slots })
     }
 
     /// Builds periodic-offset slots from runtime fixed-size offset arrays.
     fn try_from_runtime(simplex_uuid: Uuid, offsets: &[[i8; D]]) -> Result<Self, TdsSnapshotError> {
-        Self::try_from_parsed_offsets(simplex_uuid, offsets.iter().copied())
+        Self::check_len(simplex_uuid, offsets.len())?;
+        Ok(Self {
+            slots: offsets.iter().copied().collect(),
+        })
     }
 
-    /// Stores parsed offsets after proving there is one offset per simplex vertex.
-    fn try_from_parsed_offsets(
-        simplex_uuid: Uuid,
-        offsets: impl IntoIterator<Item = [i8; D]>,
-    ) -> Result<Self, TdsSnapshotError> {
-        let mut slots = PeriodicOffsetBuffer::new();
-        slots.extend(offsets);
-        if slots.len() != D + 1 {
+    const fn check_len(simplex_uuid: Uuid, found: usize) -> Result<(), TdsSnapshotError> {
+        if found != D + 1 {
             return Err(TdsSnapshotError::InvalidSimplex {
                 simplex_uuid,
                 source: SimplexValidationError::PeriodicOffsetLengthMismatch {
                     expected: D + 1,
-                    found: slots.len(),
+                    found,
                 },
             });
         }
-        Ok(Self { slots })
+        Ok(())
     }
 
     /// Converts checked offsets to the runtime buffer expected by `Simplex`.
     fn into_buffer(self) -> PeriodicOffsetBuffer<D> {
         self.slots
-    }
-
-    /// Converts checked offsets back to the raw row-based codec shape.
-    fn into_raw_rows(self) -> Vec<Vec<i8>> {
-        self.slots
-            .into_iter()
-            .map(|offset| offset.to_vec())
-            .collect()
     }
 }
 
@@ -872,14 +848,14 @@ impl<SnapshotData, const D: usize> TdsSnapshotSimplex<SnapshotData, D> {
 
     /// Converts this validated simplex relationship record back into the raw
     /// simplex record and raw relationship maps used by the interchange shape.
-    fn into_raw_parts(self) -> RawSnapshotSimplexParts<SnapshotData> {
+    fn into_raw_parts(self) -> RawSnapshotSimplexParts<SnapshotData, D> {
         let raw_simplex = RawSnapshotSimplex {
             uuid: self.uuid,
             data: self.data,
         };
         let raw_offsets = self
             .periodic_vertex_offsets
-            .map(SnapshotPeriodicOffsetSlots::into_raw_rows);
+            .map(SnapshotPeriodicOffsetSlots::into_buffer);
         (
             raw_simplex,
             self.vertex_uuids.into_vec(),
@@ -910,7 +886,7 @@ where
 
 impl<'de, V> Deserialize<'de> for RawSnapshotSimplex<V>
 where
-    V: DataDeserialize,
+    V: Deserialize<'de>,
 {
     fn deserialize<De>(deserializer: De) -> Result<Self, De::Error>
     where
@@ -922,7 +898,7 @@ where
 
         impl<'de, V> Visitor<'de> for SnapshotSimplexVisitor<V>
         where
-            V: DataDeserialize,
+            V: Deserialize<'de>,
         {
             type Value = RawSnapshotSimplex<V>;
 
@@ -996,11 +972,11 @@ struct ParsedSimplexStorage<V, const D: usize> {
 type SnapshotUuidSet = FastHashSet<Uuid>;
 type SnapshotNeighborAssignments<const D: usize> =
     Vec<(Uuid, SimplexKey, SnapshotNeighborUuidSlots<D>)>;
-type RawSnapshotSimplexParts<V> = (
+type RawSnapshotSimplexParts<V, const D: usize> = (
     RawSnapshotSimplex<V>,
     Vec<Uuid>,
     Vec<Option<Uuid>>,
-    Option<Vec<Vec<i8>>>,
+    Option<PeriodicOffsetBuffer<D>>,
 );
 
 // =============================================================================
@@ -1064,12 +1040,9 @@ impl<U, V, const D: usize> TdsSnapshot<U, V, D> {
             vertices: self
                 .vertices
                 .into_iter()
-                .map(|vertex| {
-                    Vertex::from_validated_point_with_uuid(
-                        *vertex.point(),
-                        vertex.uuid(),
-                        vertex.data.map(&mut map_vertex),
-                    )
+                .map(|mut vertex| {
+                    let data = vertex.data.take().map(&mut map_vertex);
+                    vertex.detached_with_data(data)
                 })
                 .collect(),
             simplices: self
@@ -1107,8 +1080,7 @@ impl<U, V, const D: usize> TdsSnapshot<U, V, D> {
             .iter()
             .map(|vertex| {
                 let data = vertex.data().map(&mut map_vertex).transpose()?;
-                let mut mapped =
-                    Vertex::from_validated_point_with_uuid(*vertex.point(), vertex.uuid(), data);
+                let mut mapped = vertex.detached_with_data(data);
                 mapped.set_incident_simplex(vertex.incident_simplex());
                 Ok(mapped)
             })
@@ -1150,10 +1122,7 @@ impl<U, V, const D: usize> TdsSnapshot<U, V, D> {
                 simplex_vertex_offsets.insert(
                     simplex_uuid,
                     RawSimplexSlots::from_values(
-                        offsets
-                            .into_iter()
-                            .map(RawExactSlots::from_values)
-                            .collect(),
+                        offsets.into_iter().map(RawExactSlots::from).collect(),
                     ),
                 );
             }
@@ -1189,7 +1158,7 @@ impl<U, V, const D: usize> TdsSnapshot<U, V, D> {
                 uuid_to_simplex_key,
                 vertex_to_simplices: VertexIncidenceIndex::default(),
                 construction_state: TriangulationConstructionState::Incomplete(vertex_count),
-                generation: Arc::new(AtomicU64::new(0)),
+                generation: 0,
                 identity: Arc::new(Uuid::new_v4()),
                 rollback_journals: Vec::new(),
             },
@@ -1220,11 +1189,7 @@ impl<'a, U, V, const D: usize> TdsSnapshot<&'a U, &'a V, D> {
         let vertices = tds
             .vertices()
             .map(|(_vertex_key, vertex)| {
-                let mut snapshot_vertex = Vertex::from_validated_point_with_uuid(
-                    *vertex.point(),
-                    vertex.uuid(),
-                    vertex.data(),
-                );
+                let mut snapshot_vertex = vertex.detached_with_data(vertex.data());
                 snapshot_vertex.set_incident_simplex(vertex.incident_simplex());
                 snapshot_vertex
             })
@@ -1557,8 +1522,8 @@ where
 
 impl<'de, U, V, const D: usize> Deserialize<'de> for Tds<U, V, D>
 where
-    U: DataDeserialize,
-    V: DataDeserialize,
+    U: Deserialize<'de>,
+    V: Deserialize<'de>,
 {
     fn deserialize<De>(deserializer: De) -> Result<Self, De::Error>
     where
@@ -1577,15 +1542,20 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::core::tds::TdsBuilder;
+    use crate::core::test_support::{initial_simplex_tds_3d, insert_axis_vertices};
     use crate::geometry::point::Point;
     use crate::vertex;
+
     use ciborium::de::Error as CiboriumDecodeError;
     use proptest::prelude::*;
+    use serde_json::Value;
     use slotmap::KeyData;
+
     use std::{assert_matches, panic::catch_unwind};
 
-    #[derive(Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Debug, Eq, PartialEq, Deserialize, Serialize)]
     struct NonCopyPayload {
         label: String,
     }
@@ -1603,20 +1573,24 @@ mod tests {
         /// Converts a valid live key-based TDS into an owned mutation fixture.
         fn try_from_tds_owned(tds: &Tds<U, V, D>) -> Result<Self, TdsSnapshotError>
         where
-            U: Copy,
-            V: Copy,
+            U: Clone,
+            V: Clone,
         {
             tds.validate()
                 .map_err(|source| TdsSnapshotError::ValidationFailed { source })?;
 
             let vertices = tds
                 .vertices()
-                .map(|(_vertex_key, vertex)| *vertex)
+                .map(|(_vertex_key, vertex)| vertex.clone())
                 .collect();
             let simplices = tds
                 .simplices()
                 .map(|(_simplex_key, simplex)| {
-                    TdsSnapshotSimplex::try_from_simplex_with_data(tds, simplex, simplex.data)
+                    TdsSnapshotSimplex::try_from_simplex_with_data(
+                        tds,
+                        simplex,
+                        simplex.data.clone(),
+                    )
                 })
                 .collect::<Result<Vec<_>, TdsSnapshotError>>()?;
 
@@ -1625,21 +1599,6 @@ mod tests {
                 simplices,
             })
         }
-    }
-
-    fn initial_simplex_vertices_3d() -> [Vertex<(), 3>; 4] {
-        [
-            vertex!([0.0, 0.0, 0.0]).unwrap(),
-            vertex!([1.0, 0.0, 0.0]).unwrap(),
-            vertex!([0.0, 1.0, 0.0]).unwrap(),
-            vertex!([0.0, 0.0, 1.0]).unwrap(),
-        ]
-    }
-
-    fn initial_simplex_tds_3d() -> Tds<(), (), 3> {
-        let vertices = initial_simplex_vertices_3d();
-        let simplices = [vec![0, 1, 2, 3]];
-        TdsBuilder::new(&vertices, &simplices).build().unwrap()
     }
 
     fn two_tetrahedra_tds_3d() -> Tds<(), (), 3> {
@@ -1673,8 +1632,8 @@ mod tests {
 
     fn raw_snapshot_from_tds<U, V, const D: usize>(tds: &Tds<U, V, D>) -> RawTdsSnapshot<U, V, D>
     where
-        U: Copy,
-        V: Copy,
+        U: Clone,
+        V: Clone,
     {
         TdsSnapshot::try_from_tds_owned(tds)
             .expect("TDS should snapshot")
@@ -1685,17 +1644,7 @@ mod tests {
     fn periodic_offset_tds<const D: usize>(offsets: &[[i8; D]]) -> (Tds<(), (), D>, Uuid) {
         assert_eq!(offsets.len(), D + 1);
         let mut tds = Tds::empty();
-        let vertex_keys: Vec<_> = (0..=D)
-            .map(|index| {
-                let coordinate =
-                    f64::from(u32::try_from(index).expect("test vertex index fits in u32"));
-                let coords = std::array::from_fn(|axis| if axis == 0 { coordinate } else { 0.0 });
-                tds.insert_vertex_with_mapping(
-                    vertex!(coords).expect("test coordinates are finite"),
-                )
-                .expect("generated vertex should insert")
-            })
-            .collect();
+        let vertex_keys = insert_axis_vertices(&mut tds, D + 1);
         let mut simplex =
             Simplex::try_new(vertex_keys).expect("generated simplex keys are distinct");
         simplex
@@ -1773,8 +1722,8 @@ mod tests {
         )
     }
 
-    fn serialized_records<'a>(json: &'a serde_json::Value, field: &str) -> &'a [serde_json::Value] {
-        let Some(records) = json.get(field).and_then(serde_json::Value::as_array) else {
+    fn serialized_records<'a>(json: &'a Value, field: &str) -> &'a [Value] {
+        let Some(records) = json.get(field).and_then(Value::as_array) else {
             panic!("serialized TDS should contain {field} records");
         };
         let records = records.as_slice();
@@ -1789,10 +1738,10 @@ mod tests {
         records
     }
 
-    fn serialized_uuid_field(json: &serde_json::Value, field: &str) -> Uuid {
+    fn serialized_uuid_field(json: &Value, field: &str) -> Uuid {
         let uuid = json
             .get(field)
-            .and_then(serde_json::Value::as_str)
+            .and_then(Value::as_str)
             .and_then(|value| Uuid::parse_str(value).ok())
             .unwrap_or_else(|| panic!("serialized record should contain {field} UUID"));
         assert!(!uuid.is_nil(), "serialized {field} UUID should not be nil");
@@ -1852,6 +1801,13 @@ mod tests {
 
         assert_eq!(slots.actual_len(), 128);
         assert_eq!(slots.0.values.len(), 3);
+        assert!(serde_json::to_value(&slots).is_err());
+    }
+
+    #[test]
+    fn raw_coordinate_slots_cannot_serialize_a_truncated_prefix() {
+        let slots: RawExactSlots<i8, 2> = serde_json::from_str("[1,2,3]").unwrap();
+        assert!(serde_json::to_value(&slots).is_err());
     }
 
     #[test]
@@ -1897,7 +1853,7 @@ mod tests {
 
         let simplex_vertices = json
             .get("simplex_vertices")
-            .and_then(serde_json::Value::as_object)
+            .and_then(Value::as_object)
             .expect("serialized TDS should contain simplex_vertices object");
         assert_eq!(simplex_vertices.len(), original.number_of_simplices());
 
@@ -1934,7 +1890,7 @@ mod tests {
 
         let simplex_neighbors = json
             .get("simplex_neighbors")
-            .and_then(serde_json::Value::as_object)
+            .and_then(Value::as_object)
             .expect("serialized TDS should contain simplex_neighbors object");
         assert_eq!(simplex_neighbors.len(), original.number_of_simplices());
 
@@ -1969,15 +1925,26 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_vertex_rejects_misspelled_payload_fields() {
+        let mut wire = serde_json::to_value(initial_simplex_tds_3d()).unwrap();
+        wire["vertices"][0]["daat"] = serde_json::json!(42);
+        let error = serde_json::from_value::<Tds<(), (), 3>>(wire).unwrap_err();
+        assert!(
+            error.to_string().contains("unknown field `daat`"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn test_tds_snapshot_deserialize_rejects_unknown_simplex_record_fields() {
         let dt = initial_simplex_tds_3d();
         let mut json = serde_json::to_value(&dt).expect("serialize TDS to JSON value");
 
         let simplex_record = json
             .get_mut("simplices")
-            .and_then(serde_json::Value::as_array_mut)
+            .and_then(Value::as_array_mut)
             .and_then(|simplices| simplices.first_mut())
-            .and_then(serde_json::Value::as_object_mut)
+            .and_then(Value::as_object_mut)
             .expect("serialized TDS should contain a simplex record object");
         simplex_record.insert("unexpected".to_owned(), serde_json::json!(true));
 
@@ -2186,11 +2153,11 @@ mod tests {
 
         let offset_records = json
             .get("simplex_vertex_offsets")
-            .and_then(serde_json::Value::as_object)
+            .and_then(Value::as_object)
             .expect("serialized TDS should contain periodic offset map");
         let serialized_offsets = offset_records
             .get(&simplex_uuid.to_string())
-            .and_then(serde_json::Value::as_array)
+            .and_then(Value::as_array)
             .expect("serialized offset map should contain the simplex UUID");
         assert_eq!(serialized_offsets.len(), expected_offsets.len());
 
@@ -2256,9 +2223,9 @@ mod tests {
             serde_json::to_value(&original).expect("serialize duplicate-identity fixture");
         let serialized_offsets = duplicate_identity_json
             .get_mut("simplex_vertex_offsets")
-            .and_then(serde_json::Value::as_object_mut)
+            .and_then(Value::as_object_mut)
             .and_then(|offsets_by_simplex| offsets_by_simplex.get_mut(&simplex_uuid.to_string()))
-            .and_then(serde_json::Value::as_array_mut)
+            .and_then(Value::as_array_mut)
             .expect("serialized periodic offsets should contain the simplex");
         serialized_offsets[2] = serde_json::json!([0_i8, 0_i8]);
         let error = serde_json::from_value::<Tds<(), (), 2>>(duplicate_identity_json)
@@ -2277,7 +2244,7 @@ mod tests {
         let mut wrong_offset_count = json.clone();
         wrong_offset_count
             .get_mut("simplex_vertex_offsets")
-            .and_then(serde_json::Value::as_object_mut)
+            .and_then(Value::as_object_mut)
             .expect("serialized TDS should contain periodic offset map")
             .insert(simplex_uuid.to_string(), serde_json::json!([[0_i8, 0_i8]]));
         let err = serde_json::from_value::<Tds<(), (), 2>>(wrong_offset_count)
@@ -2290,7 +2257,7 @@ mod tests {
         let mut wrong_offset_dimension = json.clone();
         wrong_offset_dimension
             .get_mut("simplex_vertex_offsets")
-            .and_then(serde_json::Value::as_object_mut)
+            .and_then(Value::as_object_mut)
             .expect("serialized TDS should contain periodic offset map")
             .insert(
                 simplex_uuid.to_string(),
@@ -2306,7 +2273,7 @@ mod tests {
         let mut unknown_simplex = json;
         unknown_simplex
             .get_mut("simplex_vertex_offsets")
-            .and_then(serde_json::Value::as_object_mut)
+            .and_then(Value::as_object_mut)
             .expect("serialized TDS should contain periodic offset map")
             .insert(
                 Uuid::new_v4().to_string(),
@@ -2328,7 +2295,7 @@ mod tests {
 
         let vertex_records = json
             .get_mut("vertices")
-            .and_then(serde_json::Value::as_array_mut)
+            .and_then(Value::as_array_mut)
             .expect("serialized TDS should contain vertex records");
         assert!(
             vertex_records
@@ -2371,7 +2338,7 @@ mod tests {
         let unknown_simplex_uuid = Uuid::new_v4();
 
         json.get_mut("simplex_vertices")
-            .and_then(serde_json::Value::as_object_mut)
+            .and_then(Value::as_object_mut)
             .expect("serialized TDS should contain simplex_vertices")
             .insert(
                 unknown_simplex_uuid.to_string(),
@@ -2446,7 +2413,7 @@ mod tests {
         let mut too_few_vertices = json.clone();
         too_few_vertices
             .get_mut("simplex_vertices")
-            .and_then(serde_json::Value::as_object_mut)
+            .and_then(Value::as_object_mut)
             .expect("serialized TDS should contain simplex_vertices")
             .insert(
                 simplex_uuid.to_string(),
@@ -2462,7 +2429,7 @@ mod tests {
         let mut duplicate_vertex = json.clone();
         duplicate_vertex
             .get_mut("simplex_vertices")
-            .and_then(serde_json::Value::as_object_mut)
+            .and_then(Value::as_object_mut)
             .expect("serialized TDS should contain simplex_vertices")
             .insert(
                 simplex_uuid.to_string(),
@@ -2484,7 +2451,7 @@ mod tests {
         let unknown_uuid = Uuid::new_v4();
         unknown_vertex
             .get_mut("simplex_vertices")
-            .and_then(serde_json::Value::as_object_mut)
+            .and_then(Value::as_object_mut)
             .expect("serialized TDS should contain simplex_vertices")
             .insert(
                 simplex_uuid.to_string(),
@@ -2519,7 +2486,7 @@ mod tests {
         };
         let simplex_vertices = json
             .get_mut("simplex_vertices")
-            .and_then(serde_json::Value::as_object_mut)
+            .and_then(Value::as_object_mut)
             .expect("serialized TDS should contain simplex_vertices");
         let duplicated_vertices = simplex_vertices
             .get(&first_simplex_uuid.to_string())

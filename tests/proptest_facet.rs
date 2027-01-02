@@ -8,24 +8,18 @@
 //!
 //! Tests are generated for dimensions 2D-5D using macros to reduce duplication.
 
+#![forbid(unsafe_code)]
+
 #[macro_use]
 #[path = "common/proptest_config.rs"]
 mod proptest_config;
+#[path = "common/proptest_vertices.rs"]
+mod proptest_vertices;
 
 use delaunay::prelude::construction::{DelaunayTriangulation, TopologyGuarantee};
-use delaunay::prelude::query::*;
-use delaunay::vertices_from_points;
 use proptest::prelude::*;
+use proptest_vertices::finite_vertices;
 use std::collections::HashMap;
-
-// =============================================================================
-// TEST CONFIGURATION
-// =============================================================================
-
-/// Strategy for generating finite f64 coordinates
-fn finite_coordinate() -> impl Strategy<Value = f64> {
-    (-100.0..100.0).prop_filter("must be finite", |x: &f64| x.is_finite())
-}
 
 // =============================================================================
 // DIMENSIONAL TEST GENERATION MACROS
@@ -40,10 +34,7 @@ macro_rules! test_facet_properties {
                 $(#[$attr])*
                 #[test]
                 fn [<prop_facet_has_correct_vertex_count_ $dim d>](
-                    vertices in prop::collection::vec(
-                        prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
-                        $min_vertices..=$max_vertices
-                    ).prop_map(|v| vertices_from_points(&v))
+                    vertices in finite_vertices::<$dim>($min_vertices..=$max_vertices)
                 ) {
                     let dt = DelaunayTriangulation::builder(&vertices)
                         .topology_guarantee(TopologyGuarantee::PLManifold)
@@ -69,10 +60,7 @@ macro_rules! test_facet_properties {
                 $(#[$attr])*
                 #[test]
                 fn [<prop_facet_vertex_count_less_than_simplex_ $dim d>](
-                    vertices in prop::collection::vec(
-                        prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
-                        $min_vertices..=$max_vertices
-                    ).prop_map(|v| vertices_from_points(&v))
+                    vertices in finite_vertices::<$dim>($min_vertices..=$max_vertices)
                 ) {
                     let dt = DelaunayTriangulation::builder(&vertices)
                         .topology_guarantee(TopologyGuarantee::PLManifold)
@@ -98,10 +86,7 @@ macro_rules! test_facet_properties {
                 $(#[$attr])*
                 #[test]
                 fn [<prop_simplex_has_valid_facets_ $dim d>](
-                    vertices in prop::collection::vec(
-                        prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
-                        $min_vertices..=$max_vertices
-                    ).prop_map(|v| vertices_from_points(&v))
+                    vertices in finite_vertices::<$dim>($min_vertices..=$max_vertices)
                 ) {
                     let dt = DelaunayTriangulation::builder(&vertices)
                         .topology_guarantee(TopologyGuarantee::PLManifold)
@@ -123,10 +108,7 @@ macro_rules! test_facet_properties {
                 $(#[$attr])*
                 #[test]
                 fn [<prop_simplex_facet_count_ $dim d>](
-                    vertices in prop::collection::vec(
-                        prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
-                        $min_vertices..=$max_vertices
-                    ).prop_map(|v| vertices_from_points(&v))
+                    vertices in finite_vertices::<$dim>($min_vertices..=$max_vertices)
                 ) {
                     let dt = DelaunayTriangulation::builder(&vertices)
                         .topology_guarantee(TopologyGuarantee::PLManifold)
@@ -167,10 +149,7 @@ macro_rules! test_facet_multiplicity {
                 $(#[$attr])*
                 #[test]
                 fn [<prop_facet_multiplicity_ $dim d>](
-                    vertices in prop::collection::vec(
-                        prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
-                        $min_vertices..=$max_vertices
-                    ).prop_map(|v| vertices_from_points(&v))
+                    vertices in finite_vertices::<$dim>($min_vertices..=$max_vertices)
                 ) {
                     let dt = DelaunayTriangulation::builder(&vertices)
                         .topology_guarantee(TopologyGuarantee::PLManifold)

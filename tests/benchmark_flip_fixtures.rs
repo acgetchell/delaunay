@@ -16,24 +16,26 @@
 // Reuse the benchmark-owned fixture catalog so this integration test certifies
 // the same public flip workflows that the Criterion harnesses measure.
 #[path = "../benches/common/flip_fixtures.rs"]
-mod flip_fixtures;
+pub mod flip_fixtures;
 #[path = "../benches/common/flip_workflows.rs"]
-mod flip_workflows;
+pub mod flip_workflows;
 
-use std::assert_matches;
-
+use delaunay::DelaunayRefinementBuilder;
 use delaunay::flips::FlipError;
 use delaunay::prelude::construction::{
-    DelaunayConstructionFailure, DelaunayConstructionRetryFailure,
-    DelaunayTriangulationConstructionError,
+    DelaunayConstructionFailure, DelaunayConstructionRetryFailure, DelaunayTriangulationBuilder,
+    DelaunayTriangulationConstructionError, TopologyGuarantee, vertex,
 };
 #[cfg(feature = "slow-tests")]
-use delaunay::prelude::geometry::{ExactPredicates, RobustKernel};
+use delaunay::prelude::geometry::ExactPredicates;
+use delaunay::prelude::geometry::{
+    CircumcenterError, CircumcenterFailureReason, CoordinateConversionValue, DegenerateMeasure,
+    InvalidCoordinateValue, LaError, RobustKernel,
+};
 use delaunay::prelude::tds::{FacetError, SimplexKey};
 use delaunay::prelude::validation::{
     DelaunayTriangulationValidationError, TriangulationRealizationValidationError,
 };
-use slotmap::KeyData;
 
 #[cfg(feature = "slow-tests")]
 use flip_fixtures::{
@@ -41,8 +43,7 @@ use flip_fixtures::{
     STABLE_POINTS_4D, STABLE_POINTS_5D,
 };
 use flip_fixtures::{
-    ADVERSARIAL_POINTS_2D, ADVERSARIAL_POINTS_3D, DEGENERATE_POINTS_3D, STABLE_POINTS_2D,
-    STABLE_POINTS_3D,
+    ADVERSARIAL_POINTS_2D, ADVERSARIAL_POINTS_3D, STABLE_POINTS_2D, STABLE_POINTS_3D,
 };
 #[cfg(feature = "slow-tests")]
 use flip_workflows::verify_k3_roundtrip;
@@ -54,6 +55,9 @@ use flip_workflows::{
     snapshot_topology, verify_k1_roundtrip, verify_k2_forward, verify_k2_roundtrip,
     verify_k3_forward,
 };
+use slotmap::KeyData;
+
+use std::assert_matches;
 
 #[cfg(feature = "slow-tests")]
 #[derive(Clone, Copy, Debug)]
@@ -277,6 +281,14 @@ fn empty_flip_fixture_returns_construction_error() {
 /// Verifies malformed flip fixtures fail with a typed degeneracy source.
 #[test]
 fn degenerate_flip_fixture_is_rejected_instead_of_sanitized() {
+    // All points lie in z = 0, so they cannot span a 3D simplex.
+    const DEGENERATE_POINTS_3D: &[[f64; 3]] = &[
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.5, 0.25, 0.0],
+    ];
     let err = build_flip_dt(DEGENERATE_POINTS_3D).expect_err("degenerate fixture should not build");
 
     match err {
@@ -289,6 +301,82 @@ fn degenerate_flip_fixture_is_rejected_instead_of_sanitized() {
         }
         other => panic!("unexpected degenerate fixture error: {other}"),
     }
+}
+
+/// A valid support with unrepresentable area must fail preflight explicitly.
+#[test]
+fn unrepresentable_volume_is_not_a_missing_flip_candidate() {
+    let dt = build_flip_dt(&[[0.0, 0.0], [1e200, 0.0], [0.0, 1e200]])
+        .expect("the finite right triangle is a valid flip support");
+    let err = largest_volume_simplex(&dt, CandidateFilter::Any)
+        .expect_err("area exceeds the finite f64 range");
+    let (key, _) = dt.simplices().next().unwrap();
+    assert_eq!(
+        err,
+        FlipWorkflowError::Volume {
+            simplex_key: key,
+            source: CircumcenterError::InvalidMeasure {
+                reason: CircumcenterFailureReason::NonFiniteMeasure {
+                    measure: DegenerateMeasure::Area,
+                    value: CoordinateConversionValue::NonFinite(
+                        InvalidCoordinateValue::PositiveInfinity,
+                    ),
+                },
+            },
+        }
+    );
+}
+
+/// Both simplices touch large coordinates. Only the thin simplex falls
+/// below the Gram rank cutoff (height to base length ratio 1e-7).
+#[test]
+fn rank_rejection_is_specific_to_adversarial_support_selection() {
+    // Import the shared facet explicitly. Incremental construction may
+    // perturb its first vertex off the line between the two apices.
+    let vertices = [
+        [1e5, 0.0, 0.0, 0.0],
+        [1e5, 1e5, 0.0, 0.0],
+        [1e5, 0.0, 1e5, 0.0],
+        [1e5, 0.0, 0.0, 1e5],
+        [1e5 + 0.01, 0.0, 0.0, 0.0],
+        [0.0; 4],
+    ]
+    .map(|coords| vertex!(coords).unwrap());
+    let simplices = [vec![0, 1, 2, 3, 4], vec![0, 1, 2, 3, 5]];
+    let dt: FlipTriangulation<4> =
+        DelaunayTriangulationBuilder::try_from_vertices_and_simplices(&vertices, &simplices)
+            .unwrap()
+            // Ranking needs realized simplices. Explicit 4D meshes carry no
+            // certificate for the 3D vertex links required by PLManifold.
+            .topology_guarantee(TopologyGuarantee::Pseudomanifold)
+            .build_triangulation_with_kernel(&RobustKernel::new())
+            .expect("the two axis simplices are full dimensional");
+    assert_eq!(dt.number_of_simplices(), 2);
+    let mut supports = dt
+        .simplices()
+        .map(|(key, simplex)| {
+            let contains_origin = simplex
+                .vertices()
+                .iter()
+                .any(|&v| dt.vertex(v).unwrap().point().coords()[0] == 0.0);
+            (contains_origin, key)
+        })
+        .collect::<Vec<_>>();
+    supports.sort_unstable_by_key(|&(contains_origin, _)| contains_origin);
+    let [(false, thin), (true, wide)] = supports.as_slice() else {
+        panic!("expected one simplex on each side of the common facet: {supports:?}");
+    };
+    assert_matches!(
+        largest_volume_simplex(&dt, CandidateFilter::Any),
+        Err(FlipWorkflowError::Volume { simplex_key, source }) if simplex_key == *thin
+            && matches!(source, CircumcenterError::LinearAlgebraFailure {
+                source: LaError::Singular { .. },
+            })
+    );
+    assert_eq!(
+        largest_volume_simplex(&dt, CandidateFilter::TouchesAdversarialFeature),
+        Ok(*wide)
+    );
 }
 
 /// Verifies that adversarial filtering does not silently accept stable supports.
@@ -604,7 +692,7 @@ fn assert_topology_and_delaunay_valid<const D: usize>(dt: &FlipTriangulation<D>,
         .unwrap_or_else(|err| panic!("{context} should pass Levels 1-3: {err}"));
     dt.is_valid_realization()
         .unwrap_or_else(|err| panic!("{context} should pass Level 4 realization: {err}"));
-    delaunay::DelaunayRefinementBuilder::new(dt.clone())
+    DelaunayRefinementBuilder::new(dt.clone())
         .build()
         .unwrap_or_else(|err| panic!("{context} should pass Level 5: {err}"));
 }

@@ -22,7 +22,7 @@
 //!
 //!   In particular, this document covers:
 //!   - The validation hierarchy and invariant stack (Levels 1–5)
-//!   - Topological guarantees (`TopologyGuarantee`) and insertion-time validation policy (`ValidationPolicy`)
+//!   - Topological guarantees ([`TopologyGuarantee`]) and insertion-time validation policy ([`ValidationPolicy`])
 //!   - High-level error semantics and programming contract (transactional operations, duplicate rejection)
 //!
 //! - **[Scientific basis](https://github.com/acgetchell/delaunay/blob/main/docs/scientific_basis.md)**:
@@ -54,29 +54,44 @@
 //!
 //! | Task | Import |
 //! |---|---|
-//! | Construct/configure a Delaunay triangulation | `use delaunay::prelude::construction::*` |
-//! | Decode, migrate, inspect, or verify versioned checkpoints | `use delaunay::prelude::checkpoint::*` |
-//! | Build/validate/repair generic triangulations | `use delaunay::prelude::triangulation::*` |
-//! | Incremental insertion diagnostics and result types | `use delaunay::prelude::insertion::*` |
-//! | Post-construction vertex deletion errors and keys | `use delaunay::prelude::deletion::*` |
-//! | Topological operation outcomes, repair decisions, and telemetry | `use delaunay::prelude::operations::*` |
-//! | Read-only queries, traversal, ridge views, simplex barycenters, convex hull | `use delaunay::prelude::query::*` |
-//! | Point location and conflict-region algorithms | `use delaunay::prelude::algorithms::*` |
-//! | Geometry helpers, simplex realizations, coordinate ranges, predicates, points | `use delaunay::prelude::geometry::*` |
-//! | Random points / triangulations for examples and tests | `use delaunay::prelude::generators::*` |
-//! | Hilbert ordering and quantization utilities | `use delaunay::prelude::ordering::*` |
-//! | Unified Pachner move workflow | `use delaunay::prelude::pachner::*` |
-//! | Delaunay repair, policies (`DelaunayRepairPolicy`), and flip-based Level 5 validation | `use delaunay::prelude::repair::*` |
-//! | Levels 1–4 to Level 5 Delaunay conversion | `use delaunay::prelude::delaunayize::*` |
-//! | Construction telemetry diagnostics | `use delaunay::prelude::diagnostics::*` |
-//! | Export stable mesh and visualization primitives | `use delaunay::prelude::export::*` |
-//! | Validation policies, errors, reports, PL-manifold link errors, and Level 5 diagnostics | `use delaunay::prelude::validation::*` |
-//! | Topology validation, Euler characteristic, ridge queries | `use delaunay::prelude::topology::validation::*` |
-//! | Construct, edit, or inspect [intrinsic 2D surfaces](topology::triangle_gluing) | `use delaunay::prelude::topology::triangle_gluing::*` |
-//! | Topological spaces, topology traits, spherical point/metric backends, lifted toroidal IDs | `use delaunay::prelude::topology::spaces::*` |
-//! | Construct, stage, inspect, or validate low-level TDS values | `use delaunay::prelude::tds::*` |
-//! | Collection types (`FastHashMap`, etc.) | `use delaunay::prelude::collections::*` |
-//! | Broad convenience import for exploratory code | `use delaunay::prelude::*` |
+//! | Construct/configure a Delaunay triangulation | [`use delaunay::prelude::construction::*`](crate::prelude::construction) |
+//! | Decode, migrate, inspect, or verify versioned checkpoints | [`use delaunay::prelude::checkpoint::*`](crate::prelude::checkpoint) |
+//! | Build/validate/repair generic triangulations | [`use delaunay::prelude::triangulation::*`](crate::prelude::triangulation) |
+//! | Incremental insertion diagnostics and result types | [`use delaunay::prelude::insertion::*`](crate::prelude::insertion) |
+//! | Post-construction vertex deletion errors and keys | [`use delaunay::prelude::deletion::*`](crate::prelude::deletion) |
+//! | Topological operation outcomes, repair decisions, and telemetry | [`use delaunay::prelude::operations::*`](crate::prelude::operations) |
+//! | Read-only queries, traversal, ridge views, simplex barycenters, convex hull | [`use delaunay::prelude::query::*`](crate::prelude::query) |
+//! | Point location and conflict-region algorithms | [`use delaunay::prelude::algorithms::*`](crate::prelude::algorithms) |
+//! | Geometry helpers, simplex realizations, coordinate ranges, predicates, points | [`use delaunay::prelude::geometry::*`](crate::prelude::geometry) |
+//! | Random points / triangulations for examples and tests | [`use delaunay::prelude::generators::*`](crate::prelude::generators) |
+//! | Hilbert ordering and quantization utilities | [`use delaunay::prelude::ordering::*`](crate::prelude::ordering) |
+//! | Unified Pachner move workflow | [`use delaunay::prelude::pachner::*`](crate::prelude::pachner) |
+//! | Delaunay repair, policies (`DelaunayRepairPolicy`), and flip-based Level 5 validation | [`use delaunay::prelude::repair::*`](crate::prelude::repair) |
+//! | Levels 1–4 to Level 5 Delaunay conversion | [`use delaunay::prelude::delaunayize::*`](crate::prelude::delaunayize) |
+//! | Construction telemetry diagnostics | [`use delaunay::prelude::diagnostics::*`](crate::prelude::diagnostics) |
+//! | Export stable mesh and visualization primitives | [`use delaunay::prelude::export::*`](crate::prelude::export) |
+//! | Validation policies, errors, reports, PL-manifold link errors, and Level 5 diagnostics | [`use delaunay::prelude::validation::*`](crate::prelude::validation) |
+//! | Topology validation, Euler characteristic, ridge queries | [`use delaunay::prelude::topology::validation::*`](crate::prelude::topology::validation) |
+//! | Construct, edit, or inspect [intrinsic 2D surfaces](topology::triangle_gluing) | [`use delaunay::prelude::topology::triangle_gluing::*`](crate::prelude::topology::triangle_gluing) |
+//! | Topological spaces, topology traits, spherical point/metric backends, lifted toroidal IDs | [`use delaunay::prelude::topology::spaces::*`](crate::prelude::topology::spaces) |
+//! | Construct, stage, inspect, or validate low-level TDS values | [`use delaunay::prelude::tds::*`](crate::prelude::tds) |
+//! | Collection types (`FastHashMap`, etc.) | [`use delaunay::prelude::collections::*`](crate::prelude::collections) |
+//! | Broad convenience import for exploratory code | [`use delaunay::prelude::*`](crate::prelude) |
+//!
+//! ## Cargo features
+//!
+//! The default build enables no optional features. Construction, structured
+//! validation reports and the [focused preludes](crate::prelude) are available
+//! without extra flags.
+//!
+//! - `diagnostics` adds helpers for logging Level 5 violations and inspecting
+//!   conflict searches. See the [diagnostics prelude](crate::prelude::diagnostics).
+//! - `count-calls` records operation counts on each thread for profiling.
+//! - `count-allocations` enables allocation measurement and installs a process-wide
+//!   global allocator. Applications that define their own allocator cannot enable it.
+//! - `cli` builds the artifact and diagnostic command-line tools.
+//! - `bench` exposes internal benchmark fixtures. `bench-logging` adds benchmark
+//!   logging. `slow-tests` includes longer correctness tests.
 //!
 //! ## Public low-level namespace policy
 //!
@@ -458,6 +473,11 @@
 
 // Forbid unsafe code throughout the entire crate
 #![forbid(unsafe_code)]
+#![deny(unnameable_types, unreachable_pub)]
+#![expect(
+    clippy::redundant_pub_crate,
+    reason = "unreachable_pub requires explicit crate visibility even inside private modules"
+)]
 
 // Some probes have to run before we know which outcome to report. Check each
 // possible event separately so a field filter can select just one outcome.
@@ -490,17 +510,39 @@ macro_rules! diagnostic_events_enabled {
 ///
 /// High-level Delaunay construction and builder APIs live at the crate root
 /// and under the focused Delaunay-facing preludes, not under `core`.
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "`pub(crate)` keeps internal cross-module intent visible while `core` is private"
-)]
 mod core {
     #[cfg(test)]
     pub(crate) mod test_support {
+        use crate::core::collections::SimplexVertexKeyBuffer;
         use crate::core::simplex::Simplex;
-        use crate::core::tds::{Tds, TdsBuilder};
+        use crate::core::tds::{SimplexKey, Tds, TdsBuilder, VertexKey};
         use crate::core::vertex::Vertex;
+        use crate::geometry::kernel::Kernel;
+        use crate::geometry::point::Point;
+        use crate::geometry::traits::coordinate::CoordinateConversionError;
+        use crate::vertex;
+        use std::iter::once;
         use uuid::Uuid;
+
+        /// Simulates a custom kernel returning a value outside the three legal signs.
+        #[derive(Clone)]
+        pub(crate) struct InvalidSignKernel(pub(crate) i32);
+
+        impl<const D: usize> Kernel<D> for InvalidSignKernel {
+            type Scalar = f64;
+
+            fn orientation(&self, _: &[Point<D>]) -> Result<i32, CoordinateConversionError> {
+                Ok(self.0)
+            }
+
+            fn in_sphere(
+                &self,
+                _: &[Point<D>],
+                _: &Point<D>,
+            ) -> Result<i32, CoordinateConversionError> {
+                Ok(self.0)
+            }
+        }
 
         #[derive(Debug, Clone, PartialEq, Eq)]
         pub(crate) struct TopologySnapshot {
@@ -509,19 +551,153 @@ mod core {
             pub(crate) simplex_neighbors: Vec<Vec<Option<Uuid>>>,
         }
 
-        pub(crate) fn tds_from_specs<U: Copy, const D: usize>(
+        /// One axis of the standard basis, also used by higher-dimensional flip stars.
+        pub(crate) fn unit_vector<const D: usize>(axis: usize) -> [f64; D] {
+            let mut coords = [0.0; D];
+            coords[axis] = 1.0;
+            coords
+        }
+
+        /// The first slot is the origin and the remaining slots follow axis order.
+        fn basis_vertices<const D: usize>() -> impl Iterator<Item = Vertex<(), D>> {
+            once([0.0; D])
+                .chain((0..D).map(unit_vector::<D>))
+                .map(|coords| vertex!(coords).expect("finite standard simplex vertex"))
+        }
+
+        /// Give dimension-generic tests the same nondegenerate simplex in basis order.
+        pub(crate) fn standard_simplex_vertices<const D: usize>() -> Vec<Vertex<(), D>> {
+            basis_vertices().collect()
+        }
+
+        /// Use distinct collinear sites for combinatorial periodic-offset fixtures.
+        pub(crate) fn insert_axis_vertices<const D: usize>(
+            tds: &mut Tds<(), (), D>,
+            count: usize,
+        ) -> Vec<VertexKey> {
+            (0..count)
+                .map(|index| {
+                    let mut coords = [0.0; D];
+                    coords[0] =
+                        f64::from(u32::try_from(index).expect("test vertex index fits in u32"));
+                    tds.insert_vertex_with_mapping(vertex!(coords).expect("finite coordinates"))
+                        .expect("generated vertex should insert")
+                })
+                .collect()
+        }
+
+        /// Insert vertices only so callers can deliberately choose the incident simplices.
+        pub(crate) fn insert_standard_simplex_vertices<const D: usize>(
+            tds: &mut Tds<(), (), D>,
+        ) -> Vec<VertexKey> {
+            basis_vertices()
+                .map(|vertex| {
+                    tds.insert_vertex_with_mapping(vertex)
+                        .expect("distinct simplex vertex")
+                })
+                .collect()
+        }
+
+        /// Insert the three standard 2D sites without creating a simplex.
+        pub(crate) fn tds_with_triangle_vertices() -> (Tds<(), (), 2>, [VertexKey; 3]) {
+            let mut tds = Tds::empty();
+            let keys = insert_standard_simplex_vertices(&mut tds)
+                .try_into()
+                .expect("the standard triangle has three vertices");
+            (tds, keys)
+        }
+
+        /// Row-major unit square, with the same first three sites as the standard triangle.
+        pub(crate) fn tds_with_square_vertices() -> (Tds<(), (), 2>, [VertexKey; 4]) {
+            let (mut tds, [a, b, c]) = tds_with_triangle_vertices();
+            let d = tds
+                .insert_vertex_with_mapping(vertex!([1.0, 1.0]).expect("finite square vertex"))
+                .expect("distinct square vertex");
+            (tds, [a, b, c, d])
+        }
+
+        /// Keep neighbor slots unassigned for tests of raw storage transitions.
+        pub(crate) fn triangle_tds() -> (Tds<(), (), 2>, [VertexKey; 3], SimplexKey) {
+            let (mut tds, keys) = tds_with_triangle_vertices();
+            let simplex = Simplex::try_new(SimplexVertexKeyBuffer::from_iter(keys))
+                .expect("distinct triangle vertices");
+            let key = tds
+                .insert_simplex_with_mapping(simplex)
+                .expect("single triangle");
+            (tds, keys, key)
+        }
+
+        /// Fixtures with simplex payloads must choose the builder's output type explicitly.
+        pub(crate) fn tds_from_specs_with_data<U: Clone, V, const D: usize>(
             vertices: &[Vertex<U, D>],
             simplices: &[Vec<usize>],
-        ) -> Tds<U, (), D> {
+        ) -> Tds<U, V, D> {
             TdsBuilder::new(vertices, simplices)
+                .simplex_data_type::<V>()
                 .build()
                 .expect("shared TDS fixture should be valid")
         }
 
-        pub(crate) fn single_simplex_tds<U: Copy, const D: usize>(
+        pub(crate) fn tds_from_specs<U: Clone, const D: usize>(
+            vertices: &[Vertex<U, D>],
+            simplices: &[Vec<usize>],
+        ) -> Tds<U, (), D> {
+            tds_from_specs_with_data(vertices, simplices)
+        }
+
+        /// Preserve vertex payloads when testing a single simplex with a custom data type.
+        pub(crate) fn single_simplex_tds_with_data<U: Clone, V, const D: usize>(
+            vertices: &[Vertex<U, D>],
+        ) -> Tds<U, V, D> {
+            tds_from_specs_with_data(vertices, &[(0..vertices.len()).collect()])
+        }
+
+        pub(crate) fn single_simplex_tds<U: Clone, const D: usize>(
             vertices: &[Vertex<U, D>],
         ) -> Tds<U, (), D> {
-            tds_from_specs(vertices, &[(0..vertices.len()).collect()])
+            single_simplex_tds_with_data(vertices)
+        }
+
+        /// Two tetrahedron boundaries share just one vertex. Each edge has
+        /// degree two, but the shared vertex link consists of disjoint cycles.
+        /// Leave neighbors unwired for callers testing raw local incidence.
+        pub(crate) fn build_wedge_two_s2_complexes_share_vertex_tds()
+        -> (Tds<(), (), 2>, VertexKey, SimplexKey, SimplexKey) {
+            /// Keep the UUID index complete as the two shells acquire distinct vertices.
+            fn insert_vertex(tds: &mut Tds<(), (), 2>, point: [f64; 2]) -> VertexKey {
+                tds.insert_vertex_with_mapping(vertex!(point).expect("finite wedge coordinates"))
+                    .expect("distinct wedge vertex")
+            }
+
+            /// Build one closed shell incident to the shared vertex without joining the two
+            /// vertex links.
+            fn add_shell(
+                tds: &mut Tds<(), (), 2>,
+                shared: VertexKey,
+                coords: [[f64; 2]; 3],
+            ) -> (SimplexKey, SimplexKey) {
+                let [a, b, c] = coords.map(|point| insert_vertex(tds, point));
+                let [incident, _, _, opposite] =
+                    [[shared, a, b], [shared, a, c], [shared, b, c], [a, b, c]].map(|vertices| {
+                        let simplex = Simplex::try_new_with_data(vertices, None)
+                            .expect("three distinct vertices per wedge triangle");
+                        tds.insert_simplex_with_mapping(simplex)
+                            .expect("distinct wedge triangle")
+                    });
+                (incident, opposite)
+            }
+
+            let mut tds = Tds::empty();
+            let shared = insert_vertex(&mut tds, [0.0, 0.0]);
+            let (incident, opposite) =
+                add_shell(&mut tds, shared, [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]);
+            add_shell(&mut tds, shared, [[10.0, 10.0], [11.0, 10.0], [10.0, 11.0]]);
+            (tds, shared, incident, opposite)
+        }
+
+        /// Give tetrahedron tests a common initial simplex with consistent vertex mappings.
+        pub(crate) fn initial_simplex_tds_3d() -> Tds<(), (), 3> {
+            single_simplex_tds(&standard_simplex_vertices())
         }
 
         pub(crate) fn snapshot_topology<const D: usize>(tds: &Tds<(), (), D>) -> TopologySnapshot {
@@ -585,7 +761,7 @@ mod core {
     }
 
     /// Triangulation algorithms for construction, maintenance, and querying.
-    pub mod algorithms {
+    pub(crate) mod algorithms {
         /// Bistellar flip operations for triangulations.
         ///
         /// This module implements **Pachner (bistellar) moves** for Delaunay repair and topology
@@ -606,7 +782,7 @@ mod core {
         ///   Triangulations"
         /// - [Canonical bistellar-flip references](https://github.com/acgetchell/delaunay/blob/main/REFERENCES.md#bistellar-pachner-moves-and-delaunay-repair),
         ///   including Pachner's PL-homeomorphism result.
-        pub mod flips {
+        pub(crate) mod flips {
             use crate::core::algorithms::insertion::{
                 CavityFillingError, HullExtensionReason, InsertionError, InsertionErrorKind,
                 InsertionTopologyValidationContext, NeighborWiringError,
@@ -628,12 +804,10 @@ mod core {
                 EntityKind, NeighborValidationError, SimplexKey, Tds, TdsMutationError,
                 TdsRollbackTransaction, TdsRollbackWindow, TopologyOwnerId, VertexKey,
             };
-            use crate::core::traits::data_type::DataType;
             use crate::core::vertex::Vertex;
             use crate::geometry::kernel::{Kernel, RobustKernel};
             use crate::geometry::point::Point;
             use crate::geometry::predicates::Orientation;
-            use crate::geometry::robust_predicates::robust_orientation;
             use crate::geometry::traits::coordinate::{
                 CoordinateConversionError, CoordinateValidationError, CoordinateValues,
             };
@@ -664,22 +838,6 @@ mod core {
             type ReplacementPeriodicOffsets<const D: usize> =
                 SmallBuffer<Option<PeriodicOffsetBuffer<D>>, MAX_PRACTICAL_DIMENSION_SIZE>;
 
-            #[cfg(test)]
-            mod test_support {
-                /// Initializes one shared subscriber for every focused flip test module.
-                pub(super) fn init_tracing() {
-                    static INIT: std::sync::Once = std::sync::Once::new();
-                    INIT.call_once(|| {
-                        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-                            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
-                        let _ = tracing_subscriber::fmt()
-                            .with_env_filter(filter)
-                            .with_test_writer()
-                            .try_init();
-                    });
-                }
-            }
-
             mod context;
             mod engine;
             mod errors;
@@ -703,34 +861,33 @@ mod core {
             pub use self::repair::*;
             use self::repair_queue::{
                 FlipSignature, LastAppliedFlip, MAX_REPEAT_SIGNATURE, RepairAttemptConfig,
-                RepairDiagnostics, RepairQueues, default_max_flips, duration_nanos_saturating,
-                emit_repair_debug_summary, enqueue_facet, enqueue_simplex_facets, flip_signature,
-                non_convergent_error, pop_queue, predicate_key_from_vertices,
-                repair_flip_is_unavailable, run_next_edge_repair_step, run_next_facet_repair_step,
-                run_next_ridge_repair_step, run_next_triangle_repair_step, seed_repair_queues,
+                RepairDiagnostics, RepairQueues, default_max_flips, emit_repair_debug_summary,
+                enqueue_facet, enqueue_simplex_facets, flip_signature, non_convergent_error,
+                pop_queue, predicate_key_from_vertices, repair_flip_is_unavailable,
+                run_next_edge_repair_step, run_next_facet_repair_step, run_next_ridge_repair_step,
+                run_next_triangle_repair_step, seed_repair_queues,
                 should_emit_postcondition_facet_debug, should_emit_ridge_debug,
             };
             use self::support::{
-                EuclideanPointCache, align_periodic_offset, collect_simplices_around_ridge,
-                facet_vertices_from_simplex, lift_vertex_point, matching_source_simplex,
-                missing_opposite_for_simplex, periodic_offset_lifted_into_simplex,
-                periodic_offsets_or_zero_frame, removed_simplex_frame, ridge_vertices_from_simplex,
-                simplex_extras_for_ridge, validate_periodic_offset_len, vertex_point,
-                vertex_point_lifted_into_simplex, vertices_to_points,
-                vertices_to_points_with_optional_lift,
+                align_periodic_offset, collect_simplices_around_ridge, facet_vertices_from_simplex,
+                lift_vertex_point, matching_source_simplex, missing_opposite_for_simplex,
+                periodic_offset_lifted_into_simplex, periodic_offsets_or_zero_frame,
+                removed_simplex_frame, ridge_vertices_from_simplex, simplex_extras_for_ridge,
+                validate_periodic_offset_len, vertex_point, vertex_point_lifted_into_simplex,
+                vertices_to_points, vertices_to_points_with_optional_lift,
             };
         }
         /// Shared cavity-based insertion primitives and failure types.
-        pub mod insertion;
+        pub(crate) mod insertion;
         /// Point location algorithms (facet walking).
-        pub mod locate;
+        pub(crate) mod locate;
         /// Bounded deterministic PL-manifold topology repair.
         pub(crate) mod pl_manifold_repair;
     }
 
-    pub mod adjacency;
-    pub mod facet_incidence;
-    pub mod simplex;
+    pub(crate) mod adjacency;
+    pub(crate) mod facet_incidence;
+    pub(crate) mod simplex;
     /// High-performance collection types optimized for computational geometry operations.
     ///
     /// This module provides centralized type aliases for performance-critical data structures
@@ -830,7 +987,7 @@ mod core {
     /// let mut internal_vertices: VertexKeySet = VertexKeySet::default();
     /// let mut key_mappings: KeyBasedSimplexMap<String> = KeyBasedSimplexMap::default();
     /// ```
-    pub mod collections {
+    pub(crate) mod collections {
         mod aliases;
         mod buffers;
         mod helpers;
@@ -852,12 +1009,12 @@ mod core {
         pub use secondary_maps::*;
         pub use triangulation_maps::*;
     }
-    pub mod edge;
-    pub mod facet;
+    pub(crate) mod edge;
+    pub(crate) mod facet;
     /// Semantic classification and telemetry for topological operations
-    pub mod operations;
+    pub(crate) mod operations;
     /// Triangulation data structure internals.
-    pub mod tds {
+    pub(crate) mod tds {
         mod builder;
         mod draft;
         mod equality;
@@ -881,22 +1038,22 @@ mod core {
             TdsRollbackTransaction, TdsRollbackWindow,
         };
         pub(crate) use snapshot::{
-            MAX_CBOR_PAYLOAD_DEPTH, RawTdsSnapshot, TdsSnapshot, TdsSnapshotError,
+            MAX_CBOR_PAYLOAD_DEPTH, RawExactSlots, RawTdsSnapshot, TdsSnapshot, TdsSnapshotError,
             ValidatedTdsSerialization,
         };
     }
 
     /// General utility functions organized by functionality.
-    pub mod util {
+    pub(crate) mod util {
         pub(crate) mod canonical_points;
-        pub mod deduplication;
-        pub mod facet_keys;
-        pub mod hashing;
-        pub mod hilbert;
+        pub(crate) mod deduplication;
+        pub(crate) mod facet_keys;
+        pub(crate) mod hashing;
+        pub(crate) mod hilbert;
         #[cfg(feature = "count-allocations")]
-        pub mod measurement;
+        pub(crate) mod measurement;
         pub(crate) mod permutation;
-        pub mod uuid;
+        pub(crate) mod uuid;
 
         // Re-export utility internals within the private core namespace.
         pub use deduplication::*;
@@ -908,12 +1065,12 @@ mod core {
         pub use uuid::*;
     }
 
-    pub mod vertex;
+    pub(crate) mod vertex;
 
     /// Traits for Delaunay triangulation data structures.
-    pub mod traits {
-        pub mod data_type;
-        pub use data_type::*;
+    pub(crate) mod traits {
+        pub(crate) mod data_type;
+        pub(super) use data_type::DataSerialize;
     }
 
     // Import concrete internal modules directly via `crate::core::<module>`.
@@ -924,23 +1081,23 @@ mod core {
 
 /// Internal Levels 3–4 realized triangulation owner and workflows.
 pub(crate) mod triangulation {
-    pub mod builder;
-    pub mod construction;
-    pub mod draft;
-    pub mod editing;
+    pub(crate) mod builder;
+    pub(crate) mod construction;
+    pub(crate) mod draft;
+    pub(crate) mod editing;
     pub mod flips;
-    pub mod insertion;
-    pub mod jaccard;
-    pub mod locality;
-    pub mod model;
-    pub mod orientation;
+    pub(crate) mod insertion;
+    pub(crate) mod jaccard;
+    pub(crate) mod locality;
+    pub(crate) mod model;
+    pub(crate) mod orientation;
     pub mod pachner;
-    pub mod query;
-    pub mod realization;
-    pub mod repair;
-    pub mod rollback;
-    pub mod serialization;
-    pub mod validation;
+    pub(crate) mod query;
+    pub(crate) mod realization;
+    pub(crate) mod repair;
+    pub(crate) mod rollback;
+    pub(crate) mod serialization;
+    pub(crate) mod validation;
 
     pub use model::Triangulation;
 }
@@ -1032,7 +1189,7 @@ pub mod builder;
 pub mod construction;
 /// TDS-level implementation helpers for Delaunay's Level 5 Geometric Predicate scans.
 #[path = "delaunay/property_validation.rs"]
-mod delaunay_property_validation;
+pub(crate) mod delaunay_property_validation;
 /// Read-only Delaunay query, traversal, and accessor methods.
 #[path = "delaunay/query.rs"]
 pub(crate) mod delaunay_query;
@@ -1046,29 +1203,16 @@ pub mod delaunayize;
 #[path = "delaunay/deletion.rs"]
 pub(crate) mod deletion;
 /// Construction and performance diagnostics.
+#[cfg_attr(
+    not(feature = "count-allocations"),
+    doc = "Allocation measurement requires the `count-allocations` feature.\n\n```compile_fail,E0432\nuse delaunay::prelude::diagnostics::measure_with_result;\n```"
+)]
 #[path = "delaunay/diagnostics.rs"]
 pub mod diagnostics;
 /// Unpublished Level 5 proof state.
 #[path = "delaunay/draft.rs"]
 mod draft;
 
-#[cfg(test)]
-mod delaunay_test_support {
-    use std::sync::Once;
-    use tracing_subscriber::EnvFilter;
-
-    pub fn init_tracing() {
-        static INIT: Once = Once::new();
-        INIT.call_once(|| {
-            let filter =
-                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
-            let _ = tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .with_test_writer()
-                .try_init();
-        });
-    }
-}
 #[path = "delaunay/incremental_builder.rs"]
 pub mod incremental_builder;
 /// Triangulation editing operations (bistellar flips).
@@ -1110,9 +1254,9 @@ pub mod io {
 pub use crate::builder::DelaunayTriangulationBuilder;
 pub use crate::construction::{
     ConstructionOptions, ConstructionSkipSample, ConstructionSlowInsertionSample,
-    ConstructionStatistics, DedupPolicy, DedupTolerance, DelaunayConstructionFailure,
-    DelaunayConstructionRepairPhase, DelaunayConstructionRetryFailure, DelaunayError,
-    DelaunayResult, DelaunayTriangulationConstructionError,
+    ConstructionStatistics, DedupPolicy, DedupTolerance, DeduplicationError,
+    DelaunayConstructionFailure, DelaunayConstructionRepairPhase, DelaunayConstructionRetryFailure,
+    DelaunayError, DelaunayResult, DelaunayTriangulationConstructionError,
     DelaunayTriangulationConstructionErrorWithStatistics, FinalDelaunayValidationContext,
     InitialSimplexStrategy, InsertionOrderStrategy, PeriodicQuotientFacetKeyDerivationFailure,
     RetryPolicy,
@@ -1133,7 +1277,6 @@ pub use crate::core::operations::{
     InsertedVertex, InsertionOutcome, InsertionResult, InsertionStatistics, RepairDecision,
     RepairSkipReason, SuspicionFlags, TopologicalOperation,
 };
-pub use crate::core::util::DeduplicationError;
 pub use crate::delaunay_model::DelaunayTriangulation;
 #[cfg(feature = "diagnostics")]
 #[cfg_attr(docsrs, doc(cfg(feature = "diagnostics")))]
@@ -1167,15 +1310,16 @@ pub use crate::triangulation::builder::{
     TriangulationBuildFailure, TriangulationBuilder, TriangulationBuilderError,
 };
 pub use crate::triangulation::construction::{
-    FinalTopologyValidationContext, TriangulationConstructionError,
+    FinalTopologyValidationContext, TriangulationConstructionError, build_initial_simplex,
 };
-pub use crate::triangulation::editing::TriangulationEditError;
+pub use crate::triangulation::editing::{TriangulationEditError, VertexRemovalError};
 pub use crate::triangulation::insertion::DuplicateDetectionMetrics;
 pub use crate::triangulation::query::SimplexBarycenterError;
 pub use crate::triangulation::realization::{
-    TriangulationRealizationIntersectionDetail, TriangulationRealizationSimplexDetail,
-    TriangulationRealizationSimplexPairDetail, TriangulationRealizationValidationError,
-    TriangulationRealizationValidationErrorKind, TriangulationRealizationValidationReport,
+    OrientationStage, TriangulationRealizationIntersectionDetail,
+    TriangulationRealizationSimplexDetail, TriangulationRealizationSimplexPairDetail,
+    TriangulationRealizationValidationError, TriangulationRealizationValidationErrorKind,
+    TriangulationRealizationValidationReport,
 };
 pub use crate::triangulation::repair::TriangulationRepairOperation;
 pub use crate::triangulation::serialization::{
@@ -1183,7 +1327,7 @@ pub use crate::triangulation::serialization::{
 };
 pub use crate::triangulation::validation::{
     OrientationWitness, TopologyGuarantee, TriangulationValidationError,
-    ValidationConfigurationError, ValidationPolicy,
+    TriangulationValidationErrorKind, ValidationConfigurationError, ValidationPolicy,
 };
 pub use crate::validation::{
     DelaunayTriangulationRefinementError, DelaunayTriangulationValidationError,
@@ -1239,7 +1383,7 @@ pub fn vertices_from_points<const D: usize>(
 /// The Euler characteristic and topological properties are combinatorial invariants
 /// that depend only on the connectivity structure, not on geometric properties.
 ///
-/// # Example
+/// # Examples
 ///
 /// ```rust
 /// use delaunay::prelude::construction::{
@@ -1317,7 +1461,7 @@ pub mod topology {
     pub use crate::TopologyGuarantee;
     pub use characteristics::*;
     pub use manifold::{
-        BoundaryFacetClassification, ManifoldError, classify_boundary_facet,
+        BoundaryFacetClassification, ManifoldError, RidgeStarError, classify_boundary_facet,
         validate_closed_boundary, validate_ridge_links, validate_vertex_links,
     };
     pub use ridge::{RidgeCandidate, RidgeCandidateError, RidgeLinkView, RidgeQuery, RidgeView};
@@ -1398,23 +1542,41 @@ pub mod collections {
 /// assert_eq!(tds.number_of_simplices(), 0);
 /// ```
 pub mod tds {
-    pub use crate::core::adjacency::*;
+    pub use crate::core::adjacency::{
+        EdgeIndex, IncidenceView, SimplexNeighborIndex, TopologyIndexBuildError,
+        TriangulationAdjacency,
+    };
     pub use crate::core::collections::{
         FacetIndex, FastHashMap, FastHashSet, NeighborBuffer, PeriodicOffsetBuffer,
         SimplexKeyBuffer, SmallBuffer, Uuid,
     };
-    pub use crate::core::edge::*;
-    pub use crate::core::facet::*;
-    pub use crate::core::simplex::*;
-    pub use crate::core::tds::*;
-    #[cfg(feature = "count-allocations")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "count-allocations")))]
-    pub use crate::core::util::measure_with_result;
+    pub use crate::core::edge::{EdgeKey, EdgeKeyError, EdgeView};
+    pub use crate::core::facet::{
+        AllFacetsIter, BoundaryFacetsIter, FacetError, FacetHandle, FacetIncidenceView,
+        FacetToSimplicesIndex, FacetView, OneSidedFacetsIter, SimplexFacetsIter,
+        facet_key_from_vertices,
+    };
+    pub use crate::core::simplex::{
+        NeighborSlot, Simplex, SimplexValidationError, SimplexValidationReport,
+    };
+    pub use crate::core::tds::{
+        EntityKind, GeometricError, NeighborValidationError,
+        PeriodicQuotientFacetKeyDerivationFailure, ReplacementConnectivity, ReplacementOperation,
+        SharedFacetMismatchSide, SimplexKey, Tds, TdsBuilder, TdsBuilderError,
+        TdsConstructionError, TdsDraft, TdsDraftError, TdsDraftInsertionError, TdsError,
+        TdsErrorKind, TdsInvariantKind, TdsInvariantViolation, TdsMutationError,
+        TdsValidationReport, TopologyOwner, TopologyOwnerId, UuidMappingError,
+        VertexIncidenceIndexError, VertexKey, errors,
+    };
+    pub use crate::core::traits::data_type::{
+        DataCopy, DataDebug, DataDeserialize, DataIdentity, DataSerde, DataSerialize, DataType,
+    };
     pub use crate::core::util::{
         UuidValidationError, checked_facet_key_from_vertex_keys, make_uuid, stable_hash_u64_slice,
-        usize_to_u8, validate_uuid, verify_facet_index_consistency,
+        validate_uuid, verify_facet_index_consistency,
     };
-    pub use crate::core::vertex::*;
+    pub use crate::core::vertex::{Vertex, VertexValidationError, VertexValidationReport};
+    pub use crate::vertex;
 }
 
 /// Public low-level algorithms that are useful outside full construction.
@@ -1458,6 +1620,13 @@ pub mod algorithms {
 /// [`Triangulation::simplex_barycenter`] and [`SimplexDataFillError`] for
 /// follow-on simplex payload assignment.
 ///
+/// For in-sphere predicates on point coordinates, use
+/// [`prelude::geometry`] instead.
+///
+/// ```compile_fail,E0432
+/// use delaunay::query::insphere;
+/// ```
+///
 /// # Examples
 ///
 /// ```rust
@@ -1474,18 +1643,8 @@ pub mod algorithms {
 /// # Ok(())
 /// # }
 /// ```
-#[cfg_attr(
-    not(feature = "count-allocations"),
-    doc = "Allocation measurement requires the `count-allocations` feature; there is no unmeasured fallback.\n\n```compile_fail,E0432\nuse delaunay::prelude::query::measure_with_result;\n```\n\n```compile_fail,E0432\nuse delaunay::prelude::tds::measure_with_result;\n```"
-)]
 pub mod query {
     pub use crate::assert_jaccard_gte;
-    pub use crate::core::traits::data_type::{
-        DataCopy, DataDebug, DataDeserialize, DataIdentity, DataSerde, DataSerialize, DataType,
-    };
-    #[cfg(feature = "count-allocations")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "count-allocations")))]
-    pub use crate::core::util::measure_with_result;
     pub use crate::flips::RidgeHandle;
     pub use crate::geometry::Point;
     pub use crate::geometry::algorithms::convex_hull::{
@@ -1496,12 +1655,12 @@ pub mod query {
         AdaptiveKernel, ExactPredicates, FastKernel, Kernel, RobustKernel,
     };
     pub use crate::geometry::traits::coordinate::Coordinate;
-    pub use crate::geometry::{insphere, insphere_distance, insphere_lifted};
     pub use crate::tds::{
-        AllFacetsIter, BoundaryFacetsIter, EdgeIndex, EdgeKey, EdgeKeyError, EdgeView, FacetHandle,
-        FacetIncidenceView, FacetToSimplicesIndex, FacetView, IncidenceView, OneSidedFacetsIter,
-        Simplex, SimplexFacetsIter, SimplexKey, SimplexNeighborIndex, TopologyIndexBuildError,
-        TriangulationAdjacency, Vertex, VertexKey,
+        AllFacetsIter, BoundaryFacetsIter, DataCopy, DataDebug, DataDeserialize, DataIdentity,
+        DataSerde, DataSerialize, DataType, EdgeIndex, EdgeKey, EdgeKeyError, EdgeView,
+        FacetHandle, FacetIncidenceView, FacetToSimplicesIndex, FacetView, IncidenceView,
+        OneSidedFacetsIter, Simplex, SimplexFacetsIter, SimplexKey, SimplexNeighborIndex,
+        TopologyIndexBuildError, TriangulationAdjacency, Vertex, VertexKey,
     };
     pub use crate::topology::ridge::{
         RidgeCandidate, RidgeCandidateError, RidgeLinkView, RidgeQuery, RidgeView,
@@ -1523,7 +1682,6 @@ pub mod query {
 pub mod prelude {
     // Re-export the public low-level facades.
     pub use crate::query::{
-        DataCopy, DataDebug, DataDeserialize, DataIdentity, DataSerde, DataSerialize, DataType,
         QueryError, RidgeCandidate, RidgeCandidateError, RidgeHandle, RidgeLinkView, RidgeQuery,
         RidgeView, SimplexBarycenterError, SimplexDataFillError,
     };
@@ -1562,15 +1720,15 @@ pub mod prelude {
     // crate name, making `use uuid::Uuid;` ambiguous for downstream users.
     pub use self::ordering::{
         HilbertBitDepth, HilbertError, HilbertQuantizedBatch, HilbertQuantizedVec,
-        MAX_HILBERT_BITS, hilbert_index_in_range, hilbert_indices_for_quantized_batch,
-        hilbert_indices_prequantized, hilbert_quantize_batch_in_range, hilbert_quantize_in_range,
+        MAX_HILBERT_BITS, hilbert_index_in_range, hilbert_indices_prequantized,
+        hilbert_quantize_batch_in_range, hilbert_quantize_in_range,
         hilbert_sort_by_stable_in_range, hilbert_sort_by_unstable_in_range,
         hilbert_sorted_indices_in_range, try_hilbert_index, try_hilbert_quantize,
         try_hilbert_sort_by_stable, try_hilbert_sort_by_unstable, try_hilbert_sorted_indices,
     };
-    pub use crate::core::util::{
-        DeduplicationError, dedup_vertices_exact, filter_vertices_excluding,
-        try_dedup_vertices_epsilon,
+    pub use crate::construction::{
+        DeduplicationError, dedup_vertices_epsilon, dedup_vertices_exact,
+        filter_vertices_excluding, try_dedup_vertices_epsilon,
     };
     pub use crate::delaunay_property_validation::{
         DelaunayValidationError, DelaunayViolationDetail, DelaunayViolationReport,
@@ -1678,13 +1836,15 @@ pub mod prelude {
         pub use crate::builder::{DelaunayTriangulationBuilder, ExplicitConstructionError};
         pub use crate::construction::{
             ConstructionOptions, ConstructionSkipSample, ConstructionSlowInsertionSample,
-            ConstructionStatistics, DedupPolicy, DedupTolerance, DelaunayConstructionFailure,
-            DelaunayConstructionRepairPhase, DelaunayConstructionRetryFailure, DelaunayError,
-            DelaunayResult, DelaunayTriangulationConstructionError,
+            ConstructionStatistics, DedupPolicy, DedupTolerance, DeduplicationError,
+            DelaunayConstructionFailure, DelaunayConstructionRepairPhase,
+            DelaunayConstructionRetryFailure, DelaunayError, DelaunayResult,
+            DelaunayTriangulationConstructionError,
             DelaunayTriangulationConstructionErrorWithStatistics, InitialSimplexStrategy,
             InsertionOrderStrategy, PeriodicQuotientFacetKeyDerivationFailure, RetryPolicy,
+            dedup_vertices_epsilon, dedup_vertices_exact, filter_vertices_excluding,
+            try_dedup_vertices_epsilon,
         };
-        pub use crate::core::util::DeduplicationError;
         pub use crate::geometry::coordinate_range::{
             CoordinateRangeBound, CoordinateRangeError, CoordinateRangeOrdering,
             InvalidCoordinateValue,
@@ -1735,6 +1895,7 @@ pub mod prelude {
     /// ```rust
     /// use delaunay::prelude::triangulation::{
     ///     FastKernel, Triangulation, TriangulationConstructionError, vertex,
+    ///     build_initial_simplex,
     /// };
     /// use delaunay::prelude::geometry::CoordinateConversionError;
     ///
@@ -1751,7 +1912,7 @@ pub mod prelude {
     ///     vertex![1.0, 0.0]?,
     ///     vertex![0.0, 1.0]?,
     /// ];
-    /// let tds = delaunay::prelude::triangulation::build_initial_simplex::<(), (), 2>(&vertices)?;
+    /// let tds = build_initial_simplex::<(), (), 2>(&vertices)?;
     ///
     /// assert_eq!(tds.number_of_vertices(), 3);
     /// assert_eq!(tds.number_of_simplices(), 1);
@@ -1776,26 +1937,25 @@ pub mod prelude {
         pub use crate::tds::{
             FacetHandle, NeighborSlot, Simplex, SimplexKey, Tds, TdsConstructionError, TdsError,
             TdsErrorKind, TdsInvariantKind, TdsInvariantViolation, TdsMutationError,
-            TdsValidationReport, Vertex, VertexKey,
+            TdsValidationReport, UuidMappingError, Vertex, VertexIncidenceIndexError, VertexKey,
         };
-        pub use crate::topology::manifold::ManifoldError;
-        pub use crate::triangulation::construction::build_initial_simplex;
-        pub use crate::triangulation::editing::{TriangulationEditError, VertexRemovalError};
+        pub use crate::topology::manifold::{ManifoldError, RidgeStarError};
         pub use crate::triangulation::serialization::{
             TRIANGULATION_SNAPSHOT_SCHEMA_VERSION, TriangulationSnapshot,
         };
-        pub use crate::triangulation::validation::TriangulationValidationErrorKind;
         pub use crate::validation_report::InvariantError;
         pub use crate::vertex;
         pub use crate::{
-            InsertionError, PeriodicQuotientFacetKeyDerivationFailure, RefinementError,
-            SpatialIndexConstructionFailure, TopologyGuarantee, Triangulation,
+            InsertionError, OrientationStage, PeriodicQuotientFacetKeyDerivationFailure,
+            RefinementError, SpatialIndexConstructionFailure, TopologyGuarantee, Triangulation,
             TriangulationBuildFailure, TriangulationBuilder, TriangulationBuilderError,
-            TriangulationConstructionError, TriangulationRealizationIntersectionDetail,
-            TriangulationRealizationSimplexDetail, TriangulationRealizationSimplexPairDetail,
-            TriangulationRealizationValidationError, TriangulationRealizationValidationErrorKind,
-            TriangulationRealizationValidationReport, TriangulationValidationError,
+            TriangulationConstructionError, TriangulationEditError,
+            TriangulationRealizationIntersectionDetail, TriangulationRealizationSimplexDetail,
+            TriangulationRealizationSimplexPairDetail, TriangulationRealizationValidationError,
+            TriangulationRealizationValidationErrorKind, TriangulationRealizationValidationReport,
+            TriangulationValidationError, TriangulationValidationErrorKind,
             TriangulationValidationReport, ValidationConfigurationError, ValidationPolicy,
+            VertexRemovalError, build_initial_simplex,
         };
     }
 
@@ -1826,8 +1986,8 @@ pub mod prelude {
     /// ];
     /// let mut dt = DelaunayTriangulationBuilder::new(&vertices)
     ///     .topology_guarantee(TopologyGuarantee::PLManifold)
-    ///     .build()?
-    ///     .into_triangulation();
+    ///     .build_triangulation()?;
+    /// # assert_eq!(dt.number_of_simplices(), 1);
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
     ///     return Ok(());
     /// };
@@ -1865,16 +2025,12 @@ pub mod prelude {
     ///     vertex![0.0, 1.0, 0.0]?,
     ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
-    /// let mut dt = DelaunayTriangulationBuilder::new(&vertices).build()?.into_triangulation();
+    /// let mut dt = DelaunayTriangulationBuilder::new(&vertices).build_triangulation()?;
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
     ///     return Ok(());
     /// };
-    /// let Ok(facet) = dt.facet_handle(simplex_key, 0) else {
-    ///     return Ok(());
-    /// };
-    /// if dt.flip_k2(facet).is_err() {
-    ///     return Ok(());
-    /// }
+    /// let facet = dt.facet_handle(simplex_key, 0)?;
+    /// let _info = dt.flip_k2(facet)?;
     /// # Ok(())
     /// # }
     /// ```
@@ -2040,18 +2196,18 @@ pub mod prelude {
     /// ```
     pub mod validation {
         pub use crate::tds::{TdsInvariantKind, TdsInvariantViolation, TdsValidationReport};
-        pub use crate::topology::manifold::ManifoldError;
-        pub use crate::triangulation::validation::TriangulationValidationErrorKind;
+        pub use crate::topology::manifold::{ManifoldError, RidgeStarError};
         pub use crate::validation::{DelaunayValidationErrorKind, ValidationCadence};
         pub use crate::validation_report::{InvariantError, InvariantKind, InvariantViolation};
         pub use crate::{
             DelaunayTriangulationRefinementError, DelaunayTriangulationValidationError,
-            DelaunayVerificationError, DelaunayVerificationErrorKind, OrientationWitness,
-            RefinementError, SphericalDelaunayValidationError, SphericalValidationLayer,
-            TopologyGuarantee, TriangulationRealizationIntersectionDetail,
-            TriangulationRealizationSimplexDetail, TriangulationRealizationSimplexPairDetail,
-            TriangulationRealizationValidationError, TriangulationRealizationValidationErrorKind,
-            TriangulationRealizationValidationReport, TriangulationValidationError,
+            DelaunayVerificationError, DelaunayVerificationErrorKind, OrientationStage,
+            OrientationWitness, RefinementError, SphericalDelaunayValidationError,
+            SphericalValidationLayer, TopologyGuarantee,
+            TriangulationRealizationIntersectionDetail, TriangulationRealizationSimplexDetail,
+            TriangulationRealizationSimplexPairDetail, TriangulationRealizationValidationError,
+            TriangulationRealizationValidationErrorKind, TriangulationRealizationValidationReport,
+            TriangulationValidationError, TriangulationValidationErrorKind,
             TriangulationValidationReport, ValidationConfigurationError, ValidationPolicy,
         };
         pub use crate::{
@@ -2071,29 +2227,8 @@ pub mod prelude {
     /// use delaunay::prelude::collections::SimplexRemovalBuffer;
     /// ```
     pub mod collections {
-        pub use crate::collections::{
-            Entry, FacetIndex, FacetSharingSimplicesBuffer, FastBuildHasher, FastHashMap,
-            FastHashSet, FastHasher, KeyBasedSimplexMap, KeyBasedVertexMap,
-            MAX_PRACTICAL_DIMENSION_SIZE, NeighborBuffer, PeriodicOffsetBuffer, SecureHashMap,
-            SecureHashSet, SimplexKeyBuffer, SimplexKeySet, SimplexNeighborsMap,
-            SimplexSecondaryMap, SimplexVertexBuffer, SimplexVertexKeyBuffer, SimplexVertexKeysMap,
-            SimplexVertexUuidBuffer, SimplexVerticesMap, SmallBuffer, Uuid, UuidToSimplexKeyMap,
-            UuidToVertexKeyMap, VertexKeyBuffer, VertexKeySet, VertexSecondaryMap,
-            VertexToSimplicesMap, VertexUuidSet, fast_hash_map_with_capacity,
-            fast_hash_set_with_capacity,
-        };
-
-        /// Expert aliases for algorithm-local scratch buffers.
-        ///
-        /// These remain public for advanced users and for APIs that expose their
-        /// exact buffer shapes, but they are separated from the common
-        /// collections prelude to avoid accidental broad imports.
-        pub mod algorithm_buffers {
-            pub use crate::collections::algorithm_buffers::{
-                CLEANUP_OPERATION_BUFFER_SIZE, CavityBoundaryBuffer, GeometricPointBuffer,
-                SimplexRemovalBuffer, ViolationBuffer,
-            };
-        }
+        #[doc(inline)]
+        pub use crate::collections::*;
     }
 
     /// Focused exports for constructing, staging, inspecting, and validating
@@ -2113,6 +2248,7 @@ pub mod prelude {
     /// assert_eq!(tds.number_of_simplices(), 0);
     /// ```
     pub mod tds {
+        #[doc(inline)]
         pub use crate::tds::*;
     }
 
@@ -2150,7 +2286,10 @@ pub mod prelude {
                 CoordinateRange, CoordinateRangeBound, CoordinateRangeError,
                 CoordinateRangeOrdering, InvalidCoordinateValue,
             },
-            kernel::{AdaptiveKernel, ExactPredicates, FastKernel, Kernel, RobustKernel},
+            kernel::{
+                AdaptiveKernel, ExactPredicates, FastKernel, Kernel, PeriodicTiePolicy,
+                RobustKernel,
+            },
             matrix::{LaError, Matrix, MatrixError},
             periodic::{ToroidalDomain, ToroidalDomainError},
             point::Point,
@@ -2170,7 +2309,7 @@ pub mod prelude {
             },
             robust_predicates::{
                 ConsistencyResult, InsphereConsistencyError, robust_insphere,
-                robust_insphere_checked, robust_orientation,
+                robust_insphere_checked, verify_insphere_consistency,
             },
             sos::{sos_insphere_sign, sos_orientation_sign},
             traits::coordinate::{
@@ -2212,17 +2351,17 @@ pub mod prelude {
     /// # }
     /// ```
     pub mod algorithms {
-        pub use crate::algorithms::{
-            ConflictError, InternalInconsistencySite, LocateError, LocateFallback,
-            LocateFallbackReason, LocateResult, LocateStats, locate, locate_with_stats,
-        };
+        #[doc(inline)]
+        pub use crate::algorithms::*;
     }
 
     /// Focused exports for telemetry, trace sampling and opt-in debug helpers.
     ///
-    /// Telemetry, collectors and trace options are always available. The violation helper is
-    /// compiled only with the `diagnostics` feature. Structured validation
-    /// reports remain in [`prelude::validation`](crate::prelude::validation).
+    /// Telemetry, collectors, [`DuplicateDetectionMetrics`] snapshots and trace
+    /// options are always available. Enable
+    /// `count-allocations` for `measure_with_result` and `diagnostics` for the
+    /// violation helper. Structured validation reports remain in
+    /// [`prelude::validation`](crate::prelude::validation).
     ///
     /// # Examples
     ///
@@ -2236,9 +2375,12 @@ pub mod prelude {
         #[cfg(feature = "diagnostics")]
         #[cfg_attr(docsrs, doc(cfg(feature = "diagnostics")))]
         pub use crate::debug_print_first_delaunay_violation;
+        #[cfg(feature = "count-allocations")]
+        #[cfg_attr(docsrs, doc(cfg(feature = "count-allocations")))]
+        pub use crate::diagnostics::measure_with_result;
         pub use crate::diagnostics::{
             BatchLocalRepairTrigger, ConstructionTelemetry, DuplicateDetectionCollector,
-            LocalRepairSample, TraceOptions,
+            DuplicateDetectionMetrics, LocalRepairSample, TraceOptions,
         };
     }
 
@@ -2282,8 +2424,8 @@ pub mod prelude {
     /// Convenience re-exports for common **read-only** workflows (topology traversal, adjacency,
     /// ridge views, simplex barycenters, convex-hull extraction, and common input types).
     ///
-    /// This is useful if you want a smaller import surface than `delaunay::prelude::*`,
-    /// while still having access to the key public APIs typically used in docs/tests/examples/benches.
+    /// This prelude mirrors [`crate::query`]. Standalone predicates such as
+    /// [`insphere`] belong to [`crate::prelude::geometry`].
     ///
     /// Includes:
     /// - Topology traversal: [`DelaunayTriangulation::facets`], [`DelaunayTriangulation::ridges`],
@@ -2319,47 +2461,8 @@ pub mod prelude {
     /// # }
     /// ```
     pub mod query {
-        // Core read-only traversal / adjacency
-        pub use crate::tds::{
-            EdgeIndex, EdgeKey, EdgeKeyError, EdgeView, FacetHandle, FacetIncidenceView,
-            FacetToSimplicesIndex, IncidenceView, SimplexKey, SimplexNeighborIndex,
-            TopologyIndexBuildError, TriangulationAdjacency, VertexKey,
-        };
-        pub use crate::{DelaunayTriangulation, Triangulation};
-
-        // Common input/output types (kept intentionally small)
-        pub use crate::geometry::Point;
-        pub use crate::geometry::kernel::{
-            AdaptiveKernel, ExactPredicates, FastKernel, Kernel, RobustKernel,
-        };
-        pub use crate::geometry::traits::coordinate::Coordinate;
-        pub use crate::query::{
-            AllFacetsIter, BoundaryFacetsIter, CavityBoundary, ConflictRegion, ConflictSimplexView,
-            DataCopy, DataDebug, DataDeserialize, DataIdentity, DataSerde, DataSerialize, DataType,
-            FacetView, OneSidedFacetsIter, QueryError, RidgeCandidate, RidgeCandidateError,
-            RidgeHandle, RidgeLinkView, RidgeQuery, RidgeView, Simplex, SimplexBarycenterError,
-            SimplexDataFillError, SimplexFacetsIter, Vertex,
-        };
-
-        // Read-only predicates (useful in benchmarks / lightweight geometry checks)
-        pub use crate::geometry::{insphere, insphere_distance, insphere_lifted};
-
-        // Read-only algorithms
-        pub use crate::assert_jaccard_gte;
-        pub use crate::geometry::algorithms::convex_hull::{
-            ConvexHull, ConvexHullConstructionError, ConvexHullFacetView,
-            ConvexHullInsufficientDataReason, ConvexHullQueryError, ConvexHullVertex,
-        };
-        pub use crate::query::{
-            JaccardComputationError, extract_edge_set, extract_facet_identifier_set,
-            extract_hull_facet_set, extract_vertex_coordinate_set, format_jaccard_report,
-            jaccard_distance, jaccard_index,
-        };
-
-        // Allocation instrumentation is available only when explicitly enabled.
-        #[cfg(feature = "count-allocations")]
-        #[cfg_attr(docsrs, doc(cfg(feature = "count-allocations")))]
-        pub use crate::query::measure_with_result;
+        #[doc(inline)]
+        pub use crate::query::*;
     }
 
     /// Focused exports for generating fixture data in doctests, integration tests,
@@ -2409,9 +2512,8 @@ pub mod prelude {
 
     /// Focused exports for Hilbert ordering and quantization utilities.
     ///
-    /// These helpers are useful in doctests, integration tests, examples, and
-    /// benchmarks that need deterministic space-filling-curve ordering without
-    /// importing the broader triangulation or geometry preludes.
+    /// For repeated operations, parse bounds once with [`CoordinateRange::try_new`]
+    /// and pass the range to the `*_in_range` helpers.
     ///
     /// # Examples
     ///
@@ -2428,13 +2530,13 @@ pub mod prelude {
     pub mod ordering {
         pub use crate::core::util::{
             HilbertBitDepth, HilbertError, HilbertQuantizedBatch, HilbertQuantizedVec,
-            MAX_HILBERT_BITS, hilbert_index_in_range, hilbert_indices_for_quantized_batch,
-            hilbert_indices_prequantized, hilbert_quantize_batch_in_range,
-            hilbert_quantize_in_range, hilbert_sort_by_stable_in_range,
-            hilbert_sort_by_unstable_in_range, hilbert_sorted_indices_in_range, try_hilbert_index,
-            try_hilbert_quantize, try_hilbert_sort_by_stable, try_hilbert_sort_by_unstable,
-            try_hilbert_sorted_indices,
+            MAX_HILBERT_BITS, hilbert_index_in_range, hilbert_indices_prequantized,
+            hilbert_quantize_batch_in_range, hilbert_quantize_in_range,
+            hilbert_sort_by_stable_in_range, hilbert_sort_by_unstable_in_range,
+            hilbert_sorted_indices_in_range, try_hilbert_index, try_hilbert_quantize,
+            try_hilbert_sort_by_stable, try_hilbert_sort_by_unstable, try_hilbert_sorted_indices,
         };
+        pub use crate::geometry::coordinate_range::{CoordinateRange, CoordinateRangeError};
     }
 
     /// Topology validation & analysis utilities.
@@ -2447,15 +2549,21 @@ pub mod prelude {
             };
         }
 
-        /// Topology validation utilities.
+        /// Euler characteristics, link checks and topology classification.
+        ///
+        /// The `euler` module supports qualified calls. Whole-stack validation
+        /// lives in [`crate::prelude::validation`].
         pub mod validation {
             pub use crate::topology::TopologyGuarantee;
-            pub use crate::topology::characteristics::{euler, validation};
-            pub use crate::topology::characteristics::{euler::*, validation::*};
+            pub use crate::topology::characteristics::{
+                FVector, TopologyCheckResult, TopologyClassification, classify_triangulation,
+                count_boundary_simplices, count_simplices, euler, euler_characteristic,
+                expected_chi_for, validate_triangulation_euler,
+            };
             pub use crate::topology::manifold::{
-                BoundaryFacetClassification, ManifoldError, classify_boundary_facet,
-                validate_closed_boundary, validate_ridge_links, validate_ridge_links_for_simplices,
-                validate_vertex_links,
+                BoundaryFacetClassification, ManifoldError, RidgeStarError,
+                classify_boundary_facet, validate_closed_boundary, validate_ridge_links,
+                validate_ridge_links_for_simplices, validate_vertex_links,
             };
             pub use crate::topology::ridge::{
                 RidgeCandidate, RidgeCandidateError, RidgeLinkView, RidgeQuery, RidgeView,
@@ -2466,9 +2574,12 @@ pub mod prelude {
             };
         }
 
-        /// Topological space models and traits.
+        /// Topological space models, lifted identities and coordinate backends.
         pub mod spaces {
-            pub use crate::topology::spaces::*;
+            pub use crate::topology::spaces::{
+                EuclideanSpace, LiftedLinkEdge, LiftedVertexId, SphericalMetric, SphericalPoint,
+                SphericalPointError, ToroidalSpace,
+            };
             pub use crate::topology::traits::{
                 GlobalTopology, GlobalTopologyModelError, TopologicalSpace, TopologyError,
                 TopologyKind, ToroidalConstructionMode, ToroidalDomain, ToroidalDomainError,
@@ -2483,10 +2594,26 @@ pub mod prelude {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{self, Write};
-    use std::sync::{Arc, Mutex};
-    use tracing_subscriber::prelude::*;
+    pub(crate) mod repair_fixtures;
+    mod tracing_support;
 
+    use tracing::Level;
+    use tracing::subscriber::with_default;
+    use tracing_subscriber::filter::Targets;
+    use tracing_subscriber::prelude::*;
+    use tracing_subscriber::{Layer, Registry, fmt as tracing_fmt, registry};
+
+    use std::process::Command;
+    use std::sync::{Arc, Mutex};
+    use std::{
+        assert_matches, env,
+        io::{self, Write, sink},
+        thread,
+    };
+    pub(crate) use tracing_support::test_tracing;
+
+    use crate::core::test_support::standard_simplex_vertices;
+    use crate::geometry::kernel::{AdaptiveKernel, ExactPredicates};
     use crate::geometry::matrix::LaError;
     use crate::{
         DelaunayTriangulation, PlManifoldRepairConfig, PlManifoldRepairError,
@@ -2512,12 +2639,23 @@ mod tests {
         triangulation::Triangulation,
         vertex,
     };
-    use std::assert_matches;
 
     #[cfg(feature = "count-allocations")]
     use allocation_counter::measure;
+
     #[cfg(feature = "count-allocations")]
     use std::hint::black_box;
+
+    /// Builds a fresh standard simplex, with the origin followed by the basis vertices.
+    pub(crate) fn standard_delaunay_simplex<const D: usize>()
+    -> DelaunayTriangulation<AdaptiveKernel<f64>, (), (), D>
+    where
+        AdaptiveKernel<f64>: ExactPredicates<D>,
+    {
+        DelaunayTriangulation::builder(&standard_simplex_vertices())
+            .build()
+            .expect("standard simplex build should succeed")
+    }
 
     #[derive(Clone, Default)]
     struct Log(Arc<Mutex<Vec<u8>>>);
@@ -2533,56 +2671,72 @@ mod tests {
     }
 
     /// Capture only the requested target for synchronous diagnostic assertions.
-    pub fn capture_trace<R>(
+    pub(crate) fn capture_trace<R>(
         target: &'static str,
-        level: tracing::Level,
+        level: Level,
         operation: impl FnOnce() -> R,
     ) -> (R, String) {
-        let filter = tracing_subscriber::filter::Targets::new().with_target(target, level);
+        let filter = Targets::new().with_target(target, level);
         capture_filtered_trace(filter, operation)
     }
 
     /// Exercise the subscriber's real metadata filter, including event kind and fields.
-    pub fn capture_filtered_trace<R>(
-        filter: impl tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync + 'static,
+    pub(crate) fn capture_filtered_trace<R>(
+        filter: impl Layer<Registry> + Send + Sync + 'static,
         operation: impl FnOnce() -> R,
     ) -> (R, String) {
         let log = Log::default();
         let writer = log.clone();
-        let subscriber = tracing_subscriber::registry().with(filter).with(
-            tracing_subscriber::fmt::layer()
+        let subscriber = registry().with(filter).with(
+            tracing_fmt::layer()
                 .without_time()
                 .with_ansi(false)
                 .with_writer(move || writer.clone()),
         );
-        let result = tracing::subscriber::with_default(subscriber, operation);
+        let result = with_default(subscriber, operation);
         let output = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
         (result, output)
     }
 
+    /// Dropping the test writer must restore the subscriber that was active before capture.
+    #[test]
+    fn test_writer_restores_the_callers_subscriber() {
+        let ((), log) = capture_trace("delaunay::test_scope", Level::INFO, || {
+            tracing::info!(target: "delaunay::test_scope", "before test writer");
+            {
+                let _tracing = test_tracing("warn");
+                tracing::info!(target: "delaunay::test_scope", "inside test writer");
+            }
+            tracing::info!(target: "delaunay::test_scope", "after test writer");
+        });
+        assert!(log.contains("before test writer"), "{log}");
+        assert!(!log.contains("inside test writer"), "{log}");
+        assert!(log.contains("after test writer"), "{log}");
+    }
+
     /// Compare unobserved and fully traced execution with the same switch.
-    pub fn check_retired_switch(name: &str, check: impl Fn()) {
+    pub(crate) fn check_retired_switch(name: &str, check: impl Fn()) {
         with_retired_switch(name, || {
             check();
-            let subscriber = tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::TRACE)
-                .with_writer(std::io::sink)
+            let subscriber = tracing_fmt()
+                .with_max_level(Level::TRACE)
+                .with_writer(sink)
                 .finish();
-            tracing::subscriber::with_default(subscriber, check);
+            with_default(subscriber, check);
         });
     }
 
     /// Exercise the retired switch in isolation, including first-use caches.
     /// No process environment is mutated in the parallel test runner.
-    pub fn with_retired_switch(name: &str, check: impl FnOnce()) {
+    pub(crate) fn with_retired_switch(name: &str, check: impl FnOnce()) {
         const CHILD: &str = "DELAUNAY_TEST_SWITCH_CHILD";
-        if std::env::var(CHILD).as_deref() == Ok(name) {
+        if env::var(CHILD).as_deref() == Ok(name) {
             check();
             return;
         }
-        let thread = std::thread::current();
+        let thread = thread::current();
         let test = thread.name().expect("named unit test");
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = Command::new(env::current_exe().unwrap())
             .args(["--exact", test, "--nocapture"])
             .env(CHILD, name)
             .env(name, "1")
@@ -2772,11 +2926,8 @@ mod tests {
         let fast_orientation = fast_kernel.orientation(&triangle).unwrap();
         assert_ne!(fast_orientation, 0, "Triangle should be non-degenerate");
 
-        let robust_orientation = robust_kernel.orientation(&triangle).unwrap();
-        assert_eq!(
-            fast_orientation, robust_orientation,
-            "Both kernels should agree"
-        );
+        let robust_sign = robust_kernel.orientation(&triangle).unwrap();
+        assert_eq!(fast_orientation, robust_sign, "Both kernels should agree");
 
         // Test collinear detection
         let collinear = [

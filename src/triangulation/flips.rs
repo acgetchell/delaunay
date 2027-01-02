@@ -69,30 +69,19 @@ where
 
     if let Err(error) = transaction
         .triangulation_mut()
-        .normalize_and_promote_positive_orientation()
+        .normalize_and_promote_orientation()
     {
         transaction.rollback();
         return Err(FlipError::PostconditionRepair {
             source: Box::new(error),
         });
     }
-    if info.new_simplices.is_empty() {
-        if let Err(source) = transaction.triangulation_mut().validate() {
-            transaction.rollback();
-            return Err(FlipError::InvariantValidation {
-                source: Box::new(source),
-            });
-        }
-        if let Err(source) = transaction.triangulation_mut().is_valid_realization() {
-            transaction.rollback();
-            return Err(FlipError::RealizationValidation {
-                source: Box::new(source),
-            });
-        }
+    let run_global_audit = if info.new_simplices.is_empty() {
+        true
     } else {
         if let Err(source) = transaction
             .triangulation_mut()
-            .validate_mandatory_mutation_postconditions_for_simplices(&info.new_simplices)
+            .validate_local_mutation_postconditions(&info.new_simplices)
         {
             transaction.rollback();
             return Err(FlipError::InvariantValidation {
@@ -108,24 +97,23 @@ where
                 source: Box::new(source),
             });
         }
-
-        let run_global_audit = transaction
+        transaction
             .triangulation_mut()
             .validation_policy()
-            .should_validate(SuspicionFlags::default());
-        if run_global_audit {
-            if let Err(source) = transaction.triangulation_mut().validate() {
-                transaction.rollback();
-                return Err(FlipError::InvariantValidation {
-                    source: Box::new(source),
-                });
-            }
-            if let Err(source) = transaction.triangulation_mut().is_valid_realization() {
-                transaction.rollback();
-                return Err(FlipError::RealizationValidation {
-                    source: Box::new(source),
-                });
-            }
+            .should_validate(SuspicionFlags::default())
+    };
+    if run_global_audit {
+        if let Err(source) = transaction.triangulation_mut().validate() {
+            transaction.rollback();
+            return Err(FlipError::InvariantValidation {
+                source: Box::new(source),
+            });
+        }
+        if let Err(source) = transaction.triangulation_mut().is_valid_realization() {
+            transaction.rollback();
+            return Err(FlipError::RealizationValidation {
+                source: Box::new(source),
+            });
         }
     }
 
@@ -158,31 +146,31 @@ pub(crate) fn validate_flip_topology<K, U, V, const D: usize>(
 /// [`PachnerProposal::attempt_on`](crate::pachner::PachnerProposal::attempt_on)
 /// as the mutating terminal step.
 ///
-/// # Example
+/// # Examples
 ///
 /// ```rust
 /// use delaunay::prelude::construction::{
-///     DelaunayResult, DelaunayTriangulationBuilder, TopologyGuarantee,
+///     DelaunayResult, DelaunayTriangulationBuilder, TopologyGuarantee, vertex,
 /// };
 /// use delaunay::flips::BistellarFlips;
 ///
 /// # fn main() -> DelaunayResult<()> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
 /// let mut dt = DelaunayTriangulationBuilder::new(&vertices)
 ///     .topology_guarantee(TopologyGuarantee::PLManifold)
-///     .build()?
-///     .into_triangulation();
+///     .build_triangulation()?;
+/// # assert_eq!(dt.number_of_simplices(), 1);
 /// let Some((simplex_key, _)) = dt.simplices().next() else {
 ///     return Ok(());
 /// };
 ///
 /// // Split a simplex by inserting a vertex (k=1 move).
-/// let _info = dt.flip_k1_insert(simplex_key, delaunay::vertex![0.1, 0.1, 0.1]?)?;
+/// let _info = dt.flip_k1_insert(simplex_key, vertex![0.1, 0.1, 0.1]?)?;
 /// # Ok(())
 /// # }
 /// ```
@@ -221,8 +209,7 @@ pub trait BistellarFlips<const D: usize> {
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// # let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
-    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
-    /// let tri = dt.as_triangulation();
+    /// let tri = DelaunayTriangulationBuilder::new(&vertices).build_triangulation()?;
     /// assert_eq!(
     ///     tri.flip_topology_context(),
     ///     Some((tri.topology_guarantee(), tri.global_topology()))
@@ -247,31 +234,31 @@ pub trait BistellarFlips<const D: usize> {
     /// the point is not strictly inside the selected simplex's active realization
     /// chart, or the flip would create invalid topology.
     ///
-    /// # Example
+    /// # Examples
     ///
     /// ```rust
     /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder, TopologyGuarantee,
+    ///     DelaunayResult, DelaunayTriangulationBuilder, TopologyGuarantee, vertex,
     /// };
     /// use delaunay::flips::BistellarFlips;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let mut dt = DelaunayTriangulationBuilder::new(&vertices)
     ///     .topology_guarantee(TopologyGuarantee::PLManifold)
-    ///     .build()?
-    ///     .into_triangulation();
+    ///     .build_triangulation()?;
+    /// # assert_eq!(dt.number_of_simplices(), 1);
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
     ///     return Ok(());
     /// };
     ///
     /// // Insert a vertex into the simplex
-    /// let info = dt.flip_k1_insert(simplex_key, delaunay::vertex![0.25, 0.25, 0.25]?)?;
+    /// let info = dt.flip_k1_insert(simplex_key, vertex![0.25, 0.25, 0.25]?)?;
     /// assert!(!info.new_simplices.is_empty());
     /// # Ok(())
     /// # }
@@ -311,24 +298,24 @@ pub trait BistellarFlips<const D: usize> {
     /// ```rust
     /// use delaunay::flips::{BistellarFlips, FlipDirection};
     /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder, TopologyGuarantee,
+    ///     DelaunayResult, DelaunayTriangulationBuilder, TopologyGuarantee, vertex,
     /// };
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices)
     ///     .topology_guarantee(TopologyGuarantee::PLManifold)
-    ///     .build()?
-    ///     .into_triangulation();
+    ///     .build_triangulation()?;
+    /// # assert_eq!(dt.number_of_simplices(), 1);
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
     ///     return Ok(());
     /// };
-    /// let vertex = delaunay::vertex![0.25, 0.25, 0.25]?;
+    /// let vertex = vertex![0.25, 0.25, 0.25]?;
     ///
     /// let feasibility = dt.can_flip_k1_insert(simplex_key, &vertex)?;
     /// assert_eq!((feasibility.kind.k(), feasibility.kind.d()), (1, 3));
@@ -350,29 +337,29 @@ pub trait BistellarFlips<const D: usize> {
     /// Returns [`FlipError`] if the vertex star is not collapsible or the flip
     /// would create invalid topology.
     ///
-    /// # Example
+    /// # Examples
     ///
     /// ```rust
     /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder, TopologyGuarantee,
+    ///     DelaunayResult, DelaunayTriangulationBuilder, TopologyGuarantee, vertex,
     /// };
     /// use delaunay::flips::BistellarFlips;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let mut dt = DelaunayTriangulationBuilder::new(&vertices)
     ///     .topology_guarantee(TopologyGuarantee::PLManifold)
-    ///     .build()?
-    ///     .into_triangulation();
+    ///     .build_triangulation()?;
+    /// # assert_eq!(dt.number_of_simplices(), 1);
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
     ///     return Ok(());
     /// };
-    /// let inserted = dt.flip_k1_insert(simplex_key, delaunay::vertex![0.25, 0.25, 0.25]?)?;
+    /// let inserted = dt.flip_k1_insert(simplex_key, vertex![0.25, 0.25, 0.25]?)?;
     /// let inserted_vertex = inserted.inserted_face_vertices[0];
     ///
     /// // Remove the inserted vertex
@@ -398,29 +385,28 @@ pub trait BistellarFlips<const D: usize> {
     /// ```rust
     /// use delaunay::flips::{BistellarFlips, FlipDirection};
     /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder, TopologyGuarantee,
+    ///     DelaunayResult, DelaunayTriangulationBuilder, TopologyGuarantee, vertex,
     /// };
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let mut dt = DelaunayTriangulationBuilder::new(&vertices)
     ///     .topology_guarantee(TopologyGuarantee::PLManifold)
-    ///     .build()?
-    ///     .into_triangulation();
+    ///     .build_triangulation()?;
+    /// # assert_eq!(dt.number_of_simplices(), 1);
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
     ///     return Ok(());
     /// };
-    /// let inserted = dt.flip_k1_insert(simplex_key, delaunay::vertex![0.25, 0.25, 0.25]?)?;
-    /// let [inserted_vertex] = inserted.inserted_face_vertices.as_slice() else {
-    ///     return Ok(());
-    /// };
+    /// let inserted = dt.flip_k1_insert(simplex_key, vertex![0.25, 0.25, 0.25]?)?;
+    /// assert_eq!(inserted.inserted_face_vertices.len(), 1);
+    /// let inserted_vertex = inserted.inserted_face_vertices[0];
     ///
-    /// let feasibility = dt.can_flip_k1_remove(*inserted_vertex)?;
+    /// let feasibility = dt.can_flip_k1_remove(inserted_vertex)?;
     /// assert_eq!((feasibility.kind.k(), feasibility.kind.d()), (4, 3));
     /// assert_eq!(feasibility.direction, FlipDirection::Inverse);
     /// # Ok(())
@@ -435,42 +421,43 @@ pub trait BistellarFlips<const D: usize> {
     /// Returns [`FlipError`] if the facet is invalid, the flip would be degenerate,
     /// or the resulting topology would be non-manifold.
     ///
-    /// # Example
+    /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
     /// use delaunay::flips::BistellarFlips;
+    /// use delaunay::prelude::construction::{
+    ///     DelaunayResult, DelaunayTriangulationBuilder, DelaunayTriangulationConstructionError,
+    ///     vertex,
+    /// };
+    /// use delaunay::prelude::triangulation::FacetIncidenceView;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
-    ///     delaunay::vertex![0.5, 0.5, 0.3]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.5, 0.5, 0.3]?,
     /// ];
-    /// let mut dt = DelaunayTriangulationBuilder::new(&vertices)
-    ///     .build()?
-    ///     .into_triangulation();
+    /// // Start with two tetrahedra sharing [1, 2, 3]. The flip creates edge [0, 4].
+    /// let simplices = [vec![0, 1, 2, 3], vec![1, 2, 3, 4]];
+    /// let mut dt =
+    ///     DelaunayTriangulationBuilder::try_from_vertices_and_simplices(&vertices, &simplices)
+    ///         .map_err(DelaunayTriangulationConstructionError::from)?
+    ///         .build_triangulation()?;
+    /// assert_eq!(dt.number_of_simplices(), 2);
     ///
-    /// // Find an interior facet and attempt a k=2 flip. k=2 flips require
-    /// // specific geometric conditions, so this may still fail.
-    /// let mut interior_facet = None;
-    /// for facet in dt.facets() {
-    ///     let facet = facet?;
-    ///     if facet
-    ///         .simplex()
-    ///         .neighbor_key(usize::from(facet.facet_index()))
-    ///         .flatten()
-    ///         .is_some()
-    ///     {
-    ///         interior_facet = Some(facet.handle());
-    ///         break;
-    ///     }
+    /// // Copy the facet handle before mutating the triangulation.
+    /// let interior = dt
+    ///     .facet_incidence_index()?
+    ///     .iter()
+    ///     .find_map(FacetIncidenceView::two_sided_handles);
+    /// if let Some([facet, _]) = interior {
+    ///     let info = dt.flip_k2(facet)?;
+    ///     assert_eq!(info.new_simplices.len(), 3);
     /// }
-    /// if let Some(facet) = interior_facet {
-    ///     let _ = dt.flip_k2(facet);
-    /// }
+    /// assert_eq!(dt.number_of_simplices(), 3);
+    /// std::assert_matches!(dt.validate_realization(), Ok(()));
     /// # Ok(())
     /// # }
     /// ```
@@ -491,16 +478,17 @@ pub trait BistellarFlips<const D: usize> {
     /// ```rust
     /// use delaunay::flips::BistellarFlips;
     /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder,
-    ///     DelaunayTriangulationConstructionError,
+    ///     DelaunayResult, DelaunayTriangulationBuilder, DelaunayTriangulationConstructionError,
+    ///     vertex,
     /// };
+    /// use delaunay::prelude::triangulation::FacetIncidenceView;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 1.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![1.0, 1.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let simplices = vec![vec![0, 1, 2], vec![0, 2, 3]];
     /// let dt = DelaunayTriangulationBuilder::try_from_vertices_and_simplices(
@@ -508,27 +496,16 @@ pub trait BistellarFlips<const D: usize> {
     ///     &simplices,
     /// )
     /// .map_err(DelaunayTriangulationConstructionError::from)?
-    /// .build()?
-    /// .into_triangulation();
+    /// .build_triangulation()?;
     ///
-    /// let mut accepted = None;
-    /// for facet in dt.facets() {
-    ///     let Ok(facet) = facet else {
-    ///         continue;
-    ///     };
-    ///     if facet
-    ///         .simplex()
-    ///         .neighbor_key(usize::from(facet.facet_index()))
-    ///         .flatten()
-    ///         .is_none()
-    ///     {
-    ///         continue;
-    ///     }
-    ///     if let Ok(feasibility) = dt.can_flip_k2(facet.handle()) {
-    ///         accepted = Some(feasibility);
-    ///         break;
-    ///     }
-    /// }
+    /// let interior = dt
+    ///     .facet_incidence_index()?
+    ///     .iter()
+    ///     .find_map(FacetIncidenceView::two_sided_handles);
+    /// let accepted = match interior {
+    ///     Some([facet, _]) => Some(dt.can_flip_k2(facet)?),
+    ///     None => None,
+    /// };
     ///
     /// assert_eq!(
     ///     accepted.map(|feasibility| (feasibility.kind.k(), feasibility.kind.d())),
@@ -546,7 +523,7 @@ pub trait BistellarFlips<const D: usize> {
     /// Returns [`FlipError`] if the ridge is invalid, the flip would be degenerate,
     /// or the resulting topology would be non-manifold.
     ///
-    /// # Example
+    /// # Examples
     ///
     /// A boundary ridge of a single tetrahedron has insufficient incidence for
     /// a k=3 flip. This rejected attempt leaves the triangulation unchanged.
@@ -564,8 +541,7 @@ pub trait BistellarFlips<const D: usize> {
     ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let mut dt = DelaunayTriangulationBuilder::new(&vertices)
-    ///     .build()?
-    ///     .into_triangulation();
+    ///     .build_triangulation()?;
     ///
     /// // Copy keys so no borrowed traversal remains live during mutation.
     /// let simplex_keys: Vec<_> = dt.simplices().map(|(key, _)| key).collect();
@@ -597,26 +573,24 @@ pub trait BistellarFlips<const D: usize> {
     /// ```rust
     /// use delaunay::flips::{BistellarFlips, FlipError};
     /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder, TopologyGuarantee,
+    ///     DelaunayResult, DelaunayTriangulationBuilder, TopologyGuarantee, vertex,
     /// };
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices)
     ///     .topology_guarantee(TopologyGuarantee::PLManifold)
-    ///     .build()?
-    ///     .into_triangulation();
+    ///     .build_triangulation()?;
+    /// # assert_eq!(dt.number_of_simplices(), 1);
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
     ///     return Ok(());
     /// };
-    /// let Ok(ridge) = dt.ridge_handle(simplex_key, 0, 1) else {
-    ///     return Ok(());
-    /// };
+    /// let ridge = dt.ridge_handle(simplex_key, 0, 1)?;
     ///
     /// let result = dt.can_flip_k3(ridge);
     /// std::assert_matches!(result, Err(FlipError::InvalidRidgeMultiplicity { .. }));
@@ -633,6 +607,30 @@ pub trait BistellarFlips<const D: usize> {
     ///
     /// Returns [`FlipError`] if the edge star is invalid or the inverse flip
     /// would create invalid topology.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::flips::{BistellarFlips, FlipError};
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, TopologyGuarantee, vertex};
+    ///
+    /// let vertices = [
+    ///     vertex![0.0, 0.0, 0.0]?, vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?, vertex![0.0, 0.0, 1.0]?,
+    /// ];
+    /// let mut tri = DelaunayTriangulationBuilder::new(&vertices)
+    ///     .topology_guarantee(TopologyGuarantee::PLManifold)
+    ///     .build_triangulation()?;
+    /// // A boundary edge of a single tetrahedron has too few incident tetrahedra.
+    /// let edges: Vec<_> = tri.edges().collect();
+    /// assert_eq!(edges.len(), 6);
+    /// for edge in edges {
+    ///     let result = tri.flip_k2_inverse_from_edge(edge);
+    ///     std::assert_matches!(result, Err(FlipError::InvalidEdgeMultiplicity { .. }));
+    /// }
+    /// assert_eq!(tri.number_of_simplices(), 1);
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     fn flip_k2_inverse_from_edge(&mut self, edge: EdgeKey<D>) -> Result<FlipInfo<D>, FlipError>;
 
     /// Validate an inverse k=2 edge-star flip without mutating topology.
@@ -650,26 +648,24 @@ pub trait BistellarFlips<const D: usize> {
     /// ```rust
     /// use delaunay::flips::{BistellarFlips, FlipError};
     /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder, TopologyGuarantee,
+    ///     DelaunayResult, DelaunayTriangulationBuilder, TopologyGuarantee, vertex,
     /// };
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices)
     ///     .topology_guarantee(TopologyGuarantee::PLManifold)
-    ///     .build()?
-    ///     .into_triangulation();
-    /// let Some(edge) = dt.edges().next() else {
-    ///     return Ok(());
-    /// };
-    ///
-    /// let result = dt.can_flip_k2_inverse_from_edge(edge);
-    /// std::assert_matches!(result, Err(FlipError::InvalidEdgeMultiplicity { .. }));
+    ///     .build_triangulation()?;
+    /// assert_eq!(dt.edges().count(), 6);
+    /// for edge in dt.edges() {
+    ///     let result = dt.can_flip_k2_inverse_from_edge(edge);
+    ///     std::assert_matches!(result, Err(FlipError::InvalidEdgeMultiplicity { .. }));
+    /// }
     /// # Ok(())
     /// # }
     /// ```
@@ -686,6 +682,44 @@ pub trait BistellarFlips<const D: usize> {
     ///
     /// Returns [`FlipError`] if the triangle star is invalid or the inverse flip
     /// would create invalid topology.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::flips::{BistellarFlips, FlipError, TriangleHandle, TriangleHandleError};
+    /// use delaunay::prelude::construction::{
+    ///     DelaunayTriangulationBuilder, DelaunayTriangulationConstructionError, TopologyGuarantee, vertex,
+    /// };
+    /// use delaunay::prelude::geometry::CoordinateConversionError;
+    ///
+    /// # #[derive(Debug, thiserror::Error)]
+    /// # enum ExampleError {
+    /// #     #[error(transparent)]
+    /// #     Coordinate(#[from] CoordinateConversionError),
+    /// #     #[error(transparent)]
+    /// #     Construction(#[from] DelaunayTriangulationConstructionError),
+    /// #     #[error(transparent)]
+    /// #     Triangle(#[from] TriangleHandleError),
+    /// # }
+    /// # fn main() -> Result<(), ExampleError> {
+    /// let vertices = [
+    ///     vertex![0.0, 0.0, 0.0, 0.0]?, vertex![1.0, 0.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0, 0.0]?, vertex![0.0, 0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 0.0, 1.0]?,
+    /// ];
+    /// let mut tri = DelaunayTriangulationBuilder::new(&vertices)
+    ///     .topology_guarantee(TopologyGuarantee::PLManifold)
+    ///     .build_triangulation()?;
+    /// // A single 4-simplex cannot supply the entire triangle star.
+    /// let keys: Vec<_> = tri.vertices().map(|(key, _)| key).collect();
+    /// assert_eq!(keys.len(), 5);
+    /// let triangle = TriangleHandle::try_new(keys[0], keys[1], keys[2])?;
+    /// let result = tri.flip_k3_inverse_from_triangle(triangle);
+    /// std::assert_matches!(result, Err(FlipError::InvalidTriangleMultiplicity { .. }));
+    /// assert_eq!(tri.number_of_simplices(), 1);
+    /// # Ok(())
+    /// # }
+    /// ```
     fn flip_k3_inverse_from_triangle(
         &mut self,
         triangle: TriangleHandle,
@@ -703,33 +737,35 @@ pub trait BistellarFlips<const D: usize> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::flips::{BistellarFlips, FlipError, TriangleHandle};
+    /// use delaunay::flips::{BistellarFlips, FlipError, TriangleHandle, TriangleHandleError};
     /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder, TopologyGuarantee,
+    ///     DelaunayTriangulationBuilder, DelaunayTriangulationConstructionError, TopologyGuarantee, vertex,
     /// };
+    /// use delaunay::prelude::geometry::CoordinateConversionError;
     ///
-    /// # fn main() -> DelaunayResult<()> {
+    /// # #[derive(Debug, thiserror::Error)]
+    /// # enum ExampleError {
+    /// #     #[error(transparent)]
+    /// #     Coordinate(#[from] CoordinateConversionError),
+    /// #     #[error(transparent)]
+    /// #     Construction(#[from] DelaunayTriangulationConstructionError),
+    /// #     #[error(transparent)]
+    /// #     Triangle(#[from] TriangleHandleError),
+    /// # }
+    /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices)
     ///     .topology_guarantee(TopologyGuarantee::PLManifold)
-    ///     .build()?
-    ///     .into_triangulation();
-    /// let Some((_, simplex)) = dt.simplices().next() else {
-    ///     return Ok(());
-    /// };
-    /// let [a, b, c, ..] = simplex.vertices() else {
-    ///     return Ok(());
-    /// };
-    /// let Ok(triangle) = TriangleHandle::try_new(*a, *b, *c) else {
-    ///     return Ok(());
-    /// };
-    ///
+    ///     .build_triangulation()?;
+    /// let keys: Vec<_> = dt.vertices().map(|(key, _)| key).collect();
+    /// assert_eq!(keys.len(), 5);
+    /// let triangle = TriangleHandle::try_new(keys[0], keys[1], keys[2])?;
     /// let result = dt.can_flip_k3_inverse_from_triangle(triangle);
     /// std::assert_matches!(
     ///     result,
@@ -914,18 +950,19 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::DelaunayTriangulation;
-    use crate::core::facet::FacetError;
-    use crate::core::tds::TdsBuilder;
-    use crate::triangulation::builder::TriangulationBuilder;
-    use crate::triangulation::validation::TopologyConstructionProvenance;
-    use crate::validation_report::InvariantError;
-    use crate::vertex;
-    use std::assert_matches;
 
     use crate::core::collections::{SimplexKeyBuffer, SmallBuffer};
+    use crate::core::facet::FacetError;
+    use crate::core::tds::TdsBuilder;
     use crate::geometry::kernel::{AdaptiveKernel, FastKernel};
+    use crate::triangulation::builder::TriangulationBuilder;
+    use crate::triangulation::validation::{TopologyConstructionProvenance, ValidationPolicy};
+    use crate::validation_report::InvariantError;
+    use crate::{DelaunayTriangulation, vertex};
+
     use slotmap::KeyData;
+
+    use std::assert_matches;
 
     fn check_single_simplex_split<const D: usize>() {
         let mut vertices = vec![vertex!([0.0; D]).unwrap()];
@@ -1094,6 +1131,17 @@ mod tests {
 
     #[test]
     fn realized_flip_transaction_rolls_back_topology_validation_failure() {
+        check_flip_audit_rollback(None);
+    }
+
+    /// Global validation must catch defects beyond the modified simplices.
+    #[test]
+    fn forced_global_flip_audit_catches_an_isolated_vertex_outside_the_local_scope() {
+        check_flip_audit_rollback(Some(ValidationPolicy::Always));
+    }
+
+    /// Check that a failed topology audit restores the entire pre-flip owner.
+    fn check_flip_audit_rollback(policy: Option<ValidationPolicy>) {
         let vertices = vec![
             vertex!([0.0, 0.0]).unwrap(),
             vertex!([1.0, 0.0]).unwrap(),
@@ -1104,6 +1152,11 @@ mod tests {
             .build()
             .unwrap();
         let mut tri = dt.into_triangulation();
+        let mut new_simplices = SimplexKeyBuffer::new();
+        if let Some(policy) = policy {
+            tri.try_set_validation_policy(policy).unwrap();
+            new_simplices.push(tri.tds.simplex_keys().next().unwrap());
+        }
         tri.validate()
             .expect("pre-move topology fixture should be valid");
         tri.validate_realization()
@@ -1117,12 +1170,20 @@ mod tests {
             tri.tds
                 .insert_vertex_with_mapping(vertex!([2.0, 2.0]).unwrap())
                 .unwrap();
-            tri.topology_construction_provenance = TopologyConstructionProvenance::Unproven;
+            if new_simplices.is_empty() {
+                tri.topology_construction_provenance = TopologyConstructionProvenance::Unproven;
+            } else {
+                // The isolated vertex is outside the unchanged triangle.
+                tri.validate_local_mutation_postconditions(&new_simplices)
+                    .unwrap();
+                tri.validate_realization_for_simplices(&new_simplices)
+                    .unwrap();
+            }
             Ok(FlipInfo {
                 kind: BistellarFlipKind::try_k1(2).unwrap(),
                 direction: FlipDirection::Forward,
                 removed_simplices: SimplexKeyBuffer::default(),
-                new_simplices: SimplexKeyBuffer::default(),
+                new_simplices,
                 removed_face_vertices: SmallBuffer::default(),
                 inserted_face_vertices: SmallBuffer::default(),
             })

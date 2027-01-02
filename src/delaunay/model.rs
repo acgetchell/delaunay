@@ -19,7 +19,7 @@ use crate::triangulation::Triangulation;
 /// and quotient connectivity must continue to use the global scan unless a
 /// stronger proof is added at their assembly boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum EuclideanDelaunayReportDomain {
+pub(crate) enum EuclideanDelaunayReportDomain {
     /// Incremental construction triangulated the complete Euclidean point set,
     /// and no later mutation revoked its Levels 1–4 proof.
     CompletePointSet,
@@ -30,7 +30,7 @@ pub enum EuclideanDelaunayReportDomain {
 impl EuclideanDelaunayReportDomain {
     /// Returns whether robust local predicates can certify a global empty report.
     #[must_use]
-    pub const fn supports_local_certificate(self) -> bool {
+    pub(crate) const fn supports_local_certificate(self) -> bool {
         matches!(self, Self::CompletePointSet)
     }
 }
@@ -74,14 +74,14 @@ impl EuclideanDelaunayReportDomain {
 /// # Examples
 ///
 /// ```rust
-/// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+/// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
 ///
 /// # fn main() -> DelaunayResult<()> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 ///

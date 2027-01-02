@@ -189,34 +189,39 @@ launches JupyterLab at the repository root. Open [`notebooks/00_quickstart.ipynb
 notebook uses the opt-in `delaunay` binary as the engine, loads generic simplicial-complex
 visualization and convex-hull JSON, and writes a transparent preview under
 `target/notebooks/00_quickstart/`.
-The notebook and `just run` recipes enable the Cargo `cli` feature, which pulls in the binary and
-notebook-support dependencies; ordinary library builds do not need them.
+The Cargo `cli` feature enables the `delaunay` and `pachner-stress` binaries and their Rust
+dependencies. It is off by default. The Python notebook environment is installed separately.
 The [reviewer artifact guide][artifact-guide] and paper-claim mapping consume
 this visual-inspection workflow without duplicating its implementation.
 For validation-layer failure visuals, open
 [`notebooks/01_validation.ipynb`][validation-notebook];
 it runs `delaunay validation-demo` and renders generated validation figures for docs and papers.
-The spherical hero comes from the real `S²` prototype in
-[`notebooks/02_spherical_hero.ipynb`][spherical-notebook].
-
-For headless batch execution, use:
+The quickstart and validation notebooks can run the CLI through Cargo. The
+[`S²` hero notebook][spherical-notebook] requires a prebuilt binary. All three
+honor `DELAUNAY_BINARY` and otherwise look in Cargo's `perf` output directory.
+To build the binary and run the quickstart headlessly, use the following commands.
 
 ```bash
+cargo build --locked --profile perf --features cli --bin delaunay
 just notebook-execute
 ```
 
-Use the binary directly when you want a scriptable artifact run:
+For scriptable artifacts, `just run` selects the `delaunay` binary. You can also
+run it directly with Cargo. Both commands below work without Jupyter.
 
 ```bash
+cargo run --locked --profile perf --features cli --bin delaunay -- validation-demo
 just run generate visualization \
   --dimension 3 --vertices 1000 --distribution ball --seed 873 \
   --output target/notebooks/00_quickstart/visualization_3d.json
 ```
 
-JSON file output replaces the destination atomically after serialization and flush
-succeed, preserving an existing file on failure. Destination symlinks and
-non-regular files are rejected; symlinked parent directories are supported. JSON
-written to stdout and progress CSV output continue to stream directly.
+The `delaunay` binary writes JSON to stdout unless you specify `--output`.
+File output replaces a new or regular destination atomically after serialization
+and flush succeed. Both binaries reject destination symlinks and allow symlinked
+parent directories. Errors go to stderr. The binaries exit with 0 on success,
+2 for argument syntax errors and 1 for semantic or execution failures.
+See the [benchmark guide][benchmarks-guide] for `pachner-stress` and its live CSV output.
 
 ## ✨ Features
 

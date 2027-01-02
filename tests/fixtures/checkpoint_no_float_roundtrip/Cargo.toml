@@ -7,9 +7,14 @@ publish = false
 
 [dependencies]
 delaunay = { path = "../../.." }
-serde_json = { version = "1.0.158", default-features = true }
+# Exercise the default JSON feature set without the root crate's dev dependencies.
+serde_json = "1.0.158"
 
 [workspace]
+
+[lints.cargo]
+unknown_lints = "deny"
+unused_dependencies = "deny"
 
 # This standalone workspace does not inherit the repository's Cargo profiles.
 [profile.dev]

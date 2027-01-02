@@ -13,12 +13,13 @@
 //! cargo run --release --example data_and_serialization
 //! ```
 
-use approx::assert_abs_diff_eq;
 use delaunay::prelude::collections::{SimplexSecondaryMap, VertexSecondaryMap};
 use delaunay::prelude::construction::{
     DelaunayTriangulationBuilder, DelaunayTriangulationConstructionError, vertex,
 };
-use delaunay::prelude::delaunayize::DelaunayizeError;
+use delaunay::prelude::delaunayize::{
+    DelaunayRefinementBuilder, DelaunayizeError, RefinementError,
+};
 use delaunay::prelude::geometry::{AdaptiveKernel, CoordinateConversionError};
 use delaunay::prelude::query::{
     JaccardComputationError, extract_vertex_coordinate_set, jaccard_index,
@@ -31,14 +32,16 @@ use delaunay::prelude::triangulation::{
 use delaunay::prelude::validation::{
     DelaunayTriangulationValidationError, DelaunayValidationError,
 };
-use delaunay::{DelaunayRefinementBuilder, RefinementError};
+
+use approx::assert_abs_diff_eq;
+use serde_json::Error as JsonError;
 
 type LabeledTriangulation = Triangulation<AdaptiveKernel<f64>, i32, i32, 2>;
 
 #[derive(Debug, thiserror::Error)]
 enum DataExampleError {
     #[error(transparent)]
-    Serde(#[from] serde_json::Error),
+    Serde(#[from] JsonError),
     #[error(transparent)]
     Jaccard(#[from] JaccardComputationError),
     #[error(transparent)]

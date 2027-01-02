@@ -7,14 +7,6 @@
 
 #![forbid(unsafe_code)]
 
-use core::ops::ControlFlow;
-use std::array::from_fn;
-
-use la_stack::BigRational;
-use num_traits::ToPrimitive;
-use thiserror::Error;
-use uuid::Uuid;
-
 use crate::core::collections::{
     FastHashSet, MAX_PRACTICAL_DIMENSION_SIZE, SimplexVertexKeyBuffer, SimplexVertexUuidBuffer,
     SmallBuffer,
@@ -23,13 +15,14 @@ use crate::core::simplex::Simplex;
 use crate::core::tds::{SimplexKey, Tds, TdsError, TriangulationConstructionState, VertexKey};
 use crate::geometry::periodic::ToroidalDomain;
 use crate::geometry::point::Point;
-use crate::geometry::predicates::{Orientation, exact_lift_orientation, exact_periodic_image};
+use crate::geometry::predicates::{
+    Orientation, exact_lift_orientation, exact_periodic_image, simplex_orientation,
+};
 use crate::geometry::realization::{
     LabeledSimplexRealization, LabeledSimplexRealizationError, SimplexIntersectionFailure,
     axis_aligned_bounding_boxes_overlap, coordinate_range_for_axis, periodic_simplex_span,
     validate_lifted_intersection, validate_simplex_intersection,
 };
-use crate::geometry::robust_predicates::robust_orientation;
 use crate::geometry::traits::coordinate::{CoordinateConversionError, CoordinateValidationError};
 use crate::topology::traits::global_topology_model::{
     GlobalTopologyModel, GlobalTopologyModelError,
@@ -40,6 +33,15 @@ use crate::triangulation::validation::{
     TopologyCertificationEvidence, TriangulationValidationError,
 };
 use crate::validation_report::{InvariantError, InvariantKind};
+
+use la_stack::BigRational;
+use num_traits::ToPrimitive;
+use thiserror::Error;
+use uuid::Uuid;
+
+use core::ops::ControlFlow;
+use std::array::from_fn;
+use std::{fmt, ptr};
 
 /// Key- and UUID-based snapshot of one realized simplex.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -129,6 +131,43 @@ pub(super) enum TriangulationCertificationError {
     },
 }
 
+/// Orientation operation that encountered unsupported periodic metadata.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum OrientationStage {
+    /// Geometric orientation validation.
+    Validation,
+    /// Local geometric orientation validation.
+    LocalValidation,
+    /// Positive-orientation promotion.
+    Promotion,
+    /// Positive-orientation convergence check.
+    Convergence,
+    /// Component orientation-sign canonicalization.
+    ComponentCanonicalization,
+    /// Residual negative-orientation sampling.
+    ResidualSampling,
+    /// Insertion orientation canonicalization.
+    Insertion,
+    /// Geometric nondegeneracy check.
+    Nondegeneracy,
+}
+
+impl fmt::Display for OrientationStage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Validation => "geometric orientation validation",
+            Self::LocalValidation => "local geometric orientation validation",
+            Self::Promotion => "positive-orientation promotion",
+            Self::Convergence => "positive-orientation convergence check",
+            Self::ComponentCanonicalization => "component orientation-sign canonicalization",
+            Self::ResidualSampling => "residual negative-orientation sampling",
+            Self::Insertion => "insertion orientation canonicalization",
+            Self::Nondegeneracy => "geometric nondegeneracy check",
+        })
+    }
+}
+
 /// Errors returned by realized-geometry validation (Level 4).
 ///
 /// This error type is independent of the Delaunay empty-circumsphere predicate:
@@ -163,6 +202,38 @@ pub enum TriangulationRealizationValidationError {
         source: Box<TriangulationValidationError>,
     },
 
+    /// The active topology cannot lift this simplex's periodic offsets.
+    #[error(
+        "Simplex {simplex_uuid} (key {simplex_key:?}) has {offset_count} periodic offsets during {stage}, but {topology:?} topology does not support periodic orientation offsets (allows boundary: {allows_boundary})"
+    )]
+    UnsupportedPeriodicOffsets {
+        /// Affected simplex.
+        simplex_key: SimplexKey,
+        /// Persistent simplex identity.
+        simplex_uuid: Uuid,
+        /// Number of stored offsets.
+        offset_count: usize,
+        /// Configured topology.
+        topology: TopologyKind,
+        /// Boundary policy of the active topology model.
+        allows_boundary: bool,
+        /// Operation requiring the lifted coordinates.
+        stage: OrientationStage,
+    },
+    /// An exact vertex image is absent from a realized simplex.
+    #[error(
+        "Realized simplex {simplex_uuid} (key {simplex_key:?}) has no image of vertex {vertex_key:?} at offset {offset:?} during facet-side validation"
+    )]
+    MissingVertexImage {
+        /// Simplex being queried.
+        simplex_key: SimplexKey,
+        /// Persistent simplex identity.
+        simplex_uuid: Uuid,
+        /// Canonical vertex of the requested image.
+        vertex_key: VertexKey,
+        /// Required lattice translation, in coordinate order.
+        offset: Vec<i64>,
+    },
     /// Realized-overlap validation is not yet defined for this topology model.
     #[error(
         "realization validation is unsupported for {topology:?} topology in dimension {dimension}"
@@ -413,6 +484,10 @@ pub enum TriangulationRealizationValidationErrorKind {
     Tds,
     /// Lower-layer topology validation failed.
     Triangulation,
+    /// The active topology cannot lift this simplex's periodic offsets.
+    UnsupportedPeriodicOffsets,
+    /// An exact vertex image is absent from a realized simplex.
+    MissingVertexImage,
     /// The topology is not currently supported by realization validation.
     UnsupportedTopology,
     /// Topology-specific coordinate lifting failed.
@@ -456,6 +531,12 @@ impl From<&TriangulationRealizationValidationError>
             TriangulationRealizationValidationError::Tds { source: _ } => Self::Tds,
             TriangulationRealizationValidationError::Triangulation { source: _ } => {
                 Self::Triangulation
+            }
+            TriangulationRealizationValidationError::MissingVertexImage { .. } => {
+                Self::MissingVertexImage
+            }
+            TriangulationRealizationValidationError::UnsupportedPeriodicOffsets { .. } => {
+                Self::UnsupportedPeriodicOffsets
             }
             TriangulationRealizationValidationError::UnsupportedTopology { .. } => {
                 Self::UnsupportedTopology
@@ -672,12 +753,13 @@ impl<const D: usize> RealizedSimplex<D> {
         });
         let realization = LabeledSimplexRealization::try_new(identities, coords.iter().copied())
             .map_err(|source| {
-                labeled_simplex_error_to_realization_error(
+                map_simplex_label_error::<D>(
                     source,
                     simplex_key,
-                    simplex,
+                    simplex.uuid(),
                     &vertices,
                     &vertex_uuids,
+                    LabelFrame::Original,
                 )
             })?;
 
@@ -770,13 +852,14 @@ impl<const D: usize> RealizedSimplex<D> {
             .labels()
             .iter()
             .position(|candidate| *candidate == identity)
-            .ok_or_else(|| TdsError::VertexNotFound {
-                vertex_key: identity.key,
-                context: format!(
-                    "lifted vertex identity ({:?}, offset {:?}) in realized simplex {:?} (key {:?}) facet-side validation",
-                    identity.key, identity.offset, self.uuid, self.key,
-                ),
-            })?;
+            .ok_or_else(
+                || TriangulationRealizationValidationError::MissingVertexImage {
+                    simplex_key: self.key,
+                    simplex_uuid: self.uuid,
+                    vertex_key: identity.key,
+                    offset: identity.offset.to_vec(),
+                },
+            )?;
         self.point_at(vertex_index)
     }
 
@@ -803,16 +886,28 @@ impl<const D: usize> RealizedSimplex<D> {
     }
 }
 
+/// Identifies the coordinate frame in a failed realization diagnostic.
+#[derive(Clone, Copy)]
+enum LabelFrame {
+    Original,
+    Translated,
+}
+
 /// Converts labeled simplex construction failures into Level 4 diagnostics
 /// that preserve the owning simplex and vertex identities callers need for
 /// repair planning.
-fn labeled_simplex_error_to_realization_error<V, const D: usize>(
+fn map_simplex_label_error<const D: usize>(
     source: LabeledSimplexRealizationError,
     simplex_key: SimplexKey,
-    simplex: &Simplex<V, D>,
+    simplex_uuid: Uuid,
     vertex_keys: &SimplexVertexKeyBuffer,
     vertex_uuids: &SimplexVertexUuidBuffer,
+    frame: LabelFrame,
 ) -> TriangulationRealizationValidationError {
+    let qualifier = match frame {
+        LabelFrame::Original => "",
+        LabelFrame::Translated => "translated ",
+    };
     let (expected, actual) = match source {
         LabeledSimplexRealizationError::LabelCoordinateLengthMismatch {
             label_count,
@@ -823,14 +918,14 @@ fn labeled_simplex_error_to_realization_error<V, const D: usize>(
             first_index,
             duplicate_index,
         } => {
-            return duplicate_simplex_realization_label_error(
+            return duplicate_label_error(
                 simplex_key,
-                simplex.uuid(),
+                simplex_uuid,
                 vertex_keys,
                 vertex_uuids,
                 first_index,
                 duplicate_index,
-                "duplicate realization label during realization validation",
+                qualifier,
             );
         }
         LabeledSimplexRealizationError::NonFiniteCoordinate {
@@ -843,8 +938,7 @@ fn labeled_simplex_error_to_realization_error<V, const D: usize>(
                     expected: vertex_keys.len(),
                     actual: vertex_index.saturating_add(1),
                     context: format!(
-                        "simplex {:?} (key {simplex_key:?}) finite-coordinate diagnostic vertex index during realization validation",
-                        simplex.uuid(),
+                        "simplex {simplex_uuid:?} (key {simplex_key:?}) finite-coordinate {qualifier}diagnostic vertex index during realization validation"
                     ),
                 }
                 .into();
@@ -854,15 +948,14 @@ fn labeled_simplex_error_to_realization_error<V, const D: usize>(
                     expected: vertex_uuids.len(),
                     actual: vertex_index.saturating_add(1),
                     context: format!(
-                        "simplex {:?} (key {simplex_key:?}) finite-coordinate diagnostic vertex UUID index during realization validation",
-                        simplex.uuid(),
+                        "simplex {simplex_uuid:?} (key {simplex_key:?}) finite-coordinate {qualifier}diagnostic vertex UUID index during realization validation"
                     ),
                 }
                 .into();
             };
             return TriangulationRealizationValidationError::CoordinateValidation {
                 simplex_key,
-                simplex_uuid: simplex.uuid(),
+                simplex_uuid,
                 vertex_key,
                 vertex_uuid,
                 source: CoordinateValidationError::InvalidCoordinate {
@@ -878,28 +971,27 @@ fn labeled_simplex_error_to_realization_error<V, const D: usize>(
         expected,
         actual,
         context: format!(
-            "simplex {:?} (key {simplex_key:?}) arity during realization validation",
-            simplex.uuid(),
+            "simplex {simplex_uuid:?} (key {simplex_key:?}) arity during {qualifier}realization validation"
         ),
     }
     .into()
 }
 
 /// Preserves duplicate realization labels as structured Level 4 diagnostics.
-fn duplicate_simplex_realization_label_error(
+fn duplicate_label_error(
     simplex_key: SimplexKey,
     simplex_uuid: Uuid,
     vertex_keys: &SimplexVertexKeyBuffer,
     vertex_uuids: &SimplexVertexUuidBuffer,
     first_index: usize,
     duplicate_index: usize,
-    context: &'static str,
+    qualifier: &'static str,
 ) -> TriangulationRealizationValidationError {
     let Some(&vertex_key) = vertex_keys.get(first_index) else {
         return TdsError::DimensionMismatch {
             expected: vertex_keys.len(),
             actual: first_index.saturating_add(1),
-            context: format!("{context} for simplex {simplex_uuid} (key {simplex_key:?})"),
+            context: format!("duplicate {qualifier}realization label during realization validation for simplex {simplex_uuid} (key {simplex_key:?})"),
         }
         .into();
     };
@@ -908,7 +1000,7 @@ fn duplicate_simplex_realization_label_error(
             expected: vertex_uuids.len(),
             actual: first_index.saturating_add(1),
             context: format!(
-                "{context} vertex UUID for simplex {simplex_uuid} (key {simplex_key:?})"
+                "duplicate {qualifier}realization label during realization validation vertex UUID for simplex {simplex_uuid} (key {simplex_key:?})"
             ),
         }
         .into();
@@ -932,80 +1024,18 @@ fn duplicate_simplex_realization_label_error(
 
 /// Converts translated realized-simplex construction failures into the same
 /// key- and UUID-rich public diagnostics as the primary realization path.
-fn labeled_simplex_error_to_realized_simplex_error<const D: usize>(
+fn map_translated_label_error<const D: usize>(
     source: LabeledSimplexRealizationError,
     simplex: &RealizedSimplex<D>,
 ) -> TriangulationRealizationValidationError {
-    let (expected, actual) = match source {
-        LabeledSimplexRealizationError::LabelCoordinateLengthMismatch {
-            label_count,
-            coordinate_count,
-        } => (label_count, coordinate_count),
-        LabeledSimplexRealizationError::InvalidArity { expected, actual } => (expected, actual),
-        LabeledSimplexRealizationError::DuplicateLabel {
-            first_index,
-            duplicate_index,
-        } => {
-            return duplicate_simplex_realization_label_error(
-                simplex.key,
-                simplex.uuid,
-                &simplex.vertex_keys,
-                &simplex.vertex_uuids,
-                first_index,
-                duplicate_index,
-                "duplicate translated realization label during realization validation",
-            );
-        }
-        LabeledSimplexRealizationError::NonFiniteCoordinate {
-            vertex_index,
-            coordinate_index,
-            coordinate_value,
-        } => {
-            let Some(&vertex_key) = simplex.vertex_keys.get(vertex_index) else {
-                return TdsError::DimensionMismatch {
-                    expected: simplex.vertex_keys.len(),
-                    actual: vertex_index.saturating_add(1),
-                    context: format!(
-                        "simplex {:?} (key {:?}) finite-coordinate translated diagnostic vertex index during realization validation",
-                        simplex.uuid, simplex.key,
-                    ),
-                }
-                .into();
-            };
-            let Some(&vertex_uuid) = simplex.vertex_uuids.get(vertex_index) else {
-                return TdsError::DimensionMismatch {
-                    expected: simplex.vertex_uuids.len(),
-                    actual: vertex_index.saturating_add(1),
-                    context: format!(
-                        "simplex {:?} (key {:?}) finite-coordinate translated diagnostic vertex UUID index during realization validation",
-                        simplex.uuid, simplex.key,
-                    ),
-                }
-                .into();
-            };
-            return TriangulationRealizationValidationError::CoordinateValidation {
-                simplex_key: simplex.key,
-                simplex_uuid: simplex.uuid,
-                vertex_key,
-                vertex_uuid,
-                source: CoordinateValidationError::InvalidCoordinate {
-                    coordinate_index,
-                    coordinate_value,
-                    dimension: D,
-                },
-            };
-        }
-    };
-
-    TdsError::DimensionMismatch {
-        expected,
-        actual,
-        context: format!(
-            "simplex {:?} (key {:?}) arity during translated realization validation",
-            simplex.uuid, simplex.key,
-        ),
-    }
-    .into()
+    map_simplex_label_error::<D>(
+        source,
+        simplex.key,
+        simplex.uuid,
+        &simplex.vertex_keys,
+        &simplex.vertex_uuids,
+        LabelFrame::Translated,
+    )
 }
 
 impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
@@ -1548,7 +1578,7 @@ fn orientation_against_shared_facet<const D: usize>(
     }
     points.push(simplex.point_for_identity(opposite)?);
 
-    robust_orientation(&points).map_err(|source| {
+    simplex_orientation(&points).map_err(|source| {
         TriangulationRealizationValidationError::PredicateFailed {
             simplex_key: simplex.key,
             simplex_uuid: simplex.uuid,
@@ -1603,7 +1633,7 @@ fn validate_periodic_translates<const D: usize>(
     shift: &mut [i32; D],
 ) -> Result<(), TriangulationRealizationValidationError> {
     if axis == D {
-        if std::ptr::eq(first, second) && *shift == [0; D] {
+        if ptr::eq(first, second) && *shift == [0; D] {
             return Ok(());
         }
         let translated = match translated_simplex(second, domain, shift) {
@@ -1651,7 +1681,7 @@ fn validate_exact_translate<const D: usize>(
         .iter()
         .map(|label| label.translated(shift));
     let chart = LabeledSimplexRealization::try_new(labels, canonical.iter().copied())
-        .map_err(|source| labeled_simplex_error_to_realized_simplex_error(source, second))?;
+        .map_err(|source| map_translated_label_error(source, second))?;
     let points: Vec<_> = canonical
         .iter()
         .zip(chart.labels())
@@ -1756,7 +1786,7 @@ fn translated_simplex<const D: usize>(
         })
     });
     let realization = LabeledSimplexRealization::try_new(labels.iter().copied(), coordinates)
-        .map_err(|source| labeled_simplex_error_to_realized_simplex_error(source, simplex))?;
+        .map_err(|source| map_translated_label_error(source, simplex))?;
     Ok(RealizedSimplex {
         key: simplex.key,
         uuid: simplex.uuid,
@@ -1865,7 +1895,7 @@ fn validate_simplex_orientation<const D: usize>(
             (0..simplex.realization.labels().len())
                 .map(|index| simplex.point_at(index))
                 .collect::<Result<_, _>>()?;
-        robust_orientation(&points)
+        simplex_orientation(&points)
     };
     match orientation {
         Ok(Orientation::POSITIVE) => Ok(()),
@@ -1929,12 +1959,9 @@ fn intersection_validation_result<const D: usize>(
 ) -> Result<(), TriangulationRealizationValidationError> {
     match result {
         Ok(()) => Ok(()),
-        Err(SimplexIntersectionFailure::InvalidLabels { operand, source }) => {
-            Err(labeled_simplex_error_to_realized_simplex_error(
-                source,
-                if operand == 0 { first } else { second },
-            ))
-        }
+        Err(SimplexIntersectionFailure::InvalidLabels { operand, source }) => Err(
+            map_translated_label_error(source, if operand == 0 { first } else { second }),
+        ),
         Err(SimplexIntersectionFailure::UnsupportedDimension { dimension, max }) => Err(
             TriangulationRealizationValidationError::UnsupportedIntersectionDimension {
                 dimension,
@@ -2258,13 +2285,8 @@ fn sweep_and_prune_candidate_simplex_pairs<const D: usize, B>(
 
 #[cfg(test)]
 mod tests {
-    use std::assert_matches;
-    use std::iter::once;
-
-    use approx::assert_abs_diff_eq;
-    use la_stack::{BigRational, FromPrimitive, Signed};
-
     use super::*;
+
     use crate::builder::DelaunayTriangulationBuilder;
     use crate::core::vertex::Vertex;
     use crate::delaunay_property_validation::DelaunayValidationError;
@@ -2273,6 +2295,14 @@ mod tests {
     use crate::topology::traits::topological_space::{GlobalTopology, ToroidalConstructionMode};
     use crate::validation::{DelaunayTriangulationValidationError, DelaunayVerificationError};
     use crate::vertex;
+
+    use approx::assert_abs_diff_eq;
+    use la_stack::{FromPrimitive, Signed};
+    use slotmap::KeyData;
+
+    use std::assert_matches;
+    use std::error::Error as StdError;
+    use std::iter::once;
 
     fn test_vertex<const D: usize>(coords: [f64; D]) -> Vertex<(), D> {
         vertex!(coords).unwrap()
@@ -2506,7 +2536,7 @@ mod tests {
         }
         let simplex = (0..=D).collect();
         let mut tri = tri_from_tds(tds_from_vertices_and_simplices(&coords, &[simplex]));
-        tri.normalize_and_promote_positive_orientation()
+        tri.normalize_and_promote_orientation()
             .expect("fixture orientation should canonicalize");
         assert!(tri.is_valid_realization().is_ok());
     }
@@ -2532,7 +2562,7 @@ mod tests {
         // geometry intersect in their complete interiors.
         let realized = [1_u64, 11].map(|first_key| {
             let vertex_keys: SimplexVertexKeyBuffer = (first_key..first_key + 10)
-                .map(|index| VertexKey::from(slotmap::KeyData::from_ffi(index)))
+                .map(|index| VertexKey::from(KeyData::from_ffi(index)))
                 .collect();
             let vertex_uuids = (first_key..first_key + 10)
                 .map(|index| Uuid::from_u128(u128::from(index)))
@@ -2544,7 +2574,7 @@ mod tests {
             let realization =
                 LabeledSimplexRealization::try_new(labels, coords.iter().copied()).unwrap();
             RealizedSimplex {
-                key: SimplexKey::from(slotmap::KeyData::from_ffi(first_key)),
+                key: SimplexKey::from(KeyData::from_ffi(first_key)),
                 uuid: Uuid::from_u128(u128::from(first_key)),
                 vertex_keys,
                 vertex_uuids,
@@ -2611,7 +2641,7 @@ mod tests {
         ];
         let tds = tds_from_vertices_and_simplices(&coords, &[vec![0, 1, 2, 3], vec![0, 2, 1, 4]]);
         let mut tri = tri_from_tds(tds);
-        tri.normalize_and_promote_positive_orientation()
+        tri.normalize_and_promote_orientation()
             .expect("fixture orientation should canonicalize");
 
         assert!(tri.is_valid_realization().is_ok());
@@ -3236,16 +3266,14 @@ mod tests {
             .expect("fixture should contain one simplex");
         let missing_identity = realized.realization.labels()[0].translated(&[2, -3]);
 
-        let err = realized.point_for_identity(missing_identity).unwrap_err();
-        assert_matches!(
-            err,
-            TriangulationRealizationValidationError::Tds { source }
-                if matches!(
-                    *source,
-                    TdsError::VertexNotFound { vertex_key, ref context }
-                        if vertex_key == missing_identity.key
-                            && context.contains(&format!("offset {:?}", missing_identity.offset))
-                )
+        assert_eq!(
+            realized.point_for_identity(missing_identity).unwrap_err(),
+            TriangulationRealizationValidationError::MissingVertexImage {
+                simplex_key: realized.key,
+                simplex_uuid: realized.uuid,
+                vertex_key: missing_identity.key,
+                offset: missing_identity.offset.to_vec(),
+            }
         );
     }
 
@@ -3257,8 +3285,8 @@ mod tests {
         let tds_error = TriangulationRealizationValidationError::Tds {
             source: Box::new(expected_tds_source.clone()),
         };
-        let tds_source = std::error::Error::source(&tds_error)
-            .expect("TDS realization error should preserve its source");
+        let tds_source =
+            StdError::source(&tds_error).expect("TDS realization error should preserve its source");
         assert_eq!(
             tds_source.downcast_ref::<Box<TdsError>>().map(Box::as_ref),
             Some(&expected_tds_source),
@@ -3269,7 +3297,7 @@ mod tests {
         let triangulation_error = TriangulationRealizationValidationError::Triangulation {
             source: Box::new(expected_triangulation_source.clone()),
         };
-        let triangulation_source = std::error::Error::source(&triangulation_error)
+        let triangulation_source = StdError::source(&triangulation_error)
             .expect("triangulation realization error should preserve its source");
         assert_eq!(
             triangulation_source

@@ -23,7 +23,6 @@ use crate::core::simplex::Simplex;
 use crate::core::tds::{
     SimplexKey, TdsError, TdsInvariantViolation, TdsMutationError, TdsValidationReport, VertexKey,
 };
-use crate::core::traits::data_type::DataCopy;
 use crate::core::vertex::Vertex;
 use crate::delaunay_model::{DelaunayTriangulation, EuclideanDelaunayReportDomain};
 use crate::geometry::kernel::Kernel;
@@ -89,16 +88,16 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 0.0, 1.0]?,
-    ///     delaunay::vertex![0.2, 0.2, 0.2, 0.2]?,
+    ///     vertex![0.0, 0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 0.0, 1.0]?,
+    ///     vertex![0.2, 0.2, 0.2, 0.2]?,
     /// ];
     ///
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
@@ -116,15 +115,15 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 0.0, 1.0]?,
     /// ];
     ///
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
@@ -146,15 +145,13 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder,
-    /// };
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((simplex_key, simplex_uuid)) = dt.simplex_uuids().next() else {
@@ -175,14 +172,14 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     /// use uuid::Uuid;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((simplex_key, simplex_uuid)) = dt.simplex_uuids().next() else {
@@ -204,14 +201,14 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     /// use delaunay::prelude::tds::SimplexKey;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((simplex_key, simplex_uuid)) = dt.simplex_uuids().next() else {
@@ -236,15 +233,13 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder,
-    /// };
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((vertex_key, vertex_uuid)) = dt.vertex_uuids().next() else {
@@ -265,14 +260,14 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     /// use uuid::Uuid;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((vertex_key, vertex_uuid)) = dt.vertex_uuids().next() else {
@@ -294,14 +289,14 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     /// use delaunay::prelude::tds::VertexKey;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((vertex_key, vertex_uuid)) = dt.vertex_uuids().next() else {
@@ -326,15 +321,15 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 0.0, 1.0]?,
     /// ];
     ///
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
@@ -348,12 +343,36 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     }
 
     /// Returns the topology generation counter for this triangulation.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let revision = dt.topology_generation();
+    /// dt.validate()?;
+    /// assert_eq!(dt.topology_generation(), revision);
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
-    pub fn topology_generation(&self) -> u64 {
+    pub const fn topology_generation(&self) -> u64 {
         self.tri.topology_generation()
     }
 
     /// Returns whether adjacent simplices have coherent opposite facet orientations.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// assert!(dt.is_coherently_oriented());
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
     pub fn is_coherently_oriented(&self) -> bool {
         self.tri.is_coherently_oriented()
@@ -368,6 +387,17 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Errors
     ///
     /// Returns the first [`TdsError`] encountered by structural validation.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// dt.is_valid_structure()?;
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn is_valid_structure(&self) -> Result<(), TdsError> {
         self.tri.is_valid_structure()
     }
@@ -378,11 +408,33 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     ///
     /// Returns the first [`TdsError`] encountered by element or structural
     /// validation.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// dt.validate_structure()?;
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn validate_structure(&self) -> Result<(), TdsError> {
         self.tri.validate_structure()
     }
 
     /// Returns the first actionable Level 2 structural diagnostic, if any.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// assert!(dt.structure_diagnostic().is_none());
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
     pub fn structure_diagnostic(&self) -> Option<TdsInvariantViolation> {
         self.tri.structure_diagnostic()
@@ -394,6 +446,17 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     ///
     /// Returns a [`TdsValidationReport`] containing all invariant
     /// violations if any structural validation step fails.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// assert!(dt.structure_report().is_ok());
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn structure_report(&self) -> Result<(), TdsValidationReport> {
         self.tri.structure_report()
     }
@@ -403,6 +466,18 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Errors
     ///
     /// Returns [`TopologyError`] if counts cannot be computed from the current topology.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let counts = dt.simplex_counts();
+    /// assert!(counts.is_ok_and(|f| f.by_dim == [3, 3, 1]));
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn simplex_counts(&self) -> Result<FVector, TopologyError> {
         self.tri.simplex_counts()
     }
@@ -412,6 +487,18 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Errors
     ///
     /// Returns [`TopologyError`] if boundary facets cannot be classified or enumerated.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let boundary = dt.boundary_simplex_counts();
+    /// assert!(boundary.is_ok_and(|f| f.count(1) == 3 && f.count(2) == 0));
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn boundary_simplex_counts(&self) -> Result<FVector, TopologyError> {
         self.tri.boundary_simplex_counts()
     }
@@ -421,6 +508,19 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Errors
     ///
     /// Returns [`TopologyError`] if facet incidence cannot be classified for the provided topology.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    /// use delaunay::prelude::topology::validation::TopologyClassification;
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let class = dt.topology_classification_for(dt.global_topology());
+    /// std::assert_matches!(class, Ok(TopologyClassification::SingleSimplex(2)));
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn topology_classification_for(
         &self,
         global_topology: GlobalTopology<D>,
@@ -433,6 +533,17 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Errors
     ///
     /// Returns [`TopologyError`] if simplex counts or boundary classification cannot be computed.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// assert!(dt.euler_check().is_ok_and(|check| check.is_valid()));
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn euler_check(&self) -> Result<TopologyCheckResult, TopologyError> {
         self.tri.euler_check()
     }
@@ -442,6 +553,20 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Errors
     ///
     /// Returns [`TopologyError`] if simplex counts or boundary classification cannot be computed.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{
+    ///     DelaunayError, DelaunayTriangulationBuilder, GlobalTopology, vertex,
+    /// };
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let check = dt.euler_check_for_topology(GlobalTopology::Euclidean);
+    /// assert!(check.is_ok_and(|result| result.is_valid()));
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn euler_check_for_topology(
         &self,
         global_topology: GlobalTopology<D>,
@@ -577,15 +702,15 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     /// use delaunay::prelude::query::*;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     ///
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
@@ -605,14 +730,14 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     /// use delaunay::prelude::tds::SimplexKey;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
@@ -634,14 +759,14 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     /// use delaunay::prelude::tds::SimplexKey;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
@@ -693,32 +818,32 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     ///
     /// ```rust
     /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder, TopologyGuarantee,
+    ///     DelaunayResult, DelaunayTriangulationBuilder, TopologyGuarantee, vertex,
     /// };
     /// use delaunay::prelude::pachner::{PachnerMove, PachnerMoves};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
-    /// let mut dt = DelaunayTriangulationBuilder::new(&vertices)
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices)
     ///     .topology_guarantee(TopologyGuarantee::PLManifold)
-    ///     .build()?
-    ///     .into_triangulation();
+    ///     .build()?;
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
     ///     return Ok(());
     /// };
     ///
     /// let barycenter = dt.simplex_barycenter(simplex_key)?;
-    /// let result = dt
+    /// let mut tri = dt.into_triangulation();
+    /// let result = tri
     ///     .propose_pachner(PachnerMove::K1Insert {
     ///         simplex_key,
-    ///         vertex: delaunay::vertex!(*barycenter.coords())?,
+    ///         vertex: vertex!(*barycenter.coords())?,
     ///     })?
-    ///     .attempt_on(&mut dt)?;
+    ///     .attempt_on(&mut tri)?;
     /// assert_eq!(result.inserted_face_vertices.len(), 1);
     /// # Ok(())
     /// # }
@@ -743,15 +868,15 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     /// use delaunay::prelude::query::*;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     ///
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
@@ -771,14 +896,14 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     /// use delaunay::prelude::tds::VertexKey;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((vertex_key, _)) = dt.vertices().next() else {
@@ -800,14 +925,14 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     /// use delaunay::prelude::tds::VertexKey;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((vertex_key, _)) = dt.vertices().next() else {
@@ -843,14 +968,14 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     ///
     /// ```
     /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder, Vertex,
+    ///     DelaunayResult, DelaunayTriangulationBuilder, Vertex, vertex,
     /// };
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices: [Vertex<i32, 2>; 3] = [
-    ///     delaunay::vertex![0.0, 0.0; data = 10i32]?,
-    ///     delaunay::vertex![1.0, 0.0; data = 20]?,
-    ///     delaunay::vertex![0.0, 1.0; data = 30]?,
+    ///     vertex![0.0, 0.0; data = 10i32]?,
+    ///     vertex![1.0, 0.0; data = 20]?,
+    ///     vertex![0.0, 1.0; data = 30]?,
     /// ];
     /// let mut dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((key, _)) = dt.vertices().next() else {
@@ -894,13 +1019,13 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let mut dt = DelaunayTriangulationBuilder::new(&vertices).simplex_data_type::<i32>().build()?;
     /// let Some((key, _)) = dt.simplices().next() else {
@@ -932,18 +1057,24 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// payload type was selected at construction time. It does not change
     /// geometry, topology, runtime keys, UUIDs, or validation generation.
     ///
+    /// The method stages one replacement per simplex before writing any slot.
+    /// If the callback unwinds, all original payloads remain in their slots.
+    /// The entire batch is installed before any replaced payload is dropped.
+    /// Side effects of user code, including interior mutations, are outside
+    /// this guarantee.
+    ///
     /// # Examples
     ///
     /// ```rust
     /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulation, DelaunayTriangulationBuilder,
+    ///     DelaunayResult, DelaunayTriangulation, DelaunayTriangulationBuilder, vertex,
     /// };
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     ///
     /// let mut dt: DelaunayTriangulation<_, _, usize, 2> =
@@ -967,6 +1098,9 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
 
     /// Fills every existing simplex from a complete secondary map.
     ///
+    /// This method clones values from the borrowed map. Use [`Self::fill_simplex_data`]
+    /// to compute a new value for each simplex without cloning.
+    ///
     /// Pair each payload with its simplex UUID. Slot keys alone can collide
     /// across owners, even when the payload map appears complete.
     ///
@@ -974,30 +1108,27 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// storage. It returns [`SimplexDataFillError::StaleSimplexData`] if the
     /// map contains a key that does not belong to this triangulation, and
     /// [`SimplexDataFillError::MissingSimplexData`] if any live simplex has no
-    /// entry. On either preflight error, no simplex payload is changed.
+    /// entry. Neither rejection clones any values. As with [`Self::fill_simplex_data`],
+    /// all replacements are staged before commit and old payloads are dropped
+    /// only after the full batch is installed.
     ///
     /// # Errors
     ///
-    /// Returns [`SimplexDataFillError`] when the secondary map is stale,
-    /// incomplete, or when the final TDS payload write fails.
-    ///
-    /// Because values are copied out of a borrowed secondary map, this method
-    /// requires [`DataCopy`]. Use [`Self::fill_simplex_data`] when payloads can
-    /// be computed by value for each simplex.
+    /// Returns [`SimplexDataFillError`] when the secondary map is stale or incomplete.
     ///
     /// # Examples
     ///
     /// ```rust
     /// use delaunay::prelude::collections::SimplexSecondaryMap;
     /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulation, DelaunayTriangulationBuilder,
+    ///     DelaunayResult, DelaunayTriangulation, DelaunayTriangulationBuilder, vertex,
     /// };
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     ///
     /// let mut dt: DelaunayTriangulation<_, _, usize, 2> =
@@ -1021,7 +1152,7 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
         data: &SimplexSecondaryMap<(Uuid, V)>,
     ) -> Result<(), SimplexDataFillError>
     where
-        V: DataCopy,
+        V: Clone,
     {
         for (simplex_key, (uuid, _)) in data {
             if self
@@ -1034,27 +1165,18 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
             }
         }
 
-        let assignments = self
-            .tri
-            .tds
-            .simplex_keys()
-            .map(|simplex_key| {
-                data.get(simplex_key)
-                    .copied()
-                    .map(|(_, simplex_data)| (simplex_key, simplex_data))
-                    .ok_or(SimplexDataFillError::MissingSimplexData { simplex_key })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
-        for (simplex_key, simplex_data) in assignments {
-            self.tri
+        // Every supplied key is live and unique. Only a shorter map can
+        // lack coverage, and we must report it before invoking V::clone.
+        if data.len() < self.number_of_simplices()
+            && let Some(simplex_key) = self
+                .tri
                 .tds
-                .set_simplex_data(simplex_key, Some(simplex_data))
-                .map_err(|source| SimplexDataFillError::TdsMutation {
-                    simplex_key,
-                    source: Box::new(source),
-                })?;
+                .simplex_keys()
+                .find(|&key| !data.contains_key(key))
+        {
+            return Err(SimplexDataFillError::MissingSimplexData { simplex_key });
         }
+        self.fill_simplex_data(|key, _| data[key].1.clone());
         Ok(())
     }
 
@@ -1076,7 +1198,7 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::DelaunayTriangulationBuilder;
+    /// use delaunay::prelude::construction::{DelaunayTriangulationBuilder, vertex};
     /// use delaunay::prelude::query::ConvexHull;
     ///
     /// # #[derive(Debug, thiserror::Error)]
@@ -1090,10 +1212,10 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices: Vec<_> = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     ///
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
@@ -1116,13 +1238,13 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -1150,14 +1272,14 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -1192,16 +1314,14 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder,
-    /// };
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     /// use delaunay::prelude::validation::ValidationPolicy;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     ///
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
@@ -1234,7 +1354,7 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     ///     DelaunayIncrementalBuilder, DelaunayIncrementalBuilderError,
     /// };
     /// use delaunay::prelude::validation::{
-    ///     ValidationConfigurationError, ValidationPolicy,
+    ///     ValidationConfigurationError, ValidationPolicy, RefinementError,
     /// };
     ///
     /// # #[derive(Debug, thiserror::Error)]
@@ -1246,7 +1366,7 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let mut dt = DelaunayIncrementalBuilder::<_, (), (), 2>::new()
-    ///     .finish().map_err(delaunay::RefinementError::into_reason)?;
+    ///     .finish().map_err(RefinementError::into_reason)?;
     ///
     /// dt.try_set_validation_policy(ValidationPolicy::Always)?;
     /// assert_eq!(
@@ -1281,7 +1401,7 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     ///     DelaunayIncrementalBuilder, DelaunayIncrementalBuilderError,
     /// };
     /// use delaunay::prelude::validation::{
-    ///     TopologyGuarantee, ValidationConfigurationError,
+    ///     TopologyGuarantee, ValidationConfigurationError, RefinementError,
     /// };
     ///
     /// # #[derive(Debug, thiserror::Error)]
@@ -1293,7 +1413,7 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let mut dt = DelaunayIncrementalBuilder::<_, (), (), 3>::new()
-    ///     .finish().map_err(delaunay::RefinementError::into_reason)?;
+    ///     .finish().map_err(RefinementError::into_reason)?;
     /// dt.try_set_topology_guarantee(TopologyGuarantee::Pseudomanifold)?;
     ///
     /// assert_eq!(dt.topology_guarantee(), TopologyGuarantee::Pseudomanifold);
@@ -1313,13 +1433,11 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder,
-    /// };
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     /// use delaunay::prelude::repair::DelaunayCheckPolicy;
     ///
     /// # fn main() -> DelaunayResult<()> {
-    /// let vertices = vec![delaunay::vertex![0.0, 0.0]?, delaunay::vertex![1.0, 0.0]?, delaunay::vertex![0.0, 1.0]?];
+    /// let vertices = vec![vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
     /// assert_eq!(dt.delaunay_check_policy(), DelaunayCheckPolicy::EndOnly);
@@ -1342,14 +1460,12 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder,
-    /// };
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     /// use delaunay::prelude::repair::DelaunayCheckPolicy;
     /// use std::num::NonZeroUsize;
     ///
     /// # fn main() -> DelaunayResult<()> {
-    /// let vertices = vec![delaunay::vertex![0.0, 0.0]?, delaunay::vertex![1.0, 0.0]?, delaunay::vertex![0.0, 1.0]?];
+    /// let vertices = vec![vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
     /// let mut dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some(every_two) = NonZeroUsize::new(2) else {
     ///     return Ok(());
@@ -1381,11 +1497,11 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     ///
     /// ```rust
     /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder, TopologyGuarantee,
+    ///     DelaunayResult, DelaunayTriangulationBuilder, TopologyGuarantee, vertex,
     /// };
     ///
     /// # fn main() -> DelaunayResult<()> {
-    /// let vertices = vec![delaunay::vertex![0.0, 0.0]?, delaunay::vertex![1.0, 0.0]?, delaunay::vertex![0.0, 1.0]?];
+    /// let vertices = vec![vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// assert_eq!(dt.topology_guarantee(), TopologyGuarantee::PLManifold);
     /// # Ok(())
@@ -1403,11 +1519,11 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     ///
     /// ```rust
     /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder, GlobalTopology,
+    ///     DelaunayResult, DelaunayTriangulationBuilder, GlobalTopology, vertex,
     /// };
     ///
     /// # fn main() -> DelaunayResult<()> {
-    /// let vertices = vec![delaunay::vertex![0.0, 0.0]?, delaunay::vertex![1.0, 0.0]?, delaunay::vertex![0.0, 1.0]?];
+    /// let vertices = vec![vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// assert!(dt.global_topology().is_euclidean());
     /// # Ok(())
@@ -1425,11 +1541,11 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     ///
     /// ```rust
     /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder, TopologyKind,
+    ///     DelaunayResult, DelaunayTriangulationBuilder, TopologyKind, vertex,
     /// };
     ///
     /// # fn main() -> DelaunayResult<()> {
-    /// let vertices = vec![delaunay::vertex![0.0, 0.0]?, delaunay::vertex![1.0, 0.0]?, delaunay::vertex![0.0, 1.0]?];
+    /// let vertices = vec![vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// assert_eq!(dt.topology_kind(), TopologyKind::Euclidean);
     /// # Ok(())
@@ -1464,14 +1580,14 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     ///
     /// ```rust
     /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder, GlobalTopology,
+    ///     DelaunayResult, DelaunayTriangulationBuilder, GlobalTopology, vertex,
     /// };
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let mut dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// dt.try_set_global_topology(GlobalTopology::Euclidean)?;
@@ -1525,16 +1641,14 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder,
-    /// };
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -1563,14 +1677,14 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
@@ -1601,13 +1715,13 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
@@ -1640,13 +1754,13 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
@@ -1676,13 +1790,13 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -1710,13 +1824,13 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -1744,14 +1858,14 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -1780,14 +1894,14 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
@@ -1822,28 +1936,17 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder,
-    /// };
-    /// use delaunay::prelude::query::RidgeCandidate;
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
     ///
-    /// # fn main() -> DelaunayResult<()> {
-    /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
-    /// ];
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
-    /// let Ok(ridge) = RidgeCandidate::<2>::try_from_vertices(
-    ///     dt.vertices().map(|(key, _)| key).take(1),
-    /// ) else {
-    ///     return Ok(());
-    /// };
-    ///
-    /// let query = dt.ridge_query(&ridge)?;
-    /// assert!(!query.incident_simplices().is_empty());
-    /// # Ok(())
-    /// # }
+    /// let ridges = dt.ridges().collect::<Result<Vec<_>, _>>()?;
+    /// assert_eq!(ridges.len(), 3);
+    /// for ridge in ridges {
+    ///     let query = dt.ridge_query(&ridge)?;
+    ///     assert!(!query.incident_simplices().is_empty());
+    /// }
+    /// # Ok::<(), DelaunayError>(())
     /// ```
     pub fn ridge_query(
         &self,
@@ -1862,28 +1965,17 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder,
-    /// };
-    /// use delaunay::prelude::query::RidgeCandidate;
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
     ///
-    /// # fn main() -> DelaunayResult<()> {
-    /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
-    /// ];
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
-    /// let Ok(ridge) = RidgeCandidate::<2>::try_from_vertices(
-    ///     dt.vertices().map(|(key, _)| key).take(1),
-    /// ) else {
-    ///     return Ok(());
-    /// };
-    ///
-    /// let view = dt.ridge_view(&ridge)?;
-    /// assert_eq!(view.ridge_candidate(), &ridge);
-    /// # Ok(())
-    /// # }
+    /// let ridges = dt.ridges().collect::<Result<Vec<_>, _>>()?;
+    /// assert_eq!(ridges.len(), 3);
+    /// for ridge in ridges {
+    ///     let view = dt.ridge_view(&ridge)?;
+    ///     assert_eq!(view.ridge_candidate(), &ridge);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
     /// ```
     pub fn ridge_view(
         &self,
@@ -1909,15 +2001,15 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     /// use delaunay::prelude::query::*;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     ///
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
@@ -1940,15 +2032,13 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder,
-    /// };
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((vertex_key, _)) = dt.vertices().next() else {
@@ -1977,16 +2067,14 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder,
-    /// };
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -2012,15 +2100,13 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder,
-    /// };
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
@@ -2047,20 +2133,21 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     /// use delaunay::prelude::query::*;
+    /// use std::collections::HashSet;
     ///
     /// // A single 3D tetrahedron has 6 unique edges.
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     ///
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
-    /// let edges: std::collections::HashSet<_> = dt.edges().collect();
+    /// let edges: HashSet<_> = dt.edges().collect();
     /// assert_eq!(edges.len(), 6);
     /// # Ok(())
     /// # }
@@ -2086,15 +2173,13 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder,
-    /// };
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((_simplex_key, simplex)) = dt.simplices().next() else {
@@ -2114,6 +2199,20 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     ///
     /// # Errors
     /// Returns [`EdgeKeyError`] for invalid slots, missing endpoints or invalid incidence.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// for (key, _) in dt.simplices() {
+    ///     let edge = dt.edge_key_from_simplex(key, [0, 1])?;
+    ///     assert_eq!(edge.displacement(), [0, 0]);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn edge_key_from_simplex(
         &self,
         simplex_key: SimplexKey,
@@ -2136,15 +2235,13 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder,
-    /// };
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((_simplex_key, simplex)) = dt.simplices().next() else {
@@ -2171,15 +2268,15 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     /// use delaunay::prelude::query::*;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     ///
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
@@ -2213,16 +2310,16 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     /// use delaunay::prelude::query::*;
     ///
     /// // A single tetrahedron has no simplex neighbors.
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     ///
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
@@ -2253,16 +2350,14 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     ///
     /// ```rust
     /// use delaunay::prelude::algorithms::LocateResult;
-    /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder,
-    /// };
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     /// use delaunay::prelude::geometry::Point;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let query = Point::try_from([0.2, 0.2])?;
@@ -2297,16 +2392,14 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder,
-    /// };
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     /// use delaunay::prelude::geometry::Point;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let query = Point::try_from([0.2, 0.2])?;
@@ -2343,16 +2436,14 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     ///
     /// ```rust
     /// use delaunay::prelude::algorithms::LocateResult;
-    /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder,
-    /// };
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     /// use delaunay::prelude::geometry::Point;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let query = Point::try_from([0.2, 0.2])?;
@@ -2392,14 +2483,14 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     /// use delaunay::prelude::query::*;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -2425,14 +2516,14 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     /// use delaunay::prelude::query::*;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -2484,13 +2575,13 @@ impl<K, U, V> DelaunayTriangulation<K, U, V, 2> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((_simplex_key, simplex)) = dt.simplices().next() else {
@@ -2530,13 +2621,13 @@ impl<K, U, V> DelaunayTriangulation<K, U, V, 2> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((_simplex_key, simplex)) = dt.simplices().next() else {
@@ -2561,21 +2652,26 @@ impl<K, U, V> DelaunayTriangulation<K, U, V, 2> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::builder::DelaunayTriangulationBuilder;
     use crate::construction::{ConstructionOptions, DelaunayError, DelaunayResult, RetryPolicy};
     use crate::core::operations::DelaunayInsertionState;
     use crate::core::tds::Tds;
-    use crate::delaunay_test_support::init_tracing;
     use crate::draft::DelaunayTriangulationDraft;
     use crate::geometry::kernel::{AdaptiveKernel, ExactPredicates, FastKernel};
     use crate::geometry::util::safe_usize_to_scalar;
+    use crate::tests::{standard_delaunay_simplex, test_tracing};
     use crate::topology::traits::GlobalTopologyModelError;
     use crate::topology::traits::topological_space::ToroidalConstructionMode;
     use crate::triangulation::realization::TriangulationRealizationValidationError;
     use crate::triangulation::validation::TriangulationValidationError;
     use crate::vertex;
+
     use approx::assert_relative_eq;
     use slotmap::KeyData;
+
+    use std::iter::once;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::{assert_matches, collections::HashSet, num::NonZeroUsize};
 
     impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
@@ -2599,20 +2695,8 @@ mod tests {
     }
 
     struct Payload;
-    #[derive(Copy, Clone)]
-    struct CopyOnly;
-
-    /// Builds the standard D-simplex fixture: origin plus one unit vector per axis.
-    fn standard_simplex_vertices<const D: usize>() -> Vec<Vertex<(), D>> {
-        let mut vertices = Vec::with_capacity(D + 1);
-        vertices.push(vertex!([0.0; D]).expect("origin coordinates are finite"));
-        for axis in 0..D {
-            let mut coords = [0.0; D];
-            coords[axis] = 1.0;
-            vertices.push(vertex!(coords).expect("unit-vector coordinates are finite"));
-        }
-        vertices
-    }
+    #[derive(Clone)]
+    struct CloneOnly;
 
     /// Exercises both public owners against certified periodic seam queries.
     fn assert_periodic_locate_rejected<const D: usize>(vertices: &[Vertex<(), D>])
@@ -2653,7 +2737,7 @@ mod tests {
         // Zero also lies outside the convex hull of the stored positive coordinates.
         for coords in [[0.0; D], [1.0; D], [-1.0; D]] {
             let point = Point::try_new(coords).unwrap();
-            let hints = std::iter::once(None).chain(dt.simplices().map(|(key, _)| Some(key)));
+            let hints = once(None).chain(dt.simplices().map(|(key, _)| Some(key)));
             for hint in hints {
                 for result in [dt.locate(&point, hint), tri.locate(&point, hint)] {
                     assert_matches!(
@@ -2712,10 +2796,7 @@ mod tests {
     where
         AdaptiveKernel<f64>: ExactPredicates<D>,
     {
-        let vertices = standard_simplex_vertices::<D>();
-        let dt: DelaunayTriangulation<_, (), (), D> = DelaunayTriangulationBuilder::new(&vertices)
-            .build()
-            .expect("standard simplex build should succeed");
+        let dt = standard_delaunay_simplex::<D>();
         let (simplex_key, _) = dt
             .simplices()
             .next()
@@ -2741,7 +2822,7 @@ mod tests {
         )
         .expect("unit toroidal domain is valid");
         let mut dt: DelaunayTriangulation<FastKernel<f64>, (), (), 2> =
-            DelaunayTriangulation::new_unverified_for_test_with_kernel_and_topology_context(
+            DelaunayTriangulation::new_unverified_for_test(
                 FastKernel::new(),
                 TopologyGuarantee::Pseudomanifold,
                 topology,
@@ -2873,11 +2954,7 @@ mod tests {
 
     #[test]
     fn simplex_barycenter_rejects_malformed_simplex_arity() {
-        let vertices = standard_simplex_vertices::<2>();
-        let mut dt: DelaunayTriangulation<_, (), (), 2> =
-            DelaunayTriangulationBuilder::new(&vertices)
-                .build()
-                .expect("standard simplex build should succeed");
+        let mut dt = standard_delaunay_simplex::<2>();
         let (simplex_key, _) = dt
             .simplices()
             .next()
@@ -2903,11 +2980,7 @@ mod tests {
 
     #[test]
     fn simplex_barycenter_rejects_missing_referenced_vertex() {
-        let vertices = standard_simplex_vertices::<2>();
-        let mut dt: DelaunayTriangulation<_, (), (), 2> =
-            DelaunayTriangulationBuilder::new(&vertices)
-                .build()
-                .expect("standard simplex build should succeed");
+        let mut dt = standard_delaunay_simplex::<2>();
         let (simplex_key, simplex) = dt
             .simplices()
             .next()
@@ -2953,7 +3026,7 @@ mod tests {
         )
         .expect("unit toroidal domain is valid");
         let mut dt: DelaunayTriangulation<FastKernel<f64>, (), (), 2> =
-            DelaunayTriangulation::new_unverified_for_test_with_kernel_and_topology_context(
+            DelaunayTriangulation::new_unverified_for_test(
                 FastKernel::new(),
                 TopologyGuarantee::Pseudomanifold,
                 topology,
@@ -2992,7 +3065,7 @@ mod tests {
         )
         .expect("huge finite toroidal domain is valid");
         let mut dt: DelaunayTriangulation<FastKernel<f64>, (), (), 2> =
-            DelaunayTriangulation::new_unverified_for_test_with_kernel_and_topology_context(
+            DelaunayTriangulation::new_unverified_for_test(
                 FastKernel::new(),
                 TopologyGuarantee::Pseudomanifold,
                 topology,
@@ -3034,7 +3107,7 @@ mod tests {
 
     #[test]
     fn test_set_topology_guarantee_updates_underlying_triangulation() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let mut dt: DelaunayTriangulation<_, (), (), 2> = DelaunayTriangulation::empty();
 
         assert_eq!(dt.topology_guarantee(), TopologyGuarantee::PLManifold);
@@ -3048,7 +3121,7 @@ mod tests {
 
     #[test]
     fn test_try_global_topology_setter_rejects_closed_metadata_for_euclidean_boundary() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let vertices: Vec<Vertex<(), 2>> = vec![
             vertex!([0.0, 0.0]).unwrap(),
             vertex!([1.0, 0.0]).unwrap(),
@@ -3080,11 +3153,7 @@ mod tests {
 
     #[test]
     fn idempotent_global_topology_set_preserves_euclidean_report_domain() {
-        let vertices = standard_simplex_vertices::<2>();
-        let mut dt: DelaunayTriangulation<_, (), (), 2> =
-            DelaunayTriangulationBuilder::new(&vertices)
-                .build()
-                .unwrap();
+        let mut dt = standard_delaunay_simplex::<2>();
         assert!(dt.euclidean_report_domain.supports_local_certificate());
 
         dt.try_set_global_topology(GlobalTopology::Euclidean)
@@ -3153,11 +3222,7 @@ mod tests {
 
     #[test]
     fn mutable_repair_tds_access_invalidates_euclidean_report_domain() {
-        let vertices = standard_simplex_vertices::<2>();
-        let mut dt: DelaunayTriangulation<_, (), (), 2> =
-            DelaunayTriangulationBuilder::new(&vertices)
-                .build()
-                .unwrap();
+        let mut dt = standard_delaunay_simplex::<2>();
         assert!(dt.euclidean_report_domain.supports_local_certificate());
 
         let _ = dt.tds_mut_for_repair();
@@ -3167,7 +3232,7 @@ mod tests {
 
     #[test]
     fn test_set_delaunay_check_policy_updates_state() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let mut dt: DelaunayTriangulation<_, (), (), 2> = DelaunayTriangulation::empty();
         assert_eq!(dt.delaunay_check_policy(), DelaunayCheckPolicy::EndOnly);
 
@@ -3178,7 +3243,7 @@ mod tests {
 
     #[test]
     fn test_boundary_facets_propagates_core_query_error() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let vertices: Vec<Vertex<(), 2>> = vec![
             vertex!([0.0, 0.0]).unwrap(),
             vertex!([1.0, 0.0]).unwrap(),
@@ -3239,8 +3304,8 @@ mod tests {
     }
 
     #[test]
-    fn test_try_fill_simplex_data_from_only_requires_copy_payloads() {
-        let mut dt: DelaunayTriangulation<FastKernel<f64>, Payload, CopyOnly, 2> =
+    fn test_try_fill_simplex_data_from_accepts_clone_only_payloads() {
+        let mut dt: DelaunayTriangulation<FastKernel<f64>, Payload, CloneOnly, 2> =
             DelaunayTriangulation {
                 tri: Triangulation::new_empty(FastKernel::new()),
                 insertion_state: DelaunayInsertionState::new(),
@@ -3281,19 +3346,153 @@ mod tests {
         assert_eq!(target.simplex(key).unwrap().data(), Some(&7));
     }
 
-    #[test]
-    fn test_try_fill_simplex_data_from_updates_all_live_simplices() {
+    fn payload_fixture<V>() -> DelaunayTriangulation<AdaptiveKernel<f64>, (), V, 2> {
         let vertices: Vec<Vertex<(), 2>> = vec![
             vertex!([0.0, 0.0]).unwrap(),
             vertex!([1.0, 0.0]).unwrap(),
             vertex!([0.0, 1.0]).unwrap(),
             vertex!([0.25, 0.25]).unwrap(),
         ];
-        let mut dt = DelaunayTriangulationBuilder::new(&vertices)
-            .simplex_data_type::<usize>()
+        let dt = DelaunayTriangulationBuilder::new(&vertices)
+            .simplex_data_type::<V>()
             .build()
             .unwrap();
         assert!(dt.number_of_simplices() > 1);
+        dt
+    }
+
+    #[test]
+    fn fill_simplex_data_callback_unwind_preserves_every_slot() {
+        let mut dt = payload_fixture::<usize>();
+        dt.fill_simplex_data(|_, _| 7);
+        let owner = dt.tri.tds.topology_owner_id();
+        let generation = dt.tri.tds.generation();
+        let before: Vec<_> = dt.simplices().map(|(key, s)| (key, s.uuid())).collect();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            dt.fill_simplex_data(|key, _| {
+                assert!(key != before[1].0, "injected callback panic");
+                9
+            });
+        }));
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<&str>(),
+            Some(&"injected callback panic")
+        );
+        assert_eq!(dt.tri.tds.topology_owner_id(), owner);
+        assert_eq!(dt.tri.tds.generation(), generation);
+        for (key, uuid) in before {
+            let simplex = dt.simplex(key).unwrap();
+            assert_eq!(simplex.uuid(), uuid);
+            assert_eq!(simplex.data(), Some(&7));
+        }
+        dt.fill_simplex_data(|_, simplex| simplex.data().unwrap() + 1);
+        assert!(dt.simplices().all(|(_, s)| s.data() == Some(&8)));
+        dt.validate().unwrap();
+    }
+
+    #[derive(Debug)]
+    enum BatchPayload {
+        Value(usize),
+        PanicOnDrop,
+        PanicOnClone,
+    }
+
+    impl Clone for BatchPayload {
+        fn clone(&self) -> Self {
+            match self {
+                Self::Value(value) => Self::Value(*value),
+                Self::PanicOnDrop => Self::PanicOnDrop,
+                Self::PanicOnClone => panic!("injected clone panic"),
+            }
+        }
+    }
+
+    impl Drop for BatchPayload {
+        fn drop(&mut self) {
+            assert!(
+                !matches!(self, Self::PanicOnDrop),
+                "injected payload drop panic"
+            );
+        }
+    }
+
+    #[test]
+    fn fill_simplex_data_drops_callback_before_commit() {
+        let mut dt = payload_fixture::<usize>();
+        dt.fill_simplex_data(|_, _| 7);
+        let captured = BatchPayload::PanicOnDrop;
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            dt.fill_simplex_data(move |_, _| {
+                let _keep_alive = &captured;
+                9
+            });
+        }));
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<&str>(),
+            Some(&"injected payload drop panic")
+        );
+        assert!(dt.simplices().all(|(_, s)| s.data() == Some(&7)));
+        dt.validate().unwrap();
+    }
+
+    #[test]
+    fn try_fill_simplex_data_from_checks_coverage_before_cloning() {
+        let mut dt = payload_fixture();
+        dt.fill_simplex_data(|_, _| BatchPayload::Value(7));
+        let keys: Vec<_> = dt.simplices().map(|(key, s)| (key, s.uuid())).collect();
+        let mut data = SimplexSecondaryMap::new();
+        data.insert(keys[0].0, (keys[0].1, BatchPayload::PanicOnClone));
+        assert_eq!(
+            dt.try_fill_simplex_data_from(&data),
+            Err(SimplexDataFillError::MissingSimplexData {
+                simplex_key: keys[1].0
+            })
+        );
+        for &(key, uuid) in &keys[1..] {
+            data.insert(key, (uuid, BatchPayload::Value(9)));
+        }
+        let result = catch_unwind(AssertUnwindSafe(|| dt.try_fill_simplex_data_from(&data)));
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<&str>(),
+            Some(&"injected clone panic")
+        );
+        assert!(
+            dt.simplices()
+                .all(|(_, s)| matches!(s.data(), Some(BatchPayload::Value(7))))
+        );
+        dt.validate().unwrap();
+    }
+
+    #[test]
+    fn try_fill_simplex_data_from_retires_payloads_after_full_commit() {
+        let mut dt = payload_fixture();
+        let first = dt.simplices().next().unwrap().0;
+        dt.fill_simplex_data(|key, _| {
+            if key == first {
+                BatchPayload::PanicOnDrop
+            } else {
+                BatchPayload::Value(7)
+            }
+        });
+        let mut data = SimplexSecondaryMap::new();
+        for (key, simplex) in dt.simplices() {
+            data.insert(key, (simplex.uuid(), BatchPayload::Value(9)));
+        }
+        let result = catch_unwind(AssertUnwindSafe(|| dt.try_fill_simplex_data_from(&data)));
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<&str>(),
+            Some(&"injected payload drop panic")
+        );
+        assert!(
+            dt.simplices()
+                .all(|(_, s)| matches!(s.data(), Some(BatchPayload::Value(9))))
+        );
+        dt.validate().unwrap();
+    }
+
+    #[test]
+    fn test_try_fill_simplex_data_from_updates_all_live_simplices() {
+        let mut dt = payload_fixture::<usize>();
         let simplex_identity_before: HashSet<_> = dt.simplex_uuids().collect();
         let vertex_identity_before: HashSet<_> = dt.vertex_uuids().collect();
 
@@ -3344,17 +3543,7 @@ mod tests {
 
     #[test]
     fn test_try_fill_simplex_data_from_missing_entry_has_no_side_effects() {
-        let vertices: Vec<Vertex<(), 2>> = vec![
-            vertex!([0.0, 0.0]).unwrap(),
-            vertex!([1.0, 0.0]).unwrap(),
-            vertex!([0.0, 1.0]).unwrap(),
-            vertex!([0.25, 0.25]).unwrap(),
-        ];
-        let mut dt = DelaunayTriangulationBuilder::new(&vertices)
-            .simplex_data_type::<usize>()
-            .build()
-            .unwrap();
-        assert!(dt.number_of_simplices() > 1);
+        let mut dt = payload_fixture::<usize>();
         dt.fill_simplex_data(|_, _| 7);
 
         let mut data = SimplexSecondaryMap::new();
@@ -3376,16 +3565,7 @@ mod tests {
 
     #[test]
     fn test_try_fill_simplex_data_from_stale_entry_has_no_side_effects() {
-        let vertices: Vec<Vertex<(), 2>> = vec![
-            vertex!([0.0, 0.0]).unwrap(),
-            vertex!([1.0, 0.0]).unwrap(),
-            vertex!([0.0, 1.0]).unwrap(),
-            vertex!([0.25, 0.25]).unwrap(),
-        ];
-        let mut dt = DelaunayTriangulationBuilder::new(&vertices)
-            .simplex_data_type::<usize>()
-            .build()
-            .unwrap();
+        let mut dt = payload_fixture::<usize>();
         dt.fill_simplex_data(|_, _| 7);
 
         let mut data = SimplexSecondaryMap::new();
@@ -3456,7 +3636,7 @@ mod tests {
 
     #[test]
     fn test_validation_policy_defaults_to_topology_guarantee_policy() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         // empty() -> Triangulation::new_empty() -> TopologyGuarantee::DEFAULT policy.
         let dt_empty: DelaunayTriangulation<_, (), (), 2> = DelaunayTriangulation::empty();
         assert_eq!(dt_empty.validation_policy(), ValidationPolicy::ExplicitOnly);
@@ -3505,7 +3685,7 @@ mod tests {
 
     #[test]
     fn test_validation_policy_setter_and_getter_roundtrip() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let vertices = vec![
             vertex!([0.0, 0.0]).unwrap(),
             vertex!([1.0, 0.0]).unwrap(),
@@ -3554,32 +3734,16 @@ mod tests {
 
     #[test]
     fn test_number_of_vertices_minimal_simplex() {
-        init_tracing();
-        let vertices = vec![
-            vertex!([0.0, 0.0, 0.0]).unwrap(),
-            vertex!([1.0, 0.0, 0.0]).unwrap(),
-            vertex!([0.0, 1.0, 0.0]).unwrap(),
-            vertex!([0.0, 0.0, 1.0]).unwrap(),
-        ];
-
-        let dt: DelaunayTriangulation<_, (), (), 3> =
-            DelaunayTriangulation::builder(&vertices).build().unwrap();
+        let _tracing = test_tracing("warn");
+        let dt = standard_delaunay_simplex::<3>();
 
         assert_eq!(dt.number_of_vertices(), 4);
     }
 
     #[test]
     fn test_number_of_simplices_minimal_simplex() {
-        init_tracing();
-        let vertices = vec![
-            vertex!([0.0, 0.0, 0.0]).unwrap(),
-            vertex!([1.0, 0.0, 0.0]).unwrap(),
-            vertex!([0.0, 1.0, 0.0]).unwrap(),
-            vertex!([0.0, 0.0, 1.0]).unwrap(),
-        ];
-
-        let dt: DelaunayTriangulation<_, (), (), 3> =
-            DelaunayTriangulation::builder(&vertices).build().unwrap();
+        let _tracing = test_tracing("warn");
+        let dt = standard_delaunay_simplex::<3>();
 
         // Minimal 3D simplex has exactly 1 tetrahedron
         assert_eq!(dt.number_of_simplices(), 1);
@@ -3587,15 +3751,8 @@ mod tests {
 
     #[test]
     fn test_number_of_simplices_after_insertion() {
-        init_tracing();
-        let vertices = vec![
-            vertex!([0.0, 0.0]).unwrap(),
-            vertex!([1.0, 0.0]).unwrap(),
-            vertex!([0.0, 1.0]).unwrap(),
-        ];
-
-        let mut dt: DelaunayTriangulation<_, (), (), 2> =
-            DelaunayTriangulation::builder(&vertices).build().unwrap();
+        let _tracing = test_tracing("warn");
+        let mut dt = standard_delaunay_simplex::<2>();
 
         assert_eq!(dt.number_of_simplices(), 1);
 
@@ -3606,42 +3763,10 @@ mod tests {
 
     #[test]
     fn test_dim_returns_correct_dimension() {
-        init_tracing();
-        let vertices_2d = vec![
-            vertex!([0.0, 0.0]).unwrap(),
-            vertex!([1.0, 0.0]).unwrap(),
-            vertex!([0.0, 1.0]).unwrap(),
-        ];
-        let dt_2d: DelaunayTriangulation<_, (), (), 2> =
-            DelaunayTriangulation::builder(&vertices_2d)
-                .build()
-                .unwrap();
-        assert_eq!(dt_2d.dim(), 2);
-
-        let vertices_3d = vec![
-            vertex!([0.0, 0.0, 0.0]).unwrap(),
-            vertex!([1.0, 0.0, 0.0]).unwrap(),
-            vertex!([0.0, 1.0, 0.0]).unwrap(),
-            vertex!([0.0, 0.0, 1.0]).unwrap(),
-        ];
-        let dt_3d: DelaunayTriangulation<_, (), (), 3> =
-            DelaunayTriangulation::builder(&vertices_3d)
-                .build()
-                .unwrap();
-        assert_eq!(dt_3d.dim(), 3);
-
-        let vertices_4d = vec![
-            vertex!([0.0, 0.0, 0.0, 0.0]).unwrap(),
-            vertex!([1.0, 0.0, 0.0, 0.0]).unwrap(),
-            vertex!([0.0, 1.0, 0.0, 0.0]).unwrap(),
-            vertex!([0.0, 0.0, 1.0, 0.0]).unwrap(),
-            vertex!([0.0, 0.0, 0.0, 1.0]).unwrap(),
-        ];
-        let dt_4d: DelaunayTriangulation<_, (), (), 4> =
-            DelaunayTriangulation::builder(&vertices_4d)
-                .build()
-                .unwrap();
-        assert_eq!(dt_4d.dim(), 4);
+        let _tracing = test_tracing("warn");
+        assert_eq!(standard_delaunay_simplex::<2>().dim(), 2);
+        assert_eq!(standard_delaunay_simplex::<3>().dim(), 3);
+        assert_eq!(standard_delaunay_simplex::<4>().dim(), 4);
     }
 
     #[test]
@@ -3672,17 +3797,9 @@ mod tests {
 
     #[test]
     fn test_topology_traversal_methods_are_forwarded() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         // Single tetrahedron: 4 vertices, 1 simplex, 6 unique edges.
-        let vertices = vec![
-            vertex!([0.0, 0.0, 0.0]).unwrap(),
-            vertex!([1.0, 0.0, 0.0]).unwrap(),
-            vertex!([0.0, 1.0, 0.0]).unwrap(),
-            vertex!([0.0, 0.0, 1.0]).unwrap(),
-        ];
-
-        let dt: DelaunayTriangulation<_, (), (), 3> =
-            DelaunayTriangulation::builder(&vertices).build().unwrap();
+        let dt = standard_delaunay_simplex::<3>();
         let tri = dt.as_triangulation();
 
         let edges_dt: HashSet<_> = dt.edges().collect();

@@ -55,10 +55,10 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// # fn main() -> DelaunayResult<()> {
     /// // Create a simple 3D triangulation (single tetrahedron)
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -122,10 +122,10 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -146,7 +146,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     pub fn is_one_sided_facet(&self, facet: &FacetView<'_, U, V, D>) -> Result<bool, TdsError> {
         ensure_facet_view_owner(self, facet)?;
         let facet_to_simplices = self.build_facet_to_simplices_index()?;
-        self.is_one_sided_facet_with_index(facet, &facet_to_simplices)
+        Ok(facet_to_simplices.is_one_sided_facet_key(&facet.key()))
     }
 
     /// Checks if a specific facet has one-sided incidence using a precomputed facet index.
@@ -179,10 +179,10 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -204,7 +204,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         facet_to_simplices: &FacetToSimplicesIndex<'_, U, V, D>,
     ) -> Result<bool, TdsError> {
         ensure_facet_view_owner(self, facet)?;
-        ensure_facet_index_owner(self, facet_to_simplices)?;
+        ensure_facet_index_owner(self, facet_to_simplices.tds())?;
         // Use FacetView's cached key path.
         Ok(facet_to_simplices.is_one_sided_facet_key(&facet.key()))
     }
@@ -231,10 +231,10 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -274,11 +274,11 @@ fn ensure_facet_view_owner<U, V, const D: usize>(
 }
 
 /// Rejects owner-bound facet indexes from another TDS before their keys are queried.
-fn ensure_facet_index_owner<U, V, const D: usize>(
+pub(crate) fn ensure_facet_index_owner<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
-    facet_to_simplices: &FacetToSimplicesIndex<'_, U, V, D>,
+    index_owner: &Tds<U, V, D>,
 ) -> Result<(), TdsError> {
-    if ptr::eq(facet_to_simplices.tds(), tds) {
+    if ptr::eq(index_owner, tds) {
         Ok(())
     } else {
         Err(FacetError::FacetIndexOwnerMismatch.into())
@@ -291,13 +291,13 @@ mod tests {
     use crate::core::facet::{FacetError, FacetHandle, FacetToSimplicesIndex, FacetView};
     use crate::core::simplex::Simplex;
     use crate::core::tds::{SimplexKey, Tds, TdsBuilder, TdsError};
-    use crate::core::test_support::single_simplex_tds;
+    use crate::core::test_support::{single_simplex_tds, tds_with_triangle_vertices};
     use crate::core::vertex::Vertex;
     use crate::delaunay_model::DelaunayTriangulation;
     use crate::geometry::point::Point;
     use crate::triangulation::query::QueryError;
-    use crate::vertex;
     use crate::vertices_from_points;
+
     use std::assert_matches;
 
     /// Counts one-sided raw facet incidences and rejects non-manifold multiplicities.
@@ -744,7 +744,18 @@ mod tests {
 
         let mut facet_to_simplices = dt.build_facet_to_simplices_map().unwrap();
         facet_to_simplices.remove(&facet_key);
-        let facet_index = FacetToSimplicesIndex::try_from_map(&dt, &facet_to_simplices).unwrap();
+        assert_matches!(
+            FacetToSimplicesIndex::try_from_map(&dt, &facet_to_simplices),
+            Err(FacetError::FacetIncidenceCountMismatch {
+                expected: 4,
+                found: 3
+            })
+        );
+        let facet_index = FacetToSimplicesIndex::partial_one_sided_for_test(
+            &dt,
+            facet_to_simplices.values().flatten().copied(),
+        )
+        .unwrap();
         assert!(
             !dt.is_one_sided_facet_with_index(&facet, &facet_index)
                 .unwrap()
@@ -924,16 +935,7 @@ mod tests {
 
     #[test]
     fn periodic_self_identified_one_sided_facet_is_not_boundary() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [v0, v1, v2]) = tds_with_triangle_vertices();
 
         let mut simplex = Simplex::try_new(vec![v0, v1, v2]).unwrap();
         simplex

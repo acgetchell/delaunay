@@ -3,19 +3,20 @@
 //! Manual diagnostics extracted from `profiling_suite`; excluded from release signals.
 //! Fixtures are initialized inside selected Criterion callbacks, before timing.
 
+#![forbid(unsafe_code)]
+
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use delaunay::prelude::collections::SmallBuffer;
 use delaunay::prelude::construction::DelaunayTriangulationBuilder;
-use delaunay::prelude::geometry::Point;
-use delaunay::prelude::query::{insphere, insphere_lifted};
+use delaunay::prelude::geometry::{Point, insphere, insphere_lifted};
 use std::{hint::black_box, sync::OnceLock};
 #[path = "common/bench_utils.rs"]
 pub mod bench_utils;
 #[path = "common/profiling_fixtures.rs"]
-mod profiling_fixtures;
+pub mod profiling_fixtures;
 use bench_utils::{OrAbort, OrAbortWithContext};
 use profiling_fixtures::{
-    DEFAULT_SEED, PointDistribution, bench_time, criterion_config, gen_points, is_dev_mode,
+    PointDistribution, bench_time, benchmark_seed, criterion_config, gen_points, is_dev_mode,
     vertices_from_points,
 };
 
@@ -46,7 +47,8 @@ fn benchmark_query_latency(c: &mut Criterion) {
             |b, &count| {
                 let (precomputed_simplices, query_points) = fixture.get_or_init(|| {
                     // Setup: Create triangulation and query points
-                    let points = gen_points::<3>(count, PointDistribution::Random, DEFAULT_SEED);
+                    let points =
+                        gen_points::<3>(count, PointDistribution::Random, benchmark_seed());
                     let vertices = vertices_from_points(&points);
                     let dt = DelaunayTriangulationBuilder::new(&vertices)
                         .build()

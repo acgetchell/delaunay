@@ -3,16 +3,22 @@
 //! Manual diagnostics extracted from `profiling_suite`; excluded from release signals.
 //! Fixtures are initialized inside selected Criterion callbacks, before timing.
 
+#![forbid(unsafe_code)]
+
 use criterion::{BatchSize, Criterion, Throughput, criterion_group};
 use delaunay::prelude::geometry::{AdaptiveKernel, ExactPredicates};
-use std::{hint::black_box, sync::OnceLock};
+use std::{env, hint::black_box, sync::OnceLock};
 #[path = "common/bench_utils.rs"]
 pub mod bench_utils;
 #[cfg(feature = "count-calls")]
 #[path = "common/call_profile.rs"]
 mod call_profile;
+#[path = "common/diagnostic_args.rs"]
+mod diagnostic_args;
+use bench_utils::{OrAbort, abort_benchmark};
+use diagnostic_args::Diagnostic;
 #[path = "common/profiling_fixtures.rs"]
-mod profiling_fixtures;
+pub mod profiling_fixtures;
 use profiling_fixtures::{
     bench_time, construct_triangulation, criterion_config, generated_points_in_range, scale_cases,
     seed_for_case, validated_fixture, vertices_from_points, wide_bounds,
@@ -66,9 +72,17 @@ criterion_group!(name = benches; config = criterion_config(); targets = bench_sc
 
 /// Keep call counts independent of Criterion's adaptive iteration count.
 fn main() {
-    #[cfg(feature = "count-calls")]
-    if call_profile::run_if_requested() {
-        return;
+    match Diagnostic::parse(env::args_os().skip(1)).or_abort() {
+        #[cfg(feature = "count-calls")]
+        Some(Diagnostic::CallProfile(dimension)) => return call_profile::run(dimension),
+        #[cfg(not(feature = "count-calls"))]
+        Some(Diagnostic::CallProfile(_)) => {
+            abort_benchmark("--count-calls requires --features count-calls")
+        }
+        Some(Diagnostic::Construction { .. }) => {
+            abort_benchmark("use ci_performance_suite for construction diagnostics")
+        }
+        None => {}
     }
     benches();
     Criterion::default().configure_from_args().final_summary();

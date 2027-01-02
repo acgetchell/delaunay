@@ -9,14 +9,17 @@
 //! - immutable once built
 //! - built as a read-only view over the current triangulation snapshot
 //! - never stored inside the triangulation (no interior mutability)
-//! - lifetime-bound to the borrowed TDS incidence index
+//! - lifetime-bound to the source TDS
 
 #![forbid(unsafe_code)]
 
-use crate::core::collections::{FastHashMap, MAX_PRACTICAL_DIMENSION_SIZE, SmallBuffer};
-use crate::core::edge::EdgeKey;
+use crate::core::collections::{
+    FastHashMap, MAX_PRACTICAL_DIMENSION_SIZE, SmallBuffer, fast_hash_map_with_capacity,
+};
+use crate::core::edge::{EdgeKey, EdgeSet};
+use crate::core::simplex::NeighborSlot;
 use crate::core::tds::incidence::VertexIncidenceIndex;
-use crate::core::tds::{SimplexKey, TdsError, VertexKey};
+use crate::core::tds::{SimplexKey, Tds, TdsError, VertexKey};
 use thiserror::Error;
 
 /// Errors that can occur while building optional topology indexes.
@@ -70,12 +73,28 @@ pub enum TopologyIndexBuildError {
 /// data structure needed. Build it with [`Triangulation::incidence`].
 ///
 /// [`Triangulation::incidence`]: crate::Triangulation::incidence
+///
+/// # Examples
+///
+/// ```rust
+/// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+///
+/// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?, vertex![1.0, 1.5]?];
+/// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+/// let tri = dt.as_triangulation();
+/// let incidence = tri.incidence();
+/// let shared = tri.vertices()
+///     .filter(|(key, _)| incidence.number_of_adjacent_simplices(*key) == 2)
+///     .count();
+/// assert_eq!(shared, 2);
+/// # Ok::<(), DelaunayError>(())
+/// ```
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 #[must_use]
 pub struct IncidenceView<'tds> {
     /// Borrowed canonical vertex → incident simplices relation.
-    pub(in crate::core) vertex_to_simplices: &'tds VertexIncidenceIndex,
+    vertex_to_simplices: &'tds VertexIncidenceIndex,
 }
 
 /// Derived vertex→edge index for one triangulation snapshot.
@@ -86,39 +105,73 @@ pub struct IncidenceView<'tds> {
 /// composite [`TriangulationAdjacency`] value.
 ///
 /// [`Triangulation::build_edge_index`]: crate::Triangulation::build_edge_index
+///
+/// # Examples
+///
+/// ```rust
+/// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+///
+/// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?, vertex![1.0, 1.5]?];
+/// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+/// let tri = dt.as_triangulation();
+/// let edges = tri.build_edge_index()?;
+/// assert_eq!(edges.number_of_edges(), 5);
+/// assert_eq!(edges.edges().count(), 5);
+/// # Ok::<(), DelaunayError>(())
+/// ```
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 #[must_use]
 pub struct EdgeIndex<'tds, const D: usize> {
     /// Vertex → incident edges.
-    pub(in crate::core) vertex_to_edges:
-        FastHashMap<VertexKey, SmallBuffer<EdgeKey<D>, MAX_PRACTICAL_DIMENSION_SIZE>>,
+    vertex_to_edges: FastHashMap<VertexKey, SmallBuffer<EdgeKey<D>, MAX_PRACTICAL_DIMENSION_SIZE>>,
 
     /// Number of unique edges in the triangulation snapshot.
-    pub(in crate::core) edge_count: usize,
+    edge_count: usize,
 
-    /// Borrowed canonical incidence relation that ties this index to the source TDS snapshot.
-    pub(in crate::core) _source_incidence: &'tds VertexIncidenceIndex,
+    /// Canonical incidence relation for the same owner as the derived edges.
+    incidence: IncidenceView<'tds>,
+}
+
+/// Keep constant-time counts while lending the original facet slots in order.
+#[derive(Clone, Copy, Debug)]
+struct NeighborRow<'tds> {
+    slots: &'tds [NeighborSlot],
+    count: usize,
+}
+
+/// Keep facet order and repeated neighbors when skipping empty boundary slots.
+fn occupied_neighbors(slots: &[NeighborSlot]) -> impl Iterator<Item = SimplexKey> + '_ {
+    slots.iter().filter_map(|slot| slot.simplex_key())
 }
 
 /// Derived simplex→neighbor index for one triangulation snapshot.
 ///
-/// This index owns the neighbor map it derives from simplex neighbor slots and
-/// remains lifetime-bound to the triangulation snapshot that produced it. Build
-/// it with [`Triangulation::build_simplex_neighbor_index`] when simplex-neighbor
-/// queries are needed without edge indexing.
+/// The index borrows each simplex's neighbor slots and caches the number of
+/// occupied slots. Build it with [`Triangulation::build_simplex_neighbor_index`]
+/// for repeated neighbor queries without edge indexing.
 ///
 /// [`Triangulation::build_simplex_neighbor_index`]: crate::Triangulation::build_simplex_neighbor_index
+///
+/// # Examples
+///
+/// ```rust
+/// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+///
+/// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?, vertex![1.0, 1.5]?];
+/// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+/// let tri = dt.as_triangulation();
+/// let neighbors = tri.build_simplex_neighbor_index()?;
+/// for (key, _) in tri.simplices() {
+///     assert_eq!(neighbors.number_of_simplex_neighbors(key), 1);
+/// }
+/// # Ok::<(), DelaunayError>(())
+/// ```
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 #[must_use]
 pub struct SimplexNeighborIndex<'tds> {
-    /// Simplex → neighboring simplices (boundary facets omitted).
-    pub(in crate::core) simplex_to_neighbors:
-        FastHashMap<SimplexKey, SmallBuffer<SimplexKey, MAX_PRACTICAL_DIMENSION_SIZE>>,
-
-    /// Borrowed canonical incidence relation that ties this index to the source TDS snapshot.
-    pub(in crate::core) _source_incidence: &'tds VertexIncidenceIndex,
+    simplex_to_neighbors: FastHashMap<SimplexKey, NeighborRow<'tds>>,
 }
 
 /// Borrowed adjacency view for one triangulation snapshot.
@@ -145,10 +198,10 @@ pub struct SimplexNeighborIndex<'tds> {
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
 /// let dt: DelaunayTriangulation<_, (), (), 3> =
 ///     DelaunayTriangulationBuilder::new(&vertices).build()?;
@@ -162,27 +215,22 @@ pub struct SimplexNeighborIndex<'tds> {
 #[non_exhaustive]
 #[must_use]
 pub struct TriangulationAdjacency<'tds, const D: usize> {
-    /// Borrowed canonical vertex → incident simplices relation.
-    incidence: IncidenceView<'tds>,
-    /// Derived vertex → edge index.
+    /// Derived vertex → edge index and its canonical incidence view.
     edges: EdgeIndex<'tds, D>,
     /// Derived simplex → neighbor index.
     simplex_neighbors: SimplexNeighborIndex<'tds>,
 }
 
 impl<'tds, const D: usize> TriangulationAdjacency<'tds, D> {
-    /// Wraps the split topology views as the lifetime-bound composite API.
-    #[inline]
-    pub(crate) const fn from_parts(
-        incidence: IncidenceView<'tds>,
-        edges: EdgeIndex<'tds, D>,
-        simplex_neighbors: SimplexNeighborIndex<'tds>,
-    ) -> Self {
-        Self {
-            incidence,
-            edges,
-            simplex_neighbors,
-        }
+    /// Derive all relations from one owner. A shared lifetime alone cannot prove identity.
+    pub(crate) fn try_from_tds<U, V>(
+        tds: &'tds Tds<U, V, D>,
+        edge_capacity: usize,
+    ) -> Result<Self, TopologyIndexBuildError> {
+        Ok(Self {
+            edges: EdgeIndex::try_from_tds(tds, edge_capacity)?,
+            simplex_neighbors: SimplexNeighborIndex::try_from_tds(tds)?,
+        })
     }
 
     /// Returns an iterator over all simplices incident to `v`.
@@ -192,7 +240,7 @@ impl<'tds, const D: usize> TriangulationAdjacency<'tds, D> {
     ///
     /// The iterator borrows the canonical TDS incidence relation, not this
     /// composite index, so it can outlive the index while the TDS remains borrowed.
-    /// Edge and simplex-neighbor iterators instead borrow this index's owned maps.
+    /// Simplex-neighbor iterators also borrow the TDS. Edge iterators borrow the index.
     ///
     /// # Examples
     ///
@@ -213,22 +261,52 @@ impl<'tds, const D: usize> TriangulationAdjacency<'tds, D> {
         &self,
         v: VertexKey,
     ) -> impl Iterator<Item = SimplexKey> + 'tds + use<'tds, D> {
-        self.incidence.adjacent_simplices(v)
+        self.edges.incidence.adjacent_simplices(v)
     }
 
     /// Returns the number of simplices incident to `v`.
     ///
     /// If `v` is not present in this view, returns 0.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let index = tri.adjacency()?;
+    /// for (v, _) in tri.vertices() {
+    ///     assert_eq!(index.number_of_adjacent_simplices(v), 1);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
     #[inline]
     pub fn number_of_adjacent_simplices(&self, v: VertexKey) -> usize {
-        self.incidence.number_of_adjacent_simplices(v)
+        self.edges.incidence.number_of_adjacent_simplices(v)
     }
 
     /// Returns an iterator over all unique edges incident to `v`.
     ///
     /// If `v` is not present in this view, the iterator is empty. Iteration
     /// order is not specified.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let index = tri.adjacency()?;
+    /// for (v, _) in tri.vertices() {
+    ///     assert_eq!(index.incident_edges(v).count(), 2);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use = "this iterator is lazy and does nothing unless consumed"]
     #[inline]
     pub fn incident_edges(&self, v: VertexKey) -> impl Iterator<Item = EdgeKey<D>> + '_ {
@@ -238,6 +316,21 @@ impl<'tds, const D: usize> TriangulationAdjacency<'tds, D> {
     /// Returns the number of unique edges incident to `v`.
     ///
     /// If `v` is not present in this view, returns 0.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let index = tri.adjacency()?;
+    /// for (v, _) in tri.vertices() {
+    ///     assert_eq!(index.number_of_incident_edges(v), 2);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
     #[inline]
     pub fn number_of_incident_edges(&self, v: VertexKey) -> usize {
@@ -247,16 +340,50 @@ impl<'tds, const D: usize> TriangulationAdjacency<'tds, D> {
     /// Returns an iterator over all neighbors of a simplex.
     ///
     /// If `c` is not present in this view, the iterator is empty. Boundary
-    /// facets are omitted because they have no neighboring simplex.
+    /// facets are omitted because they have no neighboring simplex. The iterator
+    /// borrows the source TDS and can outlive this index.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let index = tri.adjacency()?;
+    /// for (key, _) in tri.simplices() {
+    ///     assert_eq!(index.simplex_neighbors(key).count(), 0);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use = "this iterator is lazy and does nothing unless consumed"]
     #[inline]
-    pub fn simplex_neighbors(&self, c: SimplexKey) -> impl Iterator<Item = SimplexKey> + '_ {
+    pub fn simplex_neighbors(
+        &self,
+        c: SimplexKey,
+    ) -> impl Iterator<Item = SimplexKey> + 'tds + use<'tds, D> {
         self.simplex_neighbors.simplex_neighbors(c)
     }
 
     /// Returns the number of neighbors of a simplex.
     ///
     /// If `c` is not present in this view, returns 0.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let index = tri.adjacency()?;
+    /// for (key, _) in tri.simplices() {
+    ///     assert_eq!(index.number_of_simplex_neighbors(key), 0);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
     #[inline]
     pub fn number_of_simplex_neighbors(&self, c: SimplexKey) -> usize {
@@ -266,6 +393,20 @@ impl<'tds, const D: usize> TriangulationAdjacency<'tds, D> {
     /// Returns an iterator over all unique edges in the triangulation snapshot.
     ///
     /// Iteration order is not specified.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let index = tri.adjacency()?;
+    /// assert!(index.edges().all(|edge| edge.displacement() == [0, 0]));
+    /// assert_eq!(index.edges().count(), 3);
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use = "this iterator is lazy and does nothing unless consumed"]
     #[inline]
     pub fn edges(&self) -> impl Iterator<Item = EdgeKey<D>> + '_ {
@@ -276,6 +417,19 @@ impl<'tds, const D: usize> TriangulationAdjacency<'tds, D> {
     ///
     /// This is equivalent to `self.edges().count()`, but uses the count
     /// computed while building the immutable index.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let index = tri.adjacency()?;
+    /// assert_eq!(index.number_of_edges(), 3);
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
     #[inline]
     pub const fn number_of_edges(&self) -> usize {
@@ -284,18 +438,12 @@ impl<'tds, const D: usize> TriangulationAdjacency<'tds, D> {
 }
 
 impl<'tds> IncidenceView<'tds> {
-    /// Wraps the canonical incidence relation after validation by the owning triangulation.
+    /// Borrows the incidence relation maintained by the owner.
     #[inline]
-    pub(crate) const fn from_validated(vertex_to_simplices: &'tds VertexIncidenceIndex) -> Self {
+    pub(crate) const fn from_tds<U, V, const D: usize>(tds: &'tds Tds<U, V, D>) -> Self {
         Self {
-            vertex_to_simplices,
+            vertex_to_simplices: tds.vertex_to_simplices_index(),
         }
-    }
-
-    /// Borrows the validated vertex-to-simplices mapping for crate-internal queries.
-    #[inline]
-    pub(crate) const fn vertex_to_simplices(&self) -> &'tds VertexIncidenceIndex {
-        self.vertex_to_simplices
     }
 
     /// Returns an iterator over all simplices incident to `v`.
@@ -359,58 +507,97 @@ impl<'tds> IncidenceView<'tds> {
         &self,
         v: VertexKey,
     ) -> impl Iterator<Item = SimplexKey> + 'tds + use<'tds> {
-        self.vertex_to_simplices().simplex_keys(v)
+        self.vertex_to_simplices.simplex_keys(v)
     }
 
     /// Returns the number of simplices incident to `v`.
     ///
     /// If `v` is not present in this view, returns 0.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let index = tri.incidence();
+    /// for (v, _) in tri.vertices() {
+    ///     assert_eq!(index.number_of_adjacent_simplices(v), 1);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
     #[inline]
     pub fn number_of_adjacent_simplices(&self, v: VertexKey) -> usize {
-        self.vertex_to_simplices().number_of_simplices(v)
+        self.vertex_to_simplices.number_of_simplices(v)
     }
 }
 
 impl<'tds, const D: usize> EdgeIndex<'tds, D> {
-    /// Assembles an index from parts derived and validated by the owning triangulation.
-    #[inline]
-    pub(crate) const fn from_validated_parts(
-        vertex_to_edges: FastHashMap<
+    /// Reject dangling vertex keys before deriving the edges incident to each endpoint.
+    pub(crate) fn try_from_tds<U, V>(
+        tds: &'tds Tds<U, V, D>,
+        edge_capacity: usize,
+    ) -> Result<Self, TopologyIndexBuildError> {
+        for (simplex_key, simplex) in tds.simplices() {
+            for &vertex_key in simplex.vertices() {
+                if !tds.contains_vertex_key(vertex_key) {
+                    return Err(TopologyIndexBuildError::MissingVertexKey {
+                        simplex_key,
+                        vertex_key,
+                    });
+                }
+            }
+        }
+
+        let mut vertex_to_edges: FastHashMap<
             VertexKey,
             SmallBuffer<EdgeKey<D>, MAX_PRACTICAL_DIMENSION_SIZE>,
-        >,
-        edge_count: usize,
-        source_incidence: &'tds VertexIncidenceIndex,
-    ) -> Self {
-        Self {
+        > = fast_hash_map_with_capacity(tds.number_of_vertices());
+        let edges = EdgeSet::from_tds(tds, edge_capacity);
+        let edge_count = edges.len();
+        for edge in edges {
+            let (a, b) = edge.endpoints();
+            vertex_to_edges.entry(a).or_default().push(edge);
+            if a != b {
+                vertex_to_edges.entry(b).or_default().push(edge);
+            }
+        }
+        for (key, _) in tds.vertices() {
+            vertex_to_edges.entry(key).or_default();
+        }
+
+        Ok(Self {
             vertex_to_edges,
             edge_count,
-            _source_incidence: source_incidence,
-        }
-    }
-
-    /// Borrows the validated vertex-to-edge mapping for crate-internal queries.
-    #[inline]
-    pub(crate) const fn vertex_to_edges(
-        &self,
-    ) -> &FastHashMap<VertexKey, SmallBuffer<EdgeKey<D>, MAX_PRACTICAL_DIMENSION_SIZE>> {
-        &self.vertex_to_edges
-    }
-
-    /// Returns the validated edge count for crate-internal queries.
-    #[inline]
-    pub(crate) const fn edge_count(&self) -> usize {
-        self.edge_count
+            incidence: IncidenceView::from_tds(tds),
+        })
     }
 
     /// Returns an iterator over all unique edges incident to `v`.
     ///
     /// If `v` is not present in this index, the iterator is empty.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let index = tri.build_edge_index()?;
+    /// for (v, _) in tri.vertices() {
+    ///     assert_eq!(index.incident_edges(v).count(), 2);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use = "this iterator is lazy and does nothing unless consumed"]
     #[inline]
     pub fn incident_edges(&self, v: VertexKey) -> impl Iterator<Item = EdgeKey<D>> + '_ {
-        self.vertex_to_edges()
+        self.vertex_to_edges
             .get(&v)
             .into_iter()
             .flat_map(|edges| edges.iter().copied())
@@ -419,84 +606,180 @@ impl<'tds, const D: usize> EdgeIndex<'tds, D> {
     /// Returns the number of unique edges incident to `v`.
     ///
     /// If `v` is not present in this index, returns 0.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let index = tri.build_edge_index()?;
+    /// for (v, _) in tri.vertices() {
+    ///     assert_eq!(index.number_of_incident_edges(v), 2);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
     #[inline]
     pub fn number_of_incident_edges(&self, v: VertexKey) -> usize {
-        self.vertex_to_edges().get(&v).map_or(0, SmallBuffer::len)
+        self.vertex_to_edges.get(&v).map_or(0, SmallBuffer::len)
     }
 
     /// Returns an iterator over all unique edges in the triangulation snapshot.
     ///
     /// This emits each edge exactly once by only yielding it from its canonical
     /// `v0()` endpoint. Iteration order is not specified.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let index = tri.build_edge_index()?;
+    /// assert!(index.edges().all(|edge| edge.displacement() == [0, 0]));
+    /// assert_eq!(index.edges().count(), 3);
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use = "this iterator is lazy and does nothing unless consumed"]
     pub fn edges(&self) -> impl Iterator<Item = EdgeKey<D>> + '_ {
-        self.vertex_to_edges().iter().flat_map(|(vk, edges)| {
+        self.vertex_to_edges.iter().flat_map(|(vk, edges)| {
             let vk = *vk;
             edges.iter().copied().filter(move |edge| edge.v0() == vk)
         })
     }
 
     /// Returns the number of unique edges in the triangulation snapshot.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let index = tri.build_edge_index()?;
+    /// assert_eq!(index.number_of_edges(), 3);
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
     pub const fn number_of_edges(&self) -> usize {
-        self.edge_count()
+        self.edge_count
     }
 }
 
 impl<'tds> SimplexNeighborIndex<'tds> {
-    /// Assembles an index from parts derived and validated by the owning triangulation.
-    #[inline]
-    pub(crate) const fn from_validated_parts(
-        simplex_to_neighbors: FastHashMap<
-            SimplexKey,
-            SmallBuffer<SimplexKey, MAX_PRACTICAL_DIMENSION_SIZE>,
-        >,
-        source_incidence: &'tds VertexIncidenceIndex,
-    ) -> Self {
-        Self {
-            simplex_to_neighbors,
-            _source_incidence: source_incidence,
+    /// Validate occupied slots before caching their count alongside the borrowed row.
+    pub(crate) fn try_from_tds<U, V, const D: usize>(
+        tds: &'tds Tds<U, V, D>,
+    ) -> Result<Self, TopologyIndexBuildError> {
+        let mut simplex_to_neighbors = fast_hash_map_with_capacity(tds.number_of_simplices());
+        for (simplex_key, simplex) in tds.simplices() {
+            let Some(slots) = simplex.neighbor_slots() else {
+                continue;
+            };
+            let mut count = 0;
+            for neighbor_key in occupied_neighbors(slots) {
+                if !tds.contains_simplex(neighbor_key) {
+                    return Err(TopologyIndexBuildError::MissingNeighborSimplex {
+                        simplex_key,
+                        neighbor_key,
+                    });
+                }
+                count += 1;
+            }
+            if count > 0 {
+                simplex_to_neighbors.insert(simplex_key, NeighborRow { slots, count });
+            }
         }
+        Ok(Self {
+            simplex_to_neighbors,
+        })
     }
 
-    /// Borrows the validated simplex-to-neighbors mapping for crate-internal queries.
-    #[inline]
-    pub(crate) const fn simplex_to_neighbors(
-        &self,
-    ) -> &FastHashMap<SimplexKey, SmallBuffer<SimplexKey, MAX_PRACTICAL_DIMENSION_SIZE>> {
-        &self.simplex_to_neighbors
-    }
-
-    /// Returns an iterator over all neighbors of a simplex.
+    /// Returns neighbors in facet order, preserving repeated neighbors and
+    /// skipping slots without a neighbor. Missing keys yield an empty iterator.
+    /// The iterator borrows the TDS slots and can outlive this index.
     ///
-    /// If `c` is not present in this index, the iterator is empty.
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// for (key, _) in tri.simplices() {
+    ///     let neighbors = tri.build_simplex_neighbor_index()?.simplex_neighbors(key);
+    ///     assert_eq!(neighbors.count(), 0);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
+    ///
+    /// The TDS must remain borrowed until the iterator's last use.
+    ///
+    /// ```compile_fail,E0506
+    /// use delaunay::prelude::query::TopologyIndexBuildError;
+    /// use delaunay::prelude::tds::SimplexKey;
+    /// use delaunay::prelude::triangulation::{FastKernel, Triangulation};
+    ///
+    /// type Mesh = Triangulation<FastKernel<f64>, (), (), 2>;
+    /// fn replace_while_iterating(
+    ///     owner: &mut Mesh, replacement: Mesh, key: SimplexKey,
+    /// ) -> Result<(), TopologyIndexBuildError> {
+    ///     let neighbors = owner.build_simplex_neighbor_index()?.simplex_neighbors(key);
+    ///     *owner = replacement;
+    ///     let _ = neighbors.count();
+    ///     Ok(())
+    /// }
+    /// ```
     #[must_use = "this iterator is lazy and does nothing unless consumed"]
     #[inline]
-    pub fn simplex_neighbors(&self, c: SimplexKey) -> impl Iterator<Item = SimplexKey> + '_ {
-        self.simplex_to_neighbors()
-            .get(&c)
-            .into_iter()
-            .flat_map(|neighbors| neighbors.iter().copied())
+    pub fn simplex_neighbors(
+        &self,
+        c: SimplexKey,
+    ) -> impl Iterator<Item = SimplexKey> + 'tds + use<'tds> {
+        let slots = self.simplex_to_neighbors.get(&c).map(|row| row.slots);
+        occupied_neighbors(slots.unwrap_or_default())
     }
 
     /// Returns the number of neighbors of a simplex.
     ///
     /// If `c` is not present in this index, returns 0.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let index = tri.build_simplex_neighbor_index()?;
+    /// for (key, _) in tri.simplices() {
+    ///     assert_eq!(index.number_of_simplex_neighbors(key), 0);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
     #[inline]
     pub fn number_of_simplex_neighbors(&self, c: SimplexKey) -> usize {
-        self.simplex_to_neighbors()
-            .get(&c)
-            .map_or(0, SmallBuffer::len)
+        self.simplex_to_neighbors.get(&c).map_or(0, |row| row.count)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::DelaunayTriangulation;
-    use crate::vertex;
+    use crate::geometry::kernel::FastKernel;
+    use crate::triangulation::Triangulation;
+    use crate::triangulation::construction::build_initial_simplex;
+    use crate::{DelaunayTriangulation, vertex};
     use slotmap::SlotMap;
     use std::collections::HashSet;
 
@@ -521,6 +804,53 @@ mod tests {
         };
         let msg = err.to_string();
         assert!(msg.contains("references missing neighbor simplex"));
+    }
+
+    /// An empty owner must yield empty incidence, edge and neighbor indexes.
+    #[test]
+    fn split_topology_indexes_empty_triangulation_is_empty() {
+        let tri: Triangulation<FastKernel<f64>, (), (), 3> =
+            Triangulation::new_empty(FastKernel::new());
+
+        let incidence = tri.incidence();
+        let edge_index = tri.build_edge_index().unwrap();
+        let neighbor_index = tri.build_simplex_neighbor_index().unwrap();
+        assert!(incidence.vertex_to_simplices.is_empty());
+        assert!(neighbor_index.simplex_to_neighbors.is_empty());
+        assert!(edge_index.vertex_to_edges.is_empty());
+    }
+
+    /// An isolated vertex remains addressable even when it has no incident simplex or edge.
+    #[test]
+    fn split_topology_indexes_include_isolated_vertex_entries() {
+        let vertices = vec![
+            vertex!([0.0, 0.0]).unwrap(),
+            vertex!([1.0, 0.0]).unwrap(),
+            vertex!([0.0, 1.0]).unwrap(),
+        ];
+        let tds = build_initial_simplex::<(), (), 2>(&vertices).unwrap();
+        let mut tri =
+            Triangulation::<FastKernel<f64>, (), (), 2>::new_with_tds(FastKernel::new(), tds);
+
+        let isolated_vertex = tri
+            .tds
+            .insert_vertex_with_mapping(vertex!([10.0, 10.0]).unwrap())
+            .unwrap();
+        let incidence = tri.incidence();
+        let edge_index = tri.build_edge_index().unwrap();
+
+        assert!(
+            incidence
+                .vertex_to_simplices
+                .contains_vertex(isolated_vertex)
+        );
+        assert_eq!(incidence.number_of_adjacent_simplices(isolated_vertex), 0);
+        assert!(
+            edge_index
+                .vertex_to_edges
+                .get(&isolated_vertex)
+                .is_some_and(SmallBuffer::is_empty)
+        );
     }
 
     #[test]

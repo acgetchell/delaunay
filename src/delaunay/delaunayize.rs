@@ -24,10 +24,11 @@
 //! typed non-convergence, and final certification define this implementation's
 //! supported contract. See `REFERENCES.md` for the numbered bibliography.
 //!
-//! # Example
+//! # Examples
 //!
 //! ```rust
 //! use delaunay::prelude::delaunayize::*;
+//! use delaunay::prelude::construction::vertex;
 //!
 //! # #[derive(Debug, thiserror::Error)]
 //! # enum ExampleError {
@@ -40,10 +41,10 @@
 //! # }
 //! # fn main() -> Result<(), ExampleError> {
 //! let vertices = vec![
-//!     delaunay::vertex![0.0, 0.0, 0.0]?,
-//!     delaunay::vertex![1.0, 0.0, 0.0]?,
-//!     delaunay::vertex![0.0, 1.0, 0.0]?,
-//!     delaunay::vertex![0.0, 0.0, 1.0]?,
+//!     vertex![0.0, 0.0, 0.0]?,
+//!     vertex![1.0, 0.0, 0.0]?,
+//!     vertex![0.0, 1.0, 0.0]?,
+//!     vertex![0.0, 0.0, 1.0]?,
 //! ];
 //! let tri = DelaunayTriangulationBuilder::new(&vertices).build_triangulation()?;
 //!
@@ -71,12 +72,11 @@ pub use crate::flips::{
 pub use crate::tds::SimplexValidationError;
 
 use crate::builder::DelaunayTriangulationBuilder;
-use crate::core::algorithms::flips::repair_delaunay_with_flips_k2_k3_run_in_transaction;
+use crate::core::algorithms::flips::run_k2_k3_repair_in_transaction;
 use crate::core::collections::{Entry, FastHashMap};
 use crate::core::operations::TopologicalOperation;
 use crate::core::simplex::{PeriodicSimplexIdentity, Simplex, canonical_periodic_identity};
 use crate::core::tds::{SimplexKey, Tds, TdsMutationError};
-use crate::core::traits::data_type::DataType;
 use crate::core::vertex::Vertex;
 use crate::delaunay_model::DelaunayTriangulation;
 use crate::draft::DelaunayTriangulationDraft;
@@ -90,7 +90,9 @@ use crate::validation::{
     DelaunayLevelFiveCertificate, DelaunayTriangulationRefinementError,
     DelaunayTriangulationValidationError, certify_level_five_for_refinement,
 };
+
 use thiserror::Error;
+use uuid::Uuid;
 
 /// Type state for strict, non-mutating Level 5 certification.
 #[derive(Clone, Copy, Debug, Default)]
@@ -112,14 +114,13 @@ pub struct FlipRepairDelaunayRefinement {
 /// [`repair_by_flips`](Self::repair_by_flips) explicitly selects bounded
 /// transactional repair and enables its repair-only options.
 ///
-/// Deserialized Levels 1–2 storage can be restored incrementally through the
-/// same public proof boundaries:
+/// # Examples
+///
+/// Restore deserialized Levels 1–2 storage in stages using the same builders.
 ///
 /// ```rust
-/// use delaunay::prelude::construction::{
-///     DelaunayTriangulationBuilder, DelaunayTriangulationConstructionError,
-///     GlobalTopology, TopologyGuarantee,
-/// };
+/// use delaunay::prelude::construction::{GlobalTopology, TopologyGuarantee, vertex};
+/// use delaunay::prelude::tds::{TdsBuilder, TdsBuilderError};
 /// use delaunay::prelude::geometry::{CoordinateConversionError, FastKernel};
 /// use delaunay::prelude::triangulation::{
 ///     TriangulationBuildFailure, TriangulationBuilder,
@@ -130,7 +131,7 @@ pub struct FlipRepairDelaunayRefinement {
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
 /// #     #[error(transparent)]
-/// #     Construction(#[from] DelaunayTriangulationConstructionError),
+/// #     Tds(#[from] TdsBuilderError),
 /// #     #[error(transparent)]
 /// #     Coordinate(#[from] CoordinateConversionError),
 /// #     #[error(transparent)]
@@ -140,13 +141,11 @@ pub struct FlipRepairDelaunayRefinement {
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = [
-///     delaunay::vertex![0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0]?,
+///     vertex![0.0, 0.0]?,
+///     vertex![1.0, 0.0]?,
+///     vertex![0.0, 1.0]?,
 /// ];
-/// let tds = DelaunayTriangulationBuilder::new(&vertices)
-///     .build_triangulation()?
-///     .into_tds();
+/// let tds = TdsBuilder::new(&vertices, &[vec![0, 1, 2]]).build()?;
 /// let triangulation = TriangulationBuilder::new(tds, FastKernel::new())
 ///     .topology_guarantee(TopologyGuarantee::PLManifold)
 ///     .global_topology(GlobalTopology::Euclidean)
@@ -167,6 +166,7 @@ pub struct FlipRepairDelaunayRefinement {
 pub struct DelaunayRefinementBuilder<K, U, V, const D: usize, M = StrictDelaunayRefinement> {
     triangulation: Triangulation<K, U, V, D>,
     mode: M,
+    rebuild: Option<RebuildOperations<K, U, V, D>>,
 }
 
 impl<K, U, V, const D: usize> DelaunayRefinementBuilder<K, U, V, D, StrictDelaunayRefinement> {
@@ -175,10 +175,12 @@ impl<K, U, V, const D: usize> DelaunayRefinementBuilder<K, U, V, D, StrictDelaun
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::delaunayize::DelaunayRefinementBuilder;
+    /// use delaunay::prelude::delaunayize::{
+    ///     DelaunayRefinementBuilder, DelaunayTriangulation,
+    ///     DelaunayTriangulationRefinementError,
+    /// };
     /// use delaunay::prelude::geometry::AdaptiveKernel;
     /// use delaunay::prelude::triangulation::Triangulation;
-    /// use delaunay::prelude::delaunayize::{DelaunayTriangulation, DelaunayTriangulationRefinementError};
     ///
     /// fn certify(
     ///     triangulation: Triangulation<AdaptiveKernel<f64>, (), (), 2>,
@@ -193,15 +195,32 @@ impl<K, U, V, const D: usize> DelaunayRefinementBuilder<K, U, V, D, StrictDelaun
         Self {
             triangulation,
             mode: StrictDelaunayRefinement,
+            rebuild: None,
         }
     }
 
     /// Selects bounded bistellar-flip repair before Level 5 certification.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::delaunayize::DelaunayRefinementBuilder;
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let tri = DelaunayTriangulationBuilder::new(&vertices).build_triangulation()?;
+    /// let result = DelaunayRefinementBuilder::new(tri)
+    ///     .repair_by_flips()
+    ///     .build();
+    /// std::assert_matches!(result, Ok(_));
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn repair_by_flips(
         self,
     ) -> DelaunayRefinementBuilder<K, U, V, D, FlipRepairDelaunayRefinement> {
         DelaunayRefinementBuilder {
             triangulation: self.triangulation,
+            rebuild: None,
             mode: FlipRepairDelaunayRefinement {
                 config: DelaunayizeConfig::default(),
             },
@@ -226,11 +245,12 @@ where
     ///
     /// ```rust
     /// use delaunay::prelude::construction::{
-    ///     DelaunayTriangulationBuilder, DelaunayTriangulationConstructionError,
+    ///     DelaunayTriangulationBuilder, DelaunayTriangulationConstructionError, vertex,
     /// };
-    /// use delaunay::prelude::delaunayize::DelaunayRefinementBuilder;
+    /// use delaunay::prelude::delaunayize::{
+    ///     DelaunayRefinementBuilder, DelaunayTriangulationRefinementError,
+    /// };
     /// use delaunay::prelude::geometry::{AdaptiveKernel, CoordinateConversionError};
-    /// use delaunay::prelude::delaunayize::DelaunayTriangulationRefinementError;
     ///
     /// # #[derive(Debug, thiserror::Error)]
     /// # enum ExampleError {
@@ -246,12 +266,12 @@ where
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
-    /// let source = DelaunayTriangulationBuilder::new(&vertices).build()?;
-    /// let refined = DelaunayRefinementBuilder::new(source.into_triangulation()).build()?;
+    /// let source = DelaunayTriangulationBuilder::new(&vertices).build_triangulation()?;
+    /// let refined = DelaunayRefinementBuilder::new(source).build()?;
     ///
     /// assert!(refined.is_valid_delaunay().is_ok());
     /// # Ok(())
@@ -261,10 +281,7 @@ where
         self,
     ) -> Result<DelaunayTriangulation<K, U, V, D>, DelaunayTriangulationRefinementError<K, U, V, D>>
     {
-        let Self {
-            triangulation,
-            mode: _,
-        } = self;
+        let Self { triangulation, .. } = self;
         DelaunayTriangulationDraft::from_triangulation(triangulation).try_into_delaunay()
     }
 }
@@ -272,23 +289,85 @@ where
 impl<K, U, V, const D: usize> DelaunayRefinementBuilder<K, U, V, D, FlipRepairDelaunayRefinement> {
     /// Enables or disables fallback reconstruction after failed flip repair.
     ///
+    /// Calling this setter requires cloneable payloads for the snapshot and
+    /// comparable vertex data to verify the reconstructed sites. For flip
+    /// repair alone, omit the setter. Reconstruction is off by default.
+    ///
     /// Reconstruction can change simplex connectivity. A rebuilt simplex retains
     /// its payload only when its sorted vertex UUID set matches exactly one
     /// original simplex; changed or ambiguous signatures receive no payload.
     /// Vertex payloads are retained. See the
     /// [refinement workflow](https://github.com/acgetchell/delaunay/blob/main/docs/api_design.md#data-preservation).
-    pub const fn fallback_rebuild(mut self, fallback_rebuild: bool) -> Self {
-        self.mode.config.fallback_rebuild = fallback_rebuild;
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::delaunayize::DelaunayRefinementBuilder;
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let tri = DelaunayTriangulationBuilder::new(&vertices).build_triangulation()?;
+    /// let result = DelaunayRefinementBuilder::new(tri)
+    ///     .repair_by_flips()
+    ///     .fallback_rebuild(true)
+    ///     .build();
+    /// std::assert_matches!(result, Ok(_));
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
+    pub const fn fallback_rebuild(mut self, fallback_rebuild: bool) -> Self
+    where
+        K: ExactPredicates<D>,
+        U: Clone + PartialEq,
+        V: Clone,
+    {
+        self.rebuild = if fallback_rebuild {
+            Some(RebuildOperations::new())
+        } else {
+            None
+        };
         self
     }
 
     /// Sets the per-attempt bistellar-flip budget cap.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::delaunayize::DelaunayRefinementBuilder;
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let tri = DelaunayTriangulationBuilder::new(&vertices).build_triangulation()?;
+    /// let result = DelaunayRefinementBuilder::new(tri)
+    ///     .repair_by_flips()
+    ///     .max_flips(10)
+    ///     .build();
+    /// std::assert_matches!(result, Ok(_));
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub const fn max_flips(mut self, max_flips: usize) -> Self {
         self.mode.config.delaunay_max_flips = Some(max_flips);
         self
     }
 
     /// Clears the explicit flip cap and restores the dimension-dependent bound.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::delaunayize::DelaunayRefinementBuilder;
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let tri = DelaunayTriangulationBuilder::new(&vertices).build_triangulation()?;
+    /// let result = DelaunayRefinementBuilder::new(tri)
+    ///     .repair_by_flips()
+    ///     .max_flips(10)
+    ///     .default_flip_budget()
+    ///     .build();
+    /// std::assert_matches!(result, Ok(_));
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub const fn default_flip_budget(mut self) -> Self {
         self.mode.config.delaunay_max_flips = None;
         self
@@ -298,8 +377,6 @@ impl<K, U, V, const D: usize> DelaunayRefinementBuilder<K, U, V, D, FlipRepairDe
 impl<K, U, V, const D: usize> DelaunayRefinementBuilder<K, U, V, D, FlipRepairDelaunayRefinement>
 where
     K: ExactPredicates<D>,
-    U: DataType,
-    V: DataType,
 {
     /// Repairs and certifies the configured triangulation.
     ///
@@ -312,7 +389,7 @@ where
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::DelaunayTriangulationConstructionError;
+    /// use delaunay::prelude::construction::{DelaunayTriangulationConstructionError, vertex};
     /// use delaunay::prelude::delaunayize::{
     ///     DelaunayRefinementBuilder, DelaunayTriangulationBuilder,
     ///     DelaunayizeError,
@@ -331,12 +408,12 @@ where
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
-    /// let source = DelaunayTriangulationBuilder::new(&vertices).build()?;
-    /// let refined = DelaunayRefinementBuilder::new(source.into_triangulation())
+    /// let source = DelaunayTriangulationBuilder::new(&vertices).build_triangulation()?;
+    /// let refined = DelaunayRefinementBuilder::new(source)
     ///     .repair_by_flips()
     ///     .build()
     ///     .map_err(RefinementError::into_reason)?;
@@ -355,8 +432,9 @@ where
         let Self {
             triangulation,
             mode,
+            rebuild,
         } = self;
-        delaunayize(triangulation, mode.config)
+        delaunayize(triangulation, mode.config, rebuild)
     }
 }
 
@@ -366,14 +444,6 @@ where
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct DelaunayizeConfig {
-    /// If `true`, rebuild the triangulation from the vertex set when flip-based
-    /// Delaunay repair fails.
-    ///
-    /// Simplex-level user data (`V`) is restored for rebuilt simplices whose sorted
-    /// vertex UUID set matches exactly one original simplex. Simplices that change
-    /// during rebuild, have no original payload, or have ambiguous duplicate
-    /// original signatures receive `None`.
-    fallback_rebuild: bool,
     /// Optional per-attempt flip budget cap for Delaunay repair.
     ///
     /// `None` (default) uses the internal dimension-dependent budget.
@@ -391,6 +461,7 @@ struct DelaunayizeConfig {
 ///
 /// ```rust
 /// use delaunay::prelude::delaunayize::*;
+/// use delaunay::prelude::construction::vertex;
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -403,10 +474,10 @@ struct DelaunayizeConfig {
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
 /// let tri = DelaunayTriangulationBuilder::new(&vertices).build_triangulation()?;
 ///
@@ -434,6 +505,36 @@ pub struct DelaunayizeOutcome {
 }
 
 /// A Delaunay-certified triangulation and the repair diagnostics that produced it.
+///
+/// # Examples
+///
+/// ```rust
+/// use delaunay::prelude::construction::{
+///     DelaunayTriangulationBuilder, DelaunayTriangulationConstructionError, vertex,
+/// };
+/// use delaunay::prelude::delaunayize::{DelaunayRefinementBuilder, DelaunayizeRefinementError};
+/// use delaunay::prelude::geometry::{AdaptiveKernel, CoordinateConversionError};
+///
+/// # #[derive(Debug, thiserror::Error)]
+/// # enum ExampleError {
+/// #     #[error(transparent)]
+/// #     Coordinate(#[from] CoordinateConversionError),
+/// #     #[error(transparent)]
+/// #     Construction(#[from] DelaunayTriangulationConstructionError),
+/// #     #[error(transparent)]
+/// #     Repair(#[from] DelaunayizeRefinementError<AdaptiveKernel<f64>, (), (), 2>),
+/// # }
+/// # fn main() -> Result<(), ExampleError> {
+/// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+/// let tri = DelaunayTriangulationBuilder::new(&vertices).build_triangulation()?;
+/// let result = DelaunayRefinementBuilder::new(tri)
+///     .repair_by_flips()
+///     .build()?;
+/// assert!(!result.outcome.used_fallback_rebuild);
+/// std::assert_matches!(result.triangulation.is_valid_delaunay(), Ok(()));
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct DelaunayizeResult<K, U, V, const D: usize> {
@@ -585,13 +686,14 @@ pub type DelaunayizeRefinementError<K, U, V, const D: usize> =
 ///     SimplexKey, TdsError, TdsMutationError, VertexKey, SimplexValidationError,
 /// };
 /// use slotmap::KeyData;
+/// use std::assert_matches;
 ///
 /// let identity_error = SimplexDataRestoreError::SimplexIdentity {
 ///     source: SimplexValidationError::VertexKeyNotFound {
 ///         key: VertexKey::from(KeyData::from_ffi(0xBAD)),
 ///     },
 /// };
-/// std::assert_matches!(
+/// assert_matches!(
 ///     identity_error,
 ///     SimplexDataRestoreError::SimplexIdentity { .. }
 /// );
@@ -603,7 +705,7 @@ pub type DelaunayizeRefinementError<K, U, V, const D: usize> =
 /// let assignment_error = SimplexDataRestoreError::PayloadAssignment {
 ///     source: mutation_error,
 /// };
-/// std::assert_matches!(
+/// assert_matches!(
 ///     assignment_error,
 ///     SimplexDataRestoreError::PayloadAssignment { .. }
 /// );
@@ -615,7 +717,7 @@ pub enum SimplexDataRestoreError {
     #[error("fallback rebuild failed to preserve vertex {uuid}")]
     VertexNotPreserved {
         /// Original vertex identity.
-        uuid: uuid::Uuid,
+        uuid: Uuid,
     },
 
     /// A rebuilt simplex could not resolve its vertex UUID identity.
@@ -643,9 +745,42 @@ enum SimplexDataMatch<V> {
     Ambiguous,
 }
 
-type CellSignature<const D: usize> = PeriodicSimplexIdentity<uuid::Uuid, D>;
+type CellSignature<const D: usize> = PeriodicSimplexIdentity<Uuid, D>;
 type SimplexDataByVertexUuids<V, const D: usize> =
     FastHashMap<CellSignature<D>, SimplexDataMatch<V>>;
+
+type CaptureSnapshot<K, U, V, const D: usize> =
+    fn(
+        &Triangulation<K, U, V, D>,
+    ) -> Result<FallbackRebuildSnapshot<U, V, D>, SimplexValidationError>;
+type RebuildFromSnapshot<K, U, V, const D: usize> =
+    fn(
+        &K,
+        &FallbackRebuildSnapshot<U, V, D>,
+    ) -> Result<DelaunayTriangulation<K, U, V, D>, FallbackRebuildError>;
+
+/// Capture both operations together at the opt-in boundary. Ordinary flip
+/// repair never has to clone or compare either payload type.
+#[derive(Clone, Debug)]
+struct RebuildOperations<K, U, V, const D: usize> {
+    snapshot: CaptureSnapshot<K, U, V, D>,
+    rebuild: RebuildFromSnapshot<K, U, V, D>,
+}
+
+impl<K, U, V, const D: usize> RebuildOperations<K, U, V, D>
+where
+    K: ExactPredicates<D>,
+    U: Clone + PartialEq,
+    V: Clone,
+{
+    /// Bind rebuild operations here so ordinary flip repair need not clone payloads.
+    const fn new() -> Self {
+        Self {
+            snapshot: snapshot_rebuild_state,
+            rebuild: rebuild_preserving_data,
+        }
+    }
+}
 
 /// Snapshot of the inputs needed for a fallback rebuild.
 ///
@@ -682,14 +817,14 @@ fn snapshot_rebuild_state<K, U, V, const D: usize>(
     triangulation: &Triangulation<K, U, V, D>,
 ) -> Result<FallbackRebuildSnapshot<U, V, D>, SimplexValidationError>
 where
-    U: Copy,
-    V: Copy,
+    U: Clone,
+    V: Clone,
 {
     let vertices = triangulation
         .vertices()
-        .map(|(_, v)| Vertex::from_validated_point_with_uuid(*v.point(), v.uuid(), v.data))
+        .map(|(_, v)| v.detached_with_data(v.data.clone()))
         .collect::<Vec<_>>();
-    let simplex_data = collect_simplex_data(triangulation)?;
+    let simplex_data = collect_simplex_data(triangulation.tds())?;
     Ok(FallbackRebuildSnapshot {
         vertices,
         simplex_data,
@@ -706,18 +841,18 @@ where
 ///
 /// Returns [`SimplexValidationError`] if a simplex references a vertex whose
 /// UUID cannot be resolved.
-fn collect_simplex_data<K, U, V, const D: usize>(
-    triangulation: &Triangulation<K, U, V, D>,
+fn collect_simplex_data<U, V, const D: usize>(
+    tds: &Tds<U, V, D>,
 ) -> Result<SimplexDataByVertexUuids<V, D>, SimplexValidationError>
 where
-    V: Copy,
+    V: Clone,
 {
     let mut simplex_data = FastHashMap::default();
-    for (_, simplex) in triangulation.simplices() {
-        let vertex_uuids = simplex_vertex_uuids(triangulation, simplex)?;
+    for (_, simplex) in tds.simplices() {
+        let vertex_uuids = simplex_vertex_uuids(tds, simplex)?;
         match simplex_data.entry(vertex_uuids) {
             Entry::Vacant(entry) => {
-                entry.insert(SimplexDataMatch::Unique(simplex.data().copied()));
+                entry.insert(SimplexDataMatch::Unique(simplex.data().cloned()));
             }
             Entry::Occupied(mut entry) => {
                 entry.insert(SimplexDataMatch::Ambiguous);
@@ -730,20 +865,13 @@ where
 /// Builds the order-independent simplex identity used to match original and
 /// rebuilt simplices across fallback reconstruction.
 ///
-/// # Errors
-///
-/// Returns [`SimplexValidationError`] if any simplex vertex key cannot be
-/// resolved to its stable vertex UUID.
-fn simplex_vertex_uuids<K, U, V, const D: usize>(
-    triangulation: &Triangulation<K, U, V, D>,
-    simplex: &Simplex<V, D>,
-) -> Result<CellSignature<D>, SimplexValidationError> {
-    simplex_vertex_uuids_from_tds(&triangulation.tds, simplex)
-}
-
 /// Normalize after sorting by UUID and image, so repeated base keys and
 /// translations of a whole chart have a stable anchor even after a rebuild.
-fn simplex_vertex_uuids_from_tds<U, V, const D: usize>(
+///
+/// # Errors
+///
+/// Returns [`SimplexValidationError`] if a vertex key cannot be resolved to its UUID.
+fn simplex_vertex_uuids<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     simplex: &Simplex<V, D>,
 ) -> Result<CellSignature<D>, SimplexValidationError> {
@@ -765,20 +893,20 @@ fn simplex_vertex_uuids_from_tds<U, V, const D: usize>(
 /// Returns [`SimplexDataRestoreError`] if rebuilt simplex identity lookup fails
 /// or if checked payload assignment rejects a rebuilt simplex key.
 fn restore_simplex_data<K, U, V, const D: usize>(
-    rebuilt: &mut DelaunayTriangulation<K, U, V, D>,
+    rebuilt: &mut Triangulation<K, U, V, D>,
     original_simplex_data: &SimplexDataByVertexUuids<V, D>,
 ) -> Result<(), SimplexDataRestoreError>
 where
-    V: Copy,
+    V: Clone,
 {
     let mut assignments: Vec<(SimplexKey, V)> = Vec::new();
     for (simplex_key, simplex) in rebuilt.simplices() {
-        let vertex_uuids = simplex_vertex_uuids(rebuilt.as_triangulation(), simplex)?;
+        let vertex_uuids = simplex_vertex_uuids(rebuilt.tds(), simplex)?;
         let Some(SimplexDataMatch::Unique(Some(data))) = original_simplex_data.get(&vertex_uuids)
         else {
             continue;
         };
-        assignments.push((simplex_key, *data));
+        assignments.push((simplex_key, data.clone()));
     }
 
     for (simplex_key, data) in assignments {
@@ -847,8 +975,8 @@ fn rebuild_preserving_data<K, U, V, const D: usize>(
 ) -> Result<DelaunayTriangulation<K, U, V, D>, FallbackRebuildError>
 where
     K: ExactPredicates<D>,
-    U: DataType,
-    V: DataType,
+    U: Clone + PartialEq,
+    V: Clone,
 {
     let builder = DelaunayTriangulationBuilder::new(snapshot.vertices())
         .simplex_data_type::<V>()
@@ -876,7 +1004,7 @@ where
             return Err(SimplexDataRestoreError::VertexNotPreserved { uuid }.into());
         }
     }
-    restore_simplex_data(&mut rebuilt, snapshot.simplex_data())?;
+    restore_simplex_data(&mut rebuilt.tri, snapshot.simplex_data())?;
     Ok(rebuilt)
 }
 
@@ -895,10 +1023,8 @@ fn run_configured_delaunay_repair<K, U, V, const D: usize>(
 ) -> Result<DelaunayRepairStats, DelaunayRepairError>
 where
     K: ExactPredicates<D>,
-    U: DataType,
-    V: DataType,
 {
-    let run = repair_delaunay_with_flips_k2_k3_run_in_transaction(
+    let run = run_k2_k3_repair_in_transaction(
         transaction,
         kernel,
         None,
@@ -908,7 +1034,7 @@ where
     )?;
     transaction
         .triangulation_mut()
-        .normalize_and_promote_positive_orientation()
+        .normalize_and_promote_orientation()
         .map_err(
             |source| DelaunayRepairError::OrientationCanonicalizationFailed {
                 reason: Box::new(
@@ -921,11 +1047,7 @@ where
     Ok(run.stats)
 }
 
-trait DelaunayizeOperations<K, U, V, const D: usize>
-where
-    U: Clone,
-    V: Clone,
-{
+trait DelaunayizeOperations<K, U, V, const D: usize> {
     fn repair(
         &mut self,
         transaction: &mut TriangulationRollbackTransaction<'_, K, U, V, D>,
@@ -946,8 +1068,6 @@ struct CanonicalDelaunayizeOperations;
 impl<K, U, V, const D: usize> DelaunayizeOperations<K, U, V, D> for CanonicalDelaunayizeOperations
 where
     K: ExactPredicates<D>,
-    U: DataType,
-    V: DataType,
 {
     fn repair(
         &mut self,
@@ -1013,8 +1133,7 @@ fn failed_delaunay_repair_stats(source: &DelaunayRepairError) -> DelaunayRepairS
 ///
 /// ```rust
 /// use delaunay::prelude::construction::{
-///     DelaunayTriangulationBuilder,
-///     DelaunayTriangulationConstructionError,
+///     DelaunayTriangulationBuilder, DelaunayTriangulationConstructionError, vertex,
 /// };
 /// use delaunay::prelude::delaunayize::DelaunayRefinementBuilder;
 /// use delaunay::prelude::geometry::CoordinateConversionError;
@@ -1034,10 +1153,10 @@ fn failed_delaunay_repair_stats(source: &DelaunayRepairError) -> DelaunayRepairS
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0]?,
-///     delaunay::vertex![4.0, 0.0]?,
-///     delaunay::vertex![4.0, 2.0]?,
-///     delaunay::vertex![1.0, 2.0]?,
+///     vertex![0.0, 0.0]?,
+///     vertex![4.0, 0.0]?,
+///     vertex![4.0, 2.0]?,
+///     vertex![1.0, 2.0]?,
 /// ];
 /// let simplices = vec![vec![0, 1, 2], vec![0, 2, 3]];
 /// let triangulation =
@@ -1061,13 +1180,17 @@ fn failed_delaunay_repair_stats(source: &DelaunayRepairError) -> DelaunayRepairS
 fn delaunayize<K, U, V, const D: usize>(
     triangulation: Triangulation<K, U, V, D>,
     config: DelaunayizeConfig,
+    rebuild: Option<RebuildOperations<K, U, V, D>>,
 ) -> Result<DelaunayizeResult<K, U, V, D>, DelaunayizeRefinementError<K, U, V, D>>
 where
     K: ExactPredicates<D>,
-    U: DataType,
-    V: DataType,
 {
-    delaunayize_with_operations(triangulation, config, &mut CanonicalDelaunayizeOperations)
+    delaunayize_with_operations(
+        triangulation,
+        config,
+        rebuild,
+        &mut CanonicalDelaunayizeOperations,
+    )
 }
 
 #[expect(
@@ -1075,14 +1198,13 @@ where
     reason = "recoverable Delaunayize failures preserve typed sources on a cold conversion error path"
 )]
 fn delaunayize_with_operations<K, U, V, O, const D: usize>(
-    mut triangulation: Triangulation<K, U, V, D>,
+    triangulation: Triangulation<K, U, V, D>,
     config: DelaunayizeConfig,
+    rebuild: Option<RebuildOperations<K, U, V, D>>,
     operations: &mut O,
 ) -> Result<DelaunayizeResult<K, U, V, D>, DelaunayizeRefinementError<K, U, V, D>>
 where
     K: ExactPredicates<D>,
-    U: DataType,
-    V: DataType,
     O: DelaunayizeOperations<K, U, V, D>,
 {
     let operation = TopologicalOperation::FacetFlip;
@@ -1095,9 +1217,8 @@ where
         return Err(RefinementError::new(triangulation, reason));
     }
 
-    let fallback_snapshot = match config
-        .fallback_rebuild
-        .then(|| snapshot_rebuild_state(&triangulation))
+    let fallback_snapshot = match rebuild
+        .map(|ops| (ops.snapshot)(&triangulation).map(|snapshot| (ops.rebuild, snapshot)))
         .transpose()
     {
         Ok(snapshot) => snapshot,
@@ -1109,63 +1230,36 @@ where
 
     let kernel = triangulation.kernel.clone();
     let global_topology = triangulation.global_topology();
-    let mut transaction = TriangulationRollbackTransaction::begin(&mut triangulation);
+    let failure = match DelaunayTriangulationDraft::try_from_repair(triangulation, |transaction| {
+        let stats = operations.repair(transaction, &kernel, topology, global_topology, config)?;
+        let certificate = operations
+            .certify(transaction.triangulation_mut())
+            .map_err(|source| DelaunayizeError::FinalValidationFailed { source })?;
+        Ok((stats, certificate))
+    }) {
+        Ok(result) => return Ok(result),
+        Err(failure) => failure,
+    };
 
-    match operations.repair(&mut transaction, &kernel, topology, global_topology, config) {
-        Ok(delaunay_repair) => {
-            let certificate = match operations.certify(transaction.triangulation_mut()) {
-                Ok(certificate) => certificate,
-                Err(source) => {
-                    transaction.rollback();
-                    let reason = DelaunayizeError::FinalValidationFailed { source };
-                    return Err(RefinementError::new(triangulation, reason));
-                }
-            };
-            transaction.commit();
-            let triangulation = DelaunayTriangulationDraft::from_triangulation(triangulation)
-                .try_into_delaunay_with_certificate(Some(&certificate))
-                .map_err(|failure| {
-                    let (triangulation, source) = failure.into_parts();
-                    RefinementError::new(
-                        triangulation,
-                        DelaunayizeError::FinalValidationFailed { source },
-                    )
-                })?;
-            Ok(DelaunayizeResult {
-                triangulation,
-                outcome: DelaunayizeOutcome {
-                    delaunay_repair,
-                    used_fallback_rebuild: false,
-                },
-            })
-        }
-        Err(repair_error) => {
-            let Some(fallback_snapshot) = fallback_snapshot else {
-                transaction.rollback();
-                return Err(RefinementError::new(
-                    triangulation,
-                    DelaunayizeError::from(repair_error),
-                ));
-            };
-            let delaunay_repair = failed_delaunay_repair_stats(&repair_error);
-            let triangulation = match rebuild_preserving_data(&kernel, &fallback_snapshot) {
-                Ok(triangulation) => triangulation,
-                Err(fallback_error) => {
-                    let reason = delaunay_rebuild_error(repair_error, fallback_error);
-                    transaction.rollback();
-                    return Err(RefinementError::new(triangulation, reason));
-                }
-            };
-            transaction.commit();
-            Ok(DelaunayizeResult {
-                triangulation,
-                outcome: DelaunayizeOutcome {
-                    delaunay_repair,
-                    used_fallback_rebuild: true,
-                },
-            })
-        }
-    }
+    // The original owner is restored before a detached rebuild is attempted.
+    let Some((rebuild, fallback_snapshot)) = fallback_snapshot else {
+        return Err(failure);
+    };
+    let (original, reason) = failure.into_parts();
+    let DelaunayizeError::DelaunayRepairFailed { source } = reason else {
+        return Err(RefinementError::new(original, reason));
+    };
+    let delaunay_repair = failed_delaunay_repair_stats(&source);
+    let triangulation = rebuild(&kernel, &fallback_snapshot).map_err(|fallback_error| {
+        RefinementError::new(original, delaunay_rebuild_error(source, fallback_error))
+    })?;
+    Ok(DelaunayizeResult {
+        triangulation,
+        outcome: DelaunayizeOutcome {
+            delaunay_repair,
+            used_fallback_rebuild: true,
+        },
+    })
 }
 
 // =============================================================================
@@ -1175,17 +1269,20 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TriangulationConstructionError;
+
     use crate::core::algorithms::flips::{
         DelaunayRepairDiagnostics, FlipError, RepairQueueOrder, complete_first_repair_attempt,
     };
     use crate::geometry::kernel::{AdaptiveKernel, RobustKernel};
     use crate::tds::{Tds, TdsError, VertexKey};
+    use crate::tests::test_tracing;
     use crate::triangulation::builder::TriangulationBuilder;
     use crate::triangulation::pachner::{PachnerMove, PachnerMoves};
     use crate::validation::DelaunayVerificationError;
-    use crate::vertex;
+    use crate::{TriangulationConstructionError, vertex};
+
     use slotmap::KeyData;
+
     use std::error::Error as StdError;
 
     #[must_use]
@@ -1219,8 +1316,6 @@ mod tests {
     impl<K, U, V, const D: usize> DelaunayizeOperations<K, U, V, D> for FailRepairOperations
     where
         K: ExactPredicates<D>,
-        U: DataType,
-        V: DataType,
     {
         fn repair(
             &mut self,
@@ -1248,8 +1343,6 @@ mod tests {
     impl<K, U, V, const D: usize> DelaunayizeOperations<K, U, V, D> for FailFirstRepairAttemptOperations
     where
         K: ExactPredicates<D>,
-        U: DataType,
-        V: DataType,
     {
         fn repair(
             &mut self,
@@ -1269,7 +1362,7 @@ mod tests {
             )?;
             transaction
                 .triangulation_mut()
-                .normalize_and_promote_positive_orientation()
+                .normalize_and_promote_orientation()
                 .expect("the square remains positively oriented after the retry");
             Ok(run.stats)
         }
@@ -1282,13 +1375,14 @@ mod tests {
         }
     }
 
-    struct FailCertificationOperations;
+    enum CertificationFault<const D: usize> {
+        Reject,
+        Foreign(DelaunayLevelFiveCertificate<D>),
+    }
 
-    impl<K, U, V, const D: usize> DelaunayizeOperations<K, U, V, D> for FailCertificationOperations
+    impl<K, U, V, const D: usize> DelaunayizeOperations<K, U, V, D> for CertificationFault<D>
     where
         K: ExactPredicates<D>,
-        U: DataType,
-        V: DataType,
     {
         fn repair(
             &mut self,
@@ -1298,6 +1392,15 @@ mod tests {
             global_topology: GlobalTopology<D>,
             config: DelaunayizeConfig,
         ) -> Result<DelaunayRepairStats, DelaunayRepairError> {
+            if matches!(self, Self::Foreign(_)) {
+                // Mutate the generation and incidence hints without fixing the bad diagonal.
+                transaction
+                    .triangulation_mut()
+                    .tds
+                    .assign_incident_simplices()
+                    .unwrap();
+                return Ok(DelaunayRepairStats::default());
+            }
             run_configured_delaunay_repair(transaction, kernel, topology, global_topology, config)
         }
 
@@ -1305,52 +1408,11 @@ mod tests {
             &mut self,
             _triangulation: &Triangulation<K, U, V, D>,
         ) -> Result<DelaunayLevelFiveCertificate<D>, DelaunayTriangulationValidationError> {
-            Err(synthetic_final_validation_error())
-        }
-    }
-
-    /// Snapshots deliberately malformed raw TDS fixtures for payload-disambiguation tests.
-    fn snapshot_rebuild_state_from_tds<U, V, const D: usize>(
-        tds: &Tds<U, V, D>,
-    ) -> Result<FallbackRebuildSnapshot<U, V, D>, SimplexValidationError>
-    where
-        U: Copy,
-        V: Copy,
-    {
-        let vertices = tds
-            .vertices()
-            .map(|(_, v)| Vertex::from_validated_point_with_uuid(*v.point(), v.uuid(), v.data))
-            .collect::<Vec<_>>();
-        let simplex_data = collect_simplex_data_from_tds(tds)?;
-        Ok(FallbackRebuildSnapshot {
-            vertices,
-            simplex_data,
-            validation_policy: ValidationPolicy::ExplicitOnly,
-            topology_guarantee: TopologyGuarantee::DEFAULT,
-            global_topology: GlobalTopology::DEFAULT,
-        })
-    }
-
-    /// Hashes simplex payloads from invalid raw TDS fixtures by sorted vertex UUIDs.
-    fn collect_simplex_data_from_tds<U, V, const D: usize>(
-        tds: &Tds<U, V, D>,
-    ) -> Result<SimplexDataByVertexUuids<V, D>, SimplexValidationError>
-    where
-        V: Copy,
-    {
-        let mut simplex_data = FastHashMap::default();
-        for (_, simplex) in tds.simplices() {
-            let vertex_uuids = simplex_vertex_uuids_from_tds(tds, simplex)?;
-            match simplex_data.entry(vertex_uuids) {
-                Entry::Vacant(entry) => {
-                    entry.insert(SimplexDataMatch::Unique(simplex.data().copied()));
-                }
-                Entry::Occupied(mut entry) => {
-                    entry.insert(SimplexDataMatch::Ambiguous);
-                }
+            match self {
+                Self::Reject => Err(synthetic_final_validation_error()),
+                Self::Foreign(certificate) => Ok(certificate.clone()),
             }
         }
-        Ok(simplex_data)
     }
 
     #[test]
@@ -1373,8 +1435,8 @@ mod tests {
             .global_topology(topology)
             .build()
             .unwrap();
-        let snapshot = collect_simplex_data(&tri).unwrap();
-        tri.tds.set_simplex_data(survivor, None).unwrap();
+        let snapshot = collect_simplex_data(tri.tds()).unwrap();
+        tri.set_simplex_data(survivor, None).unwrap();
         tri.tds
             .simplex_mut(survivor)
             .unwrap()
@@ -1390,7 +1452,7 @@ mod tests {
         let mut rebuilt = DelaunayTriangulationDraft::from_triangulation(tri)
             .try_into_delaunay()
             .unwrap();
-        restore_simplex_data(&mut rebuilt, &snapshot).unwrap();
+        restore_simplex_data(&mut rebuilt.tri, &snapshot).unwrap();
         let parallel: Vec<_> = rebuilt
             .simplices()
             .filter(|(_, simplex)| {
@@ -1410,7 +1472,7 @@ mod tests {
     fn periodic_payload_follows_the_lift_across_reordering_and_translation() {
         let mut tds: Tds<(), (), 2> = Tds::empty();
         let keys = [[0.0, 0.0], [0.5, 0.0], [0.5, 0.25]].map(|point| {
-            tds.insert_vertex_with_mapping(crate::vertex!(point).unwrap())
+            tds.insert_vertex_with_mapping(vertex!(point).unwrap())
                 .unwrap()
         });
         let signature = |slots: [usize; 3], offsets: [[i8; 2]; 3]| {
@@ -1418,7 +1480,7 @@ mod tests {
             let cell = Simplex::try_new_periodic(vertices.as_slice(), offsets.as_slice()).unwrap();
             let mut owner = tds.clone();
             let key = owner.insert_simplex_with_mapping(cell).unwrap();
-            simplex_vertex_uuids_from_tds(&owner, owner.simplex(key).unwrap()).unwrap()
+            simplex_vertex_uuids(&owner, owner.simplex(key).unwrap()).unwrap()
         };
         let original = signature([0, 1, 2], [[0; 2]; 3]);
         let shifted = signature([2, 0, 1], [[-2, 3]; 3]);
@@ -1431,10 +1493,6 @@ mod tests {
     // =============================================================================
     // HELPER FUNCTIONS
     // =============================================================================
-
-    fn init_tracing() {
-        let _ = tracing_subscriber::fmt::try_init();
-    }
 
     fn construction_error() -> DelaunayTriangulationConstructionError {
         DelaunayTriangulationConstructionError::from(
@@ -1473,10 +1531,18 @@ mod tests {
 
     #[test]
     fn test_config_defaults() {
-        init_tracing();
-        let config = DelaunayizeConfig::default();
-        assert!(!config.fallback_rebuild);
-        assert!(config.delaunay_max_flips.is_none());
+        let _tracing = test_tracing("error");
+        let builder =
+            DelaunayRefinementBuilder::new(square_owner().into_triangulation()).repair_by_flips();
+        assert!(builder.rebuild.is_none());
+        assert!(builder.mode.config.delaunay_max_flips.is_none());
+        assert!(
+            builder
+                .fallback_rebuild(true)
+                .fallback_rebuild(false)
+                .rebuild
+                .is_none()
+        );
     }
 
     // =============================================================================
@@ -1485,7 +1551,7 @@ mod tests {
 
     #[test]
     fn test_outcome_populated_on_success() {
-        init_tracing();
+        let _tracing = test_tracing("error");
         let vertices = vec![
             vertex!([0.0, 0.0, 0.0]).unwrap(),
             vertex!([1.0, 0.0, 0.0]).unwrap(),
@@ -1496,7 +1562,8 @@ mod tests {
         let dt: DelaunayTriangulation<_, (), (), 3> =
             DelaunayTriangulation::builder(&vertices).build().unwrap();
 
-        let result = delaunayize(dt.into_triangulation(), DelaunayizeConfig::default()).unwrap();
+        let result =
+            delaunayize(dt.into_triangulation(), DelaunayizeConfig::default(), None).unwrap();
 
         assert!(result.outcome.delaunay_repair.facets_checked > 0);
         assert_eq!(result.outcome.delaunay_repair.flips_performed, 0);
@@ -1524,7 +1591,7 @@ mod tests {
         let simplex = Simplex::try_new_with_data(vertex_keys, Some(7)).unwrap();
         tds.remove_isolated_vertex(missing).unwrap();
 
-        let err = simplex_vertex_uuids_from_tds(&tds, &simplex).unwrap_err();
+        let err = simplex_vertex_uuids(&tds, &simplex).unwrap_err();
 
         assert_eq!(
             err,
@@ -1684,10 +1751,8 @@ mod tests {
         );
         let result = delaunayize_with_operations(
             owner.into_triangulation(),
-            DelaunayizeConfig {
-                fallback_rebuild: true,
-                ..DelaunayizeConfig::default()
-            },
+            DelaunayizeConfig::default(),
+            Some(RebuildOperations::new()),
             &mut FailRepairOperations,
         )
         .unwrap();
@@ -1706,10 +1771,8 @@ mod tests {
     fn refinement_rebuild_preserves_default_topology() {
         let result = delaunayize_with_operations(
             square_owner().into_triangulation(),
-            DelaunayizeConfig {
-                fallback_rebuild: true,
-                ..DelaunayizeConfig::default()
-            },
+            DelaunayizeConfig::default(),
+            Some(RebuildOperations::new()),
             &mut FailRepairOperations,
         )
         .unwrap();
@@ -1736,10 +1799,8 @@ mod tests {
         let generation = triangulation.tds.generation();
         let failure = delaunayize_with_operations(
             triangulation,
-            DelaunayizeConfig {
-                fallback_rebuild: true,
-                ..DelaunayizeConfig::default()
-            },
+            DelaunayizeConfig::default(),
+            Some(RebuildOperations::new()),
             &mut FailRepairOperations,
         )
         .unwrap_err();
@@ -1763,8 +1824,8 @@ mod tests {
                 owner.into_triangulation(),
                 DelaunayizeConfig {
                     delaunay_max_flips: budget,
-                    ..DelaunayizeConfig::default()
                 },
+                None,
             )
             .unwrap();
             assert_eq!(result.outcome.delaunay_repair.flips_performed, 0);
@@ -1782,8 +1843,8 @@ mod tests {
                 triangulation,
                 DelaunayizeConfig {
                     delaunay_max_flips: budget,
-                    ..DelaunayizeConfig::default()
                 },
+                None,
                 &mut FailFirstRepairAttemptOperations,
             )
             .unwrap();
@@ -1876,7 +1937,7 @@ mod tests {
 
     #[test]
     fn final_certification_failure_rolls_back_mutating_repair_and_returns_triangulation() {
-        init_tracing();
+        let _tracing = test_tracing("error");
         let vertices = [
             vertex!([0.0, 0.0]).unwrap(),
             vertex!([4.0, 0.0]).unwrap(),
@@ -1896,45 +1957,55 @@ mod tests {
                 .is_valid()
         );
 
-        let probe = delaunayize(triangulation.clone(), DelaunayizeConfig::default()).unwrap();
+        let probe = delaunayize(triangulation.clone(), DelaunayizeConfig::default(), None).unwrap();
         assert!(probe.outcome.delaunay_repair.flips_performed > 0);
 
-        let before = triangulation.tds.clone_for_rollback();
-        let owner_before = triangulation.tds.topology_owner_id();
-        let generation_before = triangulation.tds.generation();
-        let failure = delaunayize_with_operations(
-            triangulation,
-            DelaunayizeConfig::default(),
-            &mut FailCertificationOperations,
-        )
-        .expect_err("synthetic final certification must reject the repaired candidate");
-        let (triangulation, reason) = failure.into_parts();
+        let foreign =
+            certify_level_five_for_refinement(probe.triangulation.as_triangulation()).unwrap();
+        for mut fault in [
+            CertificationFault::Reject,
+            CertificationFault::Foreign(foreign),
+        ] {
+            let triangulation = triangulation.clone();
+            triangulation.validate_realization().unwrap();
+            let snapshot = serde_json::to_value(&triangulation.tds).unwrap();
+            let before = triangulation.tds.clone_for_rollback();
+            let owner_before = triangulation.tds.topology_owner_id();
+            let generation_before = triangulation.tds.generation();
+            let failure = delaunayize_with_operations(
+                triangulation,
+                DelaunayizeConfig::default(),
+                None,
+                &mut fault,
+            )
+            .expect_err("a failed certificate check must reject the candidate");
+            let (triangulation, reason) = failure.into_parts();
 
-        assert!(matches!(
-            reason,
-            DelaunayizeError::FinalValidationFailed { .. }
-        ));
-        assert_eq!(triangulation.tds, before);
-        assert_eq!(triangulation.tds.topology_owner_id(), owner_before);
-        assert_eq!(triangulation.tds.generation(), generation_before);
-        triangulation
-            .validate_realization()
-            .expect("failed Delaunay refinement must return the original Levels 1-4 owner");
+            assert!(matches!(
+                reason,
+                DelaunayizeError::FinalValidationFailed { .. }
+            ));
+            assert_eq!(triangulation.tds, before);
+            assert_eq!(serde_json::to_value(&triangulation.tds).unwrap(), snapshot);
+            assert_eq!(triangulation.tds.topology_owner_id(), owner_before);
+            assert_eq!(triangulation.tds.generation(), generation_before);
+            triangulation
+                .validate_realization()
+                .expect("failed Delaunay refinement must return the original Levels 1-4 owner");
+        }
     }
 
     #[test]
     fn delaunay_repair_fallback_rebuilds_after_unsupported_dimension() {
-        init_tracing();
+        let _tracing = test_tracing("error");
         let vertices = [vertex!([0.0]).unwrap(), vertex!([1.0]).unwrap()];
         let dt: DelaunayTriangulation<_, (), (), 1> =
             DelaunayTriangulation::builder(&vertices).build().unwrap();
 
         let result = delaunayize(
             dt.into_triangulation(),
-            DelaunayizeConfig {
-                fallback_rebuild: true,
-                ..DelaunayizeConfig::default()
-            },
+            DelaunayizeConfig::default(),
+            Some(RebuildOperations::new()),
         )
         .unwrap();
 
@@ -1948,7 +2019,7 @@ mod tests {
 
     #[test]
     fn delaunay_repair_fallback_rebuilds_supported_2d_after_repair_failure() {
-        init_tracing();
+        let _tracing = test_tracing("error");
         let vertices = [
             vertex!([0.0, 0.0]).unwrap(),
             vertex!([1.0, 0.0]).unwrap(),
@@ -1960,10 +2031,8 @@ mod tests {
 
         let result = delaunayize_with_operations(
             dt.into_triangulation(),
-            DelaunayizeConfig {
-                fallback_rebuild: true,
-                ..DelaunayizeConfig::default()
-            },
+            DelaunayizeConfig::default(),
+            Some(RebuildOperations::new()),
             &mut FailRepairOperations,
         )
         .unwrap();
@@ -1995,7 +2064,7 @@ mod tests {
             .build_triangulation_with_kernel(&kernel)
             .unwrap();
         let snapshot = snapshot_rebuild_state(&owner).unwrap();
-        let rebuilt = rebuild_preserving_data(&kernel, &snapshot).unwrap();
+        let mut rebuilt = rebuild_preserving_data(&kernel, &snapshot).unwrap();
         assert_eq!(rebuilt.global_topology(), owner.global_topology());
         assert_eq!(rebuilt.number_of_vertices(), vertices.len());
         for original in snapshot.vertices() {
@@ -2003,6 +2072,17 @@ mod tests {
             assert_eq!(rebuilt.vertex(key).unwrap().point(), original.point());
         }
         rebuilt.validate().unwrap();
+
+        // This site has no exact representative in the positive unit chart.
+        // Wrapping it a second time would move it onto the seam.
+        let site = vertex![-2.0_f64.powi(-60), 0.4].unwrap();
+        let key = rebuilt.insert_vertex(site).unwrap();
+        assert_eq!(rebuilt.vertex(key).unwrap().point(), site.point());
+        let snapshot = snapshot_rebuild_state(rebuilt.as_triangulation()).unwrap();
+        let restored = rebuild_preserving_data(&kernel, &snapshot).unwrap();
+        let key = restored.vertex_key_from_uuid(&site.uuid()).unwrap();
+        assert_eq!(restored.vertex(key).unwrap().point(), site.point());
+        restored.validate().unwrap();
     }
 
     #[test]
@@ -2041,7 +2121,7 @@ mod tests {
 
     #[test]
     fn test_rebuild_restores_simplex_data() {
-        init_tracing();
+        let _tracing = test_tracing("error");
         let vertices = [
             vertex!([0.0, 0.0]).unwrap(),
             vertex!([1.0, 0.0]).unwrap(),
@@ -2067,7 +2147,7 @@ mod tests {
 
     #[test]
     fn test_rebuild_drops_ambiguous_data() {
-        init_tracing();
+        let _tracing = test_tracing("error");
         let vertices = [
             vertex!([0.0, 0.0]).unwrap(),
             vertex!([1.0, 0.0]).unwrap(),
@@ -2086,15 +2166,15 @@ mod tests {
         tds.insert_simplex_bypassing_topology_checks_for_test(duplicate_b)
             .unwrap();
 
-        let snapshot = snapshot_rebuild_state_from_tds(&tds).unwrap();
+        let simplex_data = collect_simplex_data(&tds).unwrap();
         let kernel = AdaptiveKernel::new();
         let mut rebuilt: DelaunayTriangulation<_, (), i32, 2> =
-            DelaunayTriangulationBuilder::new(snapshot.vertices())
+            DelaunayTriangulationBuilder::new(&vertices)
                 .simplex_data_type::<i32>()
                 .build_with_kernel(&kernel)
                 .unwrap();
 
-        restore_simplex_data(&mut rebuilt, snapshot.simplex_data()).unwrap();
+        restore_simplex_data(&mut rebuilt.tri, &simplex_data).unwrap();
 
         let (_, rebuilt_simplex) = rebuilt.simplices().next().unwrap();
         assert_eq!(rebuilt_simplex.data(), None);

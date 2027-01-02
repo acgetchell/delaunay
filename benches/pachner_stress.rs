@@ -7,7 +7,6 @@
 //! the unified dispatch facade rather than the individual flip primitives.
 
 use std::{
-    env,
     hint::black_box,
     num::{NonZeroUsize, TryFromIntError},
     sync::LazyLock,
@@ -26,26 +25,21 @@ use delaunay::prelude::pachner::{
 /// Shared benchmark setup error helpers.
 #[path = "common/bench_utils.rs"]
 pub mod bench_utils;
-use bench_utils::{OrAbort, OrAbortWithContext};
+use bench_utils::{OrAbort, OrAbortWithContext, setting};
 
 #[path = "common/flip_fixtures.rs"]
-#[expect(
-    dead_code,
-    reason = "shared fixture catalog is intentionally broader than this 4D stress target"
-)]
-mod flip_fixtures;
+pub mod flip_fixtures;
 use flip_fixtures::STABLE_POINTS_4D;
 
 #[path = "common/flip_workflows.rs"]
-#[expect(
-    dead_code,
-    reason = "shared flip workflow module is reused by broader benchmark and test targets"
-)]
-mod flip_workflows;
+pub mod flip_workflows;
 use flip_workflows::{CandidateFilter, FlipTriangulation};
 
-static MOVES_PER_SAMPLE: LazyLock<NonZeroUsize> =
-    LazyLock::new(|| nonzero_usize("MOVES_PER_SAMPLE", 256));
+/// Read the positive move count once before sampling.
+static MOVES_PER_SAMPLE: LazyLock<NonZeroUsize> = LazyLock::new(|| {
+    NonZeroUsize::new(setting("MOVES_PER_SAMPLE", 256))
+        .or_abort("MOVES_PER_SAMPLE must be non-zero")
+});
 
 struct PachnerStressSetup {
     base_dt: FlipTriangulation<4>,
@@ -59,15 +53,6 @@ struct PachnerStressSetup {
     ridge: RidgeHandle,
     k3_inverse_dt: FlipTriangulation<4>,
     k3_inverse_triangle: TriangleHandle,
-}
-
-/// Reads a positive `usize` override, preserving the non-zero proof.
-fn nonzero_usize(name: &str, default: usize) -> NonZeroUsize {
-    let value = env::var(name)
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(default);
-    NonZeroUsize::new(value).or_abort(format_args!("{name} must be non-zero"))
 }
 
 /// Builds one stable 4D fixture and selects deterministic accepted move supports.
@@ -283,11 +268,10 @@ fn bench_pachner_round_trip(
 
 /// Runs the unified Pachner move stress benchmark group.
 fn pachner_stress(c: &mut Criterion) {
+    let moves = u64::try_from((*MOVES_PER_SAMPLE).get()).or_abort();
     let setup = stress_setup();
     let mut group = c.benchmark_group("pachner_stress");
-    group.throughput(Throughput::Elements(
-        u64::try_from((*MOVES_PER_SAMPLE).get()).or_abort(),
-    ));
+    group.throughput(Throughput::Elements(moves));
 
     bench_pachner_move(
         &mut group,

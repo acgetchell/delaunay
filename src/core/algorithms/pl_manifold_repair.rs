@@ -48,30 +48,31 @@
 
 #![forbid(unsafe_code)]
 
-use std::cmp::Ordering;
-use std::fmt::{self, Display, Formatter};
+use crate::core::collections::{
+    SimplexKeyBuffer, SimplexKeySet, VertexKeyBuffer, fast_hash_set_with_capacity,
+};
+use crate::core::facet::{FacetHandle, facet_key_from_vertices};
+use crate::core::simplex::Simplex;
+use crate::core::tds::{
+    SimplexKey, Tds, TdsError, TdsErrorKind, TdsRollbackTransaction, VertexKey,
+};
+use crate::core::vertex::Vertex;
+use crate::geometry::matrix::LaVector;
+use crate::refinement::RefinementError;
+use crate::topology::manifold::{
+    BoundaryFacetClassification, ManifoldError, ValidatedFacetDegreeMap, classify_boundary_facet,
+    validate_closed_boundary_from_facets, validate_ridge_links, validate_vertex_links_from_facets,
+};
+use crate::topology::ridge::{build_ridge_star_map, simplex_star_simplices};
+use crate::topology::traits::topological_space::GlobalTopology;
 
 use num_traits::NumCast;
 use slotmap::Key;
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::core::collections::{
-    SimplexKeyBuffer, SimplexKeySet, VertexKeyBuffer, fast_hash_set_with_capacity,
-};
-use crate::core::facet::{FacetHandle, facet_key_from_vertices};
-use crate::core::simplex::Simplex;
-use crate::core::tds::{SimplexKey, Tds, TdsError, TdsRollbackTransaction, VertexKey};
-use crate::core::vertex::Vertex;
-use crate::geometry::matrix::LaVector;
-use crate::refinement::RefinementError;
-use crate::topology::manifold::{
-    BoundaryFacetClassification, ManifoldError, ValidatedFacetDegreeMap, classify_boundary_facet,
-    validate_closed_boundary_from_validated_facet_map, validate_ridge_links,
-    validate_vertex_links_from_validated_facet_map,
-};
-use crate::topology::ridge::{build_ridge_star_map, simplex_star_simplices};
-use crate::topology::traits::topological_space::GlobalTopology;
+use std::cmp::Ordering;
+use std::fmt::{self, Display, Formatter};
 
 // =============================================================================
 // CONFIGURATION
@@ -250,7 +251,9 @@ impl<U, V, const D: usize> Default for PlManifoldRepairStats<U, V, D> {
 /// use delaunay::prelude::repair::{
 ///     PlManifoldRepairConfig, PlManifoldTdsRepairResult, repair_pl_manifold_tds,
 /// };
-/// use delaunay::prelude::triangulation::{FastKernel, Triangulation};
+/// use delaunay::prelude::triangulation::{
+///     FastKernel, Triangulation, vertex, build_initial_simplex,
+/// };
 /// use delaunay::prelude::topology::spaces::GlobalTopology;
 /// use delaunay::RefinementError;
 ///
@@ -265,11 +268,11 @@ impl<U, V, const D: usize> Default for PlManifoldRepairStats<U, V, D> {
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0]?,
+///     vertex![0.0, 0.0]?,
+///     vertex![1.0, 0.0]?,
+///     vertex![0.0, 1.0]?,
 /// ];
-/// let tds = delaunay::prelude::triangulation::build_initial_simplex::<(), (), 2>(&vertices)?;
+/// let tds = build_initial_simplex::<(), (), 2>(&vertices)?;
 /// let repaired: PlManifoldTdsRepairResult<(), (), 2> = repair_pl_manifold_tds(
 ///     tds,
 ///     GlobalTopology::Euclidean,
@@ -655,7 +658,7 @@ where
 /// # Examples
 ///
 /// ```rust
-/// use delaunay::prelude::construction::DelaunayTriangulationBuilder;
+/// use delaunay::prelude::construction::{DelaunayTriangulationBuilder, vertex};
 /// use delaunay::prelude::repair::{PlManifoldRepairConfig, repair_pl_manifold_tds};
 /// use delaunay::prelude::triangulation::{FastKernel, TriangulationBuilder};
 /// use delaunay::prelude::topology::spaces::GlobalTopology;
@@ -679,9 +682,9 @@ where
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0]?,
+///     vertex![0.0, 0.0]?,
+///     vertex![1.0, 0.0]?,
+///     vertex![0.0, 1.0]?,
 /// ];
 /// let tds = DelaunayTriangulationBuilder::new(&vertices)
 ///     .build_triangulation()?
@@ -920,7 +923,7 @@ fn validate_boundary_ridge_multiplicity<U, V, const D: usize>(
 ) -> Result<(), ManifoldError> {
     let facet_to_simplices = tds.build_facet_to_simplices_map()?;
     let facet_to_simplices = ValidatedFacetDegreeMap::try_from_facet_map(tds, &facet_to_simplices)?;
-    validate_closed_boundary_from_validated_facet_map(facet_to_simplices, global_topology)
+    validate_closed_boundary_from_facets(facet_to_simplices, global_topology)
 }
 
 /// Validates vertex-link manifoldness against a fresh facet map.
@@ -930,7 +933,7 @@ fn validate_vertex_link_manifoldness<U, V, const D: usize>(
 ) -> Result<(), ManifoldError> {
     let facet_to_simplices = tds.build_facet_to_simplices_map()?;
     let facet_to_simplices = ValidatedFacetDegreeMap::try_from_facet_map(tds, &facet_to_simplices)?;
-    validate_vertex_links_from_validated_facet_map(facet_to_simplices, global_topology)
+    validate_vertex_links_from_facets(facet_to_simplices, global_topology)
 }
 
 /// Returns the local simplex candidates responsible for a targeted violation.
@@ -1137,16 +1140,20 @@ fn rebuild_success_topology<U, V, const D: usize>(
 fn prepare_error_return_topology<U, V, const D: usize>(tds: &mut Tds<U, V, D>) {
     if let Err(error) = tds.assign_incident_simplices() {
         tracing::debug!(
-            ?error,
+            target: "delaunay::repair::manifold",
+            error = ?TdsErrorKind::from(error.as_tds_error()),
             "PL-manifold repair could not rebuild incident simplices before error return"
         );
+        tracing::trace!(target: "delaunay::repair::manifold", %error, "failed to rebuild incident simplices");
     }
 
     if let Err(error) = tds.assign_neighbors() {
         tracing::debug!(
-            ?error,
+            target: "delaunay::repair::manifold",
+            error = ?TdsErrorKind::from(&error),
             "PL-manifold repair could not rebuild neighbors before error return"
         );
+        tracing::trace!(target: "delaunay::repair::manifold", %error, "failed to rebuild neighbors");
     }
 }
 
@@ -1333,20 +1340,20 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::assert_matches;
-
     use super::*;
-    use crate::core::test_support::{single_simplex_tds, tds_from_specs};
+
+    use crate::core::test_support::{single_simplex_tds, tds_from_specs, tds_with_square_vertices};
+    use crate::tests::test_tracing;
     use crate::vertex;
+
+    use approx::assert_ulps_eq;
     use slotmap::KeyData;
+
+    use std::assert_matches;
 
     // =============================================================================
     // HELPER FUNCTIONS
     // =============================================================================
-
-    fn init_tracing() {
-        let _ = tracing_subscriber::fmt::try_init();
-    }
 
     fn assert_simplex_quality_score<const D: usize>() {
         let mut vertices = vec![vertex!([0.0; D]).unwrap()];
@@ -1366,7 +1373,7 @@ mod tests {
         let variance =
             unit_edge_fraction * (1.0 - unit_edge_fraction) * (2.0_f64.sqrt() - 1.0).powi(2);
         let expected_score = variance.mul_add(1e-12, 2.0_f64.sqrt());
-        approx::assert_ulps_eq!(score, expected_score, epsilon = 0.0, max_ulps = 2);
+        assert_ulps_eq!(score, expected_score, epsilon = 0.0, max_ulps = 2);
         assert_eq!(
             score.to_bits(),
             simplex_quality_score(&tds, simplex_key).to_bits()
@@ -1396,7 +1403,7 @@ mod tests {
 
     #[test]
     fn test_config_defaults() {
-        init_tracing();
+        let _tracing = test_tracing("error");
         let config = PlManifoldRepairConfig::default();
         assert_eq!(config.max_iterations, 64);
         assert_eq!(config.max_simplices_removed, 10_000);
@@ -1422,7 +1429,7 @@ mod tests {
 
     #[test]
     fn test_already_pl_manifold_is_noop() {
-        init_tracing();
+        let _tracing = test_tracing("error");
         let vertices = vec![
             vertex!([0.0, 0.0, 0.0]).unwrap(),
             vertex!([1.0, 0.0, 0.0]).unwrap(),
@@ -1445,7 +1452,7 @@ mod tests {
 
     #[test]
     fn test_budget_exhaustion_zero_iterations() {
-        init_tracing();
+        let _tracing = test_tracing("error");
         let vertices = vec![
             vertex!([0.0, 0.0, 0.0]).unwrap(),
             vertex!([1.0, 0.0, 0.0]).unwrap(),
@@ -1469,7 +1476,7 @@ mod tests {
 
     #[test]
     fn test_2d_already_pl_manifold() {
-        init_tracing();
+        let _tracing = test_tracing("error");
         let vertices = vec![
             vertex!([0.0, 0.0]).unwrap(),
             vertex!([1.0, 0.0]).unwrap(),
@@ -1491,7 +1498,7 @@ mod tests {
 
     #[test]
     fn test_stats_populated_on_success() {
-        init_tracing();
+        let _tracing = test_tracing("error");
         let vertices = vec![
             vertex!([0.0, 0.0]).unwrap(),
             vertex!([1.0, 0.0]).unwrap(),
@@ -1604,20 +1611,7 @@ mod tests {
     /// Build two closed `S^2` complexes sharing one vertex, yielding a
     /// disconnected ridge link at that shared vertex.
     fn make_disconnected_ridge_link_tds() -> Tds<(), (), 2> {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-        let v3 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [v0, v1, v2, v3]) = tds_with_square_vertices();
         let v4 = tds
             .insert_vertex_with_mapping(vertex!([10.0, 10.0]).unwrap())
             .unwrap();
@@ -1964,7 +1958,7 @@ mod tests {
 
     #[test]
     fn public_tds_repair_returns_repaired_raw_owner_and_statistics() {
-        init_tracing();
+        let _tracing = test_tracing("error");
         let tds = make_boundary_ridge_multiplicity_tds();
 
         let repaired = repair_pl_manifold_tds(
@@ -1981,7 +1975,7 @@ mod tests {
 
     #[test]
     fn public_tds_repair_failure_rolls_back_and_returns_original_owner() {
-        init_tracing();
+        let _tracing = test_tracing("error");
         let tds = make_boundary_ridge_multiplicity_tds();
         let before = tds.clone_for_rollback();
         let owner_before = tds.topology_owner_id();
@@ -2008,7 +2002,7 @@ mod tests {
 
     #[test]
     fn test_repair_pl_manifold_topology_repairs_boundary_ridge_multiplicity() {
-        init_tracing();
+        let _tracing = test_tracing("error");
         let mut tds = make_boundary_ridge_multiplicity_tds();
         assert_matches!(
             validate_boundary_ridge_multiplicity(&tds, GlobalTopology::Euclidean),
@@ -2029,7 +2023,7 @@ mod tests {
 
     #[test]
     fn test_repair_pl_manifold_topology_repairs_ridge_link() {
-        init_tracing();
+        let _tracing = test_tracing("error");
         let mut tds = make_disconnected_ridge_link_tds();
         assert_matches!(
             validate_ridge_links(&tds),
@@ -2050,7 +2044,7 @@ mod tests {
 
     #[test]
     fn test_repair_pl_manifold_topology_repairs_vertex_link() {
-        init_tracing();
+        let _tracing = test_tracing("error");
         let mut tds = make_cone_on_torus_tds();
         assert_matches!(
             validate_vertex_link_manifoldness(&tds, GlobalTopology::Euclidean),
@@ -2071,7 +2065,7 @@ mod tests {
 
     #[test]
     fn test_repair_pl_manifold_topology_targeted_simplex_budget_exhausted_by_stage() {
-        init_tracing();
+        let _tracing = test_tracing("error");
         assert_targeted_simplex_budget_exhausted(
             make_boundary_ridge_multiplicity_tds(),
             PlManifoldRepairStage::BoundaryRidgeMultiplicity,
@@ -2088,7 +2082,7 @@ mod tests {
 
     #[test]
     fn test_repair_pl_manifold_topology_targeted_iteration_budget_exhausted() {
-        init_tracing();
+        let _tracing = test_tracing("error");
         let mut tds = make_boundary_ridge_multiplicity_tds();
         let config = PlManifoldRepairConfig {
             max_iterations: 0,
@@ -2117,7 +2111,7 @@ mod tests {
 
     #[test]
     fn test_repair_pl_manifold_topology_targeted_error_rebuilds_incident_simplices() {
-        init_tracing();
+        let _tracing = test_tracing("error");
         let mut tds = make_cone_on_torus_tds();
         poison_incident_simplices(&mut tds);
         let config = PlManifoldRepairConfig {
@@ -2149,7 +2143,7 @@ mod tests {
     /// simplices until the facet-degree invariant is satisfied.
     #[test]
     fn test_repair_removes_overshared_simplices() {
-        init_tracing();
+        let _tracing = test_tracing("error");
         let mut tds = make_overshared_tds();
         let simplices_before = tds.number_of_simplices();
 
@@ -2170,7 +2164,7 @@ mod tests {
     /// Verify that a tight simplex-removal budget triggers `BudgetExhausted`.
     #[test]
     fn test_repair_budget_exhausted_on_overshared_tds() {
-        init_tracing();
+        let _tracing = test_tracing("error");
         let mut tds = make_overshared_tds();
 
         let config = PlManifoldRepairConfig {
@@ -2188,7 +2182,7 @@ mod tests {
     /// `BudgetExhausted` (iteration budget, not simplex budget).
     #[test]
     fn test_repair_iteration_budget_exhausted_on_overshared_tds() {
-        init_tracing();
+        let _tracing = test_tracing("error");
         let mut tds = make_overshared_tds();
 
         let config = PlManifoldRepairConfig {
@@ -2204,7 +2198,7 @@ mod tests {
 
     #[test]
     fn test_repair_budget_exhausted_after_mutation_rebuilds_incident_simplices() {
-        init_tracing();
+        let _tracing = test_tracing("error");
         let mut tds = make_multi_duplicate_overshared_tds();
         poison_incident_simplices(&mut tds);
 
@@ -2261,7 +2255,7 @@ mod tests {
     /// across repeated runs on identical input.
     #[test]
     fn test_deterministic_repair_on_overshared_tds() {
-        init_tracing();
+        let _tracing = test_tracing("error");
 
         let mut tds1 = make_overshared_tds();
         let mut tds2 = make_overshared_tds();

@@ -1,32 +1,46 @@
 //! Compile coverage for minimal payload bounds on queries, refinement, and borrowed wrappers.
 
-use std::{assert_matches, cell::Cell, fmt::Debug, hash::Hasher, hint::black_box, rc::Rc};
+#![forbid(unsafe_code)]
 
 use delaunay::prelude::Triangulation;
 use delaunay::prelude::algorithms::{LocateError, locate, locate_with_stats};
 use delaunay::prelude::checkpoint::DelaunayCheckpoint;
+use delaunay::prelude::collections::SimplexSecondaryMap;
 use delaunay::prelude::construction::{
-    DelaunayIncrementalBuilder, GlobalTopology, TopologyGuarantee, Vertex,
+    DedupTolerance, DelaunayIncrementalBuilder, DelaunayTriangulationBuilder, GlobalTopology,
+    TopologyGuarantee, Vertex, dedup_vertices_epsilon, dedup_vertices_exact,
+    filter_vertices_excluding, try_dedup_vertices_epsilon,
 };
+use delaunay::prelude::generators::RandomTriangulationBuilder;
 use delaunay::prelude::geometry::{
-    Coordinate, CoordinateValidationError, ExactPredicates, FastKernel, Orientation, Point,
-    QualityError, normalized_volume, radius_ratio, simplex_orientation, surface_measure,
+    AdaptiveKernel, Coordinate, CoordinateConversionError, CoordinateValidationError,
+    ExactPredicates, FastKernel, Orientation, Point, QualityError, RobustKernel, normalized_volume,
+    radius_ratio, simplex_orientation, surface_measure,
 };
+use delaunay::prelude::insertion::InsertionError;
 use delaunay::prelude::pachner::{PachnerMove, PachnerMoves};
 use delaunay::prelude::query::{
     CavityBoundary, ConvexHull, ConvexHullFacetView, QueryError, TopologyIndexBuildError,
     extract_edge_set, extract_facet_identifier_set, extract_vertex_coordinate_set,
 };
 use delaunay::prelude::tds::{
-    AllFacetsIter, BoundaryFacetsIter, FacetToSimplicesIndex, FacetView, OneSidedFacetsIter,
-    SimplexFacetsIter, SimplexKey, Tds, TdsBuilder, VertexKey, verify_facet_index_consistency,
+    AllFacetsIter, BoundaryFacetsIter, FacetError, FacetToSimplicesIndex, FacetView,
+    OneSidedFacetsIter, Simplex, SimplexFacetsIter, SimplexKey, Tds, TdsBuilder, VertexKey,
+    verify_facet_index_consistency,
 };
 use delaunay::prelude::topology::validation::validate_triangulation_euler;
 use delaunay::prelude::triangulation::{TriangulationBuilder, build_initial_simplex};
 use delaunay::prelude::validation::InvariantError;
-use delaunay::prelude::{dedup_vertices_exact, filter_vertices_excluding};
-use delaunay::{DelaunayRefinementBuilder, DelaunayTriangulation};
+use delaunay::{DelaunayRefinementBuilder, DelaunayTriangulation, RefinementError, vertex};
+
+use num_traits::{NumCast, ToPrimitive};
+use serde_json::{from_str, to_string};
 use uuid::Uuid;
+
+use std::{
+    assert_matches, cell::Cell, fmt::Debug, hash::Hasher, hint::black_box, num::NonZeroUsize,
+    rc::Rc,
+};
 
 struct Payload;
 struct NotAKernel;
@@ -61,11 +75,253 @@ type QualityMetricsFn =
 fn accepts_generic_try_set(_: GenericTrySetTopologyFn) {}
 
 #[test]
+fn payload_bounds_allow_owned_and_borrowed_labels_through_edits() {
+    #[derive(Clone)]
+    struct Label<'a>(&'a str);
+
+    let name = String::from("original");
+    let vertices =
+        [[0., 0.], [1., 0.], [0., 1.]].map(|point| vertex!(point; data = Label(&name)).unwrap());
+    let mut dt = DelaunayTriangulationBuilder::new(&vertices)
+        .simplex_data_type::<String>()
+        .build()
+        .unwrap();
+    let mut labels = SimplexSecondaryMap::new();
+    for (key, simplex) in dt.simplices() {
+        labels.insert(key, (simplex.uuid(), String::from("triangle")));
+    }
+    dt.try_fill_simplex_data_from(&labels).unwrap();
+    for (key, simplex) in dt.simplices() {
+        assert_eq!(simplex.data(), Some(&labels[key].1));
+    }
+    let center = dt
+        .insert_vertex(vertex!([0.2, 0.2]; data = Label("center")).unwrap())
+        .unwrap();
+    assert_eq!(dt.vertex(center).unwrap().data().unwrap().0, "center");
+    dt.validate().unwrap();
+    dt.delete_vertex(center).unwrap();
+    dt.validate().unwrap();
+    assert_eq!(dt.number_of_vertices(), 3);
+    assert!(
+        dt.vertices()
+            .all(|(_, vertex)| vertex.data().unwrap().0 == name)
+    );
+
+    let mut tri = dt.into_triangulation();
+    let center = tri
+        .insert_vertex(vertex!([0.2, 0.2]; data = Label("center")).unwrap())
+        .unwrap();
+    tri.delete_vertex(center).unwrap();
+    tri.validate_realization().unwrap();
+    let result = DelaunayRefinementBuilder::new(tri)
+        .repair_by_flips()
+        .build()
+        .map_err(RefinementError::into_reason)
+        .unwrap();
+    result.triangulation.validate().unwrap();
+}
+
+fn check_move_only_edits<const D: usize>()
+where
+    FastKernel<f64>: ExactPredicates<D>,
+{
+    struct Label(usize);
+    let mut builder =
+        DelaunayIncrementalBuilder::<_, Label, OpaquePayload, D>::with_kernel(FastKernel::new());
+    for index in 0..=D {
+        let mut coords = [0.0; D];
+        if index < D {
+            coords[index] = 1.0;
+        }
+        builder
+            .insert_vertex(vertex!(coords; data = Label(index)).unwrap())
+            .unwrap();
+    }
+    let mut dt = builder
+        .finish()
+        .map_err(RefinementError::into_reason)
+        .unwrap();
+    let center = vertex!([0.1; D]; data = Label(D + 1)).unwrap();
+    let uuid = center.uuid();
+    let key = dt.insert_vertex(center).unwrap();
+    let duplicate = vertex!([0.1; D]; data = Label(D + 2)).unwrap();
+    assert_matches!(
+        dt.insert_vertex(duplicate),
+        Err(InsertionError::DuplicateCoordinates { .. })
+    );
+    assert_eq!(dt.number_of_vertices(), D + 2);
+    assert_eq!(dt.vertex(key).unwrap().uuid(), uuid);
+    assert_eq!(dt.vertex(key).unwrap().data().unwrap().0, D + 1);
+    dt.validate().unwrap();
+    dt.delete_vertex(key).unwrap();
+    dt.validate().unwrap();
+    assert_eq!(dt.number_of_vertices(), D + 1);
+    for (_, vertex) in dt.vertices() {
+        let index = vertex
+            .point()
+            .coords()
+            .iter()
+            .position(|&x| x > 0.0)
+            .unwrap_or(D);
+        assert_eq!(vertex.data().unwrap().0, index);
+    }
+    let refined = DelaunayRefinementBuilder::new(dt.into_triangulation())
+        .repair_by_flips()
+        .build()
+        .map_err(RefinementError::into_reason)
+        .unwrap();
+    assert!(!refined.outcome.used_fallback_rebuild);
+    refined.triangulation.validate().unwrap();
+}
+
+#[test]
+fn move_only_labels_survive_insertion_duplicate_rejection_and_deletion() {
+    check_move_only_edits::<2>();
+    check_move_only_edits::<3>();
+    check_move_only_edits::<4>();
+    check_move_only_edits::<5>();
+}
+
+#[test]
+fn fallback_rebuild_preserves_owned_vertex_and_simplex_labels() {
+    let vertices = [0.0, 1.0].map(|x| vertex!([x]; data = x.to_string()).unwrap());
+    let mut dt = DelaunayTriangulationBuilder::new(&vertices)
+        .simplex_data_type::<String>()
+        .build()
+        .unwrap();
+    dt.fill_simplex_data(|_, _| String::from("segment"));
+    // 1D has no flip implementation, so the requested rebuild must run.
+    let result = DelaunayRefinementBuilder::new(dt.into_triangulation())
+        .repair_by_flips()
+        .fallback_rebuild(true)
+        .build()
+        .map_err(RefinementError::into_reason)
+        .unwrap();
+    assert!(result.outcome.used_fallback_rebuild);
+    let rebuilt = result.triangulation;
+    rebuilt.validate().unwrap();
+    assert_eq!(rebuilt.number_of_vertices(), vertices.len());
+    for vertex in &vertices {
+        let (_, stored) = rebuilt
+            .vertices()
+            .find(|(_, v)| v.uuid() == vertex.uuid())
+            .unwrap();
+        assert_eq!(stored.data(), vertex.data());
+    }
+    assert_eq!(rebuilt.number_of_simplices(), 1);
+    let (_, segment) = rebuilt.simplices().next().unwrap();
+    assert_eq!(segment.data().map(String::as_str), Some("segment"));
+}
+
+#[test]
+fn payload_bounds_allow_string_data_in_generated_and_incremental_meshes() {
+    let generated =
+        RandomTriangulationBuilder::<2>::try_new(NonZeroUsize::new(4).unwrap(), (0., 1.))
+            .unwrap()
+            .seed(7)
+            .vertex_data(String::from("seed"))
+            .build()
+            .unwrap();
+    generated.validate().unwrap();
+    assert_eq!(generated.number_of_vertices(), 4);
+    for (_, vertex) in generated.vertices() {
+        assert_eq!(vertex.data().map(String::as_str), Some("seed"));
+    }
+    let mut builder = DelaunayIncrementalBuilder::with_kernel(FastKernel::<f64>::new());
+    for vertex in generated.vertices().map(|(_, vertex)| vertex.clone()) {
+        builder.insert_vertex(vertex).unwrap();
+    }
+    let rebuilt: DelaunayTriangulation<_, _, (), 2> = builder
+        .finish()
+        .map_err(RefinementError::into_reason)
+        .unwrap();
+    rebuilt.validate().unwrap();
+    assert_eq!(rebuilt.number_of_vertices(), 4);
+    for (_, vertex) in rebuilt.vertices() {
+        assert_eq!(vertex.data().map(String::as_str), Some("seed"));
+    }
+}
+
+#[test]
+fn direct_deserialization_borrows_vertex_and_simplex_payloads() {
+    let vertices =
+        [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]].map(|coords| vertex!(coords; data = "site").unwrap());
+    let json = to_string(&vertices[0]).unwrap();
+    let vertex: Vertex<&str, 2> = from_str(&json).unwrap();
+    assert_eq!(vertex.data(), Some(&"site"));
+
+    let mut tds = build_initial_simplex::<_, &str, 2>(&vertices).unwrap();
+    let key = tds.simplex_keys().next().unwrap();
+    tds.set_simplex_data(key, Some("face")).unwrap();
+    let json = to_string(&tds).unwrap();
+    let decoded: Tds<&str, &str, 2> = from_str(&json).unwrap();
+    decoded.validate().unwrap();
+    assert_eq!(decoded.number_of_vertices(), 3);
+    assert!(decoded.vertices().all(|(_, v)| v.data() == Some(&"site")));
+    let (_, simplex) = decoded.simplices().next().unwrap();
+    assert_eq!(simplex.data(), Some(&"face"));
+
+    let record = to_string(simplex).unwrap();
+    let Err(error) = from_str::<Simplex<OpaquePayload, 2>>(&record) else {
+        panic!("standalone simplex must require the owner to resolve its vertices");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("standalone Simplex deserialization is unsupported")
+    );
+}
+
+#[test]
+fn kernel_marker_traits_do_not_constrain_coordinates() {
+    fn assert_traits<T: Clone + Debug + Default>() {}
+    assert_traits::<FastKernel<OpaquePayload>>();
+    assert_traits::<RobustKernel<OpaquePayload>>();
+    assert_traits::<AdaptiveKernel<OpaquePayload>>();
+}
+
+#[test]
+fn non_copy_coordinates_still_require_an_exact_round_trip() {
+    #[derive(Debug, PartialEq)]
+    struct Integer(i64);
+    impl ToPrimitive for Integer {
+        fn to_i64(&self) -> Option<i64> {
+            Some(self.0)
+        }
+
+        fn to_u64(&self) -> Option<u64> {
+            self.0.to_u64()
+        }
+    }
+    impl NumCast for Integer {
+        fn from<T: ToPrimitive>(value: T) -> Option<Self> {
+            value.to_i64().map(Self)
+        }
+    }
+
+    let point = Point::try_from([Integer(-1), Integer(2)]).unwrap();
+    assert_eq!(
+        Vertex::<(), 2>::try_new([Integer(-1), Integer(2)])
+            .unwrap()
+            .point(),
+        &point
+    );
+    assert_eq!(point.coords(), &[-1.0, 2.0]);
+    assert_matches!(
+        Vertex::try_new_with_data([Integer(0), Integer((1_i64 << 53) + 1)], "site"),
+        Err(CoordinateConversionError::ConversionFailed {
+            coordinate_index: 1,
+            ..
+        })
+    );
+}
+
+#[test]
 fn kernel_independent_build_and_queries() {
     let vertices = [
-        delaunay::vertex![0.0, 0.0; data = 1.0].unwrap(),
-        delaunay::vertex![1.0, 0.0; data = 2.0].unwrap(),
-        delaunay::vertex![0.0, 1.0; data = 3.0].unwrap(),
+        vertex![0.0, 0.0; data = 1.0].unwrap(),
+        vertex![1.0, 0.0; data = 2.0].unwrap(),
+        vertex![0.0, 1.0; data = 3.0].unwrap(),
     ];
     let tds = build_initial_simplex::<f64, OpaquePayload, 2>(&vertices).unwrap();
     assert_eq!(tds.number_of_vertices(), 3);
@@ -190,7 +446,7 @@ fn check_clone_only_promotion<const D: usize>() {
             if index > 0 {
                 coords[index - 1] = 1.0;
             }
-            delaunay::vertex!(coords; data = CloneOnlyPayload {
+            vertex!(coords; data = CloneOnlyPayload {
                 value: index,
                 clones: Rc::clone(&clones),
             })
@@ -278,9 +534,9 @@ clone_only_promotion_tests!(5);
 #[test]
 fn convex_hull_preserves_nan_payloads() {
     let vertices = [
-        delaunay::vertex![0.0, 0.0; data = f64::NAN].unwrap(),
-        delaunay::vertex![1.0, 0.0; data = f64::NAN].unwrap(),
-        delaunay::vertex![0.0, 1.0; data = f64::NAN].unwrap(),
+        vertex![0.0, 0.0; data = f64::NAN].unwrap(),
+        vertex![1.0, 0.0; data = f64::NAN].unwrap(),
+        vertex![0.0, 1.0; data = f64::NAN].unwrap(),
     ];
     let tds = TdsBuilder::new(&vertices, &[vec![0, 1, 2]])
         .build()
@@ -317,7 +573,7 @@ fn payload_independent_debug_and_topology_reports_have_minimal_bounds() {
         assert!(builder.owner_topology_report().is_none());
         let owner = builder
             .finish()
-            .map_err(delaunay::RefinementError::into_reason)
+            .map_err(RefinementError::into_reason)
             .unwrap();
         assert_eq!(owner.number_of_vertices(), 0);
         owner.validate().unwrap();
@@ -450,14 +706,14 @@ fn borrowed_wrappers_have_payload_agnostic_clone_and_copy_contracts() {
 #[test]
 fn pachner_flip_preserves_non_copy_vertex_data_with_opaque_simplex_payloads() {
     let vertices = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
-        .map(|point| delaunay::vertex!(point; data = format!("{point:?}")).unwrap());
+        .map(|point| vertex!(point; data = format!("{point:?}")).unwrap());
     let tds = TdsBuilder::new(&vertices, &[vec![0, 1, 2], vec![0, 2, 3]])
         .simplex_data_type::<OpaquePayload>()
         .build()
         .unwrap();
     let mut tri = TriangulationBuilder::new(tds, FastKernel::new())
         .build()
-        .map_err(delaunay::RefinementError::into_reason)
+        .map_err(RefinementError::into_reason)
         .unwrap();
     let (key, simplex) = tri.simplices().next().unwrap();
     let slot = simplex
@@ -484,9 +740,9 @@ fn pachner_flip_preserves_non_copy_vertex_data_with_opaque_simplex_payloads() {
 #[test]
 fn facet_iterator_and_index_clones_preserve_borrowed_state() {
     let vertices = [
-        delaunay::vertex![0.0, 0.0; data = ClonePayload("first".to_owned())].unwrap(),
-        delaunay::vertex![1.0, 0.0; data = ClonePayload("second".to_owned())].unwrap(),
-        delaunay::vertex![0.0, 1.0; data = ClonePayload("third".to_owned())].unwrap(),
+        vertex![0.0, 0.0; data = ClonePayload("first".to_owned())].unwrap(),
+        vertex![1.0, 0.0; data = ClonePayload("second".to_owned())].unwrap(),
+        vertex![0.0, 1.0; data = ClonePayload("third".to_owned())].unwrap(),
     ];
     let simplices = [vec![0, 1, 2]];
     let tds = TdsBuilder::new(&vertices, &simplices)
@@ -523,9 +779,9 @@ fn facet_iterator_and_index_clones_preserve_borrowed_state() {
 #[test]
 fn tds_builder_clones_non_datatype_vertex_payloads() {
     let vertices = [
-        delaunay::vertex![0.0, 0.0; data = ClonePayload("first".to_owned())].unwrap(),
-        delaunay::vertex![1.0, 0.0; data = ClonePayload("second".to_owned())].unwrap(),
-        delaunay::vertex![0.0, 1.0; data = ClonePayload("third".to_owned())].unwrap(),
+        vertex![0.0, 0.0; data = ClonePayload("first".to_owned())].unwrap(),
+        vertex![1.0, 0.0; data = ClonePayload("second".to_owned())].unwrap(),
+        vertex![0.0, 1.0; data = ClonePayload("third".to_owned())].unwrap(),
     ];
     let simplices = [vec![0, 1, 2]];
 
@@ -546,11 +802,21 @@ fn tds_builder_clones_non_datatype_vertex_payloads() {
 #[test]
 fn deduplication_clones_and_preserves_first_noncopy_payload() {
     let vertices = [
-        delaunay::vertex![0.0, 0.0; data = ClonePayload("first".to_owned())].unwrap(),
-        delaunay::vertex![0.0, 0.0; data = ClonePayload("duplicate".to_owned())].unwrap(),
-        delaunay::vertex![1.0, 0.0; data = ClonePayload("other".to_owned())].unwrap(),
+        vertex![0.0, 0.0; data = ClonePayload("first".to_owned())].unwrap(),
+        vertex![0.0, 0.0; data = ClonePayload("duplicate".to_owned())].unwrap(),
+        vertex![1.0, 0.0; data = ClonePayload("other".to_owned())].unwrap(),
     ];
 
+    let tolerance = DedupTolerance::try_new(1.0).unwrap();
+    let typed = dedup_vertices_epsilon(&vertices, tolerance);
+    let raw = try_dedup_vertices_epsilon(&vertices, 1.0).unwrap();
+    for result in [&typed, &raw] {
+        let payloads: Vec<_> = result
+            .iter()
+            .map(|vertex| vertex.data().unwrap().0.as_str())
+            .collect();
+        assert_eq!(payloads, ["first", "other"]);
+    }
     let deduplicated = dedup_vertices_exact(&vertices);
     let filtered = filter_vertices_excluding(&vertices, &vertices[2..]);
 
@@ -687,9 +953,9 @@ fn delaunay_query_wrappers_accept_non_datatype_payloads() {
 fn facet_index_consistency_accepts_non_datatype_payloads() {
     let tds: Tds<Payload, Payload, 2> = Tds::empty();
 
-    assert!(
-        verify_facet_index_consistency(&tds, SimplexKey::default(), SimplexKey::default(), 0)
-            .is_err()
+    assert_matches!(
+        verify_facet_index_consistency(&tds, SimplexKey::default(), SimplexKey::default(), 0),
+        Err(FacetError::SimplexNotFoundInTriangulation)
     );
 }
 
@@ -697,7 +963,10 @@ fn facet_index_consistency_accepts_non_datatype_payloads() {
 fn facet_views_accept_non_datatype_payloads() {
     let tds: Tds<Payload, Payload, 2> = Tds::empty();
 
-    assert!(tds.try_simplex_facets(SimplexKey::default()).is_err());
+    assert_matches!(
+        tds.try_simplex_facets(SimplexKey::default()).err(),
+        Some(FacetError::SimplexNotFoundInTriangulation)
+    );
 }
 
 #[test]

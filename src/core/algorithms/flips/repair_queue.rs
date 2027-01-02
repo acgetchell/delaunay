@@ -4,23 +4,27 @@
 
 use super::{
     AMBIGUOUS_SAMPLE_LIMIT, AllFacetsIter, AppliedFlip, BistellarFlipKind, CYCLE_SAMPLE_LIMIT,
-    DataType, DelaunayRepairDiagnostics, DelaunayRepairError, DelaunayRepairStats, Duration,
-    EdgeKey, FLIP_SIGNATURE_WINDOW, FacetHandle, FastHashMap, FastHashSet, FastHasher, FlipContext,
-    FlipCycleContext, FlipDirection, FlipError, GlobalTopologyModelAdapter, Hash, Hasher, Kernel,
-    MAX_PRACTICAL_DIMENSION_SIZE, RemovedSimplexVertexSnapshot, RepairQueueOrder, RidgeHandle,
-    SimplexKey, SimplexKeyBuffer, SmallBuffer, Tds, TriangleHandle, VecDeque, VertexKey,
-    VertexKeyList, apply_delaunay_flip_dynamic, apply_delaunay_flip_k2, apply_delaunay_flip_k3,
-    build_k2_flip_context, build_k2_flip_context_from_edge, build_k3_flip_context_for_repair,
-    check_flip_cycle, debug_ridge_context, delaunay_violation_k2_for_facet,
-    delaunay_violation_k3_for_ridge, fmt, is_delaunay_violation_k2, is_delaunay_violation_k3,
+    DelaunayRepairDiagnostics, DelaunayRepairError, DelaunayRepairStats, EdgeKey,
+    FLIP_SIGNATURE_WINDOW, FacetHandle, FastHashMap, FastHashSet, FastHasher, FlipContext,
+    FlipCycleContext, FlipDirection, FlipError, FlipFailureKind, GlobalTopologyModelAdapter, Hash,
+    Hasher, Kernel, MAX_PRACTICAL_DIMENSION_SIZE, RemovedSimplexVertexSnapshot, RepairQueueOrder,
+    RidgeHandle, SimplexKey, SimplexKeyBuffer, SmallBuffer, Tds, TriangleHandle, VecDeque,
+    VertexKey, VertexKeyList, apply_delaunay_flip_dynamic, apply_delaunay_flip_k2,
+    apply_delaunay_flip_k3, build_k2_flip_context, build_k2_flip_context_from_edge,
+    build_k3_flip_context_for_repair, check_flip_cycle, debug_ridge_context,
+    delaunay_violation_k2_for_facet, delaunay_violation_k3_for_ridge, fmt,
+    is_delaunay_violation_k2, is_delaunay_violation_k3,
     preparation::build_k3_flip_context_from_triangle_key, record_touched_simplices,
     removed_simplex_frame, resolve_facet_handle_for_key, resolve_ridge_handle_for_key,
     ridge_vertices_from_simplex,
 };
+
 #[cfg(feature = "count-calls")]
 use crate::call_counts::Operation;
 use crate::core::util::facet_keys::simplex_face_key;
+use crate::diagnostics::TraceOptions;
 use crate::topology::spaces::toroidal::{LiftedVertexId, periodic_simplex_key};
+
 use tracing::Level;
 
 // Allow extended repeats to capture diagnostics in long-running repairs.  A threshold of
@@ -41,12 +45,13 @@ pub(super) fn log_facet_skip<const D: usize>(
     tracing::debug!(
         target: FACET_TRACE_TARGET,
         ?facet,
-        reason = %error,
+        reason = ?FlipFailureKind::from(error),
         removed_face = ?context.removed_face_vertices,
         inserted_face = ?context.inserted_face_vertices,
         removed_simplices = ?context.removed_simplices,
         "skipped k=2 flip"
     );
+    tracing::trace!(target: FACET_TRACE_TARGET, ?facet, %error, "skipped k=2 flip detail");
 }
 
 /// Identifies deterministic repair-preflight rejections that make a local
@@ -188,10 +193,6 @@ impl fmt::Debug for MissingSimplexSkipSample {
     }
 }
 
-pub(super) fn vertex_key_list(vertices: &[VertexKey]) -> VertexKeyList {
-    vertices.iter().copied().collect()
-}
-
 impl RepairDiagnostics {
     /// Records uncertain predicate sites with bounded samples so diagnostics stay
     /// actionable on large repairs.
@@ -249,11 +250,19 @@ impl RepairDiagnostics {
     }
 
     /// Captures one duplicate-simplex skip sample with typed context.
-    pub(super) fn record_inserted_simplex_skip(&mut self, sample: InsertedSimplexSkipSample) {
+    fn record_inserted_simplex_skip(
+        &mut self,
+        location: RepairSkipLocation,
+        removed_face: &[VertexKey],
+        inserted_face: &[VertexKey],
+    ) {
         self.inserted_simplex_skips = self.inserted_simplex_skips.saturating_add(1);
-        if self.inserted_simplex_sample.is_none() {
-            self.inserted_simplex_sample = Some(sample);
-        }
+        self.inserted_simplex_sample
+            .get_or_insert_with(|| InsertedSimplexSkipSample {
+                location,
+                removed_face: VertexKeyList::from(removed_face),
+                inserted_face: VertexKeyList::from(inserted_face),
+            });
     }
 
     /// Captures one invalid-ridge sample with typed context.
@@ -321,12 +330,6 @@ pub(super) fn non_convergent_error(
             queue_order: config.queue_order,
         }),
     }
-}
-
-/// Converts a measured duration to nanoseconds while saturating pathological
-/// values that exceed telemetry counter width.
-pub(super) fn duration_nanos_saturating(duration: Duration) -> u64 {
-    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// Reports all attempts with the same structured fields.
@@ -526,7 +529,7 @@ pub(super) fn should_emit_ridge_debug(
     diagnostics: &mut RepairDiagnostics,
     reported_multiplicity: Option<usize>,
 ) -> bool {
-    let options = crate::diagnostics::TraceOptions::current();
+    let options = TraceOptions::current();
     let min_multiplicity = options.ridge_min_multiplicity;
     match reported_multiplicity {
         // Multiplicity-based skips dominate large 4D traces, so let callers suppress
@@ -610,6 +613,7 @@ pub(super) fn default_max_flips<const D: usize>(simplex_count: usize) -> usize {
     base.max(512)
 }
 
+#[derive(Default)]
 pub(super) struct RepairQueues<const D: usize> {
     pub(super) facet_queue: VecDeque<(FacetHandle, u64)>,
     facet_queued: FastHashSet<u64>,
@@ -624,21 +628,56 @@ pub(super) struct RepairQueues<const D: usize> {
 }
 
 impl<const D: usize> RepairQueues<D> {
-    /// Initializes all repair worklists together so queue state cannot be
-    /// partially seeded.
-    pub(super) fn new() -> Self {
-        Self {
-            facet_queue: VecDeque::new(),
-            facet_queued: FastHashSet::default(),
-            facet_handles: FastHashMap::default(),
-            ridge_queue: VecDeque::new(),
-            ridge_queued: FastHashSet::default(),
-            ridge_handles: FastHashMap::default(),
-            edge_queue: VecDeque::new(),
-            edge_queued: FastHashSet::default(),
-            triangle_queue: VecDeque::new(),
-            triangle_queued: FastHashSet::default(),
-        }
+    /// Local seeds and newly created simplices must schedule the same work.
+    fn enqueue_simplex<U, V>(
+        &mut self,
+        tds: &Tds<U, V, D>,
+        simplex_key: SimplexKey,
+        stats: &mut DelaunayRepairStats,
+    ) -> Result<(), FlipError> {
+        enqueue_simplex_facets(
+            tds,
+            simplex_key,
+            &mut self.facet_queue,
+            &mut self.facet_queued,
+            &mut self.facet_handles,
+            stats,
+        )?;
+        self.enqueue_secondary(tds, simplex_key, stats)?;
+        stats.max_queue_len = stats.max_queue_len.max(self.total_len());
+        Ok(())
+    }
+
+    /// Global seeding already enumerates facets once across the entire TDS.
+    fn enqueue_secondary<U, V>(
+        &mut self,
+        tds: &Tds<U, V, D>,
+        simplex_key: SimplexKey,
+        stats: &mut DelaunayRepairStats,
+    ) -> Result<(), FlipError> {
+        enqueue_simplex_ridges(
+            tds,
+            simplex_key,
+            &mut self.ridge_queue,
+            &mut self.ridge_queued,
+            &mut self.ridge_handles,
+            stats,
+        )?;
+        enqueue_simplex_edges(
+            tds,
+            simplex_key,
+            &mut self.edge_queue,
+            &mut self.edge_queued,
+            stats,
+        );
+        enqueue_simplex_triangles(
+            tds,
+            simplex_key,
+            &mut self.triangle_queue,
+            &mut self.triangle_queued,
+            stats,
+        );
+        Ok(())
     }
 
     /// Reports aggregate queued work for diagnostics that compare scheduling
@@ -662,10 +701,6 @@ impl<const D: usize> RepairQueues<D> {
 
 /// Seeds exactly the queues supported by the current dimension so repair and
 /// verification inspect the same local neighborhoods.
-#[expect(
-    clippy::too_many_lines,
-    reason = "seeding logic mirrors runtime queues and stays as one diagnostic flow"
-)]
 pub(super) fn seed_repair_queues<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     seed_simplices: Option<&[SimplexKey]>,
@@ -673,6 +708,7 @@ pub(super) fn seed_repair_queues<U, V, const D: usize>(
     stats: &mut DelaunayRepairStats,
 ) -> Result<bool, FlipError> {
     if let Some(seeds) = seed_simplices {
+        const SAMPLE_LIMIT: usize = 8;
         let mut present = 0usize;
         let mut missing = 0usize;
         for &simplex_key in seeds {
@@ -680,45 +716,17 @@ pub(super) fn seed_repair_queues<U, V, const D: usize>(
                 missing = missing.saturating_add(1);
                 #[cfg(feature = "count-calls")]
                 Operation::RepairTrace.record(None);
-                tracing::trace!(
-                    target: "delaunay::repair",
-                    simplex = ?simplex_key,
-                    "missing seed"
-                );
+                if missing <= SAMPLE_LIMIT {
+                    tracing::trace!(
+                        target: "delaunay::repair",
+                        simplex = ?simplex_key,
+                        "missing seed"
+                    );
+                }
                 continue;
             }
             present = present.saturating_add(1);
-            enqueue_simplex_facets(
-                tds,
-                simplex_key,
-                &mut queues.facet_queue,
-                &mut queues.facet_queued,
-                &mut queues.facet_handles,
-                stats,
-            )?;
-            enqueue_simplex_ridges(
-                tds,
-                simplex_key,
-                &mut queues.ridge_queue,
-                &mut queues.ridge_queued,
-                &mut queues.ridge_handles,
-                stats,
-            )?;
-            enqueue_simplex_edges(
-                tds,
-                simplex_key,
-                &mut queues.edge_queue,
-                &mut queues.edge_queued,
-                stats,
-            );
-            enqueue_simplex_triangles(
-                tds,
-                simplex_key,
-                &mut queues.triangle_queue,
-                &mut queues.triangle_queued,
-                stats,
-            );
-            stats.max_queue_len = stats.max_queue_len.max(queues.total_len());
+            queues.enqueue_simplex(tds, simplex_key, stats)?;
         }
         #[cfg(feature = "count-calls")]
         Operation::RepairTrace.record(None);
@@ -727,123 +735,113 @@ pub(super) fn seed_repair_queues<U, V, const D: usize>(
             seeds = seeds.len(),
             present,
             missing,
+            missing_omitted = missing.saturating_sub(SAMPLE_LIMIT),
+            sample = ?&seeds[..seeds.len().min(SAMPLE_LIMIT)],
+            sample_omitted = seeds.len().saturating_sub(SAMPLE_LIMIT),
             "repair queue seeds"
         );
+        // An empty request means no work. Only an entirely stale nonempty
+        // request falls through to global seeding.
+        if seeds.is_empty() || present != 0 {
+            return Ok(false);
+        }
+        #[cfg(feature = "count-calls")]
+        Operation::RepairTrace.record(None);
         tracing::trace!(
             target: "delaunay::repair",
-            sample = ?seeds.iter().copied().take(8).collect::<SimplexKeyBuffer>(),
-            "repair queue seeds"
+            "all seed simplices stale; falling back to global seeding"
         );
-        // Only fall back to global seeding if specific seeds were requested but all were
-        // stale (deleted by prior flips).  If the caller explicitly provides an empty
-        // slice they want no seeding — returning with an empty queue is correct here.
-        if present == 0 && !seeds.is_empty() {
-            #[cfg(feature = "count-calls")]
-            Operation::RepairTrace.record(None);
-            tracing::trace!(
-                target: "delaunay::repair",
-                "all seed simplices stale; falling back to global seeding"
-            );
-            seed_repair_queues(tds, None, queues, stats)?;
-            return Ok(true);
-        }
-    } else {
-        for facet in AllFacetsIter::try_new(tds)? {
-            let facet = facet?;
-            let handle = FacetHandle::from_validated(facet.simplex_key(), facet.facet_index());
-            enqueue_facet(
-                tds,
-                handle,
-                &mut queues.facet_queue,
-                &mut queues.facet_queued,
-                &mut queues.facet_handles,
-                stats,
-            );
-        }
-        for (simplex_key, _) in tds.simplices() {
-            enqueue_simplex_ridges(
-                tds,
-                simplex_key,
-                &mut queues.ridge_queue,
-                &mut queues.ridge_queued,
-                &mut queues.ridge_handles,
-                stats,
-            )?;
-            enqueue_simplex_edges(
-                tds,
-                simplex_key,
-                &mut queues.edge_queue,
-                &mut queues.edge_queued,
-                stats,
-            );
-            enqueue_simplex_triangles(
-                tds,
-                simplex_key,
-                &mut queues.triangle_queue,
-                &mut queues.triangle_queued,
-                stats,
-            );
-        }
-        stats.max_queue_len = stats.max_queue_len.max(queues.total_len());
-        return Ok(true);
     }
-    Ok(false)
-}
 
-/// Requeues the local neighborhood created by a flip so the repair loop follows
-/// newly exposed violations instead of rescanning the whole triangulation.
-pub(super) fn enqueue_new_simplices_for_repair<U, V, const D: usize>(
-    tds: &Tds<U, V, D>,
-    new_simplices: &[SimplexKey],
-    queues: &mut RepairQueues<D>,
-    stats: &mut DelaunayRepairStats,
-) -> Result<(), FlipError>
-where
-    U: DataType,
-    V: DataType,
-{
-    for &simplex_key in new_simplices {
-        enqueue_simplex_facets(
+    for facet in AllFacetsIter::try_new(tds)? {
+        let facet = facet?;
+        let handle = FacetHandle::from_validated(facet.simplex_key(), facet.facet_index());
+        enqueue_facet(
             tds,
-            simplex_key,
+            handle,
             &mut queues.facet_queue,
             &mut queues.facet_queued,
             &mut queues.facet_handles,
             stats,
-        )?;
-        enqueue_simplex_ridges(
-            tds,
-            simplex_key,
-            &mut queues.ridge_queue,
-            &mut queues.ridge_queued,
-            &mut queues.ridge_handles,
-            stats,
-        )?;
-        enqueue_simplex_edges(
-            tds,
-            simplex_key,
-            &mut queues.edge_queue,
-            &mut queues.edge_queued,
-            stats,
         );
-        enqueue_simplex_triangles(
-            tds,
-            simplex_key,
-            &mut queues.triangle_queue,
-            &mut queues.triangle_queued,
-            stats,
-        );
-        stats.max_queue_len = stats.max_queue_len.max(queues.total_len());
     }
-    Ok(())
+    for (simplex_key, _) in tds.simplices() {
+        queues.enqueue_secondary(tds, simplex_key, stats)?;
+    }
+    stats.max_queue_len = stats.max_queue_len.max(queues.total_len());
+    Ok(true)
+}
+
+/// Per-attempt state shared by the facet and secondary repair queues.
+/// Only successfully applied flips enter the cycle history and touched set.
+#[derive(Default)]
+pub(super) struct RepairProgress {
+    pub(super) stats: DelaunayRepairStats,
+    pub(super) diagnostics: RepairDiagnostics,
+    pub(super) last_applied_flip: Option<LastAppliedFlip>,
+    pub(super) touched_simplices: SimplexKeyBuffer,
+    touched_simplex_set: FastHashSet<SimplexKey>,
+}
+
+impl RepairProgress {
+    /// Keep skip locations lazy. An edge can carry heap-backed lattice offsets.
+    fn handle_apply_error(
+        &mut self,
+        error: FlipError,
+        location: impl FnOnce() -> RepairSkipLocation,
+        removed: &[VertexKey],
+        inserted: &[VertexKey],
+        log_skip: impl FnOnce(&FlipError),
+    ) -> Result<(), FlipError> {
+        if matches!(error, FlipError::InsertedSimplexAlreadyExists { .. }) {
+            self.diagnostics
+                .record_inserted_simplex_skip(location(), removed, inserted);
+        } else if !repair_flip_is_unavailable(&error) {
+            return Err(error);
+        }
+        log_skip(&error);
+        Ok(())
+    }
+
+    /// Publish the same bookkeeping before enqueuing each new simplex in flip order.
+    fn record_applied<U, V, const D: usize>(
+        &mut self,
+        tds: &Tds<U, V, D>,
+        queues: &mut RepairQueues<D>,
+        applied: &AppliedFlip<D>,
+        signature: FlipSignature,
+        message: &'static str,
+    ) -> Result<(), FlipError> {
+        self.last_applied_flip = Some(LastAppliedFlip::from_applied_flip(applied));
+        let info = &applied.info;
+        #[cfg(feature = "count-calls")]
+        Operation::RepairTrace.record(None);
+        tracing::trace!(
+            target: "delaunay::repair",
+            kind = ?info.kind,
+            direction = ?info.direction,
+            removed_face = ?info.removed_face_vertices,
+            inserted_face = ?info.inserted_face_vertices,
+            removed_simplices = ?info.removed_simplices,
+            new_simplices = ?info.new_simplices,
+            "{message}"
+        );
+        self.stats.flips_performed += 1;
+        self.diagnostics.record_flip_signature(signature);
+        record_touched_simplices(
+            &mut self.touched_simplices,
+            &mut self.touched_simplex_set,
+            &info.new_simplices,
+        );
+        for &simplex_key in &info.new_simplices {
+            queues.enqueue_simplex(tds, simplex_key, &mut self.stats)?;
+        }
+        Ok(())
+    }
 }
 
 /// Runs one queued ridge repair because k=3 moves are only meaningful in D>=3 and
 /// need their own adjacency validation.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Repair step threads queues, diagnostics, and config explicitly"
-)]
 #[expect(
     clippy::too_many_lines,
     reason = "Repair step contains inline tracing and queue handling for diagnostics"
@@ -853,19 +851,15 @@ pub(super) fn run_next_ridge_repair_step<K, U, V, const D: usize>(
     kernel: &K,
     topology_model: &GlobalTopologyModelAdapter<D>,
     queues: &mut RepairQueues<D>,
-    stats: &mut DelaunayRepairStats,
+    progress: &mut RepairProgress,
     max_flips: usize,
     config: &RepairAttemptConfig,
-    diagnostics: &mut RepairDiagnostics,
-    last_applied_flip: &mut Option<LastAppliedFlip>,
-    touched_simplices: &mut SimplexKeyBuffer,
-    touched_simplex_set: &mut FastHashSet<SimplexKey>,
 ) -> Result<bool, DelaunayRepairError>
 where
     K: Kernel<D, Scalar = f64>,
-    U: DataType,
-    V: DataType,
 {
+    let stats = &mut progress.stats;
+    let diagnostics = &mut progress.diagnostics;
     let Some((ridge, key)) = pop_queue(&mut queues.ridge_queue, config.queue_order) else {
         return Ok(false);
     };
@@ -900,11 +894,17 @@ where
                         ridge,
                         Some(*found),
                         diagnostics,
-                        last_applied_flip.as_ref(),
+                        progress.last_applied_flip.as_ref(),
                     );
                 }
                 FlipError::InvalidRidgeAdjacency { .. } => {
-                    debug_ridge_context(tds, ridge, None, diagnostics, last_applied_flip.as_ref());
+                    debug_ridge_context(
+                        tds,
+                        ridge,
+                        None,
+                        diagnostics,
+                        progress.last_applied_flip.as_ref(),
+                    );
                 }
                 FlipError::MissingSimplex { simplex_key } => {
                     diagnostics.record_missing_simplex_skip(MissingSimplexSkipSample {
@@ -947,9 +947,10 @@ where
     }
     diagnostics.record_applicable_repair_site();
 
+    let kind = BistellarFlipKind::from_validated(3, D);
     if would_immediately_reverse_last_flip::<D>(
-        last_applied_flip.as_ref(),
-        BistellarFlipKind::from_validated(3, D),
+        progress.last_applied_flip.as_ref(),
+        kind,
         &context.removed_face_vertices,
         &context.inserted_face_vertices,
     ) {
@@ -964,7 +965,6 @@ where
         return Ok(true);
     }
 
-    let kind = BistellarFlipKind::from_validated(3, D);
     let signature = check_flip_cycle(
         tds,
         FlipCycleContext::from_validated_flip(
@@ -979,7 +979,6 @@ where
         config,
     )?;
 
-    // Shared trace tail for apply-k=3 skip arms below.
     let log_apply_skip = |err: &FlipError| {
         #[cfg(feature = "count-calls")]
         Operation::RepairTrace.record(None);
@@ -997,52 +996,21 @@ where
             "skip k=3 flip context"
         );
     };
-    let applied = match apply_delaunay_flip_k3(topology_model, tds, &context) {
-        Ok(applied) => applied,
-        Err(err) if let FlipError::InsertedSimplexAlreadyExists { .. } = &err => {
-            diagnostics.record_inserted_simplex_skip(InsertedSimplexSkipSample {
-                location: RepairSkipLocation::Ridge(ridge),
-                removed_face: vertex_key_list(&context.removed_face_vertices),
-                inserted_face: vertex_key_list(&context.inserted_face_vertices),
-            });
-            log_apply_skip(&err);
-            return Ok(true);
-        }
-        Err(err) if repair_flip_is_unavailable(&err) => {
-            log_apply_skip(&err);
-            return Ok(true);
-        }
-        Err(e) => return Err(e.into()),
-    };
-    *last_applied_flip = Some(LastAppliedFlip::from_applied_flip(&applied));
-    let info = applied.info;
-    #[cfg(feature = "count-calls")]
-    Operation::RepairTrace.record(None);
-    tracing::trace!(
-        target: "delaunay::repair",
-        kind = ?info.kind,
-        direction = ?info.direction,
-        removed_face = ?info.removed_face_vertices,
-        inserted_face = ?info.inserted_face_vertices,
-        removed_simplices = ?info.removed_simplices,
-        new_simplices = ?info.new_simplices,
-        "apply k=3 flip"
-    );
-    stats.flips_performed += 1;
-    diagnostics.record_flip_signature(signature);
-    record_touched_simplices(touched_simplices, touched_simplex_set, &info.new_simplices);
-
-    enqueue_new_simplices_for_repair(tds, &info.new_simplices, queues, stats)?;
-
+    match apply_delaunay_flip_k3(topology_model, tds, &context) {
+        Ok(applied) => progress.record_applied(tds, queues, &applied, signature, "apply k=3 flip"),
+        Err(error) => progress.handle_apply_error(
+            error,
+            || RepairSkipLocation::Ridge(ridge),
+            &context.removed_face_vertices,
+            &context.inserted_face_vertices,
+            log_apply_skip,
+        ),
+    }?;
     Ok(true)
 }
 
 /// Runs one queued edge repair for inverse k=2 moves so higher-dimensional repair
 /// can collapse locally Delaunay edge stars.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Repair step threads queues, diagnostics, and config explicitly"
-)]
 #[expect(
     clippy::too_many_lines,
     reason = "Repair step contains inline tracing and queue handling for diagnostics"
@@ -1052,19 +1020,15 @@ pub(super) fn run_next_edge_repair_step<K, U, V, const D: usize>(
     kernel: &K,
     topology_model: &GlobalTopologyModelAdapter<D>,
     queues: &mut RepairQueues<D>,
-    stats: &mut DelaunayRepairStats,
+    progress: &mut RepairProgress,
     max_flips: usize,
     config: &RepairAttemptConfig,
-    diagnostics: &mut RepairDiagnostics,
-    last_applied_flip: &mut Option<LastAppliedFlip>,
-    touched_simplices: &mut SimplexKeyBuffer,
-    touched_simplex_set: &mut FastHashSet<SimplexKey>,
 ) -> Result<bool, DelaunayRepairError>
 where
     K: Kernel<D, Scalar = f64>,
-    U: DataType,
-    V: DataType,
 {
+    let stats = &mut progress.stats;
+    let diagnostics = &mut progress.diagnostics;
     let Some((edge, key)) = pop_queue(&mut queues.edge_queue, config.queue_order) else {
         return Ok(false);
     };
@@ -1139,9 +1103,10 @@ where
     }
     diagnostics.record_applicable_repair_site();
 
+    let kind = BistellarFlipKind::from_validated(2, D).inverse();
     if would_immediately_reverse_last_flip::<D>(
-        last_applied_flip.as_ref(),
-        BistellarFlipKind::from_validated(2, D).inverse(),
+        progress.last_applied_flip.as_ref(),
+        kind,
         &context.removed_face_vertices,
         &context.inserted_face_vertices,
     ) {
@@ -1155,7 +1120,6 @@ where
         );
         return Ok(true);
     }
-    let kind = BistellarFlipKind::from_validated(2, D).inverse();
     let signature = check_flip_cycle(
         tds,
         FlipCycleContext::from_validated_flip(
@@ -1170,7 +1134,6 @@ where
         config,
     )?;
 
-    // Shared trace tail for apply-inverse-k=2 skip arms below.
     let log_apply_skip = |err: &FlipError| {
         #[cfg(feature = "count-calls")]
         Operation::RepairTrace.record(None);
@@ -1188,52 +1151,23 @@ where
             "skip inverse k=2 flip context"
         );
     };
-    let applied = match apply_delaunay_flip_dynamic(topology_model, tds, kind.k(), &context) {
-        Ok(applied) => applied,
-        Err(err) if let FlipError::InsertedSimplexAlreadyExists { .. } = &err => {
-            diagnostics.record_inserted_simplex_skip(InsertedSimplexSkipSample {
-                location: RepairSkipLocation::Edge(edge.lifted_endpoints()),
-                removed_face: vertex_key_list(&context.removed_face_vertices),
-                inserted_face: vertex_key_list(&context.inserted_face_vertices),
-            });
-            log_apply_skip(&err);
-            return Ok(true);
+    match apply_delaunay_flip_dynamic(topology_model, tds, kind.k(), &context) {
+        Ok(applied) => {
+            progress.record_applied(tds, queues, &applied, signature, "apply inverse k=2 flip")
         }
-        Err(err) if repair_flip_is_unavailable(&err) => {
-            log_apply_skip(&err);
-            return Ok(true);
-        }
-        Err(e) => return Err(e.into()),
-    };
-    *last_applied_flip = Some(LastAppliedFlip::from_applied_flip(&applied));
-    let info = applied.info;
-    #[cfg(feature = "count-calls")]
-    Operation::RepairTrace.record(None);
-    tracing::trace!(
-        target: "delaunay::repair",
-        kind = ?info.kind,
-        direction = ?info.direction,
-        removed_face = ?info.removed_face_vertices,
-        inserted_face = ?info.inserted_face_vertices,
-        removed_simplices = ?info.removed_simplices,
-        new_simplices = ?info.new_simplices,
-        "apply inverse k=2 flip"
-    );
-    stats.flips_performed += 1;
-    diagnostics.record_flip_signature(signature);
-    record_touched_simplices(touched_simplices, touched_simplex_set, &info.new_simplices);
-
-    enqueue_new_simplices_for_repair(tds, &info.new_simplices, queues, stats)?;
-
+        Err(error) => progress.handle_apply_error(
+            error,
+            || RepairSkipLocation::Edge(edge.lifted_endpoints()),
+            &context.removed_face_vertices,
+            &context.inserted_face_vertices,
+            log_apply_skip,
+        ),
+    }?;
     Ok(true)
 }
 
 /// Runs one queued triangle repair for inverse k=3 moves, which only appear once
 /// D is high enough for a triangle star to be replaced.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Repair step threads queues, diagnostics, and config explicitly"
-)]
 #[expect(
     clippy::too_many_lines,
     reason = "Repair step contains inline tracing and queue handling for diagnostics"
@@ -1243,19 +1177,15 @@ pub(super) fn run_next_triangle_repair_step<K, U, V, const D: usize>(
     kernel: &K,
     topology_model: &GlobalTopologyModelAdapter<D>,
     queues: &mut RepairQueues<D>,
-    stats: &mut DelaunayRepairStats,
+    progress: &mut RepairProgress,
     max_flips: usize,
     config: &RepairAttemptConfig,
-    diagnostics: &mut RepairDiagnostics,
-    last_applied_flip: &mut Option<LastAppliedFlip>,
-    touched_simplices: &mut SimplexKeyBuffer,
-    touched_simplex_set: &mut FastHashSet<SimplexKey>,
 ) -> Result<bool, DelaunayRepairError>
 where
     K: Kernel<D, Scalar = f64>,
-    U: DataType,
-    V: DataType,
 {
+    let stats = &mut progress.stats;
+    let diagnostics = &mut progress.diagnostics;
     let Some((triangle, key)) = pop_queue(&mut queues.triangle_queue, config.queue_order) else {
         return Ok(false);
     };
@@ -1319,9 +1249,10 @@ where
     }
     diagnostics.record_applicable_repair_site();
 
+    let kind = BistellarFlipKind::from_validated(3, D).inverse();
     if would_immediately_reverse_last_flip::<D>(
-        last_applied_flip.as_ref(),
-        BistellarFlipKind::from_validated(3, D).inverse(),
+        progress.last_applied_flip.as_ref(),
+        kind,
         &context.removed_face_vertices,
         &context.inserted_face_vertices,
     ) {
@@ -1335,7 +1266,6 @@ where
         );
         return Ok(true);
     }
-    let kind = BistellarFlipKind::from_validated(3, D).inverse();
     let signature = check_flip_cycle(
         tds,
         FlipCycleContext::from_validated_flip(
@@ -1350,7 +1280,6 @@ where
         config,
     )?;
 
-    // Shared trace tail for apply-inverse-k=3 skip arms below.
     let log_apply_skip = |err: &FlipError| {
         #[cfg(feature = "count-calls")]
         Operation::RepairTrace.record(None);
@@ -1368,52 +1297,23 @@ where
             "skip inverse k=3 flip context"
         );
     };
-    let applied = match apply_delaunay_flip_dynamic(topology_model, tds, kind.k(), &context) {
-        Ok(applied) => applied,
-        Err(err) if let FlipError::InsertedSimplexAlreadyExists { .. } = &err => {
-            diagnostics.record_inserted_simplex_skip(InsertedSimplexSkipSample {
-                location: RepairSkipLocation::Triangle(triangle),
-                removed_face: vertex_key_list(&context.removed_face_vertices),
-                inserted_face: vertex_key_list(&context.inserted_face_vertices),
-            });
-            log_apply_skip(&err);
-            return Ok(true);
+    match apply_delaunay_flip_dynamic(topology_model, tds, kind.k(), &context) {
+        Ok(applied) => {
+            progress.record_applied(tds, queues, &applied, signature, "apply inverse k=3 flip")
         }
-        Err(err) if repair_flip_is_unavailable(&err) => {
-            log_apply_skip(&err);
-            return Ok(true);
-        }
-        Err(e) => return Err(e.into()),
-    };
-    *last_applied_flip = Some(LastAppliedFlip::from_applied_flip(&applied));
-    let info = applied.info;
-    #[cfg(feature = "count-calls")]
-    Operation::RepairTrace.record(None);
-    tracing::trace!(
-        target: "delaunay::repair",
-        kind = ?info.kind,
-        direction = ?info.direction,
-        removed_face = ?info.removed_face_vertices,
-        inserted_face = ?info.inserted_face_vertices,
-        removed_simplices = ?info.removed_simplices,
-        new_simplices = ?info.new_simplices,
-        "apply inverse k=3 flip"
-    );
-    stats.flips_performed += 1;
-    diagnostics.record_flip_signature(signature);
-    record_touched_simplices(touched_simplices, touched_simplex_set, &info.new_simplices);
-
-    enqueue_new_simplices_for_repair(tds, &info.new_simplices, queues, stats)?;
-
+        Err(error) => progress.handle_apply_error(
+            error,
+            || RepairSkipLocation::Triangle(triangle),
+            &context.removed_face_vertices,
+            &context.inserted_face_vertices,
+            log_apply_skip,
+        ),
+    }?;
     Ok(true)
 }
 
 /// Runs one queued facet repair because k=2 facet flips are the primary local
 /// repair move across supported dimensions.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Repair step threads queues, diagnostics, and config explicitly"
-)]
 #[expect(
     clippy::too_many_lines,
     reason = "Repair step contains inline tracing and queue handling for diagnostics"
@@ -1423,19 +1323,15 @@ pub(super) fn run_next_facet_repair_step<K, U, V, const D: usize>(
     kernel: &K,
     topology_model: &GlobalTopologyModelAdapter<D>,
     queues: &mut RepairQueues<D>,
-    stats: &mut DelaunayRepairStats,
+    progress: &mut RepairProgress,
     max_flips: usize,
     config: &RepairAttemptConfig,
-    diagnostics: &mut RepairDiagnostics,
-    last_applied_flip: &mut Option<LastAppliedFlip>,
-    touched_simplices: &mut SimplexKeyBuffer,
-    touched_simplex_set: &mut FastHashSet<SimplexKey>,
 ) -> Result<bool, DelaunayRepairError>
 where
     K: Kernel<D, Scalar = f64>,
-    U: DataType,
-    V: DataType,
 {
+    let stats = &mut progress.stats;
+    let diagnostics = &mut progress.diagnostics;
     let Some((facet, key)) = pop_queue(&mut queues.facet_queue, config.queue_order) else {
         return Ok(false);
     };
@@ -1499,9 +1395,10 @@ where
     }
     diagnostics.record_applicable_repair_site();
 
+    let kind = BistellarFlipKind::from_validated(2, D);
     if would_immediately_reverse_last_flip::<D>(
-        last_applied_flip.as_ref(),
-        BistellarFlipKind::from_validated(2, D),
+        progress.last_applied_flip.as_ref(),
+        kind,
         &context.removed_face_vertices,
         &context.inserted_face_vertices,
     ) {
@@ -1516,7 +1413,6 @@ where
         return Ok(true);
     }
 
-    let kind = BistellarFlipKind::from_validated(2, D);
     let signature = check_flip_cycle(
         tds,
         FlipCycleContext::from_validated_flip(
@@ -1531,45 +1427,19 @@ where
         config,
     )?;
 
-    let applied = match apply_delaunay_flip_k2(topology_model, tds, &context) {
-        Ok(applied) => applied,
-        Err(err) if let FlipError::InsertedSimplexAlreadyExists { .. } = &err => {
-            diagnostics.record_inserted_simplex_skip(InsertedSimplexSkipSample {
-                location: RepairSkipLocation::Facet(facet),
-                removed_face: vertex_key_list(&context.removed_face_vertices),
-                inserted_face: vertex_key_list(&context.inserted_face_vertices),
-            });
-            log_facet_skip(facet, &context, &err);
-            return Ok(true);
-        }
-        Err(err) if repair_flip_is_unavailable(&err) => {
-            log_facet_skip(facet, &context, &err);
-            return Ok(true);
-        }
-        Err(e) => return Err(e.into()),
-    };
-    *last_applied_flip = Some(LastAppliedFlip::from_applied_flip(&applied));
-    let info = applied.info;
-    #[cfg(feature = "count-calls")]
-    Operation::RepairTrace.record(None);
-    tracing::trace!(
-        target: "delaunay::repair",
-        kind = ?info.kind,
-        direction = ?info.direction,
-        removed_face = ?info.removed_face_vertices,
-        inserted_face = ?info.inserted_face_vertices,
-        removed_simplices = ?info.removed_simplices,
-        new_simplices = ?info.new_simplices,
-        "apply k=2 flip"
-    );
-    stats.flips_performed += 1;
-    diagnostics.record_flip_signature(signature);
-    record_touched_simplices(touched_simplices, touched_simplex_set, &info.new_simplices);
-
-    enqueue_new_simplices_for_repair(tds, &info.new_simplices, queues, stats)?;
-
+    match apply_delaunay_flip_k2(topology_model, tds, &context) {
+        Ok(applied) => progress.record_applied(tds, queues, &applied, signature, "apply k=2 flip"),
+        Err(error) => progress.handle_apply_error(
+            error,
+            || RepairSkipLocation::Facet(facet),
+            &context.removed_face_vertices,
+            &context.inserted_face_vertices,
+            |err| log_facet_skip(facet, &context, err),
+        ),
+    }?;
     Ok(true)
 }
+
 /// Queues all interior facets of a simplex because k=2 repair is driven by shared
 /// facet predicates.
 pub(super) fn enqueue_simplex_facets<U, V, const D: usize>(
@@ -1807,20 +1677,50 @@ pub(super) fn enqueue_ridge<U, V, const D: usize>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::init_tracing;
+    use super::super::support::test_support::{k3_ridge_5d, raw_k2_pair};
     use super::super::*;
     use super::*;
+
     #[cfg(feature = "count-calls")]
     use crate::call_counts::{self, Dimension};
+    use crate::core::algorithms::insertion::InsertionError;
     use crate::core::algorithms::insertion::test_support::repair_neighbor_pointers;
     use crate::geometry::kernel::AdaptiveKernel;
-    #[cfg(feature = "count-calls")]
-    use crate::tests::capture_trace;
+    use crate::tests::{capture_trace, test_tracing};
     use crate::topology::traits::topological_space::ToroidalConstructionMode;
     use crate::triangulation::validation::TopologyGuarantee;
     use crate::vertex;
+
     use slotmap::KeyData;
+
+    use std::assert_matches;
     use std::iter::once;
+
+    /// Nested flip errors must respect the same TRACE threshold for coordinates as the outer
+    /// event.
+    #[test]
+    fn facet_skip_reserves_nested_coordinates_for_trace() {
+        let (tds, _) = Tds::periodic_grid_t2_for_test(false);
+        let facet = FacetHandle::from_validated(tds.simplex_keys().next().unwrap(), 1);
+        let context = build_k2_flip_context(&tds, facet).unwrap();
+        let error = FlipError::PostconditionRepair {
+            source: Box::new(InsertionError::DuplicateCoordinates {
+                coordinates: [12.375, 98.625].into(),
+            }),
+        };
+        for level in [Level::INFO, Level::DEBUG, Level::TRACE] {
+            let ((), log) = capture_trace(FACET_TRACE_TARGET, level, || {
+                log_facet_skip(facet, &context, &error);
+            });
+            assert_eq!(log.contains("12.375"), level == Level::TRACE, "{log}");
+            assert_eq!(
+                log.contains("PostconditionRepair"),
+                level != Level::INFO,
+                "{log}"
+            );
+            assert!(error.to_string().contains("12.375"));
+        }
+    }
 
     #[test]
     #[cfg(feature = "count-calls")]
@@ -1868,32 +1768,10 @@ mod tests {
                     )
                     .unwrap();
                 }
-                let mut queues = RepairQueues::new();
+                let mut queues = RepairQueues::default();
                 let mut stats = DelaunayRepairStats::default();
                 for key in tds.simplex_keys() {
-                    enqueue_simplex_ridges(
-                        &tds,
-                        key,
-                        &mut queues.ridge_queue,
-                        &mut queues.ridge_queued,
-                        &mut queues.ridge_handles,
-                        &mut stats,
-                    )
-                    .unwrap();
-                    enqueue_simplex_edges(
-                        &tds,
-                        key,
-                        &mut queues.edge_queue,
-                        &mut queues.edge_queued,
-                        &mut stats,
-                    );
-                    enqueue_simplex_triangles(
-                        &tds,
-                        key,
-                        &mut queues.triangle_queue,
-                        &mut queues.triangle_queued,
-                        &mut stats,
-                    );
+                    queues.enqueue_secondary(&tds, key, &mut stats).unwrap();
                 }
                 assert_eq!(queues.ridge_queue.len(), D * D);
                 if D >= 4 {
@@ -1912,7 +1790,7 @@ mod tests {
     #[test]
     fn periodic_traversal_queue_preserves_all_eighteen_grid_facets() {
         let (tds, _) = Tds::periodic_grid_t2_for_test(false);
-        let mut queues = RepairQueues::new();
+        let mut queues = RepairQueues::default();
         seed_repair_queues(&tds, None, &mut queues, &mut DelaunayRepairStats::default()).unwrap();
         assert_eq!(queues.facet_queue.len(), 18);
     }
@@ -1943,7 +1821,7 @@ mod tests {
         };
         let (tds, vertices) =
             Tds::periodic_grid_t2_with_displacement_for_test(Some((corner, point)));
-        let mut queues = RepairQueues::new();
+        let mut queues = RepairQueues::default();
         seed_repair_queues(&tds, None, &mut queues, &mut DelaunayRepairStats::default()).unwrap();
         let (facet, _) = queues
             .facet_queue
@@ -1982,15 +1860,16 @@ mod tests {
             )
             .unwrap()
         );
-        assert!(
-            verify_tds_via_flip_predicates_assuming_connected(&tds, &RobustKernel::new(), topology)
-                .is_err()
+        assert_matches!(
+            verify_connected_tds_with_flips(&tds, &RobustKernel::new(), topology),
+            Err(DelaunayRepairError::PostconditionFailed { reason })
+                if matches!(*reason, DelaunayRepairPostconditionFailure::LocalK2Violation { .. })
         );
     }
 
     #[test]
     fn test_repair_diagnostics_cycle_detection_records_repeats() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let mut diagnostics = RepairDiagnostics::default();
         diagnostics.record_flip_signature(FlipSignature(10));
         diagnostics.record_flip_signature(FlipSignature(20));
@@ -2023,18 +1902,22 @@ mod tests {
             removed_face: [v0, v1].into_iter().collect(),
             inserted_face: once(v2).collect(),
         };
-        diagnostics.record_inserted_simplex_skip(first_inserted_sample.clone());
+        diagnostics.record_inserted_simplex_skip(
+            RepairSkipLocation::Facet(facet),
+            &[v0, v1],
+            &[v2],
+        );
         assert_eq!(diagnostics.inserted_simplex_skips, 1);
         assert_eq!(
             diagnostics.inserted_simplex_sample,
             Some(first_inserted_sample.clone())
         );
 
-        diagnostics.record_inserted_simplex_skip(InsertedSimplexSkipSample {
-            location: RepairSkipLocation::Edge(edge.lifted_endpoints()),
-            removed_face: once(v1).collect(),
-            inserted_face: [v0, v2].into_iter().collect(),
-        });
+        diagnostics.record_inserted_simplex_skip(
+            RepairSkipLocation::Edge(edge.lifted_endpoints()),
+            &[v1],
+            &[v0, v2],
+        );
         assert_eq!(diagnostics.inserted_simplex_skips, 2);
         assert_eq!(
             diagnostics.inserted_simplex_sample,
@@ -2124,46 +2007,10 @@ mod tests {
             )
         );
     }
-    fn unit_vector<const D: usize>(index: usize) -> [f64; D] {
-        let mut coords = [0.0; D];
-        coords[index] = 1.0;
-        coords
-    }
-
     #[test]
     fn test_repair_queue_inverse_k2_smoke_4d() {
-        init_tracing();
-        let mut tds: Tds<(), (), 4> = Tds::empty();
-        let mut shared_vertices = Vec::with_capacity(4);
-        for i in 0..4 {
-            let v = tds
-                .insert_vertex_with_mapping(vertex!(unit_vector::<4>(i)).unwrap())
-                .unwrap();
-            shared_vertices.push(v);
-        }
-
-        let opposite_a = tds
-            .insert_vertex_with_mapping(vertex!([0.0; 4]).unwrap())
-            .unwrap();
-        let opposite_b = tds
-            .insert_vertex_with_mapping(vertex!([1.1; 4]).unwrap())
-            .unwrap();
-
-        let mut vertices_with_first_opposite = shared_vertices.clone();
-        vertices_with_first_opposite.push(opposite_a);
-        let simplex_a = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vertices_with_first_opposite, None).unwrap(),
-            )
-            .unwrap();
-
-        let mut vertices_with_second_opposite = shared_vertices.clone();
-        vertices_with_second_opposite.push(opposite_b);
-        let _simplex_b = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vertices_with_second_opposite, None).unwrap(),
-            )
-            .unwrap();
+        let _tracing = test_tracing("warn");
+        let (mut tds, simplex_a, _) = raw_k2_pair::<4>(1.1);
 
         repair_neighbor_pointers(&mut tds).unwrap();
 
@@ -2189,49 +2036,8 @@ mod tests {
 
     #[test]
     fn test_repair_queue_inverse_k3_smoke_5d() {
-        init_tracing();
-        let mut tds: Tds<(), (), 5> = Tds::empty();
-        let r0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0, 0.0, 0.0, 0.0]).unwrap())
-            .unwrap();
-        let r1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0, 0.0, 0.0, 0.0]).unwrap())
-            .unwrap();
-        let r2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0, 0.0, 0.0, 0.0]).unwrap())
-            .unwrap();
-        let r3 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0, 1.0, 0.0, 0.0]).unwrap())
-            .unwrap();
-        let a = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0, 0.0, 1.0, 0.0]).unwrap())
-            .unwrap();
-        let b = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0, 0.0, 0.0, 1.0]).unwrap())
-            .unwrap();
-        let c = tds
-            .insert_vertex_with_mapping(vertex!([0.2, 0.2, 0.2, 0.2, 0.5]).unwrap())
-            .unwrap();
-
-        let c1 = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![r0, r1, r2, r3, a, b], None).unwrap(),
-            )
-            .unwrap();
-        let _c2 = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![r0, r1, r2, r3, b, c], None).unwrap(),
-            )
-            .unwrap();
-        let _c3 = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![r0, r1, r2, r3, c, a], None).unwrap(),
-            )
-            .unwrap();
-
-        repair_neighbor_pointers(&mut tds).unwrap();
-
-        let ridge = RidgeHandle::from_validated(c1, 4, 5);
+        let _tracing = test_tracing("warn");
+        let (mut tds, ridge) = k3_ridge_5d();
         let context = build_k3_flip_context(&tds, ridge).unwrap();
         let info = apply_bistellar_flip_raw(&GlobalTopology::Euclidean.model(), &mut tds, &context)
             .unwrap();
@@ -2247,16 +2053,9 @@ mod tests {
             None,
         );
 
-        match result {
-            Ok(stats) => assert!(stats.facets_checked > 0),
-            Err(DelaunayRepairError::PostconditionFailed { .. }) => {
-                // This test constructs a synthetic configuration to smoke-test queue plumbing.
-                // Postcondition verification can legitimately fail in degenerate/non-Delaunay
-                // setups; what we must preserve is TDS structural validity.
-            }
-            Err(err) => panic!("unexpected repair failure: {err}"),
-        }
-
-        assert!(tds.is_valid().is_ok());
+        let stats = result.expect("the flipped 5D fixture must complete queue processing");
+        assert!(stats.facets_checked > 0);
+        tds.is_valid().unwrap();
+        verify_connected_tds_with_flips(&tds, &kernel, GlobalTopology::DEFAULT).unwrap();
     }
 }

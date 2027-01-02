@@ -1,5 +1,7 @@
 //! Scope each benchmark subscriber to setup, before Criterion enters the measured loop.
 
+#![forbid(unsafe_code)]
+
 use tracing::subscriber::with_default;
 use tracing_subscriber::{EnvFilter, fmt};
 
@@ -11,6 +13,7 @@ pub fn with_setup_logging(filter: EnvFilter, setup: impl FnOnce()) {
 }
 
 /// Interpret process logging preferences only in the benchmark harness.
+#[must_use]
 pub fn setup_filter() -> EnvFilter {
     EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"))
 }

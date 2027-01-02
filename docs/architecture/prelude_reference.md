@@ -8,10 +8,10 @@ they exercise.
 |---|---|
 | Unified Pachner move workflow / local topology edits | `use delaunay::prelude::pachner::*` |
 | Collection aliases and small buffers | `use delaunay::prelude::collections::*` |
-| Construct/configure Euclidean, toroidal, or spherical Delaunay triangulations | `use delaunay::prelude::construction::*` |
+| Deduplicate vertices or construct Euclidean, toroidal, or spherical Delaunay triangulations | `use delaunay::prelude::construction::*` |
 | Decode, migrate, inspect, and verify versioned Delaunay checkpoints | `use delaunay::prelude::checkpoint::*` |
 | Build, validate, query, or repair generic triangulations | `use delaunay::prelude::triangulation::*` |
-| Construction telemetry, duplicate detection and trace sampling | `use delaunay::prelude::diagnostics::*` |
+| Construction telemetry, duplicate detection, trace sampling and allocation measurement (`count-allocations`) | `use delaunay::prelude::diagnostics::*` |
 | Export stable simplicial-complex primitives | `use delaunay::prelude::export::*` |
 | Validation policies, errors, reports, PL-manifold link errors, and Level 5 diagnostics | `use delaunay::prelude::validation::*` |
 | Raw-TDS PL-manifold repair and restoration context | `use delaunay::prelude::repair::{repair_pl_manifold_tds, GlobalTopology, PlManifoldRepairConfig}` |
@@ -21,7 +21,7 @@ they exercise.
 | Incremental insertion diagnostics and result types | `use delaunay::prelude::insertion::*` |
 | Post-construction vertex deletion errors and keys | `use delaunay::prelude::deletion::*` |
 | Topological operation outcomes, repair decisions, and telemetry | `use delaunay::prelude::operations::*` |
-| Construct, stage, inspect, or validate low-level TDS values | `use delaunay::prelude::tds::*` |
+| Work with payload traits or construct, stage, inspect, or validate low-level TDS values | `use delaunay::prelude::tds::*` |
 | Points, periodic domains, simplex realizations, coordinate ranges, kernels, predicates, and geometric measures | `use delaunay::prelude::geometry::*` |
 | Random points or triangulations for examples, tests, and benchmarks | `use delaunay::prelude::generators::*` |
 | Read-only traversal, adjacency, ridge views, simplex barycenters, convex hulls, and comparison helpers | `use delaunay::prelude::query::*` |
@@ -62,6 +62,28 @@ The operations prelude intentionally overlaps the insertion prelude for
 insertion result types. Use `insertion` for the complete insertion error/result
 workflow and `operations` for cross-operation classification, repair decisions,
 and suspicion telemetry.
+
+The diagnostics prelude pairs `DuplicateDetectionCollector` with the
+`DuplicateDetectionMetrics` snapshot returned by `snapshot()`. Both are
+available with default features. Enable `diagnostics` for
+`debug_print_first_delaunay_violation` and `count-allocations` for
+`measure_with_result`.
+
+The ordering prelude includes `CoordinateRange` and `CoordinateRangeError` so a
+caller can parse bounds once and use the Hilbert `*_in_range` functions with
+one import. These are the same types used by geometry and point generation.
+
+Use `prelude::geometry` for `Kernel`, its `PeriodicTiePolicy`, and standalone
+predicates such as `insphere`, `insphere_lifted` and `insphere_distance`.
+Use `prelude::query` for traversal, hulls and comparisons of triangulations.
+The [migration guide](../MIGRATING.md) lists the v0.8.6 import changes.
+
+The topology-space prelude imports the space types directly. Import the
+`euclidean`, `spherical` and `toroidal` modules from `delaunay::topology::spaces`
+for qualified calls. The topology-validation prelude exposes the Euler
+functions and the `euler` module for qualified calls. Import the low-level
+`validation` module from `delaunay::topology::characteristics` to keep its name
+distinct from the whole-stack `delaunay::prelude::validation` workflow.
 
 The geometry and topology-space preludes intentionally share `ToroidalDomain`
 and `ToroidalDomainError`. Both expose the canonical types from

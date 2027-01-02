@@ -9,6 +9,8 @@
 //! The test helps determine if vertex loss is expected behavior (duplicate removal)
 //! or a bug in serialization/deserialization.
 
+#![forbid(unsafe_code)]
+
 use delaunay::prelude::construction::{
     ConstructionOptions, DelaunayTriangulation, InsertionOrderStrategy, TopologyGuarantee,
 };

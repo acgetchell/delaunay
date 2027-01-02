@@ -7,27 +7,22 @@ use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use delaunay::prelude::construction::{
     DelaunayIncrementalBuilder, DelaunayTriangulation, DelaunayTriangulationBuilder, Vertex,
 };
-use delaunay::prelude::geometry::{AdaptiveKernel, Point};
+use delaunay::prelude::geometry::AdaptiveKernel;
 use delaunay::prelude::insertion::InsertionError;
 use delaunay::prelude::pachner::{PachnerMove, PachnerMoves, TopologyOwner};
 use delaunay::prelude::query::extract_facet_identifier_set;
-use delaunay::prelude::validation::ValidationPolicy;
-use delaunay::{RefinementError, Triangulation};
+use delaunay::prelude::triangulation::{RefinementError, Triangulation, ValidationPolicy};
 use std::hint::black_box;
-use uuid::Uuid;
 
 #[path = "common/bench_utils.rs"]
 pub mod bench_utils;
+#[path = "common/periodic.rs"]
+mod periodic;
 use bench_utils::{OrAbort, OrAbortWithContext, abort_benchmark};
+use periodic::{site, t2_sites, torus};
 
 type Mesh = DelaunayTriangulation<AdaptiveKernel<f64>, (), (), 2>;
 type Site = Vertex<(), 2>;
-
-/// Give each site a repeatable identity independent of its coordinates.
-fn site(id: u128, point: [f64; 2]) -> Site {
-    let uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0000 | id);
-    Vertex::try_new_with_uuid(Point::try_new(point).or_abort(), uuid, None).or_abort()
-}
 
 /// Include finalization so the incremental builder returns the same kind of mesh as batch construction.
 fn incremental(vertices: &[Site]) -> Mesh {
@@ -234,25 +229,7 @@ fn mutation(c: &mut Criterion) {
     let interior = site(3, [0.25, 0.25]);
     editing(c, &mesh, interior);
     proposals(c, &mesh, interior);
-    let periodic: Vec<_> = (1_u32..=7)
-        .map(|i| {
-            let x = f64::from(i);
-            site(
-                u128::from(i),
-                [
-                    0.9_f64.mul_add((x * 0.618_033_988_749_894_8).fract(), 0.05),
-                    0.9_f64.mul_add((x * 0.414_213_562_373_095_03).fract(), 0.05),
-                ],
-            )
-        })
-        .collect();
-    let torus = |sites: &[Site]| -> Mesh {
-        DelaunayTriangulationBuilder::new(sites)
-            .try_toroidal([1.0; 2])
-            .or_abort()
-            .build()
-            .or_abort()
-    };
+    let periodic = t2_sites();
     let quotient = torus(&periodic);
     quotient.validate().or_abort();
     assert_eq!(
@@ -272,18 +249,19 @@ fn mutation(c: &mut Criterion) {
 /// publish two new triangles with aligned periodic offsets.
 fn periodic_flip(c: &mut Criterion, quotient: &Mesh) {
     let tri = quotient.as_triangulation();
-    let facet = tri
-        .facets()
-        .map(OrAbort::or_abort)
-        .map(|view| view.handle())
-        .find(|&facet| {
-            let mut trial = tri.clone();
-            trial
-                .propose_pachner(PachnerMove::K2 { facet })
-                .and_then(|p| p.attempt_on(&mut trial))
-                .is_ok()
-        })
-        .or_abort("no flippable periodic diagonal");
+    let mut selected = None;
+    for view in tri.facets() {
+        let facet = view.or_abort().handle();
+        let mut trial = tri.clone();
+        let Ok(proposal) = trial.propose_pachner(PachnerMove::K2 { facet }) else {
+            continue;
+        };
+        if proposal.attempt_on(&mut trial).is_ok() {
+            selected = Some(facet);
+            break;
+        }
+    }
+    let facet = selected.or_abort("no flippable periodic diagonal");
     let apply = |owner: &mut Triangulation<AdaptiveKernel<f64>, (), (), 2>| {
         owner
             .propose_pachner(PachnerMove::K2 {

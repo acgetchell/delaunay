@@ -15,9 +15,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::core::algorithms::flips::{
-    DelaunayRepairError, DelaunayRepairRun, repair_delaunay_with_flips_k2_k3_run,
-};
+use crate::core::algorithms::flips::{DelaunayRepairError, DelaunayRepairRun, run_k2_k3_repair};
 use crate::core::algorithms::insertion::{
     DelaunayRepairFailureContext, InsertionError, InsertionTopologyValidationContext,
 };
@@ -27,7 +25,6 @@ use crate::core::operations::{
     InsertedVertex, InsertionOutcome, InsertionResult, InsertionStatistics, InsertionTelemetry,
 };
 use crate::core::tds::{SimplexKey, VertexKey};
-use crate::core::traits::data_type::DataType;
 use crate::core::vertex::Vertex;
 use crate::delaunay_model::DelaunayTriangulation;
 use crate::delaunay_rollback::{DelaunayRollbackTransaction, DelaunaySpatialIndexRollback};
@@ -39,6 +36,8 @@ use crate::triangulation::{
     insertion::{DetailedInsertionResult, PreparedInsertion},
     validation::{TopologyGuarantee, TriangulationValidationError},
 };
+
+use std::slice::from_ref;
 
 #[path = "periodic_insertion.rs"]
 mod periodic;
@@ -64,8 +63,6 @@ fn ridge_link_repair_validation_error(err: ManifoldError) -> InsertionError {
 impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D>
 where
     K: Kernel<D, Scalar = f64>,
-    U: DataType,
-    V: DataType,
 {
     /// Rejects a transition from the valid empty owner into unpublished bootstrap state.
     const fn ensure_insertion_preserves_owner(&self) -> Result<(), InsertionError> {
@@ -77,11 +74,7 @@ where
 
     /// Lazily seeds the spatial index from existing vertices so incremental
     /// insertion can start from deserialized or manually constructed TDS state.
-    fn ensure_spatial_index_seeded(&mut self) -> Result<(), InsertionError> {
-        if self.spatial_index.is_some() {
-            return Ok(());
-        }
-
+    fn seeded_spatial_index(&self) -> Result<HashGridIndex<D>, InsertionError> {
         let duplicate_tolerance = 1e-10_f64;
         let mut index = HashGridIndex::try_new(duplicate_tolerance)?;
 
@@ -89,8 +82,7 @@ where
             index.insert_vertex(vkey, vertex.point().coords());
         }
 
-        self.spatial_index = Some(index);
-        Ok(())
+        Ok(index)
     }
 
     /// Runs a Delaunay insertion operation with the rollback policy used by
@@ -115,23 +107,6 @@ where
         }
     }
 
-    /// Prepares derived geometry and rejects unchanged duplicates before any
-    /// owner-level rollback journal is opened.
-    fn prepare_insertion(
-        &mut self,
-        vertex: Vertex<U, D>,
-    ) -> (PreparedInsertion<U, D>, Option<DetailedInsertionResult>) {
-        let hint = self.insertion_state.last_inserted_simplex;
-        let prepared = self
-            .tri
-            .prepare_insertion(vertex, hint, self.spatial_index.as_mut());
-        let mut prepared = prepared;
-        let skipped = self
-            .tri
-            .duplicate_skip(&mut prepared, self.spatial_index.as_ref());
-        (prepared, skipped)
-    }
-
     /// Resolve image conflicts in the cover before mutating simplex storage.
     fn insert_periodic_site(
         &mut self,
@@ -141,11 +116,8 @@ where
         let domain = model
             .periodic_domain()
             .expect("periodic insertion requires a torus");
-        let vertex = Vertex::from_validated_point_with_uuid(
-            domain.insertion_representative(vertex.point()),
-            vertex.uuid(),
-            vertex.data,
-        );
+        let representative = domain.insertion_representative(vertex.point());
+        let vertex = vertex.into_detached_at(representative);
         let tds = &mut self.tri.tds;
         let vertex_key = tds.insert_vertex_with_mapping(vertex)?;
         let (removed, replacements) = periodic::insertion_cavity(tds, &model, vertex_key)?;
@@ -164,7 +136,7 @@ where
                 source: e.into_inner(),
             })?;
         if let Some(index) = &mut self.spatial_index {
-            index.insert_vertex(vertex_key, vertex.point().coords());
+            index.insert_vertex(vertex_key, representative.coords());
         }
         Ok(DetailedInsertionResult {
             outcome: InsertionOutcome::Inserted { vertex_key, hint },
@@ -254,6 +226,7 @@ where
     ///
     /// ```rust
     /// use delaunay::prelude::construction::{DelaunayResult, DelaunayIncrementalBuilder, vertex};
+    /// use delaunay::prelude::validation::RefinementError;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// // Start with empty triangulation
@@ -278,7 +251,7 @@ where
     /// dt.insert_vertex(vertex![0.2, 0.2, 0.2]?)?;
     /// assert_eq!(dt.number_of_vertices(), 5);
     /// assert!(dt.number_of_simplices() > 1);
-    /// let dt = dt.finish().map_err(delaunay::RefinementError::into_reason)?;
+    /// let dt = dt.finish().map_err(RefinementError::into_reason)?;
     /// assert!(dt.validate().is_ok());
     /// # Ok(())
     /// # }
@@ -309,50 +282,8 @@ where
     /// # }
     /// ```
     pub fn insert_vertex(&mut self, vertex: Vertex<U, D>) -> Result<VertexKey, InsertionError> {
-        self.ensure_insertion_preserves_owner()?;
-        self.ensure_spatial_index_seeded()?;
-        let (prepared, skipped) = self.prepare_insertion(vertex);
-        if let Some(DetailedInsertionResult {
-            outcome: InsertionOutcome::Skipped { error },
-            ..
-        }) = skipped
-        {
-            return Err(error);
-        }
-
-        // The Euclidean layer locates a connected cavity. A periodic owner
-        // instead collects conflicts in lifted charts across the seam.
-        // Transactional guard: post-steps (flip repair and/or global Delaunay checks) can fail.
-        // If they do, rollback to leave the triangulation unchanged.
-        self.with_post_insertion_rollback(|transaction| {
-            let insert_detail = Self::insert_prepared_in_rollback_window(transaction, prepared)?;
-            let repair_seed_simplices = insert_detail.repair_seed_simplices;
-            let delaunay_repair_required = insert_detail.delaunay_repair_required;
-
-            match insert_detail.outcome {
-                InsertionOutcome::Inserted {
-                    vertex_key: v_key,
-                    hint,
-                } => {
-                    let delaunay = transaction.delaunay_mut();
-                    delaunay.insertion_state.last_inserted_simplex = hint;
-                    delaunay.insertion_state.delaunay_repair_insertion_count = delaunay
-                        .insertion_state
-                        .delaunay_repair_insertion_count
-                        .saturating_add(1);
-                    if delaunay_repair_required {
-                        delaunay.maybe_repair_after_insertion(
-                            v_key,
-                            hint,
-                            &repair_seed_simplices,
-                        )?;
-                    }
-                    delaunay.maybe_check_after_insertion()?;
-                    Ok(v_key)
-                }
-                InsertionOutcome::Skipped { error } => Err(error),
-            }
-        })
+        self.insert_with_statistics(vertex)
+            .map(|(inserted, _)| inserted.vertex_key)
     }
 
     /// Insert a vertex and return its key, hint and statistics.
@@ -377,20 +308,18 @@ where
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder,
-    /// };
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     /// use delaunay::prelude::insertion::InsertionError;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let mut dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
-    /// let vertex = delaunay::vertex![0.25, 0.25]?;
+    /// let vertex = vertex![0.25, 0.25]?;
     /// let (outcome, stats) = dt.insert_with_statistics(vertex)?;
     ///
     /// assert!(stats.success());
@@ -401,7 +330,7 @@ where
     ///     assert_eq!(stored.point(), vertex.point());
     /// }
     ///
-    /// let duplicate_vertex = delaunay::vertex![0.25, 0.25]?;
+    /// let duplicate_vertex = vertex![0.25, 0.25]?;
     /// let duplicate = dt.insert_with_statistics(duplicate_vertex);
     /// std::assert_matches!(
     ///     duplicate,
@@ -448,19 +377,19 @@ where
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     /// use delaunay::prelude::insertion::InsertionOutcome;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let mut dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
     /// let (outcome, stats) = dt
-    ///     .insert_best_effort_with_statistics(delaunay::vertex![0.25, 0.25]?)?;
+    ///     .insert_best_effort_with_statistics(vertex![0.25, 0.25]?)?;
     ///
     /// assert!(stats.success());
     /// let InsertionOutcome::Inserted { vertex_key, .. } = outcome else {
@@ -475,7 +404,7 @@ where
     ///
     /// let vertices_before_duplicate = dt.number_of_vertices();
     /// let (duplicate_outcome, duplicate_stats) = dt
-    ///     .insert_best_effort_with_statistics(delaunay::vertex![0.25, 0.25]?)?;
+    ///     .insert_best_effort_with_statistics(vertex![0.25, 0.25]?)?;
     ///
     /// std::assert_matches!(duplicate_outcome, InsertionOutcome::Skipped { .. });
     /// assert!(duplicate_stats.skipped_duplicate());
@@ -488,15 +417,23 @@ where
         vertex: Vertex<U, D>,
     ) -> Result<(InsertionOutcome, InsertionStatistics), InsertionError> {
         self.ensure_insertion_preserves_owner()?;
-        self.ensure_spatial_index_seeded()?;
-        let (prepared, skipped) = self.prepare_insertion(vertex);
-        if let Some(skipped) = skipped {
+        // A cold index can guide location without becoming observable on a skip.
+        let seed = self
+            .spatial_index
+            .is_none()
+            .then(|| self.seeded_spatial_index())
+            .transpose()?;
+        let index = self.spatial_index.as_ref().or(seed.as_ref());
+        let hint = self.insertion_state.last_inserted_simplex;
+        let mut prepared = self.tri.prepare_insertion(vertex, hint, index);
+        if let Some(skipped) = self.tri.duplicate_skip(&mut prepared, index) {
             return Ok((skipped.outcome, skipped.stats));
         }
 
-        // Transactional guard: post-steps (flip repair and/or global Delaunay checks) can fail.
-        // If they do, rollback to leave the triangulation unchanged.
         self.with_post_insertion_rollback(|transaction| {
+            if let Some(index) = seed {
+                transaction.delaunay_mut().spatial_index = Some(index);
+            }
             let insert_detail = Self::insert_prepared_in_rollback_window(transaction, prepared)?;
             let stats = insert_detail.stats;
             let repair_seed_simplices = insert_detail.repair_seed_simplices;
@@ -589,7 +526,7 @@ where
         });
 
         let seed_ref = if seed_simplices.is_empty() {
-            hint_seed.as_ref().map(std::slice::from_ref)
+            hint_seed.as_ref().map(from_ref)
         } else {
             Some(seed_simplices.as_slice())
         };
@@ -601,14 +538,7 @@ where
             self.invalidate_locate_hint_cache();
             let global_topology = self.tri.global_topology();
             let (tds, kernel) = (&mut self.tri.tds, &self.tri.kernel);
-            repair_delaunay_with_flips_k2_k3_run(
-                tds,
-                kernel,
-                seed_ref,
-                topology,
-                global_topology,
-                max_flips,
-            )
+            run_k2_k3_repair(tds, kernel, seed_ref, topology, global_topology, max_flips)
         };
 
         self.finish_primary_insertion_repair(repair_result, seed_ref, topology, max_flips)
@@ -657,7 +587,7 @@ where
 
         // Flip-based repair mutates simplex orderings; restore canonical positive geometric
         // orientation before exposing the updated triangulation state.
-        self.tri.normalize_and_promote_positive_orientation()?;
+        self.tri.normalize_and_promote_orientation()?;
         self.tri
             .validate_geometric_simplex_orientation()
             .map_err(|source| InsertionError::OrientationValidationFailed { source })?;
@@ -754,12 +684,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::algorithms::flips::{
-        DelaunayRepairDiagnostics, DelaunayRepairStats, RepairQueueOrder,
-    };
+    use crate::core::algorithms::flips::DelaunayRepairStats;
     use crate::core::simplex::Simplex;
     use crate::core::tds::{Tds, TdsError};
-    use crate::delaunay_test_support::init_tracing;
+    use crate::core::test_support::build_wedge_two_s2_complexes_share_vertex_tds;
     use crate::draft::DelaunayTriangulationDraft;
     use crate::flips::BistellarFlips;
     use crate::geometry::kernel::{AdaptiveKernel, ExactPredicates, RobustKernel};
@@ -768,6 +696,8 @@ mod tests {
     use crate::incremental_builder::DelaunayIncrementalBuilder;
     use crate::prelude::construction::DelaunayTriangulationBuilder;
     use crate::repair::{DelaunayCheckPolicy, DelaunayRepairPolicy};
+    use crate::tests::repair_fixtures::synthetic_nonconvergent_error;
+    use crate::tests::test_tracing;
     use crate::topology::traits::{GlobalTopology, ToroidalConstructionMode};
     use crate::vertex;
     use slotmap::KeyData;
@@ -1042,7 +972,7 @@ mod tests {
     #[test]
     fn periodic_insertion_rolls_back_on_late_certificate_failure() {
         let mut dt = seam_quotient();
-        dt.ensure_spatial_index_seeded().unwrap();
+        dt.spatial_index = Some(dt.seeded_spatial_index().unwrap());
         let before = serde_json::to_value(&dt.tri.tds).unwrap();
         let generation = dt.tri.tds.generation();
         let owner = dt.tri.tds.topology_owner_id();
@@ -1140,6 +1070,70 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_rejection_preserves_the_original_spatial_index() {
+        let mut dt = explicit_disk(&[[0., 0.], [10., 0.], [0., 10.]], &[vec![0, 1, 2]]);
+        dt.validate().unwrap();
+        let generation = dt.topology_generation();
+        let owner = dt.tri.tds.topology_owner_id();
+        let before = serde_json::to_value(&dt.tri.tds).unwrap();
+        let hint = dt.simplices().next().map(|(key, _)| key);
+        dt.insertion_state.last_inserted_simplex = hint;
+        let count = dt.insertion_state.delaunay_repair_insertion_count;
+        for width in [None, Some(1.0e-12)] {
+            dt.spatial_index = width.map(|width| {
+                let mut grid = HashGridIndex::try_new(width).unwrap();
+                for (key, vertex) in dt.vertices() {
+                    grid.insert_vertex(key, vertex.point().coords());
+                }
+                grid
+            });
+            for strict in [true, false] {
+                let site = vertex![0., 0.].unwrap();
+                if strict {
+                    assert_matches!(
+                        dt.insert_vertex(site),
+                        Err(InsertionError::DuplicateCoordinates { .. })
+                    );
+                } else {
+                    let (outcome, stats) = dt.insert_best_effort_with_statistics(site).unwrap();
+                    assert_matches!(
+                        outcome,
+                        InsertionOutcome::Skipped {
+                            error: InsertionError::DuplicateCoordinates { .. }
+                        }
+                    );
+                    assert!(stats.skipped_duplicate());
+                }
+                assert_eq!(dt.tri.tds.topology_owner_id(), owner);
+                assert_eq!(dt.topology_generation(), generation);
+                assert_eq!(dt.insertion_state.last_inserted_simplex, hint);
+                assert_eq!(dt.insertion_state.delaunay_repair_insertion_count, count);
+                assert_eq!(serde_json::to_value(&dt.tri.tds).unwrap(), before);
+                assert_eq!(
+                    dt.spatial_index.as_ref().map(HashGridIndex::cell_size),
+                    width
+                );
+                if let Some(grid) = &dt.spatial_index {
+                    for (key, vertex) in dt.vertices() {
+                        let mut hits = Vec::new();
+                        assert!(grid.for_each_candidate_vertex_key(
+                            vertex.point().coords(),
+                            |found| {
+                                hits.push(found);
+                                true
+                            }
+                        ));
+                        assert_eq!(hits, [key]);
+                    }
+                }
+                dt.validate().unwrap();
+            }
+        }
+        dt.insert_vertex(vertex![1., 1.].unwrap()).unwrap();
+        dt.validate().unwrap();
+    }
+
+    #[test]
     fn insertion_after_duplicate_has_the_same_admission() {
         for skipped in [false, true] {
             let mut dt = explicit_disk(&[[0., 0.], [10., 0.], [0., 10.]], &[vec![0, 1, 2]]);
@@ -1225,25 +1219,6 @@ mod tests {
         dt.validate().unwrap();
     }
 
-    #[must_use]
-    fn synthetic_nonconvergent_error() -> DelaunayRepairError {
-        DelaunayRepairError::NonConvergent {
-            max_flips: 0,
-            diagnostics: Box::new(DelaunayRepairDiagnostics {
-                facets_checked: 0,
-                flips_performed: 0,
-                max_queue_len: 0,
-                ambiguous_predicates: 0,
-                ambiguous_predicate_samples: Vec::new(),
-                predicate_failures: 0,
-                cycle_detections: 0,
-                cycle_signature_samples: Vec::new(),
-                attempt: 0,
-                queue_order: RepairQueueOrder::Fifo,
-            }),
-        }
-    }
-
     #[test]
     fn test_ridge_link_repair_validation_error_routes_tds_errors_to_tds_layer() {
         let tds_err = TdsError::InconsistentDataStructure {
@@ -1283,7 +1258,7 @@ mod tests {
 
     #[test]
     fn test_insert_single_interior_point_2d() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let vertices = vec![
             vertex![0.0, 0.0].unwrap(),
             vertex![1.0, 0.0].unwrap(),
@@ -1308,7 +1283,7 @@ mod tests {
 
     #[test]
     fn test_insert_multiple_sequential_points_2d() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let vertices = vec![
             vertex![0.0, 0.0].unwrap(),
             vertex![1.0, 0.0].unwrap(),
@@ -1334,7 +1309,7 @@ mod tests {
 
     #[test]
     fn test_insert_multiple_sequential_points_3d() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let vertices = vec![
             vertex![0.0, 0.0, 0.0].unwrap(),
             vertex![1.0, 0.0, 0.0].unwrap(),
@@ -1360,7 +1335,7 @@ mod tests {
 
     #[test]
     fn test_insert_updates_last_inserted_simplex() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let vertices = vec![
             vertex![0.0, 0.0].unwrap(),
             vertex![1.0, 0.0].unwrap(),
@@ -1417,7 +1392,7 @@ mod tests {
     /// run the robust fallback without invalidating the spatial index.
     #[test]
     fn test_primary_insertion_repair_result_uses_robust_fallback() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let vertices: Vec<Vertex<(), 2>> = vec![
             vertex![0.0, 0.0].unwrap(),
             vertex![1.0, 0.0].unwrap(),
@@ -1429,7 +1404,7 @@ mod tests {
         let inserted_key = dt.insert_vertex(vertex![0.5, 0.5].unwrap()).unwrap();
         let topology = dt.topology_guarantee();
         dt.finish_primary_insertion_repair(
-            Err(synthetic_nonconvergent_error()),
+            Err(synthetic_nonconvergent_error(0, 0)),
             None,
             topology,
             None,
@@ -1452,7 +1427,7 @@ mod tests {
 
     #[test]
     fn pseudomanifold_inadmissible_repair_rejects_and_rolls_back_level5_violation() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let vertices = vec![
             vertex![0.0, 0.0].unwrap(),
             vertex![4.0, 0.0].unwrap(),
@@ -1560,7 +1535,7 @@ mod tests {
 
     #[test]
     fn post_insertion_rollback_error_restores_state_and_invalidates_spatial_index() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let vertices: Vec<Vertex<(), 2>> = vec![
             vertex![0.0, 0.0].unwrap(),
             vertex![1.0, 0.0].unwrap(),
@@ -1640,79 +1615,6 @@ mod tests {
         dt.validate().unwrap();
     }
 
-    fn wedge_two_s2_complexes_share_vertex_tds() -> (Tds<(), (), 2>, SimplexKey, SimplexKey) {
-        // Two closed S^2 complexes (boundaries of tetrahedra) sharing one vertex are
-        // pseudomanifold but not PL-manifold: the shared vertex has a disconnected link.
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex![0.0, 0.0].unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex![1.0, 0.0].unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex![0.0, 1.0].unwrap())
-            .unwrap();
-        let v3 = tds
-            .insert_vertex_with_mapping(vertex![1.0, 1.0].unwrap())
-            .unwrap();
-
-        let incident = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v1, v2], None).unwrap(),
-            )
-            .unwrap();
-        let _ = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v1, v3], None).unwrap(),
-            )
-            .unwrap();
-        let _ = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v2, v3], None).unwrap(),
-            )
-            .unwrap();
-        let nonincident = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v1, v2, v3], None).unwrap(),
-            )
-            .unwrap();
-
-        let v4 = tds
-            .insert_vertex_with_mapping(vertex![10.0, 10.0].unwrap())
-            .unwrap();
-        let v5 = tds
-            .insert_vertex_with_mapping(vertex![11.0, 10.0].unwrap())
-            .unwrap();
-        let v6 = tds
-            .insert_vertex_with_mapping(vertex![10.0, 11.0].unwrap())
-            .unwrap();
-
-        let _ = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v4, v5], None).unwrap(),
-            )
-            .unwrap();
-        let _ = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v4, v6], None).unwrap(),
-            )
-            .unwrap();
-        let _ = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v5, v6], None).unwrap(),
-            )
-            .unwrap();
-        let _ = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v4, v5, v6], None).unwrap(),
-            )
-            .unwrap();
-
-        (tds, incident, nonincident)
-    }
-
     #[test]
     fn test_collect_local_repair_seed_simplices_merges_adjacent_extra_and_ignores_stale() {
         let vertices = vec![
@@ -1753,9 +1655,9 @@ mod tests {
 
     #[test]
     fn test_validate_ridge_links_after_full_reseed_repair_uses_mutation_frontier() {
-        init_tracing();
-        let (tds, incident_to_invalid_ridge, nonincident) =
-            wedge_two_s2_complexes_share_vertex_tds();
+        let _tracing = test_tracing("warn");
+        let (tds, _, incident_to_invalid_ridge, nonincident) =
+            build_wedge_two_s2_complexes_share_vertex_tds();
         let dt = DelaunayTriangulationDraft::assemble_unchecked_for_test(
             tds,
             AdaptiveKernel::new(),

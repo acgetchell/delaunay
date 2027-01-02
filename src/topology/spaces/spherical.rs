@@ -32,7 +32,7 @@ use thiserror::Error;
 #[derive(Clone, Debug, PartialEq)]
 pub struct SphericalPoint<const D: usize> {
     coords: Vec<f64>,
-    radius: f64,
+    metric: SphericalMetric<D>,
 }
 
 impl<const D: usize> SphericalPoint<D> {
@@ -143,23 +143,7 @@ impl<const D: usize> SphericalPoint<D> {
         coords: &[f64],
         radius: f64,
     ) -> Result<Self, SphericalPointError> {
-        validate_radius(radius)?;
-        let expected = Self::ambient_dimension_for_intrinsic()
-            .ok_or(SphericalPointError::UnrepresentableDimension { dimension: D })?;
-        if coords.len() != expected {
-            return Err(SphericalPointError::InvalidAmbientCoordinateCount {
-                dimension: D,
-                expected,
-                actual: coords.len(),
-            });
-        }
-
-        let mut normalized = coords.to_vec();
-        normalize_coordinates(&mut normalized, radius)?;
-        Ok(Self {
-            coords: normalized,
-            radius,
-        })
+        SphericalMetric::<D>::try_new(radius)?.canonicalize_slice(coords)
     }
 
     /// Returns the intrinsic sphere dimension `D`.
@@ -227,7 +211,11 @@ impl<const D: usize> SphericalPoint<D> {
     /// ```
     #[must_use]
     pub const fn radius(&self) -> f64 {
-        self.radius
+        self.metric.radius()
+    }
+
+    pub(crate) const fn metric(&self) -> SphericalMetric<D> {
+        self.metric
     }
 
     /// Returns the normalized ambient coordinates.
@@ -328,7 +316,9 @@ impl<const D: usize> SphericalMetric<D> {
     /// # Ok::<(), delaunay::prelude::topology::spaces::SphericalPointError>(())
     /// ```
     pub fn try_new(radius: f64) -> Result<Self, SphericalPointError> {
-        validate_radius(radius)?;
+        if !radius.is_finite() || radius <= 0.0 {
+            return Err(SphericalPointError::InvalidRadius { radius });
+        }
         Ok(Self { radius })
     }
 
@@ -394,7 +384,7 @@ impl<const D: usize> SphericalMetric<D> {
         self,
         coords: [f64; N],
     ) -> Result<SphericalPoint<D>, SphericalPointError> {
-        SphericalPoint::try_new_with_radius(coords, self.radius)
+        self.canonicalize_slice(&coords)
     }
 
     /// Canonicalizes a raw ambient coordinate slice onto this metric's radius.
@@ -424,7 +414,22 @@ impl<const D: usize> SphericalMetric<D> {
         self,
         coords: &[f64],
     ) -> Result<SphericalPoint<D>, SphericalPointError> {
-        SphericalPoint::try_from_slice_with_radius(coords, self.radius)
+        let expected = self
+            .ambient_dimension()
+            .ok_or(SphericalPointError::UnrepresentableDimension { dimension: D })?;
+        if coords.len() != expected {
+            return Err(SphericalPointError::InvalidAmbientCoordinateCount {
+                dimension: D,
+                expected,
+                actual: coords.len(),
+            });
+        }
+        let mut normalized = coords.to_vec();
+        normalize_coordinates(&mut normalized, self.radius)?;
+        Ok(SphericalPoint {
+            coords: normalized,
+            metric: self,
+        })
     }
 
     /// Returns the geodesic distance between two points on this sphere.
@@ -440,6 +445,9 @@ impl<const D: usize> SphericalMetric<D> {
     /// the endpoint sensitivity of `acos(dot)` and preserve representable
     /// subnormal angles. See the implementation provenance and background in
     /// [REFERENCES.md](https://github.com/acgetchell/delaunay/blob/main/REFERENCES.md#stable-vector-angles).
+    /// On a large sphere, an arc can be representable even when its angle
+    /// rounds to zero. In that regime the metric measures the exterior
+    /// product in length units before rounding.
     ///
     /// # Errors
     ///
@@ -482,13 +490,58 @@ impl<const D: usize> SphericalMetric<D> {
                 source: Box::new(source),
             }
         })?;
-        let distance = self.radius * angle;
+        let distance = if angle < f64::MIN_POSITIVE && self.radius > 1.0 {
+            small_arc_length(a.coords(), b.coords(), self.radius)
+        } else {
+            self.radius * angle
+        };
         if distance.is_finite() {
             Ok(distance)
         } else {
             Err(SphericalPointError::NonFiniteDistance { distance })
         }
     }
+}
+
+/// Here the relative difference between θ and sin(θ) is below θ², far below
+/// binary64 precision. Compute R sin(θ) = ||a ∧ b|| / R in length units.
+/// Scale the larger axis of each minor by a power of two, leaving the tiny
+/// transverse component intact. Compensate the two products so proportional
+/// coordinates contribute zero even when the products need rounding.
+#[cold]
+fn small_arc_length(a: &[f64], b: &[f64], radius: f64) -> f64 {
+    // Lift the entire reduction out of the subnormal range. Even at the
+    // largest radius, R times a subnormal angle is less than four.
+    const LIFT: f64 = f64::from_bits((1023 + 512) << 52);
+    if a == b {
+        return 0.0;
+    }
+    // Keep just the exponent of R > 1. The reciprocal is exactly representable.
+    let scale = f64::from_bits(radius.to_bits() & f64::INFINITY.to_bits()).recip();
+    let mut length = 0.0_f64;
+    for i in 0..a.len() {
+        for j in i + 1..a.len() {
+            let (major, minor) = if a[i].abs().max(b[i].abs()) >= a[j].abs().max(b[j].abs()) {
+                (i, j)
+            } else {
+                (j, i)
+            };
+            // The scaled major coordinates are at most two in magnitude.
+            // For large products, take the difference before lifting it.
+            let factor = if a[minor].abs().max(b[minor].abs()) < LIFT / 4.0 {
+                LIFT
+            } else {
+                0.5
+            };
+            let x = a[major] * (scale * factor);
+            let y = b[major] * (scale * factor);
+            let left = x * b[minor];
+            let right = y * a[minor];
+            let residual = x.mul_add(b[minor], -left) - y.mul_add(a[minor], -right);
+            length = length.hypot(((left - right) + residual) * (LIFT / factor));
+        }
+    }
+    length / ((radius * scale) * LIFT)
 }
 
 /// Errors emitted while constructing, canonicalizing, or measuring spherical points.
@@ -605,17 +658,6 @@ pub(crate) fn ambient_array_from_slice<const A: usize>(
     Ok(out)
 }
 
-/// Validates that a radius can define a spherical metric.
-///
-/// Public point and metric constructors rely on this helper to keep every
-/// stored sphere radius finite and strictly positive.
-fn validate_radius(radius: f64) -> Result<(), SphericalPointError> {
-    if radius.is_finite() && radius > 0.0 {
-        return Ok(());
-    }
-    Err(SphericalPointError::InvalidRadius { radius })
-}
-
 /// Normalizes a finite nonzero coordinate slice onto radius `radius`.
 ///
 /// This is the shared canonicalization path for the spherical coordinate and
@@ -641,6 +683,21 @@ fn normalize_coordinates(coords: &mut [f64], radius: f64) -> Result<(), Spherica
         })?
         .ok_or(SphericalPointError::ZeroNorm)?;
     let unit = |coord: f64| (coord / factors.scale()) / factors.scaled_norm();
+    let project = |coord: f64, direction: f64| {
+        if radius > 1.0 && direction.abs() < f64::MIN_POSITIVE && coord != 0.0 {
+            // A tiny direction can still have a normal projection. Apply the
+            // radius before the division that would lose the direction.
+            let ratio = radius / factors.scale();
+            let scaled = if ratio.is_finite() {
+                coord * ratio
+            } else {
+                (coord * radius) / factors.scale()
+            };
+            scaled / factors.scaled_norm()
+        } else {
+            direction * radius
+        }
+    };
 
     // Establish the output representation before mutating the slice: callers
     // of the in-place unit-sphere helper retain their input on failure. The
@@ -648,7 +705,7 @@ fn normalize_coordinates(coords: &mut [f64], radius: f64) -> Result<(), Spherica
     // rejects severe subnormal distortion, including an all-zero projection.
     for (axis, &coord) in coords.iter().enumerate() {
         let unit_coordinate = unit(coord);
-        let roundtrip_coordinate = (unit_coordinate * radius) / radius;
+        let roundtrip_coordinate = project(coord, unit_coordinate) / radius;
         if (roundtrip_coordinate - unit_coordinate).abs() > 4.0 * f64::EPSILON {
             return Err(SphericalPointError::UnrepresentableNormalization {
                 axis,
@@ -659,7 +716,7 @@ fn normalize_coordinates(coords: &mut [f64], radius: f64) -> Result<(), Spherica
         }
     }
     for coord in coords {
-        *coord = unit(*coord) * radius;
+        *coord = project(*coord, unit(*coord));
     }
     Ok(())
 }
@@ -695,15 +752,15 @@ pub(crate) fn normalize_unit_sphere_coordinates(coords: &mut [f64]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        assert_matches,
-        f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2},
-    };
+    use super::*;
 
     use approx::assert_relative_eq;
     use la_stack::Operand;
 
-    use super::*;
+    use std::{
+        assert_matches,
+        f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4},
+    };
 
     fn squared_norm(coords: &[f64]) -> f64 {
         coords
@@ -839,7 +896,7 @@ mod tests {
             .try_distance(&x, &diagonal)
             .expect("large-radius dot product should avoid overflow");
 
-        assert_relative_eq!(distance / radius, std::f64::consts::FRAC_PI_4);
+        assert_relative_eq!(distance / radius, FRAC_PI_4);
     }
 
     #[test]
@@ -870,7 +927,10 @@ mod tests {
                     Err(SphericalPointError::UnrepresentableNormalization { axis: 0, .. })
                 );
                 let mut unchanged = coords.clone();
-                assert!(normalize_coordinates(&mut unchanged, radius).is_err());
+                assert_matches!(
+                    normalize_coordinates(&mut unchanged, radius),
+                    Err(SphericalPointError::UnrepresentableNormalization { axis: 0, .. })
+                );
                 assert_eq!(unchanged, coords);
             }
         }
@@ -950,7 +1010,7 @@ mod tests {
         // ordinary SphericalPoint values already prove finite nonzero inputs.
         let corrupted = SphericalPoint::<2> {
             coords: vec![1.0, f64::NAN, 0.0],
-            radius: 1.0,
+            metric,
         };
         assert_matches!(
             metric.try_distance(&valid, &corrupted),

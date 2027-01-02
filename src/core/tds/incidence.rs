@@ -5,9 +5,10 @@
 #[cfg(feature = "count-calls")]
 use crate::call_counts::Operation;
 use crate::core::collections::{
-    MAX_PRACTICAL_DIMENSION_SIZE, SmallBuffer, VertexToSimplicesMap, fast_hash_map_with_capacity,
+    Entry, MAX_PRACTICAL_DIMENSION_SIZE, SmallBuffer, VertexToSimplicesMap,
+    fast_hash_map_with_capacity,
 };
-use crate::core::tds::errors::TdsError;
+use crate::core::tds::errors::{TdsError, VertexIncidenceIndexError};
 use crate::core::tds::{SimplexKey, VertexKey};
 
 /// Invariant-bearing owner of the exact vertex → incident simplices relation.
@@ -121,21 +122,15 @@ impl VertexIncidenceIndex {
     ///
     /// # Errors
     ///
-    /// Returns [`TdsError::InconsistentDataStructure`] if the vertex already has
+    /// Returns [`TdsError::InvalidIncidenceIndex`] if the vertex already has
     /// an incidence entry.
     pub(super) fn insert_vertex(&mut self, vertex_key: VertexKey) -> Result<(), TdsError> {
-        if self.map.contains_key(&vertex_key) {
-            return Err(TdsError::InconsistentDataStructure {
-                message: format!(
-                    "Vertex-to-simplices index already has an entry for vertex {vertex_key:?}"
-                ),
+        let Entry::Vacant(entry) = self.map.entry(vertex_key) else {
+            return Err(TdsError::InvalidIncidenceIndex {
+                source: VertexIncidenceIndexError::DuplicateVertex { vertex_key },
             });
-        }
-
-        self.map.insert(
-            vertex_key,
-            SmallBuffer::<SimplexKey, MAX_PRACTICAL_DIMENSION_SIZE>::new(),
-        );
+        };
+        entry.insert(SmallBuffer::new());
         Ok(())
     }
 
@@ -143,27 +138,28 @@ impl VertexIncidenceIndex {
     ///
     /// # Errors
     ///
-    /// Returns [`TdsError::VertexNotFound`] if the vertex has no index entry, or
-    /// [`TdsError::InconsistentDataStructure`] if the vertex still has incident
+    /// Returns [`TdsError::InvalidIncidenceIndex`] if the vertex has no entry or still has incident
     /// simplices.
     pub(super) fn remove_isolated_vertex(&mut self, vertex_key: VertexKey) -> Result<(), TdsError> {
-        let Some(incident_simplices) = self.map.get(&vertex_key) else {
-            return Err(TdsError::VertexNotFound {
-                vertex_key,
-                context: "vertex-to-simplices index removal".to_string(),
+        let Entry::Occupied(entry) = self.map.entry(vertex_key) else {
+            return Err(TdsError::InvalidIncidenceIndex {
+                source: VertexIncidenceIndexError::MissingVertex {
+                    vertex_key,
+                    simplex_key: None,
+                },
             });
         };
 
-        if !incident_simplices.is_empty() {
-            return Err(TdsError::InconsistentDataStructure {
-                message: format!(
-                    "Cannot remove vertex {vertex_key:?} from incidence index while it still has {} incident simplices",
-                    incident_simplices.len()
-                ),
+        if !entry.get().is_empty() {
+            return Err(TdsError::InvalidIncidenceIndex {
+                source: VertexIncidenceIndexError::VertexStillIncident {
+                    vertex_key,
+                    count: entry.get().len(),
+                },
             });
         }
 
-        self.map.remove(&vertex_key);
+        entry.remove();
         Ok(())
     }
 
@@ -206,20 +202,21 @@ impl VertexIncidenceIndex {
             }
             let Some(incident_simplices) = self.map.get_mut(&vertex_key) else {
                 self.rollback_inserted_simplex(simplex_key, &inserted_vertices);
-                return Err(TdsError::VertexNotFound {
-                    vertex_key,
-                    context: format!(
-                        "registering simplex {simplex_key:?} in vertex incidence index"
-                    ),
+                return Err(TdsError::InvalidIncidenceIndex {
+                    source: VertexIncidenceIndexError::MissingVertex {
+                        vertex_key,
+                        simplex_key: Some(simplex_key),
+                    },
                 });
             };
 
             if CHECK_DUPLICATE && incident_simplices.contains(&simplex_key) {
                 self.rollback_inserted_simplex(simplex_key, &inserted_vertices);
-                return Err(TdsError::InconsistentDataStructure {
-                    message: format!(
-                        "Vertex-to-simplices index already lists simplex {simplex_key:?} for vertex {vertex_key:?}"
-                    ),
+                return Err(TdsError::InvalidIncidenceIndex {
+                    source: VertexIncidenceIndexError::DuplicateSimplex {
+                        vertex_key,
+                        simplex_key,
+                    },
                 });
             }
 
@@ -270,11 +267,11 @@ impl VertexIncidenceIndex {
             }
             let Some(incident_simplices) = self.map.get_mut(&vertex_key) else {
                 self.rollback_removed_simplex(&removal);
-                return Err(TdsError::VertexNotFound {
-                    vertex_key,
-                    context: format!(
-                        "removing simplex {simplex_key:?} from vertex incidence index"
-                    ),
+                return Err(TdsError::InvalidIncidenceIndex {
+                    source: VertexIncidenceIndexError::MissingVertex {
+                        vertex_key,
+                        simplex_key: Some(simplex_key),
+                    },
                 });
             };
 
@@ -283,10 +280,11 @@ impl VertexIncidenceIndex {
                 .position(|candidate| *candidate == simplex_key)
             else {
                 self.rollback_removed_simplex(&removal);
-                return Err(TdsError::InconsistentDataStructure {
-                    message: format!(
-                        "Vertex-to-simplices index does not list simplex {simplex_key:?} for vertex {vertex_key:?}"
-                    ),
+                return Err(TdsError::InvalidIncidenceIndex {
+                    source: VertexIncidenceIndexError::MissingSimplex {
+                        vertex_key,
+                        simplex_key,
+                    },
                 });
             };
 
@@ -340,8 +338,6 @@ impl VertexIncidenceIndex {
 
 #[cfg(test)]
 mod tests {
-    use std::assert_matches;
-
     use super::*;
     use slotmap::KeyData;
 
@@ -382,7 +378,12 @@ mod tests {
 
         let err = index.insert_vertex(vertex).unwrap_err();
 
-        assert_matches!(err, TdsError::InconsistentDataStructure { .. });
+        assert_eq!(
+            err,
+            TdsError::InvalidIncidenceIndex {
+                source: VertexIncidenceIndexError::DuplicateVertex { vertex_key: vertex }
+            }
+        );
         assert!(index.contains_vertex(vertex));
         assert_eq!(index.number_of_simplices(vertex), 0);
     }
@@ -402,7 +403,15 @@ mod tests {
             let error = index
                 .append_unique_simplex(simplex_key(degree + 1), &[hub, vertex_key(2)])
                 .unwrap_err();
-            assert_matches!(error, TdsError::VertexNotFound { .. });
+            assert_eq!(
+                error,
+                TdsError::InvalidIncidenceIndex {
+                    source: VertexIncidenceIndexError::MissingVertex {
+                        vertex_key: vertex_key(2),
+                        simplex_key: Some(simplex_key(degree + 1))
+                    }
+                }
+            );
             assert_eq!(index.as_map(), &before);
             assert_eq!(
                 index.number_of_simplices(hub),
@@ -417,7 +426,15 @@ mod tests {
         let err = index
             .insert_simplex(simplex_key(1), &[vertex_key(1)])
             .unwrap_err();
-        assert_matches!(err, TdsError::VertexNotFound { .. });
+        assert_eq!(
+            err,
+            TdsError::InvalidIncidenceIndex {
+                source: VertexIncidenceIndexError::MissingVertex {
+                    vertex_key: vertex_key(1),
+                    simplex_key: Some(simplex_key(1))
+                }
+            }
+        );
     }
 
     #[test]
@@ -432,7 +449,15 @@ mod tests {
             .insert_simplex(simplex, &[existing, missing])
             .unwrap_err();
 
-        assert_matches!(err, TdsError::VertexNotFound { .. });
+        assert_eq!(
+            err,
+            TdsError::InvalidIncidenceIndex {
+                source: VertexIncidenceIndexError::MissingVertex {
+                    vertex_key: missing,
+                    simplex_key: Some(simplex)
+                }
+            }
+        );
         assert_eq!(index.number_of_simplices(existing), 0);
     }
 
@@ -473,7 +498,15 @@ mod tests {
             .insert_simplex(candidate, &[first, second])
             .unwrap_err();
 
-        assert_matches!(err, TdsError::InconsistentDataStructure { .. });
+        assert_eq!(
+            err,
+            TdsError::InvalidIncidenceIndex {
+                source: VertexIncidenceIndexError::DuplicateSimplex {
+                    vertex_key: second,
+                    simplex_key: candidate
+                }
+            }
+        );
         assert_eq!(index.as_map(), &before);
 
         index.remove_simplex(candidate, &[second]).unwrap();
@@ -516,7 +549,15 @@ mod tests {
         index.insert_simplex(simplex, &[vertex]).unwrap();
 
         let err = index.remove_isolated_vertex(vertex).unwrap_err();
-        assert_matches!(err, TdsError::InconsistentDataStructure { .. });
+        assert_eq!(
+            err,
+            TdsError::InvalidIncidenceIndex {
+                source: VertexIncidenceIndexError::VertexStillIncident {
+                    vertex_key: vertex,
+                    count: 1
+                }
+            }
+        );
     }
 
     #[test]
@@ -525,7 +566,15 @@ mod tests {
 
         let err = index.remove_isolated_vertex(vertex_key(1)).unwrap_err();
 
-        assert_matches!(err, TdsError::VertexNotFound { .. });
+        assert_eq!(
+            err,
+            TdsError::InvalidIncidenceIndex {
+                source: VertexIncidenceIndexError::MissingVertex {
+                    vertex_key: vertex_key(1),
+                    simplex_key: None
+                }
+            }
+        );
         assert!(index.is_empty());
     }
 
@@ -560,7 +609,15 @@ mod tests {
             .remove_simplex(before[1], &[vertex, missing])
             .unwrap_err();
 
-        assert_matches!(err, TdsError::VertexNotFound { .. });
+        assert_eq!(
+            err,
+            TdsError::InvalidIncidenceIndex {
+                source: VertexIncidenceIndexError::MissingVertex {
+                    vertex_key: missing,
+                    simplex_key: Some(before[1])
+                }
+            }
+        );
         assert_eq!(
             index.simplex_keys(vertex).collect::<Vec<_>>(),
             before.to_vec()
@@ -613,7 +670,15 @@ mod tests {
             .remove_simplex(simplices[1], &[first, second])
             .unwrap_err();
 
-        assert_matches!(err, TdsError::InconsistentDataStructure { .. });
+        assert_eq!(
+            err,
+            TdsError::InvalidIncidenceIndex {
+                source: VertexIncidenceIndexError::MissingSimplex {
+                    vertex_key: second,
+                    simplex_key: simplices[1]
+                }
+            }
+        );
         assert_eq!(index.as_map(), &before);
 
         index.insert_simplex(simplices[1], &[second]).unwrap();

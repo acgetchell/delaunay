@@ -3,6 +3,8 @@
 //! Manual diagnostics extracted from `profiling_suite`; excluded from release signals.
 //! Fixtures are initialized inside selected Criterion callbacks, before timing.
 
+#![forbid(unsafe_code)]
+
 #[cfg(feature = "count-allocations")]
 use allocation_counter::{AllocationInfo, measure};
 use bench_utils::{OrAbort, OrAbortWithContext};
@@ -22,10 +24,12 @@ use std::{hint::black_box, sync::OnceLock};
 #[path = "common/bench_utils.rs"]
 pub mod bench_utils;
 #[path = "common/profiling_fixtures.rs"]
-mod profiling_fixtures;
+pub mod profiling_fixtures;
+#[cfg(feature = "count-allocations")]
+use bench_utils::setting;
 #[cfg(feature = "count-allocations")]
 use profiling_fixtures::{
-    DEFAULT_SEED, PointDistribution, construction_options, gen_points, is_dev_mode,
+    PointDistribution, benchmark_seed, construction_options, gen_points, is_dev_mode,
     validated_fixture, vertices_from_points,
 };
 use profiling_fixtures::{
@@ -36,8 +40,6 @@ use profiling_fixtures::{
     benchmark_logging::{setup_filter, with_setup_logging},
     log_memory_sample,
 };
-#[cfg(feature = "count-allocations")]
-use std::env;
 
 #[cfg(feature = "count-allocations")]
 const BENCHMARK_ITERATION_BUFFER_SIZE: usize = 8;
@@ -85,10 +87,7 @@ where
 /// Read the memory summary percentile from `BENCH_PERCENTILE` (default: 95).
 #[cfg(feature = "count-allocations")]
 fn configured_percentile() -> usize {
-    env::var("BENCH_PERCENTILE")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .map_or(95, |p| p.clamp(1, 100))
+    setting("BENCH_PERCENTILE", 95_usize).clamp(1, 100)
 }
 
 /// Format a percentile as an ordinal label for the memory summary.
@@ -171,7 +170,8 @@ fn print_alloc_summary(
 )]
 fn print_alloc_summary_from_samples<const D: usize>(
     allocation_infos: &SmallBuffer<AllocationInfo, BENCHMARK_ITERATION_BUFFER_SIZE>,
-    actual_point_counts: &SmallBuffer<usize, BENCHMARK_ITERATION_BUFFER_SIZE>,
+    point_count: usize,
+    percentile: usize,
 ) {
     if allocation_infos.is_empty() {
         return;
@@ -204,20 +204,13 @@ fn print_alloc_summary_from_samples<const D: usize>(
             .max()
             .unwrap_or(0),
     };
-    let avg_actual_count = if actual_point_counts.is_empty() {
-        0
-    } else {
-        actual_point_counts.iter().sum::<usize>() / actual_point_counts.len()
-    };
-
     let mut bytes_max_values: Vec<u64> = allocation_infos.iter().map(|i| i.bytes_max).collect();
-    let percentile = configured_percentile();
     let percentile_value = percentile_nearest_rank(&mut bytes_max_values, percentile);
 
     print_alloc_summary(
         &avg_info,
         &format!("{D}D Triangulation"),
-        avg_actual_count,
+        point_count,
         percentile,
         percentile_value,
     );
@@ -229,14 +222,14 @@ fn bench_memory_usage<const D: usize>(
     group: &mut BenchmarkGroup<'_, WallTime>,
     bench_id_prefix: &str,
     count: usize,
+    percentile: usize,
 ) where
     AdaptiveKernel<f64>: ExactPredicates<D>,
 {
     let mut allocation_infos: SmallBuffer<AllocationInfo, BENCHMARK_ITERATION_BUFFER_SIZE> =
         SmallBuffer::new();
 
-    let mut actual_point_counts: SmallBuffer<usize, BENCHMARK_ITERATION_BUFFER_SIZE> =
-        SmallBuffer::new();
+    let seed = benchmark_seed();
     let preflight = OnceLock::new();
 
     group.bench_with_input(
@@ -244,15 +237,15 @@ fn bench_memory_usage<const D: usize>(
         &count,
         |b, &count| {
             preflight.get_or_init(|| {
-                black_box(validated_fixture::<D>(count, DEFAULT_SEED));
+                black_box(validated_fixture::<D>(count, seed));
             });
             b.iter_custom(|iters| {
-                let options = construction_options(DEFAULT_SEED);
+                let options = construction_options(seed);
                 let mut total_time = Duration::new(0, 0);
 
                 for _ in 0..iters {
-                    let points = gen_points::<D>(count, PointDistribution::Random, DEFAULT_SEED);
-                    let pts_len = points.len();
+                    let points = gen_points::<D>(count, PointDistribution::Random, seed);
+                    assert_eq!(points.len(), count);
                     let vertices = vertices_from_points(&points);
                     let start_time = Instant::now();
 
@@ -267,7 +260,6 @@ fn bench_memory_usage<const D: usize>(
                     total_time += start_time.elapsed();
 
                     allocation_infos.push(alloc_info);
-                    actual_point_counts.push(pts_len);
                 }
 
                 total_time
@@ -275,52 +267,52 @@ fn bench_memory_usage<const D: usize>(
         },
     );
 
-    print_alloc_summary_from_samples::<D>(&allocation_infos, &actual_point_counts);
+    print_alloc_summary_from_samples::<D>(&allocation_infos, count, percentile);
 }
-
-/// Register no allocation workloads without the instrumented allocator.
-#[cfg(not(feature = "count-allocations"))]
-const fn benchmark_memory_profiling(_c: &mut Criterion) {}
 
 /// Memory usage profiling across different scales and dimensions using allocation counter
 #[cfg(feature = "count-allocations")]
-fn benchmark_memory_profiling(c: &mut Criterion) {
-    let counts = if is_dev_mode() {
-        &[1_000, 10_000][..]
-    } else {
-        &[1_000, 10_000, 100_000][..]
-    };
-
+fn benchmark_memory_profiling(c: &mut Criterion, counts: &[usize], percentile: usize) {
     let mut group = c.benchmark_group("memory_profiling");
     group.measurement_time(bench_time(30));
 
     for &count in counts {
         // 2D Memory Profiling
-        bench_memory_usage::<2>(&mut group, "memory_usage_2d", count);
+        bench_memory_usage::<2>(&mut group, "memory_usage_2d", count, percentile);
 
         // 3D Memory Profiling (smaller counts due to complexity)
         if count <= 10_000 {
-            bench_memory_usage::<3>(&mut group, "memory_usage_3d", count);
+            bench_memory_usage::<3>(&mut group, "memory_usage_3d", count, percentile);
         }
 
         // 4D Memory Profiling (even smaller counts due to exponential complexity)
         if count <= 3_000 {
-            bench_memory_usage::<4>(&mut group, "memory_usage_4d", count);
+            bench_memory_usage::<4>(&mut group, "memory_usage_4d", count, percentile);
         }
 
         // 5D Memory Profiling (very small counts due to very high complexity)
         if count <= 1_000 {
-            bench_memory_usage::<5>(&mut group, "memory_usage_5d", count);
+            bench_memory_usage::<5>(&mut group, "memory_usage_5d", count, percentile);
         }
     }
 
     group.finish();
 }
 
-/// Registers RSS diagnostics without constructing allocation fixtures.
-fn bench_rss(c: &mut Criterion) {
+/// Parse the enabled workload settings before any RSS measurements start.
+fn bench_memory(c: &mut Criterion) {
+    #[cfg(feature = "count-allocations")]
+    let counts: &[usize] = if is_dev_mode() {
+        &[1_000, 10_000]
+    } else {
+        &[1_000, 10_000, 100_000]
+    };
+    #[cfg(feature = "count-allocations")]
+    let percentile = configured_percentile();
     scale_cases!(c, bench_rss_memory_usage);
+    #[cfg(feature = "count-allocations")]
+    benchmark_memory_profiling(c, counts, percentile);
 }
 
-criterion_group!(name = benches; config = criterion_config(); targets = bench_rss, benchmark_memory_profiling);
+criterion_group!(name = benches; config = criterion_config(); targets = bench_memory);
 criterion_main!(benches);

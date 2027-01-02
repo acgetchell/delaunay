@@ -27,11 +27,6 @@
 //! longer manual runtime budget. Pass `n` explicitly when a run must match a
 //! documented scale. Broader high-dimensional Level 4 and Level 5 validation
 //! work remains tracked by #482 and #483 for v0.8.1.
-
-#![cfg_attr(
-    not(feature = "slow-tests"),
-    expect(dead_code, reason = "large-scale helpers are used only by slow-tests")
-)]
 //!
 //! Each should insert all vertices with zero skips, run final repair, and pass
 //! `validation_report` for Levels 1–5. Use local harness output for exact
@@ -95,43 +90,58 @@
 
 #![forbid(unsafe_code)]
 
-use delaunay::diagnostics::TraceOptions;
-use delaunay::prelude::construction::{
-    ConstructionOptions, ConstructionStatistics, DelaunayIncrementalBuilder,
-    DelaunayIncrementalBuilderError, DelaunayRepairPolicy, DelaunayTriangulation,
-    DelaunayTriangulationBuilder, DelaunayTriangulationConstructionErrorWithStatistics,
-    InitialSimplexStrategy, TopologyGuarantee, Vertex,
-};
-use delaunay::prelude::delaunayize::DelaunayRefinementBuilder;
-use delaunay::prelude::diagnostics::ConstructionTelemetry;
-use delaunay::prelude::generators::{
-    generate_random_points_in_ball_seeded, generate_random_points_in_range_seeded,
-};
-use delaunay::prelude::geometry::{
-    CoordinateRange, ExactPredicates, RobustKernel, safe_usize_to_scalar,
-};
-#[cfg(feature = "diagnostics")]
+use delaunay::prelude::construction::{DelaunayRepairPolicy, InitialSimplexStrategy};
+use delaunay::prelude::geometry::safe_usize_to_scalar;
+#[cfg(all(feature = "slow-tests", feature = "diagnostics"))]
 use delaunay::prelude::insertion::InsertionResult;
-use delaunay::prelude::insertion::{InsertionOutcome, InsertionStatistics};
-use delaunay::prelude::repair::DelaunayCheckPolicy;
-use delaunay::prelude::tds::TdsErrorKind;
-use delaunay::prelude::validation::{
-    DelaunayTriangulationValidationError, ValidationCadence, ValidationPolicy,
+use delaunay::prelude::tds::{EntityKind, FacetError, TdsError, TdsErrorKind, UuidMappingError};
+use delaunay::prelude::validation::{InvariantKind, ValidationPolicy};
+#[cfg(feature = "slow-tests")]
+use delaunay::{
+    diagnostics::TraceOptions,
+    prelude::{
+        construction::{
+            ConstructionOptions, ConstructionStatistics, DelaunayIncrementalBuilder,
+            DelaunayIncrementalBuilderError, DelaunayTriangulation, DelaunayTriangulationBuilder,
+            DelaunayTriangulationConstructionErrorWithStatistics, TopologyGuarantee, Vertex,
+        },
+        delaunayize::DelaunayRefinementBuilder,
+        diagnostics::ConstructionTelemetry,
+        generators::{
+            generate_random_points_in_ball_seeded, generate_random_points_in_range_seeded,
+        },
+        geometry::{CoordinateRange, ExactPredicates, RobustKernel},
+        insertion::{InsertionOutcome, InsertionStatistics},
+        repair::DelaunayCheckPolicy,
+        validation::{
+            DelaunayTriangulationValidationError, TriangulationValidationReport, ValidationCadence,
+        },
+    },
+    vertex,
 };
-use delaunay::prelude::validation::{InvariantKind, TriangulationValidationReport};
-use delaunay::vertex;
+
+use la_stack::{BigInt, BigRational, ExactF64Conversion};
+#[cfg(feature = "slow-tests")]
 use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 #[cfg(feature = "slow-tests")]
-use std::assert_matches;
-use std::env;
-use std::fmt;
-use std::io::{self, Write};
+use tracing::subscriber::with_default;
+#[cfg(feature = "slow-tests")]
+use tracing_subscriber::{EnvFilter, fmt as tracing_fmt};
+use uuid::Uuid;
+
+use std::io::Write;
 use std::num::NonZeroUsize;
-use std::panic;
-use std::process;
-use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
-use std::thread::{self, JoinHandle};
+use std::str::FromStr;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+#[cfg(feature = "slow-tests")]
+use std::{assert_matches, collections::HashSet};
+use std::{env, fmt, io, panic, process, thread};
+
+#[path = "../benches/common/workload_settings.rs"]
+mod workload_settings;
+use workload_settings::{parse_flag, parse_seed};
 
 const TIMEOUT_REPORT_GRACE: Duration = Duration::from_millis(100);
 
@@ -146,29 +156,39 @@ fn write_timeout_abort_message<W: Write>(mut writer: W, max_secs: u64) -> io::Re
 
 /// Owns watchdog cancellation and completion, including during test unwinding.
 ///
-/// Cancellation disconnects the channel before joining. If the receiver has
-/// already selected the timeout, its callback completes before the join returns;
-/// an already-started process abort cannot be cancelled.
+/// Only completion before the deadline cancels the watchdog. An expired cap
+/// still runs its callback if the worker first gets scheduled during drop.
 #[derive(Debug)]
-#[must_use = "dropping the guard cancels and joins the watchdog"]
+#[must_use = "dropping the guard ends the timed interval and joins the watchdog"]
 struct RuntimeCap {
-    cancel: Option<SyncSender<()>>,
+    started: Instant,
+    finished: SyncSender<Duration>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl RuntimeCap {
+    /// Compare the owner's completion time even when the worker wakes up late.
+    fn expired(wait: Duration, timeout: Duration, finished: &Receiver<Duration>) -> bool {
+        match finished.recv_timeout(wait) {
+            Ok(elapsed) => elapsed >= timeout,
+            Err(RecvTimeoutError::Timeout) => true,
+            Err(RecvTimeoutError::Disconnected) => false,
+        }
+    }
+
+    /// Start the clock before spawning so scheduling delay counts toward the cap.
     fn spawn(timeout: Duration, on_timeout: impl FnOnce() + Send + 'static) -> Self {
         let started = Instant::now();
-        let (cancel, receiver) = mpsc::sync_channel::<()>(0);
+        let (finished, receiver) = mpsc::sync_channel(1);
         let worker = thread::spawn(move || {
-            // Count scheduling delay against the cap, not just time spent waiting.
-            match receiver.recv_timeout(timeout.saturating_sub(started.elapsed())) {
-                Ok(()) | Err(RecvTimeoutError::Disconnected) => {}
-                Err(RecvTimeoutError::Timeout) => on_timeout(),
+            let wait = timeout.saturating_sub(started.elapsed());
+            if Self::expired(wait, timeout, &receiver) {
+                on_timeout();
             }
         });
         Self {
-            cancel: Some(cancel),
+            started,
+            finished,
             worker: Some(worker),
         }
     }
@@ -176,8 +196,9 @@ impl RuntimeCap {
 
 impl Drop for RuntimeCap {
     fn drop(&mut self) {
-        // Joining before disconnecting would wait until the cap expires.
-        drop(self.cancel.take());
+        // One owner sends exactly once into a single slot before joining. A
+        // closed receiver means the watchdog already finished or panicked.
+        let _ = self.finished.send(self.started.elapsed());
         if let Some(worker) = self.worker.take()
             && let Err(payload) = worker.join()
             && !thread::panicking()
@@ -218,6 +239,7 @@ fn report_with_grace_period(
 ///
 /// An expired cap allows at most 100 ms of waiting for diagnostic output before
 /// aborting. A blocked reporter is deliberately detached until process exit.
+#[cfg(feature = "slow-tests")]
 fn install_runtime_cap(max_secs: u64) -> RuntimeCap {
     RuntimeCap::spawn(Duration::from_secs(max_secs), move || {
         // Neither a spawn failure nor blocked logging may suppress the abort.
@@ -231,20 +253,21 @@ fn install_runtime_cap(max_secs: u64) -> RuntimeCap {
     })
 }
 
+#[cfg(feature = "slow-tests")]
 #[derive(Debug, Clone)]
 struct SkipSample<const D: usize> {
     index: usize,
-    uuid: uuid::Uuid,
+    uuid: Uuid,
     coords: Option<[f64; D]>,
     attempts: usize,
     error: String,
 }
 
 #[derive(Debug, Clone)]
-#[cfg(feature = "diagnostics")]
+#[cfg(all(feature = "slow-tests", feature = "diagnostics"))]
 struct SlowInsertionSample {
     index: usize,
-    uuid: uuid::Uuid,
+    uuid: Uuid,
     attempts: usize,
     result: InsertionResult,
     elapsed_nanos: u64,
@@ -259,6 +282,7 @@ struct SlowInsertionSample {
     topology_validation_calls: usize,
 }
 
+#[cfg(feature = "slow-tests")]
 #[derive(Debug, Default, Clone)]
 struct InsertionSummary<const D: usize> {
     inserted: usize,
@@ -281,6 +305,7 @@ struct InsertionSummary<const D: usize> {
     skip_samples: Vec<SkipSample<D>>,
 }
 
+#[cfg(feature = "slow-tests")]
 impl<const D: usize> InsertionSummary<D> {
     fn record(&mut self, stats: InsertionStatistics) {
         self.total_attempts = self.total_attempts.saturating_add(stats.attempts);
@@ -329,6 +354,7 @@ impl<const D: usize> InsertionSummary<D> {
     }
 }
 
+#[cfg(feature = "slow-tests")]
 impl<const D: usize> From<ConstructionStatistics> for InsertionSummary<D> {
     fn from(stats: ConstructionStatistics) -> Self {
         #[cfg(feature = "diagnostics")]
@@ -356,23 +382,19 @@ impl<const D: usize> From<ConstructionStatistics> for InsertionSummary<D> {
             .skip_samples
             .into_iter()
             .map(|s| {
-                let coords = if s.coords_available {
-                    s.coords.as_slice().try_into().map_or_else(
-                        |_| {
-                            tracing::warn!(
-                                index = s.index,
-                                uuid = %s.uuid,
-                                coords_len = s.coords.len(),
-                                expected_dim = D,
-                                "preserving skip sample without coordinates due to coordinate dimension mismatch"
-                            );
-                            None
-                        },
-                        Some,
-                    )
-                } else {
-                    None
-                };
+                let coords = s.coords.as_slice().try_into().map_or_else(
+                    |_| {
+                        tracing::warn!(
+                            index = s.index,
+                            uuid = %s.uuid,
+                            coords_len = s.coords.len(),
+                            expected_dim = D,
+                            "preserving skip sample without coordinates due to coordinate dimension mismatch"
+                        );
+                        None
+                    },
+                    Some,
+                );
                 SkipSample {
                     index: s.index,
                     uuid: s.uuid,
@@ -401,57 +423,62 @@ impl<const D: usize> From<ConstructionStatistics> for InsertionSummary<D> {
     }
 }
 
-fn parse_u64(s: &str) -> Option<u64> {
-    let s = s.trim();
-    s.strip_prefix("0x")
-        .or_else(|| s.strip_prefix("0X"))
-        .map_or_else(|| s.parse().ok(), |hex| u64::from_str_radix(hex, 16).ok())
+fn setting(name: &str) -> Option<String> {
+    match env::var(name) {
+        Ok(raw) => Some(raw),
+        Err(env::VarError::NotPresent) => None,
+        Err(error) => panic!("invalid {name}: {error}"),
+    }
 }
 
-fn env_u64(name: &str) -> Option<u64> {
-    env::var(name).ok().and_then(|v| parse_u64(&v))
+fn parse_setting<T, E: fmt::Display>(
+    name: &str,
+    parse: impl FnOnce(&str) -> Result<T, E>,
+) -> Option<T> {
+    let raw = setting(name)?;
+    Some(parse(raw.trim()).unwrap_or_else(|error| panic!("invalid {name}={raw:?}: {error}")))
 }
 
-fn env_usize(name: &str) -> Option<usize> {
-    env::var(name).ok().and_then(|v| {
-        let trimmed = v.trim();
-        trimmed.parse().ok().or_else(|| {
-            trimmed
-                .split_once('=')
-                .and_then(|(_, rhs)| rhs.trim().parse().ok())
-        })
-    })
+fn env_number<T: FromStr>(name: &str) -> Option<T>
+where
+    T::Err: fmt::Display,
+{
+    parse_setting(name, str::parse)
+}
+
+fn env_seed(name: &str) -> Option<u64> {
+    parse_setting(name, parse_seed)
 }
 
 fn env_flag(name: &str) -> bool {
-    env::var(name).is_ok_and(|v| {
-        let v = v.trim();
-        !v.is_empty() && v != "0" && v != "false"
-    })
+    parse_setting(name, parse_flag).unwrap_or(false)
 }
 
 /// The harness owns filtering and gives each run fresh diagnostic budgets.
+#[cfg(feature = "slow-tests")]
 fn trace_case<R>(operation: impl FnOnce(usize) -> R) -> R {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        tracing_subscriber::EnvFilter::new("warn,delaunay::bulk_progress=debug")
-    });
-    let subscriber = tracing_subscriber::fmt()
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("warn,delaunay::bulk_progress=debug"));
+    let subscriber = tracing_fmt()
         .with_env_filter(filter)
         .with_test_writer()
         .finish();
     let mut options = TraceOptions::default();
-    options.bulk_progress_every = env_usize("DELAUNAY_LARGE_DEBUG_PROGRESS_EVERY").unwrap_or(1000);
-    tracing::subscriber::with_default(subscriber, || {
+    options.bulk_progress_every =
+        env_number::<usize>("DELAUNAY_LARGE_DEBUG_PROGRESS_EVERY").unwrap_or(1000);
+    with_default(subscriber, || {
         options.scope(|| operation(options.bulk_progress_every))
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(feature = "slow-tests")]
+#[derive(Debug, Clone, Copy)]
 enum PointDistribution {
-    Ball,
-    Box,
+    Ball { radius: f64 },
+    Box { range: CoordinateRange<f64> },
 }
 
+#[cfg(feature = "slow-tests")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConstructionMode {
     /// Build via `DelaunayTriangulation::builder(...).build()` (batch construction + Hilbert ordering).
@@ -460,6 +487,7 @@ enum ConstructionMode {
     Incremental,
 }
 
+#[cfg(feature = "slow-tests")]
 impl ConstructionMode {
     const fn name(self) -> &'static str {
         match self {
@@ -505,8 +533,9 @@ fn initial_simplex_strategy_from_name(raw: &str) -> Option<InitialSimplexStrateg
     None
 }
 
+#[cfg(feature = "slow-tests")]
 fn initial_simplex_strategy_from_env() -> InitialSimplexStrategy {
-    let Ok(raw) = env::var("DELAUNAY_LARGE_DEBUG_INITIAL_SIMPLEX") else {
+    let Some(raw) = setting("DELAUNAY_LARGE_DEBUG_INITIAL_SIMPLEX") else {
         return InitialSimplexStrategy::MaxVolume;
     };
 
@@ -525,6 +554,7 @@ enum DebugMode {
     Always,
 }
 
+#[cfg(feature = "slow-tests")]
 impl DebugMode {
     const fn name(self) -> &'static str {
         match self {
@@ -551,37 +581,49 @@ const fn repair_policy_from_repair_every(repair_every: usize) -> DelaunayRepairP
     }
 }
 
+#[cfg(feature = "slow-tests")]
 impl PointDistribution {
     const fn name(self) -> &'static str {
         match self {
-            Self::Ball => "ball",
-            Self::Box => "box",
+            Self::Ball { .. } => "ball",
+            Self::Box { .. } => "box",
         }
     }
 }
 
-const DEFAULT_MAX_SKIP_PCT: f64 = 0.0;
-
-fn skip_budget_exceeded(skipped: usize, total: usize, allow_skips: bool, max_pct: f64) -> bool {
-    !allow_skips && skip_percentage(skipped, total) > max_pct
+/// An unlimited diagnostic run has no active percentage limit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SkipBudget {
+    Unlimited,
+    AtMost(f64),
 }
 
-#[test]
-fn acceptance_requires_all_vertices_unless_overridden() {
-    assert!(!skip_budget_exceeded(0, 100, false, DEFAULT_MAX_SKIP_PCT));
-    assert!(skip_budget_exceeded(1, 100, false, DEFAULT_MAX_SKIP_PCT));
-    assert!(!skip_budget_exceeded(1, 100, false, 1.0));
-    assert!(!skip_budget_exceeded(1, 100, true, DEFAULT_MAX_SKIP_PCT));
-}
+impl SkipBudget {
+    fn from_env() -> Self {
+        let allow_skips = env_flag("DELAUNAY_LARGE_DEBUG_ALLOW_SKIPS");
+        let limit = env_number::<f64>("DELAUNAY_LARGE_DEBUG_MAX_SKIP_PCT").unwrap_or(0.0);
+        Self::try_new(allow_skips, limit).unwrap_or_else(|reason| {
+            panic!("invalid DELAUNAY_LARGE_DEBUG_MAX_SKIP_PCT={limit:?}: {reason}")
+        })
+    }
 
-/// Reads the skipped-vertex percentage budget for large-scale debug runs.
-fn max_skip_pct_from_env() -> f64 {
-    let max_skip_pct = env_f64("DELAUNAY_LARGE_DEBUG_MAX_SKIP_PCT").unwrap_or(DEFAULT_MAX_SKIP_PCT);
-    assert!(
-        max_skip_pct.is_finite() && max_skip_pct >= 0.0,
-        "invalid DELAUNAY_LARGE_DEBUG_MAX_SKIP_PCT={max_skip_pct:?} (expected finite non-negative percentage)"
-    );
-    max_skip_pct
+    fn try_new(allow_skips: bool, limit: f64) -> Result<Self, &'static str> {
+        if !(0.0..=100.0).contains(&limit) {
+            return Err("expected a percentage from 0 to 100");
+        }
+        Ok(if allow_skips {
+            Self::Unlimited
+        } else {
+            Self::AtMost(limit)
+        })
+    }
+
+    fn exceeded_limit(self, percentage: f64) -> Option<f64> {
+        match self {
+            Self::Unlimited => None,
+            Self::AtMost(limit) => (percentage > limit).then_some(limit),
+        }
+    }
 }
 
 /// Computes the skipped-vertex percentage for budget checks and reporting.
@@ -590,48 +632,49 @@ fn skip_percentage(skipped: usize, total: usize) -> f64 {
         return 0.0;
     }
 
-    let skipped = safe_usize_to_scalar(skipped)
-        .expect("skipped-vertex count should fit in f64 for debug reporting");
-    let total =
-        safe_usize_to_scalar(total).expect("point count should fit in f64 for debug reporting");
-    (skipped / total) * 100.0
+    // Round once at the same precision as the configured limit. Rounding
+    // the fraction first can put 7 of 100 just above an inclusive 7% limit.
+    BigRational::new(BigInt::from(skipped) * 100_u8, total.into())
+        .to_rounded_f64()
+        .expect("a percentage of usize counts with a nonzero total fits in f64")
 }
 
-fn env_f64(name: &str) -> Option<f64> {
-    let Ok(raw) = env::var(name) else {
-        return None;
-    };
-
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return None;
+/// Report throughput only when both the count and elapsed time are usable.
+fn format_progress_rate(points: usize, elapsed: Duration) -> String {
+    if elapsed.is_zero() {
+        return "rate unavailable (zero elapsed time)".to_owned();
     }
-
-    Some(
-        raw.parse()
-            .unwrap_or_else(|e| panic!("invalid {name}={raw:?}: {e}")),
-    )
+    match safe_usize_to_scalar(points) {
+        Ok(count) => format!("{:.1} pts/s", count / elapsed.as_secs_f64()),
+        Err(error) => format!("rate unavailable ({error})"),
+    }
 }
 
+#[cfg(feature = "slow-tests")]
 fn point_distribution_from_env() -> PointDistribution {
-    let Ok(raw) = env::var("DELAUNAY_LARGE_DEBUG_DISTRIBUTION") else {
-        return PointDistribution::Ball;
-    };
-
-    let raw = raw.trim();
+    let value = setting("DELAUNAY_LARGE_DEBUG_DISTRIBUTION").unwrap_or_default();
+    let raw = value.trim();
     if raw.is_empty() || raw.eq_ignore_ascii_case("ball") {
-        return PointDistribution::Ball;
+        let radius = env_number::<f64>("DELAUNAY_LARGE_DEBUG_BALL_RADIUS").unwrap_or(100.0);
+        assert!(
+            radius.is_finite() && radius > 0.0,
+            "invalid DELAUNAY_LARGE_DEBUG_BALL_RADIUS={radius:?} (expected finite positive radius)"
+        );
+        return PointDistribution::Ball { radius };
     }
-
     if raw.eq_ignore_ascii_case("box") {
-        return PointDistribution::Box;
+        let width = env_number::<f64>("DELAUNAY_LARGE_DEBUG_BOX_HALF_WIDTH").unwrap_or(100.0);
+        let range = CoordinateRange::try_new(-width, width).unwrap_or_else(|error| {
+            panic!("invalid DELAUNAY_LARGE_DEBUG_BOX_HALF_WIDTH={width:?}: {error}")
+        });
+        return PointDistribution::Box { range };
     }
-
     panic!("invalid DELAUNAY_LARGE_DEBUG_DISTRIBUTION={raw:?} (expected 'ball' or 'box')");
 }
 
+#[cfg(feature = "slow-tests")]
 fn construction_mode_from_env() -> ConstructionMode {
-    let Ok(raw) = env::var("DELAUNAY_LARGE_DEBUG_CONSTRUCTION_MODE") else {
+    let Some(raw) = setting("DELAUNAY_LARGE_DEBUG_CONSTRUCTION_MODE") else {
         return ConstructionMode::New;
     };
 
@@ -649,8 +692,9 @@ fn construction_mode_from_env() -> ConstructionMode {
     );
 }
 
+#[cfg(feature = "slow-tests")]
 fn debug_mode_from_env() -> DebugMode {
-    let Ok(raw) = env::var("DELAUNAY_LARGE_DEBUG_DEBUG_MODE") else {
+    let Some(raw) = setting("DELAUNAY_LARGE_DEBUG_DEBUG_MODE") else {
         return DebugMode::Cadenced;
     };
 
@@ -666,6 +710,7 @@ fn debug_mode_from_env() -> DebugMode {
     panic!("invalid DELAUNAY_LARGE_DEBUG_DEBUG_MODE={raw:?} (expected 'cadenced' or 'always')");
 }
 
+#[cfg(feature = "slow-tests")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ValidationScope {
     /// Cumulative Levels 1–5, including the Level 4 realization overlap scan.
@@ -678,6 +723,7 @@ enum ValidationScope {
     Construction,
 }
 
+#[cfg(feature = "slow-tests")]
 impl ValidationScope {
     const fn name(self) -> &'static str {
         match self {
@@ -688,8 +734,9 @@ impl ValidationScope {
     }
 }
 
+#[cfg(feature = "slow-tests")]
 fn validation_scope_from_env() -> ValidationScope {
-    let Ok(raw) = env::var("DELAUNAY_LARGE_DEBUG_VALIDATION") else {
+    let Some(raw) = setting("DELAUNAY_LARGE_DEBUG_VALIDATION") else {
         return ValidationScope::Full;
     };
 
@@ -712,6 +759,7 @@ fn validation_scope_from_env() -> ValidationScope {
     );
 }
 
+#[cfg(feature = "slow-tests")]
 fn seed_for_case<const D: usize>(base_seed: u64, n_points: usize) -> u64 {
     const SEED_SALT: u64 = 0x9E37_79B9_7F4A_7C15;
     base_seed
@@ -722,6 +770,7 @@ fn seed_for_case<const D: usize>(base_seed: u64, n_points: usize) -> u64 {
 ///
 /// The harness still prints full diagnostic output during the run; this enum captures
 /// the final outcome so callers can emit a single summary line and fail tests explicitly.
+#[cfg(feature = "slow-tests")]
 #[derive(Debug, Clone)]
 enum DebugOutcome {
     Success,
@@ -743,6 +792,7 @@ enum DebugOutcome {
     },
 }
 
+#[cfg(feature = "slow-tests")]
 impl fmt::Display for DebugOutcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -771,6 +821,7 @@ impl fmt::Display for DebugOutcome {
     }
 }
 
+#[cfg(feature = "slow-tests")]
 fn print_abort_summary<const D: usize>(
     outcome: &DebugOutcome,
     seed: u64,
@@ -787,6 +838,7 @@ fn print_abort_summary<const D: usize>(
     );
 }
 
+#[cfg(feature = "slow-tests")]
 fn classify_validation_report(report: &TriangulationValidationReport) -> DebugOutcome {
     let first = report.violations.first();
     let (kind, details) = first.map_or_else(
@@ -801,9 +853,74 @@ fn classify_validation_report(report: &TriangulationValidationReport) -> DebugOu
     DebugOutcome::ValidationFailure { kind, details }
 }
 
-fn tds_invariant_kind(error: &delaunay::prelude::tds::TdsError) -> InvariantKind {
+#[test]
+fn final_validation_preserves_the_violated_tds_invariant() {
+    for (error, expected) in [
+        (
+            TdsError::from(FacetError::InvalidFacetMultiplicity {
+                facet_key: 42,
+                found: 3,
+            }),
+            InvariantKind::FacetSharing,
+        ),
+        (
+            TdsError::MappingInconsistency {
+                source: UuidMappingError::CountMismatch {
+                    entity: EntityKind::Simplex,
+                    expected: 2,
+                    actual: 1,
+                },
+            },
+            InvariantKind::SimplexMappings,
+        ),
+        (
+            TdsError::MappingInconsistency {
+                source: UuidMappingError::CountMismatch {
+                    entity: EntityKind::Vertex,
+                    expected: 2,
+                    actual: 1,
+                },
+            },
+            InvariantKind::VertexMappings,
+        ),
+        (
+            TdsError::VertexIncidenceCountMismatch {
+                actual: 2,
+                expected: 3,
+            },
+            InvariantKind::VertexToSimplicesIndex,
+        ),
+        (
+            TdsError::ContradictoryOrientationConstraints {
+                simplex1_uuid: Uuid::from_u128(1),
+                simplex2_uuid: Uuid::from_u128(2),
+            },
+            InvariantKind::CoherentOrientation,
+        ),
+    ] {
+        assert_eq!(tds_invariant_kind(&error), expected, "{error:?}");
+    }
+}
+
+fn tds_invariant_kind(error: &TdsError) -> InvariantKind {
+    if let TdsError::FacetError {
+        source:
+            FacetError::InvalidFacetMultiplicity { .. }
+            | FacetError::DuplicateFacetIncidentHandle { .. },
+    } = error
+    {
+        return InvariantKind::FacetSharing;
+    }
+    if let TdsError::MappingInconsistency { source } = error {
+        return match source.entity() {
+            EntityKind::Vertex => InvariantKind::VertexMappings,
+            EntityKind::Simplex => InvariantKind::SimplexMappings,
+        };
+    }
     match TdsErrorKind::from(error) {
-        TdsErrorKind::InvalidVertex => InvariantKind::VertexValidity,
+        TdsErrorKind::InvalidVertex | TdsErrorKind::RemovedVertexStillPresent => {
+            InvariantKind::VertexValidity
+        }
         TdsErrorKind::InvalidSimplex
         | TdsErrorKind::FailedToCreateSimplex
         | TdsErrorKind::DimensionMismatch
@@ -813,22 +930,31 @@ fn tds_invariant_kind(error: &delaunay::prelude::tds::TdsError) -> InvariantKind
         | TdsErrorKind::IndexOutOfBounds
         | TdsErrorKind::InconsistentDataStructure
         | TdsErrorKind::FacetError => InvariantKind::NeighborConsistency,
-        TdsErrorKind::OrientationViolation => InvariantKind::CoherentOrientation,
+        TdsErrorKind::OrientationViolation
+        | TdsErrorKind::MissingOrientationAssignment
+        | TdsErrorKind::ContradictoryOrientationConstraints => InvariantKind::CoherentOrientation,
+        TdsErrorKind::DisconnectedReplacement => InvariantKind::Connectedness,
         TdsErrorKind::DuplicateSimplices => InvariantKind::DuplicateSimplices,
-        TdsErrorKind::FacetSharingViolation => InvariantKind::FacetSharing,
-        TdsErrorKind::MappingInconsistency => InvariantKind::VertexMappings,
+        TdsErrorKind::FacetSharingViolation | TdsErrorKind::PeriodicFacetKey => {
+            InvariantKind::FacetSharing
+        }
         TdsErrorKind::VertexKeyRetrievalFailed | TdsErrorKind::VertexNotFound => {
             InvariantKind::SimplexVertexKeys
         }
-        TdsErrorKind::SimplexNotFound
+        TdsErrorKind::SimplexNotFound | TdsErrorKind::IncidentSimplexMismatch => {
+            InvariantKind::VertexIncidence
+        }
+        TdsErrorKind::InvalidIncidenceIndex
         | TdsErrorKind::RemovedSimplexStillIncident
-        | TdsErrorKind::VertexIncidenceMismatch => InvariantKind::VertexIncidence,
+        | TdsErrorKind::VertexIncidenceCountMismatch
+        | TdsErrorKind::VertexIncidenceMismatch => InvariantKind::VertexToSimplicesIndex,
         TdsErrorKind::Geometric => InvariantKind::Realization,
         TdsErrorKind::DuplicateCoordinatesInSimplex => InvariantKind::SimplexCoordinateUniqueness,
         _ => InvariantKind::Topology,
     }
 }
 
+#[cfg(feature = "slow-tests")]
 fn final_validation_kind(error: &DelaunayIncrementalBuilderError) -> Option<InvariantKind> {
     let DelaunayIncrementalBuilderError::FinalValidation { source } = error else {
         return None;
@@ -844,6 +970,7 @@ fn final_validation_kind(error: &DelaunayIncrementalBuilderError) -> Option<Inva
     })
 }
 
+#[cfg(feature = "slow-tests")]
 fn print_validation_report(report: &TriangulationValidationReport) {
     println!(
         "Validation report: {} violation(s)",
@@ -854,17 +981,17 @@ fn print_validation_report(report: &TriangulationValidationReport) {
     }
 }
 
-#[cfg(feature = "diagnostics")]
+#[cfg(all(feature = "slow-tests", feature = "diagnostics"))]
 fn usize_to_u128(value: usize) -> u128 {
     u128::try_from(value).expect("usize should always fit in u128")
 }
 
-#[cfg(feature = "diagnostics")]
+#[cfg(all(feature = "slow-tests", feature = "diagnostics"))]
 fn format_ratio_2(numerator: usize, denominator: usize) -> String {
     format_ratio_2_u128(usize_to_u128(numerator), usize_to_u128(denominator))
 }
 
-#[cfg(feature = "diagnostics")]
+#[cfg(all(feature = "slow-tests", feature = "diagnostics"))]
 fn format_ratio_2_u128(numerator: u128, denominator: u128) -> String {
     if denominator == 0 {
         return "0.00".to_string();
@@ -874,13 +1001,13 @@ fn format_ratio_2_u128(numerator: u128, denominator: u128) -> String {
     format!("{}.{:02}", scaled / 100, scaled % 100)
 }
 
-#[cfg(feature = "diagnostics")]
+#[cfg(all(feature = "slow-tests", feature = "diagnostics"))]
 fn format_nanos_as_ms(nanos: u64) -> String {
     let micros = u128::from(nanos) / 1_000;
     format!("{}.{:03}", micros / 1_000, micros % 1_000)
 }
 
-#[cfg(feature = "diagnostics")]
+#[cfg(all(feature = "slow-tests", feature = "diagnostics"))]
 fn format_avg_nanos_as_ms(total_nanos: u64, count: usize) -> String {
     if count == 0 {
         return "0.000".to_string();
@@ -890,7 +1017,7 @@ fn format_avg_nanos_as_ms(total_nanos: u64, count: usize) -> String {
     format_nanos_as_ms(total_nanos / count)
 }
 
-#[cfg(feature = "diagnostics")]
+#[cfg(all(feature = "slow-tests", feature = "diagnostics"))]
 fn print_timing_summary(label: &str, calls: usize, total_nanos: u64, max_nanos: u64) {
     if calls == 0 {
         return;
@@ -904,7 +1031,7 @@ fn print_timing_summary(label: &str, calls: usize, total_nanos: u64, max_nanos: 
     );
 }
 
-#[cfg(feature = "diagnostics")]
+#[cfg(all(feature = "slow-tests", feature = "diagnostics"))]
 fn print_repair_seed_accumulation_telemetry(telemetry: &ConstructionTelemetry) {
     if telemetry.repair_seed_accumulation_calls == 0 {
         return;
@@ -928,7 +1055,7 @@ fn print_repair_seed_accumulation_telemetry(telemetry: &ConstructionTelemetry) {
     );
 }
 
-#[cfg(feature = "diagnostics")]
+#[cfg(all(feature = "slow-tests", feature = "diagnostics"))]
 fn print_local_repair_frontier_telemetry(telemetry: &ConstructionTelemetry) {
     if telemetry.local_repair_calls == 0 {
         return;
@@ -947,7 +1074,7 @@ fn print_local_repair_frontier_telemetry(telemetry: &ConstructionTelemetry) {
     );
 }
 
-#[cfg(feature = "diagnostics")]
+#[cfg(all(feature = "slow-tests", feature = "diagnostics"))]
 fn print_local_repair_work_telemetry(telemetry: &ConstructionTelemetry) {
     if telemetry.local_repair_calls == 0 {
         return;
@@ -971,7 +1098,7 @@ fn print_local_repair_work_telemetry(telemetry: &ConstructionTelemetry) {
     );
 }
 
-#[cfg(feature = "diagnostics")]
+#[cfg(all(feature = "slow-tests", feature = "diagnostics"))]
 fn print_local_repair_slow_samples(telemetry: &ConstructionTelemetry) {
     if telemetry.local_repair_slow_samples.is_empty() {
         return;
@@ -998,7 +1125,7 @@ fn print_local_repair_slow_samples(telemetry: &ConstructionTelemetry) {
     }
 }
 
-#[cfg(feature = "diagnostics")]
+#[cfg(all(feature = "slow-tests", feature = "diagnostics"))]
 fn print_local_repair_phase_telemetry(telemetry: &ConstructionTelemetry) {
     let phase_total = telemetry
         .local_repair_snapshot_nanos
@@ -1065,7 +1192,7 @@ fn print_local_repair_phase_telemetry(telemetry: &ConstructionTelemetry) {
     );
 }
 
-#[cfg(feature = "diagnostics")]
+#[cfg(all(feature = "slow-tests", feature = "diagnostics"))]
 fn print_construction_phase_telemetry(telemetry: &ConstructionTelemetry) {
     let outer_total_nanos = telemetry
         .construction_preprocessing_nanos
@@ -1101,6 +1228,7 @@ fn print_construction_phase_telemetry(telemetry: &ConstructionTelemetry) {
     );
 }
 
+#[cfg(feature = "slow-tests")]
 fn print_construction_telemetry(telemetry: &ConstructionTelemetry) {
     #[cfg(not(feature = "diagnostics"))]
     let _ = telemetry.has_data();
@@ -1203,6 +1331,7 @@ fn print_construction_telemetry(telemetry: &ConstructionTelemetry) {
     }
 }
 
+#[cfg(feature = "slow-tests")]
 fn print_insertion_summary<const D: usize>(
     summary: &InsertionSummary<D>,
     elapsed: Duration,
@@ -1283,6 +1412,7 @@ fn print_insertion_summary<const D: usize>(
     println!("Insertion wall time: {elapsed:?}");
 }
 
+#[cfg(feature = "slow-tests")]
 #[expect(
     clippy::too_many_lines,
     reason = "Intentional debug harness; kept as a single flow for manual inspection"
@@ -1297,24 +1427,22 @@ where
 {
     // Install a hard wall-clock cap so the harness doesn't hang indefinitely.
     // Override with DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS (0 = no cap).
-    let max_runtime_secs = env_usize("DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS").unwrap_or(600);
-    // Hold the guard for the lifetime of this function; dropping it at return
-    // cancels and joins the watchdog so it cannot outlive this test.
-    let _watchdog = (max_runtime_secs > 0).then(|| install_runtime_cap(max_runtime_secs as u64));
+    let max_runtime_secs =
+        env_number::<u64>("DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS").unwrap_or(600);
+    // Drop reports completion and joins the watchdog even on unwind.
+    let _watchdog = (max_runtime_secs > 0).then(|| install_runtime_cap(max_runtime_secs));
 
-    let base_seed = env_u64("DELAUNAY_LARGE_DEBUG_SEED").unwrap_or(42);
+    let base_seed = env_seed("DELAUNAY_LARGE_DEBUG_SEED").unwrap_or(42);
 
-    let n_points = env_usize(&format!("DELAUNAY_LARGE_DEBUG_N_{D}D"))
-        .or_else(|| env_usize("DELAUNAY_LARGE_DEBUG_N"))
+    let n_points = env_number::<usize>(&format!("DELAUNAY_LARGE_DEBUG_N_{D}D"))
+        .or_else(|| env_number::<usize>("DELAUNAY_LARGE_DEBUG_N"))
         .unwrap_or(default_n_points)
         .max(D + 1);
 
-    let seed = env_u64(&format!("DELAUNAY_LARGE_DEBUG_CASE_SEED_{D}D"))
-        .or_else(|| env_u64("DELAUNAY_LARGE_DEBUG_CASE_SEED"))
+    let seed = env_seed(&format!("DELAUNAY_LARGE_DEBUG_CASE_SEED_{D}D"))
+        .or_else(|| env_seed("DELAUNAY_LARGE_DEBUG_CASE_SEED"))
         .unwrap_or_else(|| seed_for_case::<D>(base_seed, n_points));
     let distribution = point_distribution_from_env();
-    let ball_radius = env_f64("DELAUNAY_LARGE_DEBUG_BALL_RADIUS").unwrap_or(100.0);
-    let box_half_width = env_f64("DELAUNAY_LARGE_DEBUG_BOX_HALF_WIDTH").unwrap_or(100.0);
 
     let mode = construction_mode_from_env();
     let initial_simplex_strategy = initial_simplex_strategy_from_env();
@@ -1322,9 +1450,8 @@ where
     let topology_guarantee = TopologyGuarantee::PLManifold;
     let validation_policy = validation_policy_for_debug_mode(debug_mode);
 
-    let shuffle_seed = env_u64("DELAUNAY_LARGE_DEBUG_SHUFFLE_SEED");
-    let allow_skips = env_flag("DELAUNAY_LARGE_DEBUG_ALLOW_SKIPS");
-    let max_skip_pct = max_skip_pct_from_env();
+    let shuffle_seed = env_seed("DELAUNAY_LARGE_DEBUG_SHUFFLE_SEED");
+    let skip_budget = SkipBudget::from_env();
     let skip_final_repair = env_flag("DELAUNAY_LARGE_DEBUG_SKIP_FINAL_REPAIR");
     let fallback_rebuild = env_flag("DELAUNAY_LARGE_DEBUG_FALLBACK_REBUILD");
 
@@ -1332,10 +1459,10 @@ where
     // - 0 disables incremental repair
     // - 1 runs repair after every insertion
     // - N>1 runs repair after every N successful insertions
-    let repair_every = env_usize("DELAUNAY_LARGE_DEBUG_REPAIR_EVERY").unwrap_or(1);
+    let repair_every = env_number::<usize>("DELAUNAY_LARGE_DEBUG_REPAIR_EVERY").unwrap_or(1);
     let repair_policy = repair_policy_from_repair_every(repair_every);
-    let repair_max_flips = env_usize("DELAUNAY_LARGE_DEBUG_REPAIR_MAX_FLIPS");
-    let validate_every = env_usize("DELAUNAY_LARGE_DEBUG_VALIDATE_EVERY").or_else(|| {
+    let repair_max_flips = env_number::<usize>("DELAUNAY_LARGE_DEBUG_REPAIR_MAX_FLIPS");
+    let validate_every = env_number::<usize>("DELAUNAY_LARGE_DEBUG_VALIDATE_EVERY").or_else(|| {
         if matches!(debug_mode, DebugMode::Cadenced) {
             (repair_every != 0).then_some(repair_every)
         } else {
@@ -1358,8 +1485,8 @@ where
         distribution = distribution.name()
     );
     match distribution {
-        PointDistribution::Ball => println!("  ball_radius:  {ball_radius}"),
-        PointDistribution::Box => println!("  box_half_width:{box_half_width}"),
+        PointDistribution::Ball { radius } => println!("  ball_radius:  {radius}"),
+        PointDistribution::Box { range } => println!("  box_half_width:{}", range.max()),
     }
     println!("  construction_mode: {}", mode.name());
     println!(
@@ -1381,8 +1508,13 @@ where
     }
     println!("  validation_cadence: {validation_cadence:?}");
     println!("  validation_scope: {}", validation_scope.name());
-    println!("  allow_skips:   {allow_skips}");
-    println!("  max_skip_pct:  {max_skip_pct}");
+    println!(
+        "  allow_skips:   {}",
+        matches!(skip_budget, SkipBudget::Unlimited)
+    );
+    if let SkipBudget::AtMost(limit) = skip_budget {
+        println!("  max_skip_pct:  {limit}");
+    }
     println!("  skip_final_repair: {skip_final_repair}");
     println!("  repair_every:  {repair_every}");
     println!("  repair_policy: {repair_policy:?}");
@@ -1395,17 +1527,14 @@ where
     println!("Generating points...");
     let t_gen = Instant::now();
     let points = match distribution {
-        PointDistribution::Ball => generate_random_points_in_ball_seeded::<D>(
-            n_points,
-            ball_radius,
-            seed,
-        )
-        .unwrap_or_else(|e| {
-            panic!("failed to generate deterministic ball points (radius={ball_radius}): {e}")
-        }),
-        PointDistribution::Box => {
-            let range = CoordinateRange::try_new(-box_half_width, box_half_width)
-                .expect("box half-width should define a finite non-empty coordinate range");
+        PointDistribution::Ball {
+            radius: ball_radius,
+        } => generate_random_points_in_ball_seeded::<D>(n_points, ball_radius, seed)
+            .unwrap_or_else(|e| {
+                panic!("failed to generate deterministic ball points (radius={ball_radius}): {e}")
+            }),
+        PointDistribution::Box { range } => {
+            let box_half_width = range.max();
             generate_random_points_in_range_seeded::<D>(n_points, range, seed).unwrap_or_else(|e| {
                 panic!(
                     "failed to generate deterministic box points (half_width={box_half_width}): {e}"
@@ -1571,12 +1700,9 @@ where
                 }
 
                 if progress_every > 0 && (idx + 1) % progress_every == 0 {
-                    let chunk_elapsed = t_last_progress.elapsed();
-                    let progress_f64: f64 =
-                        safe_usize_to_scalar(progress_every).unwrap_or(f64::NAN);
-                    let rate = progress_f64 / chunk_elapsed.as_secs_f64().max(1e-9);
+                    let rate = format_progress_rate(progress_every, t_last_progress.elapsed());
                     println!(
-                        "progress: {}/{} inserted={} skipped={} simplices={} elapsed={:?} ({:.1} pts/s last {})",
+                        "progress: {}/{} inserted={} skipped={} simplices={} elapsed={:?} ({} last {})",
                         idx + 1,
                         n_points,
                         summary.inserted,
@@ -1629,7 +1755,7 @@ where
     );
 
     let skipped_pct = skip_percentage(skipped_total, n_points);
-    if skip_budget_exceeded(skipped_total, n_points, allow_skips, max_skip_pct) {
+    if let Some(max_skip_pct) = skip_budget.exceeded_limit(skipped_pct) {
         let outcome = DebugOutcome::SkippedVertices {
             skipped: skipped_total,
             total: n_points,
@@ -1807,6 +1933,39 @@ fn runtime_cap_unwinding_cancels_and_joins_worker() {
 }
 
 #[test]
+fn runtime_cap_delayed_worker_honors_the_owners_completion_time() {
+    let timeout = Duration::from_nanos(2);
+    for (elapsed, expired) in [
+        (Duration::from_nanos(1), false),
+        (timeout, true),
+        (Duration::from_nanos(3), true),
+    ] {
+        let (finished, receiver) = mpsc::sync_channel(1);
+        finished.send(elapsed).unwrap();
+        assert_eq!(
+            RuntimeCap::expired(Duration::ZERO, timeout, &receiver),
+            expired
+        );
+    }
+}
+
+#[test]
+fn runtime_cap_drop_cannot_cancel_an_expired_deadline() {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let cap = RuntimeCap::spawn(Duration::ZERO, move || {
+        sender
+            .send(())
+            .expect("timeout observer should remain alive");
+    });
+
+    // The deadline has already passed, even if the worker has yet to run.
+    // Drop must join the callback without waiting for it to signal first.
+    drop(cap);
+    assert_eq!(receiver.try_recv(), Ok(()));
+    assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+}
+
+#[test]
 fn runtime_cap_timeout_completes_before_drop_returns() {
     let (sender, receiver) = mpsc::sync_channel(1);
     let cap = RuntimeCap::spawn(Duration::ZERO, move || {
@@ -1839,6 +1998,16 @@ fn runtime_cap_worker_panic_reaches_owner() {
     let result = panic::catch_unwind(panic::AssertUnwindSafe(|| drop(cap)));
     let payload = result.expect_err("watchdog panic must fail the owning test");
     assert_eq!(payload.downcast_ref::<&str>(), Some(&"watchdog failed"));
+}
+
+#[test]
+fn runtime_cap_preserves_owner_panic_when_worker_also_panics() {
+    let result = panic::catch_unwind(|| {
+        let _cap = RuntimeCap::spawn(Duration::ZERO, || panic!("watchdog failed"));
+        panic!("owning test failed");
+    });
+    let payload = result.expect_err("the owning test panic must survive the join");
+    assert_eq!(payload.downcast_ref::<&str>(), Some(&"owning test failed"));
 }
 
 #[test]
@@ -1988,6 +2157,126 @@ fn test_initial_simplex_strategy_from_name_maps_supported_values() {
 }
 
 #[test]
+fn workload_settings_preserve_explicit_values() {
+    assert_eq!(parse_flag("sometimes"), Err(workload_settings::InvalidFlag));
+    for word in ["1", " TRUE ", "Yes", "on"] {
+        assert_eq!(parse_flag(word), Ok(true));
+    }
+    for word in ["", "  ", "0", "FALSE", "no", "Off"] {
+        assert_eq!(parse_flag(word), Ok(false));
+    }
+    for seed in ["18446744073709551615", " 0Xffffffffffffffff "] {
+        assert_eq!(parse_seed(seed), Ok(u64::MAX));
+    }
+    assert_eq!(parse_seed("0"), Ok(0));
+}
+
+#[test]
+fn malformed_debug_settings_cannot_change_the_requested_run() {
+    const CHILD: &str = "DELAUNAY_TEST_DEBUG_CONFIG_CHILD";
+    if let Some(key) = env::var_os(CHILD) {
+        let key = key.to_str().unwrap();
+        match key {
+            "DELAUNAY_LARGE_DEBUG_SEED" => {
+                let _ = env_seed(key);
+            }
+            "DELAUNAY_LARGE_DEBUG_ALLOW_SKIPS" => {
+                let _ = env_flag(key);
+            }
+            "DELAUNAY_LARGE_DEBUG_MAX_SKIP_PCT" => {
+                let _ = SkipBudget::from_env();
+            }
+            _ => {
+                let _ = env_number::<usize>(key);
+            }
+        }
+        return;
+    }
+    for (key, value) in [
+        ("DELAUNAY_LARGE_DEBUG_SEED", "0xZZ"),
+        ("DELAUNAY_LARGE_DEBUG_SEED", "0x+1"),
+        ("DELAUNAY_LARGE_DEBUG_SEED", "0X+1"),
+        ("DELAUNAY_LARGE_DEBUG_N", "other=12"),
+        ("DELAUNAY_LARGE_DEBUG_REPAIR_EVERY", "-1"),
+        // The transposed letters are intentional in this regression input.
+        ("DELAUNAY_LARGE_DEBUG_ALLOW_SKIPS", concat!("fl", "ase")),
+        ("DELAUNAY_LARGE_DEBUG_MAX_SKIP_PCT", ""),
+        ("DELAUNAY_LARGE_DEBUG_MAX_SKIP_PCT", "NaN"),
+        ("DELAUNAY_LARGE_DEBUG_MAX_SKIP_PCT", "100.1"),
+    ] {
+        let output = process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "malformed_debug_settings_cannot_change_the_requested_run",
+                "--nocapture",
+            ])
+            .env(CHILD, key)
+            .env("DELAUNAY_LARGE_DEBUG_ALLOW_SKIPS", "false")
+            .env(key, value)
+            .output()
+            .unwrap();
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{key}={value}");
+        assert!(diagnostic.contains(key), "{diagnostic}");
+    }
+}
+
+#[test]
+fn skip_budget_includes_the_exact_percentage_limit() {
+    let budget = SkipBudget::try_new(false, 7.0).unwrap();
+    assert!(budget.exceeded_limit(skip_percentage(6, 100)).is_none());
+    assert!(budget.exceeded_limit(skip_percentage(7, 100)).is_none());
+    assert!(budget.exceeded_limit(skip_percentage(8, 100)).is_some());
+
+    let tighter = SkipBudget::try_new(false, 7.0_f64.next_down()).unwrap();
+    assert!(tighter.exceeded_limit(skip_percentage(7, 100)).is_some());
+    let fractional = SkipBudget::try_new(false, 0.7).unwrap();
+    assert!(
+        fractional
+            .exceeded_limit(skip_percentage(7, 1000))
+            .is_none()
+    );
+}
+
+#[test]
+fn acceptance_requires_all_vertices_unless_overridden() {
+    let strict = SkipBudget::try_new(false, 0.0).unwrap();
+    assert_eq!(strict.exceeded_limit(skip_percentage(0, 100)), None);
+    assert_eq!(strict.exceeded_limit(skip_percentage(1, 100)), Some(0.0));
+    let diagnostic = SkipBudget::try_new(false, 1.0).unwrap();
+    assert_eq!(diagnostic.exceeded_limit(skip_percentage(1, 100)), None);
+    assert_eq!(
+        diagnostic.exceeded_limit(skip_percentage(2, 100)),
+        Some(1.0)
+    );
+    let unlimited = SkipBudget::try_new(true, 0.0).unwrap();
+    assert_eq!(unlimited.exceeded_limit(skip_percentage(1, 100)), None);
+    assert_eq!(
+        SkipBudget::try_new(false, 100.0),
+        Ok(SkipBudget::AtMost(100.0))
+    );
+    for limit in [-0.1, 100.1, f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
+        assert_eq!(
+            SkipBudget::try_new(false, limit),
+            Err("expected a percentage from 0 to 100")
+        );
+    }
+}
+
+#[test]
+fn progress_rate_reports_only_measurable_throughput() {
+    assert_eq!(format_progress_rate(3, Duration::from_secs(2)), "1.5 pts/s");
+    assert_eq!(
+        format_progress_rate(3, Duration::ZERO),
+        "rate unavailable (zero elapsed time)"
+    );
+    if let Ok(inexact) = usize::try_from((1_u64 << 53) + 1) {
+        let rate = format_progress_rate(inexact, Duration::from_secs(1));
+        assert!(rate.starts_with("rate unavailable"), "{rate}");
+    }
+}
+
+#[test]
 fn test_skip_percentage_reports_ratio() {
     assert!((skip_percentage(0, 100) - 0.0).abs() < f64::EPSILON);
     assert!((skip_percentage(0, 0) - 0.0).abs() < f64::EPSILON);
@@ -2053,19 +2342,24 @@ fn regression_issue_228_3d_1000_flip_repair_convergence() {
         .build()
         .expect("construction must not fail (#228 regression)");
 
-    assert!(
-        dt.as_triangulation().validate().is_ok(),
-        "Topology validation (L1-L3) must pass (#228 regression, seed=0x{seed:X})"
+    // A valid submesh could omit precisely the sites that trigger the flip cycle.
+    assert_eq!(dt.number_of_vertices(), vertices.len(), "seed=0x{seed:X}");
+    assert_eq!(
+        dt.vertices().map(|(_, v)| v.uuid()).collect::<HashSet<_>>(),
+        vertices.iter().map(Vertex::uuid).collect::<HashSet<_>>(),
+        "the full #228 input must survive, seed=0x{seed:X}"
     );
+    dt.as_triangulation()
+        .validate()
+        .unwrap_or_else(|error| panic!("#228 topology failed at seed {seed:X}: {error:?}"));
     dt.as_triangulation()
         .validate_realization()
         .unwrap_or_else(|error| {
             panic!("#228 Level 4 realization failed at seed {seed:X}: {error:?}")
         });
-    assert!(
-        dt.verify_via_flip_predicates().is_ok(),
-        "Delaunay property must hold (#228 regression, seed=0x{seed:X})"
-    );
+    dt.verify_via_flip_predicates().unwrap_or_else(|error| {
+        panic!("#228 flip verification failed at seed {seed:X}: {error:?}")
+    });
 }
 
 /// Regression test for issue #230: 4D 100-point orientation failure path.
@@ -2076,7 +2370,8 @@ fn regression_issue_228_3d_1000_flip_repair_convergence() {
 /// Current expected behavior:
 /// - Batch construction succeeds
 /// - Some vertices may be skipped due to degeneracy handling/retries
-/// - Resulting triangulation passes topology validation (L1-L3)
+/// - Stored sites and skip diagnostics account for the full input
+/// - The published triangulation passes cumulative validation through Level 5
 ///
 /// Gated behind `slow-tests` because 4D construction can take more than the
 /// default-suite budget.
@@ -2107,15 +2402,34 @@ fn regression_issue_230_4d_100_orientation() {
         stats.skipped_degeneracy
     );
 
-    assert!(
-        dt.as_triangulation().validate().is_ok(),
-        "Topology validation (L1-L3) must pass (#230 regression, seed=0x{seed:X})"
-    );
-    dt.as_triangulation()
-        .validate_realization()
-        .unwrap_or_else(|error| {
-            panic!("#230 Level 4 realization failed at seed {seed:X}: {error:?}")
-        });
+    // Degeneracy skips are allowed here. A lost site or an unrelated
+    // replacement cannot be explained by a valid topology alone.
+    let requested = vertices.iter().map(Vertex::uuid).collect::<HashSet<_>>();
+    let retained = dt.vertices().map(|(_, v)| v.uuid()).collect::<HashSet<_>>();
+    assert_eq!(requested.len(), 100, "seed=0x{seed:X}");
+    assert_eq!(retained.len(), dt.number_of_vertices(), "seed=0x{seed:X}");
+    assert!(retained.is_subset(&requested), "seed=0x{seed:X}");
+    assert_eq!(stats.inserted, retained.len(), "seed=0x{seed:X}");
+    let missing = requested
+        .difference(&retained)
+        .copied()
+        .collect::<HashSet<_>>();
+    assert_eq!(stats.skipped_duplicate, 0, "seed=0x{seed:X}");
+    assert_eq!(stats.skipped_degeneracy, missing.len(), "seed=0x{seed:X}");
+    let mut sampled = HashSet::new();
+    for sample in &stats.skip_samples {
+        assert!(
+            missing.contains(&sample.uuid),
+            "seed=0x{seed:X}, {sample:?}"
+        );
+        assert!(
+            sampled.insert(sample.uuid),
+            "duplicate sample at seed {seed:X}"
+        );
+    }
+    assert_eq!(sampled.len(), missing.len().min(8), "seed=0x{seed:X}");
+    dt.validate()
+        .unwrap_or_else(|error| panic!("#230 Levels 1-5 failed at seed {seed:X}: {error:?}"));
 }
 
 macro_rules! gen_debug_large_scale_tests {

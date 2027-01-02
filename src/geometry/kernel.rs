@@ -31,31 +31,38 @@
 
 #![forbid(unsafe_code)]
 
-use core::marker::PhantomData;
+use core::{fmt, marker::PhantomData};
 
 use crate::core::simplex::SimplexValidationError;
 use crate::geometry::matrix::DeterminantSign;
 use crate::geometry::point::Point;
 use crate::geometry::predicates::{
-    InSphere, Orientation, insphere_lifted, positive_insphere, relative_insphere_determinant_sign,
-    relative_insphere_effective_sign, relative_insphere_signs, simplex_orientation,
+    InSphere, Orientation, insphere_lifted, positive_insphere, relative_insphere_classification,
+    relative_insphere_determinant_sign, relative_insphere_signs, simplex_orientation,
 };
-use crate::geometry::robust_predicates::{
-    robust_insphere, robust_insphere_positive_oriented, robust_orientation,
-};
+use crate::geometry::robust_predicates::{robust_insphere, robust_insphere_positive_oriented};
 use crate::geometry::sos::{sos_insphere_sign, sos_orientation_sign};
 use crate::geometry::traits::coordinate::{
     CoordinateConversionError, CoordinateConversionValue, DegenerateSimplexReason,
 };
 
-/// Converts an insphere classification into the [`Kernel::in_sphere`] integer convention.
+/// Classify the result of a user-provided kernel before geometric use.
 #[inline]
-const fn insphere_to_i32(result: InSphere) -> i32 {
-    match result {
-        InSphere::OUTSIDE => -1,
-        InSphere::BOUNDARY => 0,
-        InSphere::INSIDE => 1,
-    }
+pub(crate) fn kernel_orientation<const D: usize>(
+    kernel: &impl Kernel<D>,
+    points: &[Point<D>],
+) -> Result<Orientation, CoordinateConversionError> {
+    Orientation::try_from_sign(kernel.orientation(points)?)
+}
+
+/// Classify the result of a user-provided kernel before geometric use.
+#[inline]
+pub(crate) fn kernel_insphere<const D: usize>(
+    kernel: &impl Kernel<D>,
+    simplex: &[Point<D>],
+    query: &Point<D>,
+) -> Result<InSphere, CoordinateConversionError> {
+    InSphere::try_from_sign(kernel.in_sphere(simplex, query)?)
 }
 
 /// Geometric kernel trait defining predicates for triangulation algorithms.
@@ -67,8 +74,9 @@ const fn insphere_to_i32(result: InSphere) -> i32 {
 /// # Examples
 ///
 /// ```
-/// use delaunay::prelude::geometry::{Coordinate, CoordinateConversionError, FastKernel, Kernel};
-/// use delaunay::prelude::geometry::Point;
+/// use delaunay::prelude::geometry::{
+///     Coordinate, CoordinateConversionError, FastKernel, Kernel, Point,
+/// };
 ///
 /// # fn main() -> Result<(), CoordinateConversionError> {
 /// let kernel = FastKernel::<f64>::new();
@@ -245,8 +253,10 @@ pub trait Kernel<const D: usize>: Clone {
     /// # Examples
     ///
     /// ```
-    /// use delaunay::prelude::geometry::{Coordinate, CoordinateConversionError, FastKernel};
-    /// use delaunay::prelude::geometry::{Kernel, Orientation, Point, simplex_orientation};
+    /// use delaunay::prelude::geometry::{
+    ///     Coordinate, CoordinateConversionError, FastKernel, Kernel, Orientation, Point,
+    ///     simplex_orientation,
+    /// };
     ///
     /// # fn main() -> Result<(), CoordinateConversionError> {
     /// let kernel = FastKernel::<f64>::new();
@@ -270,7 +280,7 @@ pub trait Kernel<const D: usize>: Clone {
         simplex_points: &[Point<D>],
         test_point: &Point<D>,
     ) -> Result<i32, CoordinateConversionError> {
-        self.in_sphere(simplex_points, test_point)
+        kernel_insphere(self, simplex_points, test_point).map(InSphere::sign)
     }
 }
 
@@ -306,7 +316,7 @@ pub enum PeriodicTiePolicy {
 /// - [`FastKernel`] — filtered-exact arithmetic with explicit
 ///   boundary/degenerate results
 ///
-/// # Usage
+/// # Examples
 ///
 /// This marker inherits [`Kernel`] so exactness and kernel usability remain one
 /// contract. Functions that require predicate correctness for safety — such as
@@ -352,6 +362,36 @@ macro_rules! impl_exact_predicates_for_supported_dims {
 
 impl_exact_predicates_for_supported_dims!(0, 1, 2, 3, 4, 5, 6);
 
+// These policies store only a marker. Deriving these traits would also
+// require the corresponding trait on the coordinate type.
+macro_rules! impl_kernel_marker_traits {
+    ($kernel:ident) => {
+        impl<T> Clone for $kernel<T> {
+            fn clone(&self) -> Self {
+                Self::new()
+            }
+        }
+
+        impl<T> Default for $kernel<T> {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl<T> fmt::Debug for $kernel<T> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct(stringify!($kernel))
+                    .field("_phantom", &self._phantom)
+                    .finish()
+            }
+        }
+    };
+}
+
+impl_kernel_marker_traits!(FastKernel);
+impl_kernel_marker_traits!(RobustKernel);
+impl_kernel_marker_traits!(AdaptiveKernel);
+
 /// Lean filtered-exact kernel.
 ///
 /// `FastKernel` uses provable f64 filters and falls back to exact
@@ -372,8 +412,9 @@ impl_exact_predicates_for_supported_dims!(0, 1, 2, 3, 4, 5, 6);
 /// # Examples
 ///
 /// ```
-/// use delaunay::prelude::geometry::{Coordinate, CoordinateConversionError, FastKernel, Kernel};
-/// use delaunay::prelude::geometry::Point;
+/// use delaunay::prelude::geometry::{
+///     Coordinate, CoordinateConversionError, FastKernel, Kernel, Point,
+/// };
 ///
 /// # fn main() -> Result<(), CoordinateConversionError> {
 /// // Create a fast kernel for f64 coordinates
@@ -397,7 +438,6 @@ impl_exact_predicates_for_supported_dims!(0, 1, 2, 3, 4, 5, 6);
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Clone, Default, Debug)]
 pub struct FastKernel<T> {
     _phantom: PhantomData<T>,
 }
@@ -425,12 +465,7 @@ impl<const D: usize> Kernel<D> for FastKernel<f64> {
     const PERIODIC_TIE_POLICY: PeriodicTiePolicy = PeriodicTiePolicy::RejectFlat;
 
     fn orientation(&self, points: &[Point<D>]) -> Result<i32, CoordinateConversionError> {
-        let result = simplex_orientation(points)?;
-        Ok(match result {
-            Orientation::NEGATIVE => -1,
-            Orientation::DEGENERATE => 0,
-            Orientation::POSITIVE => 1,
-        })
+        simplex_orientation(points).map(Orientation::sign)
     }
 
     fn in_sphere(
@@ -459,15 +494,24 @@ impl<const D: usize> Kernel<D> for FastKernel<f64> {
                         reason: DegenerateSimplexReason::ZeroOrientation,
                     }
                 }
-                _ => CoordinateConversionError::ConversionFailed {
-                    coordinate_index: 0,
-                    coordinate_value: CoordinateConversionValue::Other(e.to_string()),
-                    from_type: "insphere_lifted",
-                    to_type: "in_sphere",
-                },
+                SimplexValidationError::InvalidVertex { .. }
+                | SimplexValidationError::InvalidUuid { .. }
+                | SimplexValidationError::DuplicateVertices
+                | SimplexValidationError::InvalidNeighborsLength { .. }
+                | SimplexValidationError::UnassignedNeighborSlot { .. }
+                | SimplexValidationError::PeriodicOffsetLengthMismatch { .. }
+                | SimplexValidationError::OwnerMismatch { .. }
+                | SimplexValidationError::VertexKeyNotFound { .. } => {
+                    CoordinateConversionError::ConversionFailed {
+                        coordinate_index: 0,
+                        coordinate_value: CoordinateConversionValue::Other(e.to_string()),
+                        from_type: "insphere_lifted",
+                        to_type: "in_sphere",
+                    }
+                }
             }
         })?;
-        Ok(insphere_to_i32(result))
+        Ok(result.sign())
     }
 
     fn in_sphere_positive_oriented(
@@ -476,7 +520,7 @@ impl<const D: usize> Kernel<D> for FastKernel<f64> {
         test_point: &Point<D>,
     ) -> Result<i32, CoordinateConversionError> {
         let result = positive_insphere(simplex_points, test_point)?;
-        Ok(insphere_to_i32(result))
+        Ok(result.sign())
     }
 }
 
@@ -500,8 +544,9 @@ impl<const D: usize> Kernel<D> for FastKernel<f64> {
 /// # Examples
 ///
 /// ```
-/// use delaunay::prelude::geometry::{Coordinate, CoordinateConversionError, Kernel, RobustKernel};
-/// use delaunay::prelude::geometry::Point;
+/// use delaunay::prelude::geometry::{
+///     Coordinate, CoordinateConversionError, Kernel, Point, RobustKernel,
+/// };
 ///
 /// # fn main() -> Result<(), CoordinateConversionError> {
 /// let kernel = RobustKernel::<f64>::new();
@@ -522,7 +567,6 @@ impl<const D: usize> Kernel<D> for FastKernel<f64> {
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Clone, Default, Debug)]
 pub struct RobustKernel<T> {
     _phantom: PhantomData<T>,
 }
@@ -549,12 +593,7 @@ impl<const D: usize> Kernel<D> for RobustKernel<f64> {
     type Scalar = f64;
 
     fn orientation(&self, points: &[Point<D>]) -> Result<i32, CoordinateConversionError> {
-        let result = robust_orientation(points)?;
-        Ok(match result {
-            Orientation::NEGATIVE => -1,
-            Orientation::DEGENERATE => 0,
-            Orientation::POSITIVE => 1,
-        })
+        simplex_orientation(points).map(Orientation::sign)
     }
 
     fn in_sphere(
@@ -563,7 +602,7 @@ impl<const D: usize> Kernel<D> for RobustKernel<f64> {
         test_point: &Point<D>,
     ) -> Result<i32, CoordinateConversionError> {
         let result = robust_insphere(simplex_points, test_point)?;
-        Ok(insphere_to_i32(result))
+        Ok(result.sign())
     }
 
     fn in_sphere_positive_oriented(
@@ -572,7 +611,7 @@ impl<const D: usize> Kernel<D> for RobustKernel<f64> {
         test_point: &Point<D>,
     ) -> Result<i32, CoordinateConversionError> {
         let result = robust_insphere_positive_oriented(simplex_points, test_point)?;
-        Ok(insphere_to_i32(result))
+        Ok(result.sign())
     }
 }
 
@@ -633,7 +672,6 @@ impl<const D: usize> Kernel<D> for RobustKernel<f64> {
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Clone, Default, Debug)]
 pub struct AdaptiveKernel<T> {
     _phantom: PhantomData<T>,
 }
@@ -670,13 +708,11 @@ impl<const D: usize> Kernel<D> for AdaptiveKernel<f64> {
         }
 
         // Layers 1+2: fast filter followed by exact integer determinant evaluation.
-        // Delegates to robust_orientation to avoid duplicating the homogeneous
+        // Delegates to simplex_orientation to avoid duplicating the homogeneous
         // matrix construction and exact determinant pipeline.
-        let exact = robust_orientation(points)?;
-        match exact {
-            Orientation::POSITIVE => return Ok(1),
-            Orientation::NEGATIVE => return Ok(-1),
-            Orientation::DEGENERATE => {}
+        let exact = simplex_orientation(points)?;
+        if exact != Orientation::DEGENERATE {
+            return Ok(exact.sign());
         }
 
         // Layer 3: SoS tie-breaking for truly degenerate orientation.
@@ -702,7 +738,7 @@ impl<const D: usize> Kernel<D> for AdaptiveKernel<f64> {
 
         // Fast path: both non-degenerate.
         if rel_orient_sign != DeterminantSign::Zero && insphere_det_sign != DeterminantSign::Zero {
-            return Ok(relative_insphere_effective_sign(signs));
+            return Ok(relative_insphere_classification(signs).sign());
         }
 
         // Resolve orientation factor.
@@ -760,6 +796,8 @@ impl<const D: usize> Kernel<D> for AdaptiveKernel<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::test_support::InvalidSignKernel;
+    use crate::geometry::point::test_support::degenerate_simplex;
 
     // =========================================================================
     // GENERIC HELPER FUNCTIONS
@@ -774,23 +812,6 @@ mod tests {
             coords[i] = 1.0;
             points.push(Point::try_new(coords).expect("finite point coordinates"));
         }
-        points
-    }
-
-    /// Degenerate D-simplex: all points have last coordinate = 0.
-    fn degenerate_simplex<const D: usize>() -> Vec<Point<D>> {
-        let mut points = Vec::with_capacity(D + 1);
-        points.push(Point::try_new([0.0; D]).expect("finite point coordinates"));
-        for i in 0..D.saturating_sub(1) {
-            let mut coords = [0.0; D];
-            coords[i] = 1.0;
-            points.push(Point::try_new(coords).expect("finite point coordinates"));
-        }
-        let mut bary = [0.0; D];
-        for c in bary.iter_mut().take(D.saturating_sub(1)) {
-            *c = 0.5;
-        }
-        points.push(Point::try_new(bary).expect("finite point coordinates"));
         points
     }
 
@@ -1004,6 +1025,17 @@ mod tests {
                 dimension: 3,
                 reason: DegenerateSimplexReason::ZeroOrientation,
             })
+        );
+    }
+
+    /// Reject an invalid custom kernel sign even when the caller guarantees positive orientation.
+    #[test]
+    fn default_positive_oriented_rejects_invalid_kernel_sign() {
+        let triangle = [[0., 0.], [1., 0.], [0., 1.]].map(|p| Point::try_new(p).unwrap());
+        let query = Point::try_new([0.25, 0.25]).unwrap();
+        assert_eq!(
+            InvalidSignKernel(2).in_sphere_positive_oriented(&triangle, &query),
+            Err(CoordinateConversionError::InvalidInsphereSign { sign: 2 })
         );
     }
 
@@ -1291,14 +1323,19 @@ mod tests {
             Point::try_new([0.0, 0.0]).expect("finite point coordinates"),
             Point::try_new([1.0, 0.0]).expect("finite point coordinates"),
         ];
-        assert!(kernel.orientation(&points).is_err());
+        let wrong_count = CoordinateConversionError::InvalidSimplexPointCount {
+            actual: 2,
+            expected: 3,
+            dimension: 2,
+        };
+        assert_eq!(kernel.orientation(&points), Err(wrong_count.clone()));
 
         let simplex = [
             Point::try_new([0.0, 0.0]).expect("finite point coordinates"),
             Point::try_new([1.0, 0.0]).expect("finite point coordinates"),
         ];
         let test = Point::try_new([0.5, 0.5]).expect("finite point coordinates");
-        assert!(kernel.in_sphere(&simplex, &test).is_err());
+        assert_eq!(kernel.in_sphere(&simplex, &test), Err(wrong_count));
     }
 
     // =========================================================================

@@ -4,10 +4,14 @@
 #![forbid(unsafe_code)]
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
+use delaunay::prelude::generators::generate_random_points_in_range_seeded;
 use delaunay::prelude::ordering::{
-    HilbertBitDepth, HilbertError, try_hilbert_index, try_hilbert_quantize,
-    try_hilbert_sort_by_stable, try_hilbert_sort_by_unstable, try_hilbert_sorted_indices,
+    CoordinateRange, HilbertBitDepth, HilbertError, hilbert_quantize_batch_in_range,
+    try_hilbert_index, try_hilbert_quantize, try_hilbert_sort_by_stable,
+    try_hilbert_sort_by_unstable, try_hilbert_sorted_indices,
 };
+use std::array::from_fn;
+use std::assert_matches;
 use std::hint::black_box;
 
 #[path = "common/bench_utils.rs"]
@@ -20,7 +24,7 @@ fn ordering<const D: usize>(c: &mut Criterion) {
     let bounds = (0.0, 1.0);
     let points: Vec<[f64; D]> = (0..64_u32)
         .map(|i| {
-            std::array::from_fn(|axis| {
+            from_fn(|axis| {
                 let axis = u32::try_from(axis).or_abort();
                 f64::from((i * (19 + 2 * axis) + 7 * axis) % 64) / 64.0
             })
@@ -29,7 +33,7 @@ fn ordering<const D: usize>(c: &mut Criterion) {
     let mut expected: Vec<usize> = (0..points.len()).collect();
     let key = |i: &usize| try_hilbert_index(&points[*i], bounds, bits).or_abort();
     expected.sort_by_key(key);
-    assert!(expected.windows(2).all(|w| key(&w[0]) < key(&w[1])));
+    assert!(expected.is_sorted_by(|left, right| key(left) < key(right)));
     assert_eq!(
         try_hilbert_sorted_indices(&points, bounds, bits).or_abort(),
         expected
@@ -71,7 +75,7 @@ fn ordering<const D: usize>(c: &mut Criterion) {
         });
     }
     let reject = || {
-        std::assert_matches!(
+        assert_matches!(
             try_hilbert_quantize(black_box(&sample), black_box((0., f64::INFINITY)), bits),
             Err(HilbertError::NonFiniteBounds {
                 lower_bound_finite: true,
@@ -81,6 +85,24 @@ fn ordering<const D: usize>(c: &mut Criterion) {
     };
     reject();
     group.bench_function("nonfinite", |b| b.iter(reject));
+    // Larger batches exercise key storage and stable ties across coincident points.
+    let range = CoordinateRange::try_from(bounds).or_abort();
+    let points = generate_random_points_in_range_seeded::<D>(2048, range, 42).or_abort();
+    let cloud: Vec<_> = points
+        .iter()
+        .cycle()
+        .take(4096)
+        .map(|p| *p.coords())
+        .collect();
+    let batch =
+        || hilbert_quantize_batch_in_range(black_box(&cloud), range, bits, |p| *p).or_abort();
+    let keys = batch().indices();
+    let mut order: Vec<_> = (0..cloud.len()).collect();
+    order.sort_by_key(|&i| keys[i]);
+    let indices = || try_hilbert_sorted_indices(black_box(&cloud), bounds, bits).or_abort();
+    assert_eq!(indices(), order);
+    group.bench_function("batch_4096", |b| b.iter(batch));
+    group.bench_function("indices_4096", |b| b.iter(indices));
     group.finish();
 }
 

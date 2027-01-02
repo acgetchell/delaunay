@@ -10,11 +10,12 @@ use crate::core::algorithms::insertion::{CavityFillingError, InsertionError};
 use crate::core::collections::{PeriodicOffsetBuffer, SimplexKeyBuffer, SimplexVertexKeyBuffer};
 use crate::core::simplex::Simplex;
 use crate::core::tds::{SimplexKey, Tds, VertexKey};
-use crate::core::traits::data_type::DataType;
 use crate::delaunay_property_validation::{DelaunayValidationError, PeriodicCoordinates};
 use crate::geometry::kernel::PeriodicTiePolicy;
 use crate::geometry::matrix::{BigRational, RationalVector};
-use crate::geometry::predicates::{Orientation, exact_lift_insphere, exact_lift_orientation};
+use crate::geometry::predicates::{
+    InSphere, Orientation, exact_lift_insphere, exact_lift_orientation,
+};
 use crate::geometry::traits::coordinate::CoordinateConversionError;
 use crate::geometry::util::circumsphere::exact_circumsphere_from_coordinates;
 use crate::topology::traits::global_topology_model::GlobalTopologyModelAdapter;
@@ -238,9 +239,10 @@ impl<const D: usize> Cell<D> {
         points: &mut [[BigRational; D]],
         site: Image<D>,
     ) -> Result<bool, CoordinateConversionError> {
-        let sign = exact_lift_insphere(points, PeriodicTiePolicy::RejectFlat)?;
-        if sign != 0 {
-            return Ok(sign > 0);
+        match exact_lift_insphere(points, PeriodicTiePolicy::RejectFlat)? {
+            InSphere::INSIDE => return Ok(true),
+            InSphere::OUTSIDE => return Ok(false),
+            InSphere::BOUNDARY => {}
         }
         let mut later: Vec<_> = self
             .corners
@@ -261,7 +263,7 @@ impl<const D: usize> Cell<D> {
         Ok(false)
     }
 
-    fn into_simplex<V: DataType>(self) -> Result<Simplex<V, D>, InsertionError> {
+    fn into_simplex<V>(self) -> Result<Simplex<V, D>, InsertionError> {
         // Translate the entire chart as little as possible. If the interval
         // of feasible shifts is empty, checked conversion below rejects it.
         let shift: [i32; D] = from_fn(|axis| {
@@ -291,7 +293,7 @@ impl<const D: usize> Cell<D> {
     }
 }
 
-pub(super) fn insertion_cavity<U, V: DataType, const D: usize>(
+pub(super) fn insertion_cavity<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     model: &GlobalTopologyModelAdapter<D>,
     vertex: VertexKey,

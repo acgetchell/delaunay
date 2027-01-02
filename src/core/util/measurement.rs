@@ -30,7 +30,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 /// # Examples
 ///
 /// ```rust
-/// use delaunay::prelude::tds::measure_with_result;
+/// use delaunay::prelude::diagnostics::measure_with_result;
 ///
 /// let (result, alloc_info) = measure_with_result(|| {
 ///     vec![1, 2, 3, 4, 5]

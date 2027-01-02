@@ -288,7 +288,7 @@ mod tests {
         // Test values that would lose precision (only on 64-bit platforms where usize can exceed 2^53)
         const MAX_PRECISE_USIZE_IN_F64: u64 = 1_u64 << 53;
 
-        if std::mem::size_of::<usize>() >= 8 {
+        if size_of::<usize>() >= 8 {
             // On 64-bit platforms, test values that would lose precision
             let precision_loss_values = [
                 usize::try_from(MAX_PRECISE_USIZE_IN_F64 + 1).unwrap_or(usize::MAX), // Just over 2^53
@@ -326,7 +326,7 @@ mod tests {
         // Test that error messages are properly formatted
         const MAX_PRECISE_USIZE_IN_F64: u64 = 1_u64 << 53;
 
-        if std::mem::size_of::<usize>() >= 8 {
+        if size_of::<usize>() >= 8 {
             let large_value = usize::try_from(MAX_PRECISE_USIZE_IN_F64 + 1).unwrap_or(usize::MAX);
             if u64::try_from(large_value).unwrap_or(u64::MAX)
                 <= u64::try_from(usize::MAX).unwrap_or(u64::MAX)
@@ -364,7 +364,7 @@ mod tests {
         // Test that the function behaves correctly on different platforms
         tracing::debug!(
             "Testing on platform with usize size: {} bytes",
-            std::mem::size_of::<usize>()
+            size_of::<usize>()
         );
         tracing::debug!("usize::MAX = {}", usize::MAX);
         tracing::debug!("2^53 = {}", 1_u64 << 53);
@@ -395,7 +395,7 @@ mod tests {
         assert!(result.is_ok());
 
         // Test beyond precision limit (if usize is large enough)
-        if std::mem::size_of::<usize>() >= 8 {
+        if size_of::<usize>() >= 8 {
             // Only test on 64-bit platforms
             let large_value = usize::try_from(MAX_PRECISE + 1).unwrap_or(usize::MAX);
             let result: Result<f64, _> = safe_usize_to_scalar(large_value);

@@ -19,7 +19,7 @@ use crate::core::simplex::{
 };
 use crate::core::vertex::Vertex;
 use crate::refinement::RefinementError;
-use std::collections::VecDeque;
+use std::mem;
 
 /// Topology validation mode for checked TDS simplex insertion.
 #[derive(Clone, Copy)]
@@ -247,11 +247,10 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         for (simplex_key, simplex) in self.simplices.iter() {
             let vertex_count = simplex.number_of_vertices();
             if vertex_count > MAX_PRACTICAL_DIMENSION_SIZE {
-                return Err(TdsError::InconsistentDataStructure {
-                    message: format!(
-                        "simplex {} vertex count ({vertex_count}) exceeds storage limit MAX_PRACTICAL_DIMENSION_SIZE ({MAX_PRACTICAL_DIMENSION_SIZE}) (would overflow neighbors buffer)",
-                        simplex.uuid(),
-                    ),
+                return Err(TdsError::DimensionMismatch {
+                    expected: MAX_PRACTICAL_DIMENSION_SIZE,
+                    actual: vertex_count,
+                    context: format!("neighbor buffer capacity for simplex {}", simplex.uuid()),
                 });
             }
             let mut neighbors = SmallBuffer::with_capacity(vertex_count);
@@ -408,7 +407,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// Hull-extension callers use this only after proving that candidate simplices
     /// are built from visible boundary facets around a fresh apex and before
     /// immediately wiring local neighbors and validating the affected topology.
-    pub(crate) fn insert_simplex_with_mapping_prechecked_topology(
+    pub(crate) fn insert_simplex_with_prechecked_topology(
         &mut self,
         simplex: Simplex<V, D>,
     ) -> Result<SimplexKey, TdsConstructionError> {
@@ -442,7 +441,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         match topology_check {
             SimplexInsertionTopologyCheck::Checked => {
                 self.validate_simplex_vertices_exist(&simplex)?;
-                self.validate_simplex_topology_safe_for_insertion(&simplex)?;
+                self.validate_topology_on_insert(&simplex)?;
             }
             SimplexInsertionTopologyCheck::Prechecked => {}
         }
@@ -464,7 +463,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     }
 
     /// Verifies that inserting `simplex` would not violate local topology invariants.
-    fn validate_simplex_topology_safe_for_insertion(
+    fn validate_topology_on_insert(
         &self,
         simplex: &Simplex<V, D>,
     ) -> Result<(), TdsConstructionError> {
@@ -620,7 +619,8 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// use delaunay::prelude::geometry::CoordinateConversionError;
     /// use delaunay::prelude::tds::TdsMutationError;
     /// use delaunay::prelude::triangulation::{
-    ///     FastKernel, Triangulation, TriangulationConstructionError,
+    ///     FastKernel, Triangulation, TriangulationConstructionError, vertex,
+    ///     build_initial_simplex,
     /// };
     ///
     /// # #[derive(Debug, thiserror::Error)]
@@ -634,12 +634,12 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0; data = 10i32]?,
-    ///     delaunay::vertex![1.0, 0.0; data = 20]?,
-    ///     delaunay::vertex![0.0, 1.0; data = 30]?,
+    ///     vertex![0.0, 0.0; data = 10i32]?,
+    ///     vertex![1.0, 0.0; data = 20]?,
+    ///     vertex![0.0, 1.0; data = 30]?,
     /// ];
     /// let mut tds =
-    ///     delaunay::prelude::triangulation::build_initial_simplex::<i32, (), 2>(&vertices)?;
+    ///     build_initial_simplex::<i32, (), 2>(&vertices)?;
     /// let Some(key) = tds.vertex_keys().next() else {
     ///     return Ok(());
     /// };
@@ -673,9 +673,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
                 context: "set_vertex_data".to_string(),
             })
         })?;
-        let previous = vertex.data.take();
-        vertex.data = data;
-        Ok(previous)
+        Ok(mem::replace(&mut vertex.data, data))
     }
 
     /// Sets the auxiliary data on a simplex, returning the previous value.
@@ -704,7 +702,8 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// use delaunay::prelude::geometry::CoordinateConversionError;
     /// use delaunay::prelude::tds::TdsMutationError;
     /// use delaunay::prelude::triangulation::{
-    ///     FastKernel, Triangulation, TriangulationConstructionError,
+    ///     FastKernel, Triangulation, TriangulationConstructionError, vertex,
+    ///     build_initial_simplex,
     /// };
     ///
     /// # #[derive(Debug, thiserror::Error)]
@@ -718,12 +717,12 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let mut tds =
-    ///     delaunay::prelude::triangulation::build_initial_simplex::<(), i32, 2>(&vertices)?;
+    ///     build_initial_simplex::<(), i32, 2>(&vertices)?;
     /// let Some(key) = tds.simplex_keys().next() else {
     ///     return Ok(());
     /// };
@@ -757,9 +756,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
                 context: "set_simplex_data".to_string(),
             })
         })?;
-        let previous = simplex.data.take();
-        simplex.data = data;
-        Ok(previous)
+        Ok(mem::replace(&mut simplex.data, data))
     }
 
     /// Fills every live simplex with data computed from the current simplex view.
@@ -771,9 +768,19 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     where
         F: FnMut(SimplexKey, &Simplex<V, D>) -> V,
     {
-        for (simplex_key, simplex) in self.simplices.iter_mut() {
-            let data = data_for(simplex_key, simplex);
-            simplex.data = Some(data);
+        // Keep each replacement paired with its actual slot. Neither calling
+        // nor dropping the callback may expose a partially written batch.
+        let mut replacements = Vec::with_capacity(self.simplices.len());
+        for (key, simplex) in self.simplices.iter_mut() {
+            let data = data_for(key, simplex);
+            replacements.push((&mut simplex.data, Some(data)));
+        }
+        drop(data_for);
+
+        // The same buffer holds displaced payloads until every swap is done.
+        // A user destructor can unwind only after the full batch is visible.
+        for (slot, next) in &mut replacements {
+            mem::swap(*slot, next);
         }
     }
 
@@ -821,7 +828,8 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// use delaunay::prelude::geometry::CoordinateConversionError;
     /// use delaunay::prelude::tds::TdsMutationError;
     /// use delaunay::prelude::triangulation::{
-    ///     FastKernel, Triangulation, TriangulationConstructionError,
+    ///     FastKernel, Triangulation, TriangulationConstructionError, vertex,
+    ///     build_initial_simplex,
     /// };
     ///
     /// # #[derive(Debug, thiserror::Error)]
@@ -835,12 +843,12 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let mut tds =
-    ///     delaunay::prelude::triangulation::build_initial_simplex::<(), (), 2>(&vertices)?;
+    ///     build_initial_simplex::<(), (), 2>(&vertices)?;
     /// let Some(simplex_key) = tds.simplex_keys().next() else {
     ///     return Ok(());
     /// };
@@ -880,7 +888,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
                     .iter()
                     .flat_map(|(_, vertices)| vertices.iter().copied()),
             );
-            self.remove_simplices_from_vertex_incidence_transactionally(&simplex_removals)?
+            self.remove_incidence_transactionally(&simplex_removals)?
         };
 
         let incident_updates = match self.plan_incident_simplex_repairs(
@@ -901,7 +909,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         // 4) Remove the simplices and update UUID mappings.
         let mut deferred_drops = Vec::new();
         let removed_count =
-            self.remove_simplices_and_update_uuid_mappings(&simplex_removals, &mut deferred_drops);
+            self.remove_simplices_and_mappings(&simplex_removals, &mut deferred_drops);
         if removed_count == 0 {
             return Ok(0);
         }
@@ -925,7 +933,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// storage untouched. This helper performs the incidence phase before
     /// simplex storage deletion and returns exact rollback records so later
     /// repair-planning failures can restore every touched vertex buffer.
-    fn remove_simplices_from_vertex_incidence_transactionally(
+    fn remove_incidence_transactionally(
         &mut self,
         simplex_removals: &[SimplexRemovalRecord],
     ) -> Result<SimplexIncidenceRemovalRecords, TdsMutationError> {
@@ -1087,7 +1095,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// This phase is intentionally infallible with respect to incidence: all
     /// fallible relation updates happened before any simplex or UUID mapping is
     /// removed, so failed batches can leave storage and generation untouched.
-    fn remove_simplices_and_update_uuid_mappings(
+    fn remove_simplices_and_mappings(
         &mut self,
         simplex_removals: &[SimplexRemovalRecord],
         deferred_drops: &mut Vec<Simplex<V, D>>,
@@ -1454,15 +1462,10 @@ impl<U, V, const D: usize> Tds<U, V, D> {
                 simplex_key,
                 context: "set_neighbors_by_key".to_string(),
             })?;
-        let old_neighbors: Vec<Option<SimplexKey>> = simplex
-            .neighbor_keys()
-            .map_or_else(|| vec![None; D + 1], Iterator::collect);
-
         let mut reciprocal_updates = Vec::new();
         self.collect_stale_reciprocal_neighbor_updates(
             simplex_key,
             simplex,
-            &old_neighbors,
             neighbors,
             &mut reciprocal_updates,
         )?;
@@ -1479,11 +1482,13 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         &self,
         simplex_key: SimplexKey,
         simplex: &Simplex<V, D>,
-        old_neighbors: &[Option<SimplexKey>],
         new_neighbors: &[Option<SimplexKey>],
         reciprocal_updates: &mut Vec<(SimplexKey, usize, Option<SimplexKey>)>,
     ) -> Result<(), TdsError> {
-        for (facet_idx, old_neighbor_key) in old_neighbors.iter().copied().enumerate() {
+        let Some(old_neighbors) = simplex.neighbor_keys() else {
+            return Ok(());
+        };
+        for (facet_idx, old_neighbor_key) in old_neighbors.enumerate() {
             let Some(old_neighbor_key) = old_neighbor_key else {
                 continue;
             };
@@ -1716,7 +1721,8 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// use delaunay::prelude::geometry::CoordinateConversionError;
     /// use delaunay::prelude::tds::TdsMutationError;
     /// use delaunay::prelude::triangulation::{
-    ///     FastKernel, Triangulation, TriangulationConstructionError,
+    ///     FastKernel, Triangulation, TriangulationConstructionError, vertex,
+    ///     build_initial_simplex,
     /// };
     ///
     /// # #[derive(Debug, thiserror::Error)]
@@ -1730,12 +1736,12 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let mut tds =
-    ///     delaunay::prelude::triangulation::build_initial_simplex::<(), (), 2>(&vertices)?;
+    ///     build_initial_simplex::<(), (), 2>(&vertices)?;
     /// let Some(simplex_key) = tds.simplex_keys().next() else {
     ///     return Ok(());
     /// };
@@ -1804,7 +1810,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// removes any stale back-references that can still be resolved, and then
     /// installs the proven reciprocal links. All fallible checks happen before
     /// the first write so a rejected repair leaves the TDS unchanged.
-    pub(in crate::core) fn repair_neighbors_by_key_from_facet_incidence(
+    pub(in crate::core) fn repair_neighbors_from_incidence(
         &mut self,
         simplex_key: SimplexKey,
         neighbors: &[Option<SimplexKey>],
@@ -1820,12 +1826,8 @@ impl<U, V, const D: usize> Tds<U, V, D> {
                 context: "repairing neighbors from facet incidence".to_string(),
             })?;
         let simplex_uuid = simplex.uuid();
-        let old_neighbors: Vec<Option<SimplexKey>> = simplex
-            .neighbor_keys()
-            .map_or_else(|| vec![None; D + 1], Iterator::collect);
-
         let mut stale_back_references = Vec::new();
-        for old_neighbor_key in old_neighbors.into_iter().flatten() {
+        for old_neighbor_key in simplex.neighbor_keys().into_iter().flatten().flatten() {
             if old_neighbor_key == simplex_key || neighbors.contains(&Some(old_neighbor_key)) {
                 continue;
             }
@@ -1954,7 +1956,8 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// use delaunay::prelude::geometry::CoordinateConversionError;
     /// use delaunay::prelude::tds::TdsMutationError;
     /// use delaunay::prelude::triangulation::{
-    ///     FastKernel, Triangulation, TriangulationConstructionError,
+    ///     FastKernel, Triangulation, TriangulationConstructionError, vertex,
+    ///     build_initial_simplex,
     /// };
     ///
     /// # #[derive(Debug, thiserror::Error)]
@@ -1968,12 +1971,12 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let mut tds =
-    ///     delaunay::prelude::triangulation::build_initial_simplex::<(), (), 2>(&vertices)?;
+    ///     build_initial_simplex::<(), (), 2>(&vertices)?;
     /// tds.assign_incident_simplices()?;
     /// let all_assigned = tds.vertices().all(|(_, v)| v.incident_simplex().is_some());
     /// assert!(all_assigned);
@@ -2135,83 +2138,14 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     }
 
     pub(crate) fn normalize_coherent_orientation(&mut self) -> Result<(), TdsError> {
-        let mut flip_assignment: FastHashMap<SimplexKey, bool> =
-            fast_hash_map_with_capacity(self.simplices.len());
-
-        for root_simplex_key in self.simplices.keys() {
-            if flip_assignment.contains_key(&root_simplex_key) {
-                continue;
-            }
-
-            flip_assignment.insert(root_simplex_key, false);
-            let mut queue = VecDeque::new();
-            queue.push_back(root_simplex_key);
-
-            while let Some(simplex_key) = queue.pop_front() {
-                let this_flip_state = *flip_assignment.get(&simplex_key).ok_or_else(|| {
-                    TdsError::InconsistentDataStructure {
-                        message: format!(
-                            "Missing flip assignment for simplex {simplex_key:?} during orientation normalization",
-                        ),
-                    }
-                })?;
-
-                let simplex =
-                    self.simplices
-                        .get(simplex_key)
-                        .ok_or_else(|| TdsError::SimplexNotFound {
-                            simplex_key,
-                            context: "orientation normalization traversal".to_string(),
-                        })?;
-                let Some(neighbors) = simplex.neighbor_keys() else {
-                    continue;
-                };
-
-                for (facet_idx, neighbor_key_opt) in neighbors.enumerate() {
-                    let Some(neighbor_key) = neighbor_key_opt else {
-                        continue;
-                    };
-                    let neighbor_simplex =
-                        self.simplices
-                            .get(neighbor_key)
-                            .ok_or_else(|| TdsError::SimplexNotFound {
-                                simplex_key: neighbor_key,
-                                context: format!(
-                                    "neighbor of simplex {simplex_key:?} during orientation normalization"
-                                ),
-                            })?;
-                    let mirror_idx = Self::orientation_mirror_facet_index(
-                        simplex,
-                        facet_idx,
-                        neighbor_simplex,
-                        "orientation normalization",
-                    )?;
-
-                    let (currently_coherent, _, _) = Self::facet_permutation_parity(
-                        simplex,
-                        facet_idx,
-                        neighbor_simplex,
-                        mirror_idx,
-                    )?;
-
-                    // Flipping exactly one endpoint toggles the coherence state for this edge.
-                    let requires_relative_flip = !currently_coherent;
-                    let required_neighbor_flip_state = this_flip_state ^ requires_relative_flip;
-
-                    if let Some(existing_neighbor_flip_state) = flip_assignment.get(&neighbor_key) {
-                        if *existing_neighbor_flip_state != required_neighbor_flip_state {
-                            return Err(TdsError::ContradictoryOrientationConstraints {
-                                simplex1_uuid: simplex.uuid(),
-                                simplex2_uuid: neighbor_simplex.uuid(),
-                            });
-                        }
-                    } else {
-                        flip_assignment.insert(neighbor_key, required_neighbor_flip_state);
-                        queue.push_back(neighbor_key);
-                    }
-                }
-            }
-        }
+        let flip_assignment = self.orientation_assignments(
+            "orientation normalization",
+            |key| format!("neighbor of simplex {key:?} during orientation normalization"),
+            |first, second| TdsError::ContradictoryOrientationConstraints {
+                simplex1_uuid: first.simplex_uuid,
+                simplex2_uuid: second.simplex_uuid,
+            },
+        )?;
 
         let mut flipped_any = false;
         for (simplex_key, should_flip) in flip_assignment {
@@ -2233,94 +2167,6 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         }
         if flipped_any {
             self.bump_generation();
-        }
-
-        Ok(())
-    }
-
-    /// Validates coherent orientation for simplices touched by a local mutation.
-    ///
-    /// This checks every adjacency owned by `simplices`, including adjacencies to
-    /// simplices outside the supplied slice. It is intended for insertion and local
-    /// repair paths that already know the mutation frontier and want Level-2
-    /// orientation safety without a full-TDS traversal.
-    pub(crate) fn validate_coherent_orientation_for_simplices(
-        &self,
-        simplices: &[SimplexKey],
-    ) -> Result<(), TdsError> {
-        for &simplex_key in simplices {
-            let simplex =
-                self.simplices
-                    .get(simplex_key)
-                    .ok_or_else(|| TdsError::SimplexNotFound {
-                        simplex_key,
-                        context: "local orientation validation scope".to_string(),
-                    })?;
-            let Some(neighbors) = simplex.neighbor_keys() else {
-                continue;
-            };
-
-            for (facet_idx, neighbor_key_opt) in neighbors.enumerate() {
-                let Some(neighbor_key) = neighbor_key_opt else {
-                    continue;
-                };
-                let neighbor_simplex =
-                    self.simplices
-                        .get(neighbor_key)
-                        .ok_or_else(|| TdsError::SimplexNotFound {
-                            simplex_key: neighbor_key,
-                            context: format!(
-                                "neighbor of simplex {simplex_key:?} during local orientation validation",
-                            ),
-                        })?;
-
-                let mirror_idx = Self::orientation_mirror_facet_index(
-                    simplex,
-                    facet_idx,
-                    neighbor_simplex,
-                    "local orientation validation",
-                )?;
-                let observed_back_reference = neighbor_simplex.neighbor_key(mirror_idx).flatten();
-                if observed_back_reference != Some(simplex_key) {
-                    return Err(TdsError::InvalidNeighbors {
-                        reason: NeighborValidationError::BackReferenceMismatch {
-                            simplex_key,
-                            simplex_uuid: simplex.uuid(),
-                            facet_index: facet_idx,
-                            neighbor_key,
-                            neighbor_uuid: neighbor_simplex.uuid(),
-                            mirror_index: mirror_idx,
-                            observed: observed_back_reference,
-                            context: "local orientation validation".to_string(),
-                        },
-                    });
-                }
-                let simplex1_facet_vertices =
-                    Self::facet_vertices_in_simplex_order(simplex, facet_idx)?;
-                let simplex2_facet_vertices =
-                    Self::facet_vertices_in_simplex_order(neighbor_simplex, mirror_idx)?;
-                let (coherent, observed_odd_permutation, expected_odd_permutation) =
-                    Self::facet_permutation_parity(
-                        simplex,
-                        facet_idx,
-                        neighbor_simplex,
-                        mirror_idx,
-                    )?;
-                if !coherent {
-                    return Err(TdsError::OrientationViolation {
-                        simplex1_key: simplex_key,
-                        simplex1_uuid: simplex.uuid(),
-                        simplex2_key: neighbor_key,
-                        simplex2_uuid: neighbor_simplex.uuid(),
-                        simplex1_facet_index: facet_idx,
-                        simplex2_facet_index: mirror_idx,
-                        facet_vertices: simplex1_facet_vertices.into_iter().collect(),
-                        simplex2_facet_vertices: simplex2_facet_vertices.into_iter().collect(),
-                        observed_odd_permutation,
-                        expected_odd_permutation,
-                    });
-                }
-            }
         }
 
         Ok(())
@@ -2439,13 +2285,19 @@ impl<U, V, const D: usize> UnverifiedTds<U, V, D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::facet::facet_key_from_vertices;
 
-    use crate::core::tds::TdsBuilder;
+    use crate::core::facet::facet_key_from_vertices;
     use crate::core::tds::errors::PeriodicQuotientFacetKeyDerivationFailure;
     use crate::core::tds::rollback::test_support::NonClonePayload;
+    use crate::core::tds::{TdsBuilder, VertexIncidenceIndexError};
+    use crate::core::test_support::{
+        initial_simplex_tds_3d, tds_from_specs_with_data, tds_with_square_vertices,
+        tds_with_triangle_vertices, triangle_tds,
+    };
     use crate::vertex;
+
     use slotmap::KeyData;
+
     use std::assert_matches;
 
     #[test]
@@ -2558,30 +2410,6 @@ mod tests {
         }
     }
 
-    fn initial_simplex_vertices_3d() -> [Vertex<(), 3>; 4] {
-        [
-            vertex!([0.0, 0.0, 0.0]).unwrap(),
-            vertex!([1.0, 0.0, 0.0]).unwrap(),
-            vertex!([0.0, 1.0, 0.0]).unwrap(),
-            vertex!([0.0, 0.0, 1.0]).unwrap(),
-        ]
-    }
-
-    fn tds_from_specs<U: Copy, V, const D: usize>(
-        vertices: &[Vertex<U, D>],
-        simplices: &[Vec<usize>],
-    ) -> Tds<U, V, D> {
-        TdsBuilder::new(vertices, simplices)
-            .simplex_data_type::<V>()
-            .build()
-            .unwrap()
-    }
-
-    fn initial_simplex_tds_3d() -> Tds<(), (), 3> {
-        let vertices = initial_simplex_vertices_3d();
-        tds_from_specs(&vertices, &[vec![0, 1, 2, 3]])
-    }
-
     fn two_tetrahedra_tds_3d() -> Tds<(), (), 3> {
         let vertices = [
             vertex!([0.0, 0.0, 0.0]).unwrap(),
@@ -2590,25 +2418,12 @@ mod tests {
             vertex!([0.0, 0.0, 1.0]).unwrap(),
             vertex!([0.5, 0.5, 0.5]).unwrap(),
         ];
-        tds_from_specs(&vertices, &[vec![0, 1, 2, 3], vec![4, 1, 2, 3]])
+        tds_from_specs_with_data(&vertices, &[vec![0, 1, 2, 3], vec![4, 1, 2, 3]])
     }
 
     #[test]
     fn test_assign_neighbors_errors_on_missing_vertex_key() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let a = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let b = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let c = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-
-        let simplex_key = tds
-            .insert_simplex_with_mapping(Simplex::try_new_with_data(vec![a, b, c], None).unwrap())
-            .unwrap();
+        let (mut tds, _, simplex_key) = triangle_tds();
 
         // Corrupt the simplex by inserting a vertex key that doesn't exist in the TDS.
         let invalid_vkey = VertexKey::from(KeyData::from_ffi(u64::MAX));
@@ -2632,16 +2447,7 @@ mod tests {
     #[test]
     fn test_assign_neighbors_errors_on_non_manifold_facet_sharing() {
         // Three triangles sharing the same edge (v_a,v_b) is non-manifold in 2D.
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v_a = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v_b = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v_c = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [v_a, v_b, v_c]) = tds_with_triangle_vertices();
         let v_d = tds
             .insert_vertex_with_mapping(vertex!([0.0, -1.0]).unwrap())
             .unwrap();
@@ -2698,16 +2504,7 @@ mod tests {
 
     #[test]
     fn test_remove_simplices_by_keys_rolls_back_incidence_order_exactly_on_batch_failure() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let shared_vertex = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let kept_vertex_1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let kept_vertex_2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [shared_vertex, kept_vertex_1, kept_vertex_2]) = tds_with_triangle_vertices();
         let first_removed_vertex_1 = tds
             .insert_vertex_with_mapping(vertex!([2.0, 0.0]).unwrap())
             .unwrap();
@@ -2757,9 +2554,13 @@ mod tests {
         assert_eq!(before, vec![kept, first_removed, second_removed]);
 
         tds.clear_vertex_incidence_for_test(corrupted_vertex);
-        let result = tds.remove_simplices_by_keys(&[first_removed, second_removed]);
+        let error = tds
+            .remove_simplices_by_keys(&[first_removed, second_removed])
+            .unwrap_err();
 
-        assert!(result.is_err());
+        assert_matches!(error.as_tds_error(), TdsError::InvalidIncidenceIndex {
+            source: VertexIncidenceIndexError::MissingSimplex { vertex_key, simplex_key },
+        } if *vertex_key == corrupted_vertex && *simplex_key == second_removed);
         assert!(tds.contains_simplex(first_removed));
         assert!(tds.contains_simplex(second_removed));
         assert_eq!(tds.generation(), generation_before);
@@ -2774,19 +2575,7 @@ mod tests {
     #[test]
     fn test_remove_simplices_by_keys_clears_neighbor_pointers() {
         // Two triangles sharing an edge.
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let a = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let b = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let c = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-        let d = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [a, b, c, d]) = tds_with_square_vertices();
 
         let simplex1 = tds
             .insert_simplex_with_mapping(Simplex::try_new_with_data(vec![a, b, c], None).unwrap())
@@ -2822,19 +2611,7 @@ mod tests {
 
     #[test]
     fn test_remove_simplices_by_keys_errors_before_mutation_on_stale_incidence() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let a = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let b = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let c = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-        let d = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [a, b, c, d]) = tds_with_square_vertices();
 
         let stale = tds
             .insert_simplex_with_mapping(Simplex::try_new_with_data(vec![a, b, c], None).unwrap())
@@ -2866,20 +2643,7 @@ mod tests {
     fn test_remove_simplices_by_keys_repairs_incident_simplices_for_affected_vertices() {
         // Two triangles sharing an edge (B,C). Remove one and ensure incident_simplex pointers are
         // updated without requiring a full assign_incident_simplices() rebuild.
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-
-        let a = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let b = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let c = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-        let d = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [a, b, c, d]) = tds_with_square_vertices();
 
         let simplex1 = tds
             .insert_simplex_with_mapping(Simplex::try_new_with_data(vec![a, b, c], None).unwrap())
@@ -2995,20 +2759,7 @@ mod tests {
         // - simplex1 is removed
         // - neighbor back-references in simplex2 are cleared
         // - incident_simplex pointers remain valid for remaining vertices without a full rebuild
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-
-        let origin_key = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let east_key = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let north_key = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-        let diagonal_key = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [origin_key, east_key, north_key, diagonal_key]) = tds_with_square_vertices();
 
         let simplex1 = tds
             .insert_simplex_with_mapping(
@@ -3068,20 +2819,7 @@ mod tests {
 
     #[test]
     fn test_set_neighbors_by_key_rejects_non_neighbor_and_wrong_slot() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-
-        let v_a = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v_b = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v_c = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-        let v_d = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [v_a, v_b, v_c, v_d]) = tds_with_square_vertices();
         let v_e = tds
             .insert_vertex_with_mapping(vertex!([2.0, 2.0]).unwrap())
             .unwrap();
@@ -3551,40 +3289,22 @@ mod tests {
         };
         let simplex = tds.simplex(*first).unwrap();
         let old = [Some(*second); 3];
+        assert!(simplex.neighbor_keys().unwrap().eq(old));
         // The two triangles share a vertical edge, a diagonal and a horizontal
         // edge. All three have the same endpoint UUIDs and neighbor key.
         for (facet, mirror) in [(0, 1), (1, 2), (2, 0)] {
             let mut new = old;
             new[facet] = None;
             let mut updates = Vec::new();
-            tds.collect_stale_reciprocal_neighbor_updates(
-                *first,
-                simplex,
-                &old,
-                &new,
-                &mut updates,
-            )
-            .unwrap();
+            tds.collect_stale_reciprocal_neighbor_updates(*first, simplex, &new, &mut updates)
+                .unwrap();
             assert_eq!(updates, [(*second, mirror, None)]);
         }
     }
 
     #[test]
     fn test_set_neighbors_by_key_updates_reciprocal_back_reference() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-
-        let v_a = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v_b = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v_c = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-        let v_d = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [v_a, v_b, v_c, v_d]) = tds_with_square_vertices();
 
         let simplex1 = tds
             .insert_simplex_with_mapping(
@@ -3613,20 +3333,7 @@ mod tests {
 
     #[test]
     fn test_set_neighbors_by_key_rejects_unpaired_interior_facet() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-
-        let v_a = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v_b = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v_c = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-        let v_d = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [v_a, v_b, v_c, v_d]) = tds_with_square_vertices();
 
         let simplex1 = tds
             .insert_simplex_with_mapping(
@@ -3737,16 +3444,7 @@ mod tests {
 
     #[test]
     fn set_incident_simplex_hint_accepts_only_canonical_incidence() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let a = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let b = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let c = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [a, b, c]) = tds_with_triangle_vertices();
         let isolated = tds
             .insert_vertex_with_mapping(vertex!([2.0, 2.0]).unwrap())
             .unwrap();
@@ -3777,19 +3475,7 @@ mod tests {
 
     #[test]
     fn test_normalize_coherent_orientation_produces_coherent_result() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-        let v3 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [v0, v1, v2, v3]) = tds_with_square_vertices();
 
         // Two triangles sharing edge v1-v2, with deliberately inconsistent vertex order
         let c0 = tds
@@ -3942,16 +3628,7 @@ mod tests {
 
     #[test]
     fn test_insert_simplex_with_mapping_registers_uuid_mapping() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [v0, v1, v2]) = tds_with_triangle_vertices();
 
         let simplex = Simplex::try_new_with_data(vec![v0, v1, v2], None).unwrap();
         let simplex_uuid = simplex.uuid();
@@ -3986,16 +3663,7 @@ mod tests {
 
     #[test]
     fn test_insert_simplex_with_mapping_rejects_duplicate_uuid() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [v0, v1, v2]) = tds_with_triangle_vertices();
 
         let simplex_a = Simplex::try_new_with_data(vec![v0, v1, v2], None).unwrap();
         let uuid_a = simplex_a.uuid();
@@ -4009,16 +3677,7 @@ mod tests {
 
     #[test]
     fn test_insert_simplex_rejects_candidate_periodic_offset_count_mismatch() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [v0, v1, v2]) = tds_with_triangle_vertices();
 
         let mut candidate = Simplex::try_new_with_data(vec![v0, v1, v2], None).unwrap();
         let candidate_uuid = candidate.uuid();
@@ -4044,19 +3703,7 @@ mod tests {
 
     #[test]
     fn test_insert_simplex_propagates_existing_periodic_facet_key_error() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-        let v3 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [v0, v1, v2, v3]) = tds_with_square_vertices();
 
         let existing = tds
             .insert_simplex_with_mapping(
@@ -4094,16 +3741,7 @@ mod tests {
 
     #[test]
     fn test_insert_simplex_with_mapping_rejects_third_incident_facet_without_mutation() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [v0, v1, v2]) = tds_with_triangle_vertices();
         let v3 = tds
             .insert_vertex_with_mapping(vertex!([0.0, -1.0]).unwrap())
             .unwrap();
@@ -4153,16 +3791,7 @@ mod tests {
     /// Verifies removed simplices are absent from subsequent insertion preflight scans.
     #[test]
     fn test_removed_simplices_do_not_block_future_simplex_insertions() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [v0, v1, v2]) = tds_with_triangle_vertices();
         let v3 = tds
             .insert_vertex_with_mapping(vertex!([0.0, -1.0]).unwrap())
             .unwrap();
@@ -4234,29 +3863,14 @@ mod tests {
 
     #[test]
     fn test_assign_incident_simplices_errors_on_dangling_vertex_key() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-
-        let _ck = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v1, v2], None).unwrap(),
-            )
-            .unwrap();
+        let (mut tds, [_, _, v2], _ck) = triangle_tds();
 
         // Remove v2 from the vertex storage, leaving the simplex with a dangling reference.
         tds.vertices.remove(v2);
         tds.uuid_to_vertex_key.retain(|_, &mut vk| vk != v2);
 
         let err = tds.assign_incident_simplices().unwrap_err();
-        assert_matches!(err.as_tds_error(), TdsError::VertexNotFound { .. });
+        assert_matches!(err.as_tds_error(), TdsError::VertexNotFound { vertex_key, .. } if *vertex_key == v2);
     }
 
     // =========================================================================
@@ -4294,21 +3908,7 @@ mod tests {
 
     #[test]
     fn test_remove_simplices_by_keys_deduplicates_request_keys() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-        let simplex = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v1, v2], None).unwrap(),
-            )
-            .unwrap();
+        let (mut tds, _, simplex) = triangle_tds();
 
         assert_eq!(
             tds.remove_simplices_by_keys(&[simplex, simplex]).unwrap(),
@@ -4402,7 +4002,7 @@ mod tests {
             vertex!([1.0, 0.0]; data = 20).unwrap(),
             vertex!([0.0, 1.0]; data = 30).unwrap(),
         ];
-        let mut tds: Tds<i32, (), 2> = tds_from_specs(&vertices, &[vec![0, 1, 2]]);
+        let mut tds: Tds<i32, (), 2> = tds_from_specs_with_data(&vertices, &[vec![0, 1, 2]]);
         let key = tds.vertex_keys().next().unwrap();
 
         let prev = tds.set_vertex_data(key, Some(99)).unwrap();
@@ -4418,7 +4018,7 @@ mod tests {
             vertex!([1.0, 0.0]).unwrap(),
             vertex!([0.0, 1.0]).unwrap(),
         ];
-        let mut tds: Tds<(), (), 2> = tds_from_specs(&vertices, &[vec![0, 1, 2]]);
+        let mut tds: Tds<(), (), 2> = tds_from_specs_with_data(&vertices, &[vec![0, 1, 2]]);
         let key = tds.vertex_keys().next().unwrap();
 
         let prev = tds.set_vertex_data(key, Some(())).unwrap();
@@ -4442,7 +4042,7 @@ mod tests {
             vertex!([1.0, 0.0]).unwrap(),
             vertex!([0.0, 1.0]).unwrap(),
         ];
-        let mut tds: Tds<(), i32, 2> = tds_from_specs(&vertices, &[vec![0, 1, 2]]);
+        let mut tds: Tds<(), i32, 2> = tds_from_specs_with_data(&vertices, &[vec![0, 1, 2]]);
         let key = tds.simplex_keys().next().unwrap();
 
         let prev = tds.set_simplex_data(key, Some(42)).unwrap();
@@ -4457,7 +4057,7 @@ mod tests {
             vertex!([1.0, 0.0]).unwrap(),
             vertex!([0.0, 1.0]).unwrap(),
         ];
-        let mut tds: Tds<(), i32, 2> = tds_from_specs(&vertices, &[vec![0, 1, 2]]);
+        let mut tds: Tds<(), i32, 2> = tds_from_specs_with_data(&vertices, &[vec![0, 1, 2]]);
         let key = tds.simplex_keys().next().unwrap();
 
         tds.set_simplex_data(key, Some(1)).unwrap();

@@ -401,13 +401,18 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     pub(crate) const fn set_internal_delaunay_repair_policy(&mut self) {}
 
     // ruleid: delaunay.rust.no-build-delaunay-then-demote-terminal
-    fn build_workspace_with_kernel_options() -> Result<Self, ()> {
+    fn build_workspace() -> Result<Self, ()> {
+        todo!()
+    }
+
+    // ruleid: delaunay.rust.no-build-delaunay-then-demote-terminal
+    fn build_workspace_with_stats() -> Result<Self, ()> {
         todo!()
     }
 }
 
 // ok: delaunay.rust.no-build-delaunay-then-demote-terminal
-fn build_workspace_with_kernel_options_valid<K, U, V, const D: usize>()
+fn build_workspace<K, U, V, const D: usize>()
 -> Result<valid_triangulation_assembly_workspace_fixture::TriangulationAssemblyWorkspace<K, U, V, D>, ()> {
     todo!()
 }
@@ -463,7 +468,7 @@ fn invalid_triangulation_terminal(builder: Builder, kernel: &Kernel) {
 }
 
 // ok: delaunay.rust.no-build-delaunay-then-demote-terminal
-fn build_triangulation_with_kernel_options() {}
+fn build_configured_triangulation() {}
 
 // ruleid: delaunay.rust.no-cfg-test-items-outside-test-modules
 #[cfg(test)]
@@ -1683,7 +1688,7 @@ pub fn topology_boundary_classification_ok(
 ) -> bool {
     // ok: delaunay.rust.no-raw-facet-incidence-boundary-classification
     ValidatedFacetDegreeMap::try_from_facet_map(tds, &facet_to_simplices)
-        .and_then(|validated| has_boundary_facets_in_validated_facet_map(validated, global_topology))
+        .and_then(|validated| has_boundary_facets(validated, global_topology))
         .unwrap_or(false)
 }
 

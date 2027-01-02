@@ -4,24 +4,29 @@
 //! integration test crates, unless the case needs separate crate-level setup,
 //! feature flags, or profile isolation.
 
-use ciborium::Value as CborValue;
+#![forbid(unsafe_code)]
+
 use delaunay::flips::{BistellarFlips, FlipError, SimplexKey};
 use delaunay::geometry::kernel::{AdaptiveKernel, ExactPredicates, FastKernel, Kernel};
 use delaunay::prelude::checkpoint::{
     DelaunayCheckpoint, DelaunayCheckpointLoadError, DelaunayCheckpointV1,
 };
 use delaunay::prelude::construction::{
-    ConstructionOptions, ConstructionStatistics, DelaunayIncrementalBuilder,
-    DelaunayIncrementalBuilderError, DelaunayTriangulation, DelaunayTriangulationBuilder,
-    InsertionOrderStrategy, RetryPolicy, TopologyGuarantee, Vertex,
+    ConstructionOptions, ConstructionStatistics, DelaunayConstructionFailure,
+    DelaunayIncrementalBuilder, DelaunayIncrementalBuilderError, DelaunayTriangulation,
+    DelaunayTriangulationBuilder, DelaunayTriangulationConstructionError, InsertionOrderStrategy,
+    RetryPolicy, TopologyGuarantee, Vertex,
 };
 use delaunay::prelude::delaunayize::{DelaunayRefinementBuilder, DelaunayizeError};
 use delaunay::prelude::diagnostics::DuplicateDetectionCollector;
-use delaunay::prelude::generators::generate_random_points_in_ball_seeded;
+use delaunay::prelude::generators::{
+    RandomPointGenerationError, RandomTriangulationBuilder, generate_grid_points,
+    generate_random_points_in_ball_seeded,
+};
 use delaunay::prelude::geometry::{
-    CoordinateConversionError, CoordinateRange, InSphere, InsphereConsistencyError, Point,
-    RobustKernel, insphere, insphere_distance, insphere_lifted, robust_insphere,
-    robust_insphere_checked,
+    ConsistencyResult, CoordinateConversionError, CoordinateRange, InSphere,
+    InsphereConsistencyError, Point, RobustKernel, insphere, insphere_distance, insphere_lifted,
+    robust_insphere, robust_insphere_checked, verify_insphere_consistency,
 };
 use delaunay::prelude::insertion::{HullExtensionReason, InsertionError};
 use delaunay::prelude::ordering::{
@@ -31,29 +36,39 @@ use delaunay::prelude::ordering::{
 use delaunay::prelude::pachner::{PachnerMove, PachnerMoves};
 use delaunay::prelude::query::{ConvexHull, extract_hull_facet_set};
 use delaunay::prelude::repair::DelaunayRepairError;
-use delaunay::prelude::tds::{Tds, TdsBuilder, TdsBuilderError, TdsMutationError};
+use delaunay::prelude::tds::{Tds, TdsBuilder, TdsBuilderError, TdsMutationError, VertexKey};
 use delaunay::prelude::topology::spaces::{GlobalTopology, TopologyKind, ToroidalConstructionMode};
 use delaunay::prelude::triangulation::{
     Triangulation, TriangulationBuilder, TriangulationBuilderError, TriangulationEditError,
-    TriangulationSnapshot,
+    TriangulationSnapshot, build_initial_simplex,
 };
 use delaunay::prelude::validation::{
     DelaunayTriangulationValidationError, InvariantError, RefinementError,
     TriangulationRealizationValidationError, TriangulationValidationError, ValidationPolicy,
 };
 use delaunay::vertex;
+
+use ciborium::Value as CborValue;
+use duplicate_cloud::{duplicate_cloud_options, expected_duplicate_cloud_ids};
 use serde::{Deserialize, Serialize};
+use serde_json::{Error as JsonError, Value};
+use tracing::Level;
+use tracing::subscriber::{NoSubscriber, with_default};
+use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
+
+use std::array::from_fn;
 use std::cell::{Cell, OnceCell};
+use std::collections::HashSet;
 use std::env::{current_exe, var_os};
+use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread::spawn;
 use std::time::Duration;
-use tracing::subscriber::{NoSubscriber, with_default};
-use tracing_subscriber::EnvFilter;
-use uuid::Uuid;
+use std::{assert_matches, io};
 
 #[cfg(not(feature = "bench-logging"))]
 #[path = "../benches/common/benchmark_logging.rs"]
@@ -66,12 +81,367 @@ use profiling_fixtures::seed_for_case;
 #[cfg(feature = "bench-logging")]
 use profiling_fixtures::{benchmark_logging, log_memory_sample, measure_construction_with_memory};
 
-#[cfg(feature = "bench-logging")]
 #[path = "../benches/common/bench_utils.rs"]
 pub mod bench_utils;
-#[cfg(feature = "bench-logging")]
+#[path = "../benches/common/diagnostic_args.rs"]
+mod diagnostic_args;
+#[path = "common/duplicate_cloud.rs"]
+mod duplicate_cloud;
 #[path = "../benches/common/profiling_fixtures.rs"]
-mod profiling_fixtures;
+pub mod profiling_fixtures;
+
+#[test]
+fn duplicate_cloud_distinguishes_rounded_and_exact_epsilon_ties() {
+    let vertices = [
+        vertex!([1e-6, 1e-6]).unwrap(),
+        vertex!([1.6e-6_f64.next_up(), 1.8e-6_f64.next_down()]).unwrap(),
+        vertex!([1e-6, 2e-6]).unwrap(),
+        vertex!([0.0, 0.0]).unwrap(),
+    ];
+    // The second point lies just inside the radius. The third is exactly
+    // epsilon from the first and must survive despite being near the second.
+    let expected = HashSet::from([vertices[0].uuid(), vertices[2].uuid(), vertices[3].uuid()]);
+    let dt = DelaunayTriangulation::builder(&vertices)
+        .construction_options(duplicate_cloud_options())
+        .build()
+        .unwrap();
+    assert_eq!(
+        dt.vertices().map(|(_, v)| v.uuid()).collect::<HashSet<_>>(),
+        expected
+    );
+    assert_eq!(expected_duplicate_cloud_ids(&vertices), expected);
+}
+
+#[cfg(test)]
+mod benchmark_commands {
+    use super::diagnostic_args::{
+        ConstructionTask, Diagnostic, DiagnosticArgumentError, ProfileDimension,
+    };
+
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStringExt;
+    use std::{
+        error::Error,
+        ffi::OsString,
+        num::{IntErrorKind, ParseIntError},
+    };
+
+    fn parse(args: &[&str]) -> Result<Option<Diagnostic>, DiagnosticArgumentError> {
+        Diagnostic::parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn ordinary_requests_stay_with_criterion() {
+        for args in [
+            &["--bench"][..],
+            &["--list", "--bench"],
+            &["--test", "tds_new_3d"],
+            &["--help", "--count-calls=2"],
+            &["--", "--count-calls=2"],
+        ] {
+            assert_eq!(parse(args), Ok(None));
+        }
+    }
+
+    #[test]
+    fn standalone_diagnostics_accept_cargo_suffix_and_direct_execution() {
+        for (argument, dimension) in [
+            ("--count-calls=2", ProfileDimension::D2),
+            ("--count-calls=3", ProfileDimension::D3),
+            ("--count-calls=4", ProfileDimension::D4),
+            ("--count-calls=5", ProfileDimension::D5),
+        ] {
+            for args in [&[argument][..], &[argument, "--bench"]] {
+                assert_eq!(parse(args), Ok(Some(Diagnostic::CallProfile(dimension))));
+            }
+        }
+        for (args, filter, expected) in [
+            (&["--discover-seeds", "--bench"][..], "", 2000),
+            (
+                &["--discover-seeds", "tds_new_3d", "1", "--bench"],
+                "tds_new_3d",
+                1,
+            ),
+        ] {
+            let Some(Diagnostic::Construction {
+                task: ConstructionTask::DiscoverSeeds { limit },
+                filter: actual,
+            }) = parse(args).unwrap()
+            else {
+                panic!("expected a seed search for {args:?}");
+            };
+            assert_eq!(actual, filter);
+            assert_eq!(limit.get(), expected);
+        }
+        assert_eq!(
+            parse(&["--export-metrics", "--bench"]),
+            Ok(Some(Diagnostic::Construction {
+                task: ConstructionTask::ExportMetrics,
+                filter: String::new()
+            }))
+        );
+    }
+
+    #[test]
+    fn malformed_or_mixed_diagnostics_never_start_a_workload() {
+        for option in ["--count-calls", "--count-calls=6"] {
+            assert_eq!(
+                parse(&[option]),
+                Err(DiagnosticArgumentError::CallDimension {
+                    argument: option.into()
+                })
+            );
+        }
+        for args in [
+            &["--count-calls=2", "--count-calls=3", "--bench"][..],
+            &["--count-calls=2", "--help"],
+            &["--count-calls=2", "--test"],
+            &["--count-calls=2", "filter"],
+        ] {
+            assert_eq!(
+                parse(args),
+                Err(DiagnosticArgumentError::MixedCallProfile),
+                "{args:?}"
+            );
+        }
+        let zero = parse(&["--discover-seeds", "tds_new", "0"]).unwrap_err();
+        let DiagnosticArgumentError::SeedLimit { argument, source } = &zero else {
+            panic!("expected an invalid seed limit, got {zero:?}");
+        };
+        assert_eq!(argument, "0");
+        assert_eq!(source.kind(), &IntErrorKind::Zero);
+        assert_eq!(
+            zero.source()
+                .and_then(|cause| cause.downcast_ref::<ParseIntError>()),
+            Some(source),
+        );
+        assert_eq!(
+            parse(&["--discover-seeds", "tds_new", "1", "extra"]),
+            Err(DiagnosticArgumentError::ExtraDiscoveryArgument)
+        );
+        assert_eq!(
+            parse(&["--export-metrics", "--list"]),
+            Err(DiagnosticArgumentError::ConstructionFilter {
+                argument: "--list".into()
+            })
+        );
+        assert_eq!(
+            parse(&["--export-metrics", "filter", "1"]),
+            Err(DiagnosticArgumentError::ExtraExportArgument)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_filter_returns_an_error_instead_of_panicking() {
+        let result = Diagnostic::parse([
+            OsString::from("--export-metrics"),
+            OsString::from_vec(vec![0xff]),
+        ]);
+        assert_eq!(
+            result,
+            Err(DiagnosticArgumentError::NonUtf8 { position: 2 })
+        );
+    }
+}
+
+#[test]
+fn random_builder_rejects_disabled_certification_before_sampling() {
+    // The endpoints are valid but sampling their overflowing width would fail.
+    let result = RandomTriangulationBuilder::<2>::try_new(
+        NonZeroUsize::new(3).unwrap(),
+        (-f64::MAX, f64::MAX),
+    )
+    .unwrap()
+    .seed(42)
+    .construction_options(ConstructionOptions::default().without_final_delaunay_enforcement())
+    .build();
+    assert_matches!(
+        result,
+        Err(DelaunayTriangulationConstructionError::Level5CertificationDisabled)
+    );
+}
+
+/// Makes work performed on caller payloads observable even when a build fails.
+#[derive(Debug)]
+struct CountedPayload<'a>(&'a Cell<usize>);
+
+impl Clone for CountedPayload<'_> {
+    fn clone(&self) -> Self {
+        self.0.set(self.0.get() + 1);
+        Self(self.0)
+    }
+}
+
+#[test]
+fn random_builder_rejects_disabled_certification_before_cloning_payloads() {
+    let clones = Cell::new(0);
+    let result =
+        RandomTriangulationBuilder::<2>::try_new(NonZeroUsize::new(3).unwrap(), (-1.0, 1.0))
+            .unwrap()
+            .construction_options(
+                ConstructionOptions::default().without_final_delaunay_enforcement(),
+            )
+            .seed(42)
+            .vertex_data(CountedPayload(&clones))
+            .build();
+    assert_matches!(
+        result,
+        Err(DelaunayTriangulationConstructionError::Level5CertificationDisabled)
+    );
+    assert_eq!(clones.get(), 0);
+}
+
+#[test]
+fn periodic_builder_rejects_unsupported_dimension_before_cloning_payloads() {
+    let clones = Cell::new(0);
+    let vertices = [vertex!([0.25; 4]; data = CountedPayload(&clones)).unwrap()];
+    let error = DelaunayTriangulationBuilder::new(&vertices)
+        .try_toroidal([1.0; 4])
+        .unwrap()
+        .build()
+        .unwrap_err();
+    assert_matches!(
+        error,
+        DelaunayTriangulationConstructionError::Triangulation {
+            source: DelaunayConstructionFailure::UnsupportedPeriodicDimension { dimension: 4, .. }
+        }
+    );
+    assert_eq!(clones.get(), 0);
+}
+
+#[test]
+fn periodic_builder_rejects_too_few_vertices_before_cloning_payloads() {
+    let clones = Cell::new(0);
+    let vertices = [vertex!([0.25; 2]; data = CountedPayload(&clones)).unwrap()];
+    let failure = DelaunayTriangulationBuilder::new(&vertices)
+        .try_toroidal([1.0; 2])
+        .unwrap()
+        .build_triangulation_with_statistics()
+        .unwrap_err();
+    assert_matches!(
+        failure.error,
+        DelaunayTriangulationConstructionError::Triangulation {
+            source: DelaunayConstructionFailure::PeriodicImageInsufficientVertices {
+                dimension: 2,
+                minimum_vertex_count: 5,
+                actual_vertex_count: 1,
+            }
+        }
+    );
+    assert_eq!(failure.statistics.inserted, 0);
+    assert_eq!(clones.get(), 0);
+}
+
+#[test]
+fn grid_limit_rejects_invalid_settings_before_generation() {
+    const KEY: &str = "MAX_GRID_BYTES_SAFETY_CAP";
+    const CHILD: &str = "DELAUNAY_TEST_GRID_LIMIT_CHILD";
+    if var_os(CHILD).is_some() {
+        let error = generate_grid_points::<1>(NonZeroUsize::MIN, 1.0, [0.0]).unwrap_err();
+        assert!(error.to_string().contains(KEY), "{error}");
+        assert_eq!(
+            error,
+            RandomPointGenerationError::InvalidGridByteCap {
+                value: var_os(KEY).unwrap()
+            }
+        );
+        return;
+    }
+    for raw in ["", "-1", "1GiB", "18446744073709551616"] {
+        let output = Command::new(current_exe().unwrap())
+            .args([
+                "--exact",
+                "grid_limit_rejects_invalid_settings_before_generation",
+            ])
+            .env(CHILD, "1")
+            .env(KEY, raw)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{raw:?}: {output:?}");
+    }
+}
+
+#[test]
+fn grid_limit_rejects_unaddressable_buffers_before_coordinate_expansion() {
+    const KEY: &str = "MAX_GRID_BYTES_SAFETY_CAP";
+    if var_os(KEY).is_some_and(|cap| cap == usize::MAX.to_string().as_str()) {
+        // The offset would collapse at index 1 if generation started.
+        let result = generate_grid_points::<1>(NonZeroUsize::MAX, 1.0, [f64::MAX]);
+        assert_matches!(
+            result,
+            Err(RandomPointGenerationError::GridAllocationTooLarge {
+                required_bytes: usize::MAX, cap_bytes
+            }) if cap_bytes == isize::MAX.unsigned_abs()
+        );
+        return;
+    }
+    let output = Command::new(current_exe().unwrap())
+        .args([
+            "--exact",
+            "grid_limit_rejects_unaddressable_buffers_before_coordinate_expansion",
+        ])
+        .env(KEY, usize::MAX.to_string())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn malformed_benchmark_settings_never_select_a_different_workload() {
+    const CHILD: &str = "DELAUNAY_TEST_BENCH_CONFIG_CHILD";
+    if var_os(CHILD).is_some() {
+        let _ = profiling_fixtures::criterion_config();
+        assert_eq!(profiling_fixtures::benchmark_seed(), 0xbeef);
+        assert_eq!(profiling_fixtures::benchmark_retry_attempts().get(), 1);
+        assert!(profiling_fixtures::is_dev_mode());
+        assert!(!profiling_fixtures::is_large_scale_mode());
+        return;
+    }
+    let run = |key: &str, value: &str| {
+        Command::new(current_exe().unwrap())
+            .args([
+                "--exact",
+                "malformed_benchmark_settings_never_select_a_different_workload",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("DELAUNAY_BENCH_SEED", "0XBEEF")
+            .env("DELAUNAY_BENCH_RETRY_ATTEMPTS", "0")
+            .env("BENCH_SAMPLE_SIZE", "10")
+            .env("BENCH_WARMUP_SECS", "1")
+            .env("BENCH_MEASUREMENT_TIME", "1")
+            .env("PROFILING_DEV_MODE", " YeS ")
+            .env("BENCH_LARGE_SCALE", "OFF")
+            .env(key, value)
+            .output()
+            .unwrap()
+    };
+    for seed in [" 48879 ", "0XBEEF", "0xbeef"] {
+        let output = run("DELAUNAY_BENCH_SEED", seed);
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "valid benchmark seed {seed} did not run the child check: {output:?}"
+        );
+    }
+    for (key, value) in [
+        ("DELAUNAY_BENCH_SEED", "0x"),
+        ("DELAUNAY_BENCH_SEED", "0x+BEEF"),
+        ("DELAUNAY_BENCH_SEED", "0X+1"),
+        ("DELAUNAY_BENCH_SEED", "18446744073709551616"),
+        ("DELAUNAY_BENCH_RETRY_ATTEMPTS", "-1"),
+        ("BENCH_SAMPLE_SIZE", "bad"),
+        ("BENCH_WARMUP_SECS", "0"),
+        ("BENCH_MEASUREMENT_TIME", "three"),
+        ("PROFILING_DEV_MODE", "enabled"),
+        ("BENCH_LARGE_SCALE", "2"),
+    ] {
+        let output = run(key, value);
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{key}: {diagnostic}");
+        assert!(diagnostic.contains(key), "{diagnostic}");
+    }
+}
 
 #[cfg(all(feature = "bench-logging", feature = "count-calls"))]
 #[test]
@@ -141,7 +511,7 @@ fn benchmark_logging_isolates_rss_sample() {
 fn benchmark_logging_stops_before_measured_library_work() {
     let enabled = || {
         tracing::event_enabled!(
-            target: "delaunay::locate", tracing::Level::TRACE, message, mode
+            target: "delaunay::locate", Level::TRACE, message, mode
         )
     };
     with_default(NoSubscriber::default(), || {
@@ -240,6 +610,39 @@ fn duplicate_metrics_survive_thread_local_teardown() {
 }
 
 #[test]
+fn determinant_comparison_distinguishes_agreement_from_unavailable_distance() {
+    let simplex =
+        [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]].map(|coords| Point::try_new(coords).unwrap());
+    let query = Point::try_new([0.25, 0.25]).unwrap();
+    let sign = insphere_lifted(&simplex, query).unwrap();
+    assert_eq!(sign, InSphere::INSIDE);
+    assert_eq!(
+        verify_insphere_consistency(&simplex, &query, sign),
+        ConsistencyResult::Consistent
+    );
+    assert_eq!(
+        verify_insphere_consistency(&simplex[..2], &query, sign),
+        ConsistencyResult::Unverifiable
+    );
+}
+
+#[test]
+fn only_direct_insphere_disagreements_are_contradictions() {
+    assert!(!ConsistencyResult::Consistent.has_contradiction());
+    assert!(!ConsistencyResult::Unverifiable.has_contradiction());
+    for (determinant_result, distance_result) in [
+        (InSphere::INSIDE, InSphere::OUTSIDE),
+        (InSphere::OUTSIDE, InSphere::INSIDE),
+    ] {
+        let error = InsphereConsistencyError::DirectContradiction {
+            determinant_result,
+            distance_result,
+        };
+        assert!(ConsistencyResult::Inconsistent(error).has_contradiction());
+    }
+}
+
+#[test]
 fn checked_insphere_reports_contradiction_with_both_witnesses() {
     // For this right triangle the exact squared margin at (1/2, y) is
     // 1/4 + y * (h - y) > 0 (about 1.75e-14). The approximate center
@@ -247,7 +650,15 @@ fn checked_insphere_reports_contradiction_with_both_witnesses() {
     let simplex =
         [[0.0, 0.0], [1.0, 0.0], [1.0, 0.001]].map(|coords| Point::try_new(coords).unwrap());
     let query = Point::try_new([0.5, 0.500_500_249_999_92]).unwrap();
-    assert_eq!(robust_insphere(&simplex, &query).unwrap(), InSphere::INSIDE);
+    let sign = robust_insphere(&simplex, &query).unwrap();
+    assert_eq!(sign, InSphere::INSIDE);
+    assert_eq!(
+        verify_insphere_consistency(&simplex, &query, sign),
+        ConsistencyResult::Inconsistent(InsphereConsistencyError::DirectContradiction {
+            determinant_result: InSphere::INSIDE,
+            distance_result: InSphere::OUTSIDE,
+        })
+    );
     assert_eq!(
         insphere_distance(&simplex, query).unwrap(),
         InSphere::OUTSIDE
@@ -275,6 +686,12 @@ fn checked_insphere_reports_contradiction_with_both_witnesses() {
 #[derive(Clone, Deserialize, Serialize)]
 struct PersistencePayload {
     label: String,
+}
+
+// Legacy records can borrow their labels directly from the input buffer.
+#[derive(Deserialize, Serialize)]
+struct BorrowedPayload<'a> {
+    label: &'a str,
 }
 
 /// One destructor unwinds; the remaining batch values can be dropped safely.
@@ -364,7 +781,7 @@ enum PersistencePayloadRegressionError {
     #[error(transparent)]
     Codec {
         #[from]
-        source: serde_json::Error,
+        source: JsonError,
     },
     #[error(transparent)]
     Checkpoint {
@@ -384,11 +801,11 @@ enum VertexOnlyTdsRegressionError {
     #[error(transparent)]
     Mutation(#[from] TdsMutationError),
     #[error(transparent)]
-    Json(#[from] serde_json::Error),
+    Json(#[from] JsonError),
     #[error(transparent)]
-    CborEncode(#[from] ciborium::ser::Error<std::io::Error>),
+    CborEncode(#[from] ciborium::ser::Error<io::Error>),
     #[error(transparent)]
-    CborDecode(#[from] ciborium::de::Error<std::io::Error>),
+    CborDecode(#[from] ciborium::de::Error<io::Error>),
     #[error("vertex-only TDS unexpectedly promoted to a triangulation")]
     UnexpectedPromotion,
 }
@@ -546,19 +963,16 @@ where
     Ok(())
 }
 
-// These generic bodies also prevent promotion from regaining serde bounds.
-fn promote_clone_only_snapshot<U: Clone, V: Clone, const D: usize>(
+// Once decoded, promotion can move both payloads without cloning or decoding again.
+fn promote_snapshot<U, V, const D: usize>(
     snapshot: TriangulationSnapshot<U, V, D>,
-) -> Result<Triangulation<RobustKernel<f64>, U, V, D>, TriangulationBuilderError>
-where
-    RobustKernel<f64>: ExactPredicates<D>,
-{
+) -> Result<Triangulation<RobustKernel<f64>, U, V, D>, TriangulationBuilderError> {
     snapshot
         .try_into_triangulation(RobustKernel::new())
         .map_err(RefinementError::into_reason)
 }
 
-fn restore_clone_only_legacy_checkpoint<U: Clone, V: Clone, const D: usize>(
+fn restore_legacy_checkpoint<U, V, const D: usize>(
     checkpoint: DelaunayCheckpointV1<U, V, D>,
 ) -> Result<DelaunayTriangulation<RobustKernel<f64>, U, V, D>, DelaunayCheckpointLoadError>
 where
@@ -604,10 +1018,10 @@ where
     )?;
 
     let json = serde_json::to_vec(&original)?;
-    let expected: serde_json::Value = serde_json::from_slice(&json)?;
+    let expected: Value = serde_json::from_slice(&json)?;
     let snapshot: TriangulationSnapshot<PersistencePayload, PersistencePayload, D> =
         serde_json::from_slice(&json)?;
-    let promoted = promote_clone_only_snapshot(snapshot)?;
+    let promoted = promote_snapshot(snapshot)?;
     let deserialized: Triangulation<RobustKernel<f64>, PersistencePayload, PersistencePayload, D> =
         serde_json::from_slice(&json)?;
     for restored in [promoted, deserialized] {
@@ -619,7 +1033,7 @@ where
         .build()
         .map_err(RefinementError::into_reason)?;
     let json = serde_json::to_vec(&original)?;
-    let expected: serde_json::Value = serde_json::from_slice(&json)?;
+    let expected: Value = serde_json::from_slice(&json)?;
     let checkpoint: DelaunayCheckpoint<PersistencePayload, PersistencePayload, D> =
         serde_json::from_slice(&json)?;
     let restored = checkpoint.try_into_delaunay_with_kernel(RobustKernel::new())?;
@@ -641,9 +1055,16 @@ where
         "global_topology": {"kind": "euclidean"},
         "validation_policy": "always",
     });
+    let bytes = serde_json::to_vec(&legacy_wire)?;
+    let borrowed: DelaunayCheckpointV1<BorrowedPayload<'_>, BorrowedPayload<'_>, D> =
+        serde_json::from_slice(&bytes)?;
+    let restored = restore_legacy_checkpoint(borrowed)?;
+    restored.validate()?;
+    assert_eq!(serde_json::to_value(&restored)?, expected);
+
     let legacy: DelaunayCheckpointV1<PersistencePayload, PersistencePayload, D> =
         serde_json::from_value(legacy_wire)?;
-    let restored = restore_clone_only_legacy_checkpoint(legacy)?;
+    let restored = restore_legacy_checkpoint(legacy)?;
     restored.validate()?;
     assert_eq!(serde_json::to_value(&restored)?, expected);
     Ok(())
@@ -1244,7 +1665,7 @@ fn regression_delete_vertex_near_degenerate_benchmark_3d() {
     for index in 0..46_u32 {
         let factor = f64::from(index + 1);
         let diagonal = factor / 47.0;
-        let point = std::array::from_fn(|axis| {
+        let point = from_fn(|axis| {
             (1.0e-10 * f64::from(u32::try_from(axis + 1).unwrap()))
                 .mul_add(factor, diagonal + seed_offset)
         });
@@ -1793,21 +2214,22 @@ fn regression_issue_447_explicit_exact_strip_preserves_vertices_without_level5_e
     assert_triangulation_vertices_use_exact_time_labels(&dt);
     dt.validate_realization()
         .expect("explicit exact CDT strip should satisfy Levels 1-4");
-    assert!(
-        DelaunayRefinementBuilder::new(dt).build().is_err(),
-        "the imported strip must not cross the strict Level 5 boundary",
+    let failure = DelaunayRefinementBuilder::new(dt).build().unwrap_err();
+    let (recovered, reason) = failure.into_parts();
+    assert_matches!(
+        reason,
+        DelaunayTriangulationValidationError::VerificationFailed { .. }
     );
+    assert_eq!(
+        sorted_triangulation_vertex_signatures(&recovered),
+        input_signatures
+    );
+    recovered.validate_realization().unwrap();
 }
 
-/// Locks the equivalence between the single-pass proof-carrying batch quantizer
-/// used by Hilbert construction ordering and the original two-step
-/// `quantize` + `hilbert_indices_prequantized` path.
-///
-/// `order_vertices_hilbert` switched to `hilbert_quantize_batch_in_range` to
-/// drop a redundant per-coordinate range rescan (and a per-point quantization
-/// scale recompute). This regression guards that the change does not alter the
-/// quantized cells or Hilbert indices — and therefore the deterministic
-/// insertion order — across representative dimensions and adversarial inputs.
+/// Batch quantization and construction ordering project the same checked grids.
+/// Compare the public batch with the independent two-step path across representative
+/// dimensions and adversarial inputs, including points that share a grid cell.
 #[test]
 fn regression_hilbert_batch_quantize_matches_two_step_path() {
     fn assert_paths_match<const D: usize>(points: &[Point<D>]) {
@@ -2221,46 +2643,47 @@ fn periodic_payload_fixture_t2() -> DelaunayTriangulation<RobustKernel<f64>, u32
     dt
 }
 
+/// Read exactly one edge or triangle from the labeled torus fixture.
+fn sorted_periodic_labels<'a, const N: usize>(
+    mut vertices: impl ExactSizeIterator<Item = &'a Vertex<u32, 2>>,
+) -> [u32; N] {
+    assert_eq!(vertices.len(), N);
+    let mut labels = from_fn(|_| *vertices.next().unwrap().data().unwrap());
+    labels.sort_unstable();
+    labels
+}
+
 /// Applies a realized-geometry-preserving move that intentionally breaks Level 5.
 fn evolve_periodic_fixture_without_delaunay(
     dt: &DelaunayTriangulation<RobustKernel<f64>, u32, u32, 2>,
 ) -> Triangulation<RobustKernel<f64>, u32, u32, 2> {
-    let triangulation = dt.clone().into_triangulation();
-    let facets: Vec<_> = triangulation
+    let mut tri = dt.clone().into_triangulation();
+    // In the unit-period chart, the edge 0–2 separates sites 5 and
+    // 6 (lifted by [0, -1]). Flipping it puts site 2 strictly inside
+    // the circle through 0, 5 and lifted 6 (power about -0.339).
+    let facet = tri
         .facets()
-        .map(|facet| {
-            facet
-                .expect("periodic fixture facets should reborrow")
-                .handle()
-        })
-        .collect();
-
-    for facet in facets {
-        let mut trial = triangulation.clone();
-        let Ok(proposal) = trial.propose_pachner(PachnerMove::K2 { facet }) else {
-            continue;
-        };
-        if proposal.attempt_on(&mut trial).is_ok()
-            && DelaunayRefinementBuilder::new(trial.clone())
-                .build()
-                .is_err()
-            && DelaunayRefinementBuilder::new(trial.clone())
-                .repair_by_flips()
-                .build()
-                .is_ok()
-        {
-            return trial;
-        }
-    }
-
-    panic!(
-        "periodic fixture should contain a realized k=2 move that breaks Level 5 and is repairable"
-    );
+        .map(|facet| facet.expect("periodic fixture facets should reborrow"))
+        .find(|facet| sorted_periodic_labels(facet.vertices()) == [0, 2])
+        .expect("the fixture contains the 0–2 diagonal")
+        .handle();
+    let result = tri
+        .propose_pachner(PachnerMove::K2 { facet })
+        .expect("the convex quadrilateral admits the 0–2 flip")
+        .attempt_on(&mut tri)
+        .expect("the 0–2 flip must preserve the realized torus");
+    let labels = |keys: &[VertexKey]| {
+        sorted_periodic_labels::<2>(keys.iter().map(|&key| tri.vertex(key).unwrap()))
+    };
+    assert_eq!(labels(&result.removed_face_vertices), [0, 2]);
+    assert_eq!(labels(&result.inserted_face_vertices), [5, 6]);
+    tri.validate_realization().unwrap();
+    tri
 }
 
 fn assert_composed_level_five_failure_returns_triangulation(
     evolved_tds: Tds<u32, u32, 2>,
-    expected_snapshot: &serde_json::Value,
+    expected_snapshot: &Value,
     topology_guarantee: TopologyGuarantee,
     global_topology: GlobalTopology<2>,
 ) {
@@ -2295,7 +2718,7 @@ fn assert_level_three_failure_returns_tds(
         .expect("isolated regression vertex should be valid by itself");
     invalid_snapshot
         .get_mut("vertices")
-        .and_then(serde_json::Value::as_array_mut)
+        .and_then(Value::as_array_mut)
         .expect("serialized TDS should contain vertex records")
         .push(
             serde_json::to_value(isolated_vertex)
@@ -2344,7 +2767,7 @@ fn regression_issue_557_initial_simplex_publishes_a_valid_constructed_tds() {
         vertex!([0.0, 0.0, 1.0]).unwrap(),
     ];
 
-    let tds = delaunay::prelude::triangulation::build_initial_simplex::<(), (), 3>(&vertices)
+    let tds = build_initial_simplex::<(), (), 3>(&vertices)
         .expect("the 3D bootstrap should publish a complete TDS");
 
     tds.validate()
@@ -2369,10 +2792,12 @@ fn regression_issue_557_restores_evolved_toroidal_state_through_level_4() {
     evolved
         .validate_realization()
         .expect("evolved T^2 state must preserve Levels 1-4");
-    assert!(
-        DelaunayRefinementBuilder::new(evolved.clone())
-            .build()
-            .is_err()
+    let failure = DelaunayRefinementBuilder::new(evolved.clone())
+        .build()
+        .unwrap_err();
+    assert_matches!(
+        failure.into_reason(),
+        DelaunayTriangulationValidationError::VerificationFailed { .. }
     );
 
     let topology_guarantee = evolved.topology_guarantee();
@@ -2458,7 +2883,13 @@ fn regression_issue_591_euclidean_non_delaunay_adapter_workflow() {
     let mut tri = TriangulationBuilder::new(tds, RobustKernel::new())
         .build()
         .unwrap();
-    assert!(DelaunayRefinementBuilder::new(tri.clone()).build().is_err());
+    let failure = DelaunayRefinementBuilder::new(tri.clone())
+        .build()
+        .unwrap_err();
+    assert_matches!(
+        failure.into_reason(),
+        DelaunayTriangulationValidationError::VerificationFailed { .. }
+    );
     let before = serde_json::to_value(tri.to_visualization_data().unwrap()).unwrap();
     let encoded = serde_json::to_string(&tri).unwrap();
     let decoded: TriangulationSnapshot<u32, u32, 2> = serde_json::from_str(&encoded).unwrap();
@@ -2507,7 +2938,13 @@ fn regression_issue_591_evolved_torus_export_persistence_and_pachner_composition
         serde_json::to_value(restored.clone().into_tds()).unwrap(),
         expected_storage
     );
-    assert!(DelaunayRefinementBuilder::new(restored).build().is_err());
+    let failure = DelaunayRefinementBuilder::new(restored)
+        .build()
+        .unwrap_err();
+    assert_matches!(
+        failure.into_reason(),
+        DelaunayTriangulationValidationError::VerificationFailed { .. }
+    );
 
     // General Euclidean routines cannot reinterpret periodic quotient coordinates.
     let key = tri.vertices().next().unwrap().0;
@@ -2534,18 +2971,25 @@ fn regression_issue_591_evolved_torus_export_persistence_and_pachner_composition
         expected_storage
     );
 
-    // A chart-bound proposal composes the already public transactional primitive.
-    let proposal = tri
+    // Subdivide the new triangle spanning the periodic seam. Another
+    // admissible triangle would not exercise this chart.
+    let (simplex_key, _) = tri
         .simplices()
-        .find_map(|(simplex_key, _)| {
-            let point = tri.simplex_barycenter(simplex_key).unwrap();
-            tri.propose_pachner(PachnerMove::K1Insert {
-                simplex_key,
-                vertex: vertex!(*point.coords(); data = 123).unwrap(),
-            })
-            .ok()
+        .find(|(_, simplex)| {
+            let vertices = simplex
+                .vertices()
+                .iter()
+                .map(|&key| tri.vertex(key).unwrap());
+            sorted_periodic_labels(vertices) == [0, 5, 6]
         })
-        .expect("an evolved periodic simplex must admit an interior stellar subdivision");
+        .expect("the flip creates the 0–5–6 triangle");
+    let point = tri.simplex_barycenter(simplex_key).unwrap();
+    let proposal = tri
+        .propose_pachner(PachnerMove::K1Insert {
+            simplex_key,
+            vertex: vertex!(*point.coords(); data = 123).unwrap(),
+        })
+        .expect("the 0–5–6 barycenter must admit an interior stellar subdivision");
     let inserted = proposal.attempt_on(&mut tri).unwrap();
     tri.validate_realization().unwrap();
     let vertex_key = inserted.inserted_face_vertices[0];
@@ -2563,9 +3007,8 @@ fn regression_issue_591_evolved_torus_export_persistence_and_pachner_composition
 fn regression_issue_557_failed_delaunayize_returns_original_triangulation() {
     let vertices = [vertex!([0.0]).unwrap(), vertex!([1.0]).unwrap()];
     let triangulation = DelaunayTriangulationBuilder::new(&vertices)
-        .build()
-        .expect("one-dimensional fixture should construct")
-        .into_triangulation();
+        .build_triangulation()
+        .expect("one-dimensional fixture should construct");
     let expected_snapshot = serde_json::to_value(triangulation.clone().into_tds())
         .expect("original Levels 1-4 owner should serialize exactly");
 
@@ -2656,8 +3099,8 @@ fn periodic_structure_local_facet_detection_preserves_valid_t2() {
     quotient_facets.sort_unstable();
     assert!(
         quotient_facets
-            .windows(3)
-            .any(|window| window[0] == window[2]),
+            .array_windows()
+            .any(|[first, _, last]| first == last),
         "the fixture must contain distinct lifted facets sharing quotient endpoints"
     );
     let before = serde_json::to_value(&tri).unwrap();

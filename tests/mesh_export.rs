@@ -2,13 +2,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::{
-    assert_matches,
-    collections::{BTreeMap, HashMap, HashSet},
-    error::Error as StdError,
-};
-
-use approx::assert_ulps_eq;
 use delaunay::prelude::construction::{
     DelaunayError, DelaunayResult, DelaunayTriangulationBuilder,
     DelaunayTriangulationConstructionError, TopologyGuarantee, Vertex, vertex,
@@ -23,10 +16,22 @@ use delaunay::prelude::geometry::{
     AdaptiveKernel, CoordinateConversionError, ExactPredicates, RobustKernel,
 };
 use delaunay::prelude::topology::spaces::{TopologyKind, ToroidalDomainError};
+
+use approx::assert_ulps_eq;
+use serde::{Deserialize, Serialize};
+use serde_json::{Error as JsonError, Value as JsonValue};
 use uuid::Uuid;
+
+use std::{
+    assert_matches,
+    collections::{BTreeMap, HashMap, HashSet},
+    error::Error as StdError,
+};
 
 #[derive(Debug, thiserror::Error)]
 enum MeshExportTestError {
+    #[error(transparent)]
+    Delaunay(#[from] DelaunayError),
     #[error(transparent)]
     Construction(#[from] DelaunayTriangulationConstructionError),
     #[error(transparent)]
@@ -38,27 +43,15 @@ enum MeshExportTestError {
     #[error(transparent)]
     Validation(#[from] VisualizationDataValidationError),
     #[error(transparent)]
-    Serde(#[from] serde_json::Error),
+    Serde(#[from] JsonError),
 }
 
 struct OpaqueAttribute;
 
-#[derive(Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, PartialEq, Deserialize, Serialize)]
 struct NonDefaultAttribute;
 
-fn sample_export() -> Result<VisualizationData<2>, MeshExportTestError> {
-    let vertices = vec![
-        vertex![0.0, 0.0]?,
-        vertex![2.0, 0.0]?,
-        vertex![0.0, 2.0]?,
-        vertex![0.25, 0.25]?,
-    ];
-    let triangulation = DelaunayTriangulationBuilder::new(&vertices).build()?;
-
-    Ok(triangulation.to_visualization_data()?)
-}
-
-fn sample_delaunay_result_export() -> DelaunayResult<VisualizationData<2>> {
+fn sample_export() -> DelaunayResult<VisualizationData<2>> {
     let vertices = vec![
         vertex![0.0, 0.0]?,
         vertex![2.0, 0.0]?,
@@ -211,6 +204,31 @@ fn one_vertex_torus_export() -> VisualizationData<2> {
             ]),
         }),
     }
+}
+
+#[test]
+fn mesh_import_preserves_integer_coordinates_and_periods() {
+    let mut raw = serde_json::to_value(one_vertex_torus_export()).unwrap();
+    for path in ["/vertices/0/coordinates/1", "/periodic/periods/1"] {
+        for integer in [9_007_199_254_740_993_i64, -9_007_199_254_740_993] {
+            *raw.pointer_mut(path).unwrap() = integer.into();
+            let error = serde_json::from_value::<VisualizationData<2>>(raw.clone())
+                .expect_err("a rounded coordinate or period changes the mesh");
+            assert!(error.to_string().contains("index 1"), "{error}");
+            assert!(error.to_string().contains(&integer.to_string()), "{error}");
+        }
+        *raw.pointer_mut(path).unwrap() = 9_007_199_254_740_994_i64.into();
+    }
+    let mesh = serde_json::from_value::<VisualizationData<2>>(raw)
+        .unwrap()
+        .into_validated()
+        .unwrap();
+    let exact = 9_007_199_254_740_994.0_f64.to_bits();
+    assert_eq!(mesh.vertices()[0].coordinates[1].to_bits(), exact);
+    assert_eq!(
+        mesh.as_raw().periodic.as_ref().unwrap().periods[1].to_bits(),
+        exact
+    );
 }
 
 /// Checks text-codec precision separately from the export's exact source copy.
@@ -434,6 +452,7 @@ fn mesh_export_periodic_source_retains_domain_and_ordered_offsets()
             .iter()
             .find(|record| record.id == simplex.uuid())
             .expect("exported simplex");
+        assert_eq!(simplex.vertices().len(), record.vertex_ids.len());
         for (vertex_key, vertex_id) in simplex.vertices().iter().zip(&record.vertex_ids) {
             assert_eq!(
                 triangulation
@@ -453,10 +472,10 @@ fn mesh_export_periodic_quotient_distinguishes_repeated_vertex_images()
 -> Result<(), MeshExportTestError> {
     let export = one_vertex_torus_export();
     let decoded: VisualizationData<2> = serde_json::from_str(&serde_json::to_string(&export)?)?;
-    decoded.validate()?;
-    assert_eq!(decoded.vertices.len(), 1);
+    let validated = decoded.into_validated()?;
+    assert_eq!(validated.vertices().len(), 1);
     assert_eq!(
-        serde_json::to_value(decoded.into_validated()?)?,
+        serde_json::to_value(validated)?,
         serde_json::to_value(&export)?
     );
 
@@ -684,6 +703,10 @@ fn visualization_topology_schema_categories_are_stable() -> Result<(), MeshExpor
             serde_json::from_value::<VisualizationTopologyKind>(serde_json::json!(schema))?,
             expected
         );
+        let collision = VisualizationTopologyKind::Unknown {
+            actual: schema.to_owned(),
+        };
+        assert!(serde_json::to_value(collision).is_err(), "{schema}");
     }
 
     for (source, expected, schema) in [
@@ -707,6 +730,10 @@ fn visualization_topology_schema_categories_are_stable() -> Result<(), MeshExpor
             serde_json::from_value::<VisualizationTopologyGuarantee>(serde_json::json!(schema))?,
             expected
         );
+        let collision = VisualizationTopologyGuarantee::Unknown {
+            actual: schema.to_owned(),
+        };
+        assert!(serde_json::to_value(collision).is_err(), "{schema}");
     }
 
     assert_eq!(
@@ -1177,6 +1204,25 @@ fn mesh_export_requires_same_facet_for_distinct_reciprocal_neighbors()
     export.adjacency[3].neighbor_simplex_id = Some(first);
     export.adjacency[4].neighbor_simplex_id = None;
     export.validate()?;
+
+    // Permuting the neighbor changes the reciprocal slot but keeps the facet.
+    export.simplices[1].vertex_ids.swap(0, 1);
+    export.adjacency[3].neighbor_simplex_id = None;
+    export.adjacency[4].neighbor_simplex_id = Some(first);
+    export.validate()?;
+
+    // Two unmatched facets must report the first record in input order.
+    export.adjacency[0].neighbor_simplex_id = None;
+    export.adjacency[1].neighbor_simplex_id = Some(second);
+    export.adjacency.reverse();
+    assert_validation_error(
+        &export,
+        VisualizationDataValidationError::AsymmetricAdjacency {
+            simplex_id: second,
+            facet_index: 1,
+            neighbor_simplex_id: first,
+        },
+    )?;
     Ok(())
 }
 
@@ -1199,7 +1245,7 @@ fn mesh_export_validation_accepts_reciprocal_self_neighbor() -> Result<(), MeshE
 
 #[test]
 fn delaunay_result_accepts_mesh_export_error_families() -> DelaunayResult<()> {
-    let mut export = sample_delaunay_result_export()?;
+    let mut export = sample_export()?;
     export.validate()?;
 
     export.metadata.schema_version = 0;
@@ -1376,8 +1422,11 @@ fn visualization_data_into_validated_rejects_invalid_raw_dto() -> Result<(), Mes
     let mut export = sample_export()?;
     export.metadata.schema_version = 0;
 
+    let converted = ValidatedVisualizationData::try_from(export.clone());
+    let parsed = export.into_validated();
+    assert_eq!(converted, parsed);
     assert_eq!(
-        export.into_validated(),
+        parsed,
         Err(VisualizationDataValidationError::InvalidSchemaVersion {
             expected: VISUALIZATION_SCHEMA_VERSION,
             actual: 0,
@@ -1391,14 +1440,45 @@ fn visualization_data_into_validated_rejects_invalid_raw_dto() -> Result<(), Mes
 fn visualization_data_into_validated_canonicalizes_record_order() -> Result<(), MeshExportTestError>
 {
     let canonical = sample_export()?;
+    assert!(canonical.vertices.is_sorted_by_key(|vertex| vertex.id));
+    assert!(canonical.simplices.is_sorted_by_key(|simplex| simplex.id));
+    assert!(
+        canonical
+            .adjacency
+            .is_sorted_by_key(|record| (record.simplex_id, record.facet_index))
+    );
     let mut raw = canonical.clone();
     raw.vertices.reverse();
     raw.simplices.reverse();
     raw.adjacency.reverse();
 
+    let converted = ValidatedVisualizationData::try_from(raw.clone())?;
     let validated = raw.into_validated()?;
-
+    assert_eq!(converted, validated);
     assert_eq!(validated.as_raw(), &canonical);
+    Ok(())
+}
+
+#[test]
+fn visualization_attributes_preserve_present_nulls() -> Result<(), MeshExportTestError> {
+    let mut export = sample_export()?;
+    export.metadata.attributes = Some(());
+    export.vertices[0].attributes = Some(());
+    export.simplices[0].attributes = Some(());
+    export.adjacency[0].attributes = Some(());
+    let encoded = serde_json::to_value(export.clone().into_validated()?)?;
+    assert_eq!(
+        encoded["vertices"][0].get("attributes"),
+        Some(&JsonValue::Null)
+    );
+    assert!(encoded["vertices"][1].get("attributes").is_none());
+    let decoded: VisualizationData<2> = serde_json::from_value(encoded.clone())?;
+    assert_eq!(decoded.into_validated()?.into_raw(), export);
+
+    assert!(serde_json::from_value::<VisualizationData<2, u32>>(encoded.clone()).is_err());
+    let nullable: VisualizationData<2, Option<u32>> = serde_json::from_value(encoded)?;
+    assert_eq!(nullable.vertices[0].attributes, Some(None));
+    assert_eq!(nullable.vertices[1].attributes, None);
     Ok(())
 }
 

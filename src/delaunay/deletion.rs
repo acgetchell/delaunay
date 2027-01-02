@@ -15,11 +15,11 @@ use crate::core::algorithms::flips::{
 use crate::core::algorithms::insertion::InsertionError;
 use crate::core::collections::SimplexKeyBuffer;
 use crate::core::tds::{NeighborValidationError, SimplexKey, TdsError, VertexKey};
-use crate::core::traits::data_type::DataType;
 use crate::delaunay_model::DelaunayTriangulation;
 use crate::delaunay_rollback::{DelaunayRollbackTransaction, DelaunaySpatialIndexRollback};
 use crate::geometry::kernel::Kernel;
 use crate::repair::DelaunayRepairOperation;
+use crate::triangulation::Triangulation;
 use crate::triangulation::repair::{
     TriangulationRepairOperation, VertexRemovalError, insertion_error_to_vertex_removal_error,
 };
@@ -85,8 +85,6 @@ fn remove_with_fast_path_or_fallback<K, U, V, const D: usize>(
 ) -> Result<(usize, Option<SimplexKeyBuffer>), VertexRemovalError>
 where
     K: Kernel<D, Scalar = f64>,
-    U: DataType,
-    V: DataType,
 {
     let fast_path_result = {
         let delaunay = transaction.delaunay_mut();
@@ -99,20 +97,20 @@ where
     };
     match fast_path_result {
         Ok(info) => Ok((info.removed_simplices.len(), Some(info.new_simplices))),
-        Err(FlipError::NeighborWiring { reason }) => {
-            transaction.restore();
-            Err(InvariantError::Tds {
-                source: TdsError::InvalidNeighbors {
-                    reason: NeighborValidationError::FlipNeighborWiring { reason },
-                },
-            }
-            .into())
+        // A terminal error rolls back with the owner. Only a retry needs
+        // to restore the workspace while keeping the transaction open.
+        Err(FlipError::NeighborWiring { reason }) => Err(InvariantError::Tds {
+            source: TdsError::InvalidNeighbors {
+                reason: NeighborValidationError::FlipNeighborWiring { reason },
+            },
         }
+        .into()),
         Err(_) => {
             transaction.restore();
-            let delaunay = transaction.delaunay_mut();
-            delaunay.invalidate_euclidean_report_domain();
-            let outcome = delaunay.tri.remove_vertex_with_repair_seeds(vertex_key)?;
+            transaction
+                .delaunay_mut()
+                .invalidate_euclidean_report_domain();
+            let outcome = Triangulation::remove_vertex_with_repair_seeds(transaction, vertex_key)?;
             let seed_simplices = (!outcome.repair_seed_simplices.is_empty())
                 .then_some(outcome.repair_seed_simplices);
             Ok((outcome.simplices_removed, seed_simplices))
@@ -127,8 +125,6 @@ where
 impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D>
 where
     K: Kernel<D, Scalar = f64>,
-    U: DataType,
-    V: DataType,
 {
     /// Deletes a vertex by clipping a supporting hull corner or retriangulating its cavity.
     ///
@@ -215,15 +211,15 @@ where
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
-    /// let interior = delaunay::vertex![0.3, 0.3]?;
+    /// let interior = vertex![0.3, 0.3]?;
     /// let interior_uuid = interior.uuid();
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     ///     interior,
     /// ];
     /// let mut dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
@@ -246,16 +242,16 @@ where
     /// Deletions that would leave a non-manifold remnant fail and roll back:
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     /// use delaunay::prelude::deletion::DeleteVertexError;
     /// use delaunay::prelude::validation::InvariantError;
     /// use delaunay::prelude::triangulation::TriangulationValidationError;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let mut dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((vertex_key, _)) = dt.vertices().next() else {
@@ -301,12 +297,12 @@ where
     fn delete_vertex_with_repair<F>(
         &mut self,
         vertex_key: VertexKey,
-        mut run_repair: F,
+        run_repair: F,
     ) -> Result<usize, DeleteVertexError>
     where
-        F: for<'seed> FnMut(
+        F: FnOnce(
             &mut Self,
-            Option<&'seed [SimplexKey]>,
+            Option<&[SimplexKey]>,
             TopologyGuarantee,
             usize,
         ) -> Result<(), DelaunayRepairError>,
@@ -343,7 +339,7 @@ where
                     // one or more simplex-neighbor components with a negative sign.
                     delaunay
                         .tri
-                        .normalize_and_promote_positive_orientation()
+                        .normalize_and_promote_orientation()
                         .map_err(|e| {
                             insertion_error_to_vertex_removal_error(
                                 e,
@@ -381,36 +377,17 @@ where
 mod tests {
     use super::*;
     use crate::builder::DelaunayTriangulationBuilder;
-    use crate::core::algorithms::flips::{DelaunayRepairDiagnostics, RepairQueueOrder};
     use crate::core::algorithms::insertion::CavityFillingError;
     use crate::core::collections::spatial_hash_grid::HashGridIndex;
     use crate::core::vertex::Vertex;
-    use crate::delaunay_test_support::init_tracing;
     use crate::geometry::kernel::{AdaptiveKernel, ExactPredicates};
     use crate::geometry::util::safe_usize_to_scalar;
     use crate::repair::DelaunayRepairPolicy;
+    use crate::tests::repair_fixtures::synthetic_nonconvergent_error;
+    use crate::tests::test_tracing;
     use crate::vertex;
     use std::assert_matches;
     use std::fmt::Debug;
-
-    #[must_use]
-    fn synthetic_nonconvergent_error() -> DelaunayRepairError {
-        DelaunayRepairError::NonConvergent {
-            max_flips: 0,
-            diagnostics: Box::new(DelaunayRepairDiagnostics {
-                facets_checked: 0,
-                flips_performed: 0,
-                max_queue_len: 0,
-                ambiguous_predicates: 0,
-                ambiguous_predicate_samples: Vec::new(),
-                predicate_failures: 0,
-                cycle_detections: 0,
-                cycle_signature_samples: Vec::new(),
-                attempt: 0,
-                queue_order: RepairQueueOrder::Fifo,
-            }),
-        }
-    }
 
     fn simplex_vertices<const D: usize>() -> Vec<Vertex<u32, D>> {
         let mut vertices = Vec::with_capacity(D + 1);
@@ -534,7 +511,7 @@ mod tests {
                     .euclidean_report_domain
                     .supports_local_certificate()
             );
-            Err(synthetic_nonconvergent_error())
+            Err(synthetic_nonconvergent_error(0, 0))
         });
         assert!(
             repair_called,
@@ -547,7 +524,7 @@ mod tests {
                 source: Box::new(InvariantError::Delaunay {
                     source: DelaunayTriangulationValidationError::RepairOperationFailed {
                         operation: DelaunayRepairOperation::VertexRemoval,
-                        source: Box::new(synthetic_nonconvergent_error()),
+                        source: Box::new(synthetic_nonconvergent_error(0, 0)),
                     },
                 }),
             }
@@ -561,7 +538,7 @@ mod tests {
     where
         AdaptiveKernel<f64>: ExactPredicates<D>,
     {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let vertices = simplex_vertices::<D>();
 
         let mut dt: DelaunayTriangulation<AdaptiveKernel<f64>, u32, u32, D> =
@@ -591,7 +568,7 @@ mod tests {
     where
         AdaptiveKernel<f64>: ExactPredicates<D>,
     {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let mut vertices = simplex_vertices::<D>();
         let (removed_uuid, expected_incidence) = if D < 4 {
             // A bipyramid over a (D-1)-simplex has 2*D facets. Its center
@@ -718,7 +695,7 @@ mod tests {
 
     #[test]
     fn test_delete_vertex_fast_path_inverse_k1() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let vertices: Vec<Vertex<(), 3>> = vec![
             vertex![0.0, 0.0, 0.0].unwrap(),
             vertex![1.0, 0.0, 0.0].unwrap(),
@@ -759,7 +736,7 @@ mod tests {
 
     #[test]
     fn delete_vertex_invalidates_locate_hint_and_prunes_spatial_index() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let vertices: Vec<Vertex<(), 2>> = vec![
             vertex![0.0, 0.0].unwrap(),
             vertex![1.0, 0.0].unwrap(),
@@ -809,7 +786,7 @@ mod tests {
 
     #[test]
     fn delete_vertex_rejects_stale_key_without_mutating_topology() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let vertices = vec![
             vertex![0.0, 0.0].unwrap(),
             vertex![1.0, 0.0].unwrap(),
@@ -840,7 +817,7 @@ mod tests {
 
     #[test]
     fn regression_issue_448_delete_vertex_2d_strip_cavity_keeps_positive_orientation() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let vertices = [
             vertex![0.00, 0.00].unwrap(),
             vertex![1.00, 0.02].unwrap(),
@@ -884,7 +861,7 @@ mod tests {
 
     #[test]
     fn delete_vertex_without_repair_rolls_back_on_delaunay_violation() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let vertices = [
             vertex![0.0, 0.0].unwrap(),
             vertex![1.0, 0.0].unwrap(),

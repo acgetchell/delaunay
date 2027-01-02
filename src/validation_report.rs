@@ -163,6 +163,15 @@ pub struct TriangulationValidationReport {
 
 impl TriangulationValidationReport {
     /// Returns `true` if no violations were recorded.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::validation::TriangulationValidationReport;
+    ///
+    /// let report = TriangulationValidationReport { violations: Vec::new() };
+    /// assert!(report.is_empty());
+    /// ```
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.violations.is_empty()

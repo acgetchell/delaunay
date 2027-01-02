@@ -22,10 +22,10 @@
 //! # fn main() -> DelaunayResult<()> {
 //! // Create vertices for a tetrahedron
 //! let vertices = vec![
-//!     delaunay::vertex![0.0, 0.0, 0.0]?,
-//!     delaunay::vertex![1.0, 0.0, 0.0]?,
-//!     delaunay::vertex![0.0, 1.0, 0.0]?,
-//!     delaunay::vertex![0.0, 0.0, 1.0]?,
+//!     vertex![0.0, 0.0, 0.0]?,
+//!     vertex![1.0, 0.0, 0.0]?,
+//!     vertex![0.0, 1.0, 0.0]?,
+//!     vertex![0.0, 0.0, 1.0]?,
 //! ];
 //!
 //! // Create a 3D triangulation with simplices
@@ -58,7 +58,7 @@
 use super::vertex::VertexValidationError;
 use super::{
     tds::{EntityKind, SimplexKey, Tds, TdsConstructionError, VertexKey},
-    traits::{DataDeserialize, DataSerialize},
+    traits::DataSerialize,
     util::{UuidValidationError, make_uuid, validate_uuid},
 };
 
@@ -70,8 +70,9 @@ use crate::core::collections::{
 };
 use crate::geometry::matrix::StackMatrixDispatchError;
 use crate::geometry::traits::coordinate::CoordinateConversionError;
+
 use serde::{
-    Deserialize, Deserializer, Serialize,
+    Deserialize, Deserializer, Serialize, Serializer,
     de::{self, IgnoredAny, MapAccess, Visitor},
     ser::SerializeStruct,
 };
@@ -201,12 +202,30 @@ pub struct SimplexValidationReport {
 
 impl SimplexValidationReport {
     /// Returns `true` if no violations were recorded.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::SimplexValidationReport;
+    ///
+    /// let report = SimplexValidationReport { violations: Vec::new() };
+    /// assert!(report.is_empty());
+    /// ```
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.violations.is_empty()
     }
 
     /// Returns the recorded simplex invariant violations.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::SimplexValidationReport;
+    ///
+    /// let report = SimplexValidationReport { violations: Vec::new() };
+    /// assert_eq!(report.violations().len(), 0);
+    /// ```
     #[must_use]
     pub fn violations(&self) -> &[SimplexValidationError] {
         &self.violations
@@ -256,6 +275,14 @@ impl NeighborSlot {
     ///
     /// `Some(key)` becomes [`Neighbor`](Self::Neighbor); `None` becomes
     /// [`Boundary`](Self::Boundary), not [`Unassigned`](Self::Unassigned).
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::tds::NeighborSlot;
+    ///
+    /// assert!(NeighborSlot::from_neighbor_key(None).is_boundary());
+    /// ```
     #[inline]
     #[must_use]
     pub const fn from_neighbor_key(neighbor: Option<SimplexKey>) -> Self {
@@ -266,6 +293,15 @@ impl NeighborSlot {
     }
 
     /// Returns the neighboring simplex key when this slot has one.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::tds::NeighborSlot;
+    ///
+    /// assert_eq!(NeighborSlot::Unassigned.simplex_key(), None);
+    /// assert_eq!(NeighborSlot::Boundary.simplex_key(), None);
+    /// ```
     #[inline]
     #[must_use]
     pub const fn simplex_key(self) -> Option<SimplexKey> {
@@ -276,6 +312,15 @@ impl NeighborSlot {
     }
 
     /// Returns whether the slot is an assigned boundary facet.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::tds::NeighborSlot;
+    ///
+    /// assert!(NeighborSlot::Boundary.is_boundary());
+    /// assert!(!NeighborSlot::Unassigned.is_boundary());
+    /// ```
     #[inline]
     #[must_use]
     pub const fn is_boundary(self) -> bool {
@@ -283,6 +328,15 @@ impl NeighborSlot {
     }
 
     /// Returns whether the slot has not been assigned by the TDS.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::tds::NeighborSlot;
+    ///
+    /// assert!(NeighborSlot::Unassigned.is_unassigned());
+    /// assert!(!NeighborSlot::Boundary.is_unassigned());
+    /// ```
     #[inline]
     #[must_use]
     pub const fn is_unassigned(self) -> bool {
@@ -310,42 +364,30 @@ impl NeighborSlot {
 ///
 /// # Properties
 ///
-/// - `vertices`: Keys referencing vertices in the TDS. Access via `vertices()` method.
+/// - [`Self::vertices`] returns the keys of the vertices in the TDS.
 /// - `uuid`: Universally unique identifier for the simplex.
-/// - `neighbors`: Optional keys to neighboring simplices (opposite each vertex). Access via `neighbors()` method.
+/// - [`Self::neighbors`] gives the optional neighboring keys opposite each vertex.
 /// - `data`: Optional user data associated with the simplex. Read via [`data()`](Self::data),
 ///   mutate via [`Tds::set_simplex_data`](crate::prelude::tds::Tds::set_simplex_data).
 ///
 /// # Accessing Vertices
 ///
-/// Since simplices store keys, use the owning [`Tds`] to resolve vertex data:
+/// Resolve each key in the owning [`Tds`] or triangulation.
+///
+/// # Examples
+///
 /// ```rust
-/// use delaunay::prelude::collections::Uuid;
-/// use delaunay::prelude::{construction::*, tds::*};
+/// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
 ///
-/// # fn main() -> DelaunayResult<()> {
-/// // Create a triangulation with some vertices
-/// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0]?,
-/// ];
+/// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
-///
-/// // Get first simplex and iterate over vertex keys
-/// let Some((simplex_key, simplex)) = dt.simplices().next() else {
-///     return Ok(());
-/// };
-/// for &vertex_key in simplex.vertices() {
-///     let Some(vertex) = dt.vertex(vertex_key) else {
-///         return Ok(());
-///     };
-///     // use vertex...
-///     assert!(vertex.uuid() != Uuid::nil());
+/// assert_eq!(dt.number_of_simplices(), 1);
+/// for (_, simplex) in dt.simplices() {
+///     for &key in simplex.vertices() {
+///         assert!(dt.vertex(key).is_some_and(|v| vertices.iter().any(|p| p.uuid() == v.uuid())));
+///     }
 /// }
-/// # let _ = simplex_key;
-/// # Ok(())
-/// # }
+/// # Ok::<(), DelaunayError>(())
 /// ```
 pub struct Simplex<V, const D: usize> {
     /// Keys to the vertices forming this simplex.
@@ -365,7 +407,7 @@ pub struct Simplex<V, const D: usize> {
     ///
     /// Positional semantics: `neighbors[i]` is the neighbor opposite `vertices[i]`.
     ///
-    /// # Example
+    /// # Examples
     /// For a 3D simplex (tetrahedron) with 4 vertices:
     /// - `neighbors[0]` is opposite `vertices[0]` (shares vertices 1, 2, 3)
     /// - `neighbors[1]` is opposite `vertices[1]` (shares vertices 0, 2, 3)
@@ -418,7 +460,7 @@ where
 {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
-        S: serde::Serializer,
+        S: Serializer,
     {
         let has_data = self.data.is_some();
         let field_count = if has_data { 2 } else { 1 };
@@ -435,45 +477,20 @@ where
 // DESERIALIZATION IMPLEMENTATION
 // =============================================================================
 
-/// Raw standalone simplex record used only to reject direct simplex deserialization.
-///
-/// TDS snapshots carry simplex-to-vertex and simplex-to-neighbor relationships
-/// separately as UUIDs. This raw record intentionally does not construct a `Simplex`;
-/// callers must deserialize the containing TDS snapshot instead.
-struct StandaloneSimplexRecord<V> {
-    uuid: Uuid,
-    data: Option<V>,
-}
+// Only the TDS can resolve durable vertex UUIDs. Retain record diagnostics
+// without invoking an application payload decoder for an unsupported operation.
+impl<'de, V, const D: usize> Deserialize<'de> for Simplex<V, D> {
+    fn deserialize<De: Deserializer<'de>>(deserializer: De) -> Result<Self, De::Error> {
+        struct SimplexVisitor<V, const D: usize>(PhantomData<V>);
 
-impl<'de, V> Deserialize<'de> for StandaloneSimplexRecord<V>
-where
-    V: DataDeserialize,
-{
-    fn deserialize<De>(deserializer: De) -> Result<Self, De::Error>
-    where
-        De: Deserializer<'de>,
-    {
-        struct StandaloneSimplexVisitor<V>
-        where
-            V: DataDeserialize,
-        {
-            _phantom: PhantomData<V>,
-        }
-
-        impl<'de, V> Visitor<'de> for StandaloneSimplexVisitor<V>
-        where
-            V: DataDeserialize,
-        {
-            type Value = StandaloneSimplexRecord<V>;
+        impl<'de, V, const D: usize> Visitor<'de> for SimplexVisitor<V, D> {
+            type Value = Simplex<V, D>;
 
             fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-                formatter.write_str("a standalone Simplex record")
+                formatter.write_str("a Simplex struct")
             }
 
-            fn visit_map<A>(self, mut map: A) -> Result<StandaloneSimplexRecord<V>, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut uuid = None;
                 let mut data = None;
 
@@ -489,7 +506,7 @@ where
                             if data.is_some() {
                                 return Err(de::Error::duplicate_field("data"));
                             }
-                            data = Some(map.next_value()?);
+                            data = Some(map.next_value::<IgnoredAny>()?);
                         }
                         "vertices" | "neighbors" | "periodic_vertex_offsets" => {
                             return Err(de::Error::custom(format!(
@@ -505,87 +522,42 @@ where
                 let uuid: Uuid = uuid.ok_or_else(|| de::Error::missing_field("uuid"))?;
                 validate_uuid(&uuid)
                     .map_err(|e| de::Error::custom(format!("invalid uuid: {e}")))?;
-
-                Ok(StandaloneSimplexRecord {
-                    uuid,
-                    data: data.flatten(),
-                })
-            }
-        }
-
-        const FIELDS: &[&str] = &["uuid", "data", "vertices"];
-        deserializer.deserialize_struct(
-            "StandaloneSimplex",
-            FIELDS,
-            StandaloneSimplexVisitor {
-                _phantom: PhantomData,
-            },
-        )
-    }
-}
-
-/// Manual implementation of Deserialize for Simplex.
-///
-/// A standalone simplex cannot be reconstructed safely from serialized data
-/// because its vertex keys are slotmap-local. Deserialize the containing
-/// [`Tds`] so simplex vertex UUIDs can be resolved to
-/// live keys first.
-impl<'de, V, const D: usize> Deserialize<'de> for Simplex<V, D>
-where
-    V: DataDeserialize,
-{
-    fn deserialize<De>(deserializer: De) -> Result<Self, De::Error>
-    where
-        De: Deserializer<'de>,
-    {
-        struct SimplexVisitor<V, const D: usize>
-        where
-            V: DataDeserialize,
-        {
-            _phantom: PhantomData<V>,
-        }
-
-        impl<'de, V, const D: usize> Visitor<'de> for SimplexVisitor<V, D>
-        where
-            V: DataDeserialize,
-        {
-            type Value = Simplex<V, D>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-                formatter.write_str("a Simplex struct")
-            }
-
-            fn visit_map<A>(self, map: A) -> Result<Simplex<V, D>, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let StandaloneSimplexRecord { uuid, data } =
-                    StandaloneSimplexRecord::<V>::deserialize(
-                        de::value::MapAccessDeserializer::new(map),
-                    )?;
-                let _ = (uuid, data);
                 Err(de::Error::custom(
                     "standalone Simplex deserialization is unsupported; deserialize Tds so simplex vertex UUIDs can be resolved to live keys",
                 ))
             }
         }
 
-        const FIELDS: &[&str] = &["uuid", "data"];
-        deserializer.deserialize_struct(
-            "Simplex",
-            FIELDS,
-            SimplexVisitor {
-                _phantom: PhantomData,
-            },
-        )
+        deserializer.deserialize_struct("Simplex", &["uuid", "data"], SimplexVisitor(PhantomData))
     }
 }
 
-// =============================================================================
-// SIMPLEX IMPLEMENTATION - CORE METHODS
-// =============================================================================
+/// A periodic key may repeat only in distinct lattice images. Check alignment
+/// before comparing slots, even when reporting a simplex with invalid arity.
+fn validate_vertex_identities<const D: usize>(
+    vertices: &[VertexKey],
+    offsets: Option<&[[i8; D]]>,
+) -> Result<(), SimplexValidationError> {
+    if let Some(offsets) = offsets
+        && offsets.len() != vertices.len()
+    {
+        return Err(SimplexValidationError::PeriodicOffsetLengthMismatch {
+            expected: vertices.len(),
+            found: offsets.len(),
+        });
+    }
 
-// Minimal trait bounds impl block
+    for (index, &key) in vertices.iter().enumerate() {
+        if (0..index).any(|earlier| {
+            vertices[earlier] == key
+                && offsets.is_none_or(|images| images[earlier] == images[index])
+        }) {
+            return Err(SimplexValidationError::DuplicateVertices);
+        }
+    }
+    Ok(())
+}
+
 impl<V, const D: usize> Simplex<V, D> {
     /// Captures the topology fields changed by TDS mutation algorithms.
     pub(crate) fn topology_snapshot(&self) -> SimplexTopologySnapshot<D> {
@@ -695,19 +667,7 @@ impl<V, const D: usize> Simplex<V, D> {
                 dimension: D,
             });
         }
-        if offsets.len() != vertices.len() {
-            return Err(SimplexValidationError::PeriodicOffsetLengthMismatch {
-                expected: vertices.len(),
-                found: offsets.len(),
-            });
-        }
-        for index in 0..vertices.len() {
-            if (0..index).any(|earlier| {
-                vertices[earlier] == vertices[index] && offsets[earlier] == offsets[index]
-            }) {
-                return Err(SimplexValidationError::DuplicateVertices);
-            }
-        }
+        validate_vertex_identities(&vertices, Some(&offsets))?;
 
         Ok(Self {
             vertices,
@@ -755,16 +715,16 @@ impl<V, const D: usize> Simplex<V, D> {
     ///
     /// `true` if the simplex contains the vertex key, `false` otherwise.
     ///
-    /// # Example
+    /// # Examples
     ///
     /// ```
     /// use delaunay::prelude::{construction::*, tds::*};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((_, simplex)) = dt.simplices().next() else {
@@ -800,17 +760,17 @@ impl<V, const D: usize> Simplex<V, D> {
     ///
     /// `true` if the simplices share at least one vertex.
     ///
-    /// # Example
+    /// # Examples
     ///
     /// ```
     /// use delaunay::prelude::{construction::*, tds::*};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
-    ///     delaunay::vertex![1.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
+    ///     vertex![1.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let mut simplices_iter = dt.simplices().map(|(_, simplex)| simplex);
@@ -844,16 +804,16 @@ impl<V, const D: usize> Simplex<V, D> {
     /// callers need to distinguish an unassigned neighbor buffer from assigned
     /// boundary facets explicitly.
     ///
-    /// # Example
+    /// # Examples
     ///
     /// ```rust
     /// use delaunay::prelude::{construction::*, tds::*};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((_, simplex)) = dt.simplices().next() else {
@@ -900,6 +860,20 @@ impl<V, const D: usize> Simplex<V, D> {
     /// The outer `Option` is `None` when neighbor slots are unassigned or when
     /// `facet_idx` is out of bounds. The inner `Option` is `None` for an
     /// assigned boundary facet.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// for (_, simplex) in dt.simplices() {
+    ///     assert_eq!(simplex.neighbor_key(0), Some(None));
+    ///     assert_eq!(simplex.neighbor_key(3), None);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub fn neighbor_key(&self, facet_idx: usize) -> Option<Option<SimplexKey>> {
@@ -918,14 +892,14 @@ impl<V, const D: usize> Simplex<V, D> {
     /// # Examples
     ///
     /// ```
-    /// use delaunay::prelude::tds::NeighborSlot;
-    /// use delaunay::prelude::{construction::*, tds::*};
+    /// use delaunay::prelude::tds::*;
+    /// use delaunay::prelude::construction::*;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((_, simplex)) = dt.simplices().next() else {
@@ -952,44 +926,44 @@ impl<V, const D: usize> Simplex<V, D> {
         self.neighbors.as_mut()
     }
 
-    /// Returns the vertex keys for this simplex.
+    /// Returns the vertex keys in simplex order.
     ///
-    /// This method returns keys (not full vertex objects). Use the TDS to resolve keys:
+    /// Resolve each key through the owning triangulation to access vertex data.
+    ///
+    /// # Examples
+    ///
     /// ```rust
-    /// use delaunay::prelude::collections::Uuid;
-    /// use delaunay::prelude::{construction::*, tds::*};
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
     ///
-    /// # fn main() -> DelaunayResult<()> {
-    /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
-    /// ];
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
-    /// let Some((_, simplex)) = dt.simplices().next() else {
-    ///     return Ok(());
-    /// };
-    ///
-    /// for &vkey in simplex.vertices() {
-    ///     let Some(vertex) = dt.vertex(vkey) else {
-    ///         continue;
-    ///     };
-    ///     // use vertex data...
-    ///     assert!(vertex.uuid() != Uuid::nil());
+    /// for (_, simplex) in dt.simplices() {
+    ///     assert_eq!(simplex.vertices().len(), 3);
+    ///     for &key in simplex.vertices() {
+    ///         assert!(dt.vertex(key).is_some());
+    ///     }
     /// }
-    /// # Ok(())
-    /// # }
+    /// # Ok::<(), DelaunayError>(())
     /// ```
-    ///
-    /// # Returns
-    ///
-    /// A slice containing the vertex keys.
     #[inline]
     pub fn vertices(&self) -> &[VertexKey] {
         &self.vertices[..]
     }
 
     /// Returns the optional periodic lattice offsets aligned with `vertices`.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// for (_, simplex) in dt.simplices() {
+    ///     assert!(simplex.periodic_vertex_offsets().is_none());
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     pub fn periodic_vertex_offsets(&self) -> Option<&[[i8; D]]> {
         self.periodic_vertex_offsets.as_deref()
@@ -1154,17 +1128,17 @@ impl<V, const D: usize> Simplex<V, D> {
     ///
     /// The number of vertices in the [Simplex].
     ///
-    /// # Example
+    /// # Examples
     ///
     /// ```rust
     /// use delaunay::prelude::{construction::*, tds::*};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
@@ -1188,7 +1162,7 @@ impl<V, const D: usize> Simplex<V, D> {
     ///
     /// The Uuid uniquely identifying this simplex.
     ///
-    /// # Example
+    /// # Examples
     ///
     /// ```
     /// use delaunay::prelude::collections::Uuid;
@@ -1196,10 +1170,10 @@ impl<V, const D: usize> Simplex<V, D> {
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
     /// ];
     /// let dt: DelaunayTriangulation<_, (), (), 3> =
     ///     DelaunayTriangulationBuilder::new(&vertices).build()?;
@@ -1221,13 +1195,12 @@ impl<V, const D: usize> Simplex<V, D> {
     ///
     /// ```
     /// use delaunay::prelude::{construction::*, tds::*};
-    /// use delaunay::prelude::tds::Simplex;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).simplex_data_type::<i32>().build()?;
     /// let Some((_, simplex)) = dt.simplices().next() else {
@@ -1266,18 +1239,18 @@ impl<V, const D: usize> Simplex<V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::DelaunayResult;
-    /// use delaunay::prelude::triangulation::{FastKernel, Triangulation};
+    /// use delaunay::prelude::construction::{DelaunayResult, vertex};
+    /// use delaunay::prelude::triangulation::{FastKernel, Triangulation, build_initial_simplex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let tds =
-    ///     delaunay::prelude::triangulation::build_initial_simplex::<(), (), 3>(&vertices)?;
+    ///     build_initial_simplex::<(), (), 3>(&vertices)?;
     /// let Some((simplex_key, _)) = tds.simplices().next() else {
     ///     return Ok(());
     /// };
@@ -1329,17 +1302,17 @@ impl<V, const D: usize> Simplex<V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::DelaunayResult;
-    /// use delaunay::prelude::triangulation::{FastKernel, Triangulation};
+    /// use delaunay::prelude::construction::{DelaunayResult, vertex};
+    /// use delaunay::prelude::triangulation::{FastKernel, Triangulation, build_initial_simplex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let tds =
-    ///     delaunay::prelude::triangulation::build_initial_simplex::<(), (), 2>(&vertices)?;
+    ///     build_initial_simplex::<(), (), 2>(&vertices)?;
     /// let Some((simplex_key, _)) = tds.simplices().next() else {
     ///     return Ok(());
     /// };
@@ -1376,18 +1349,17 @@ impl<V, const D: usize> Simplex<V, D> {
     ///
     /// The `dim` function returns the compile-time dimension `D` of the [Simplex].
     ///
-    /// # Example
+    /// # Examples
     ///
     /// ```
     /// use delaunay::prelude::{construction::*, tds::*};
-    /// use delaunay::prelude::tds::Simplex;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
     /// ];
     /// let dt: DelaunayTriangulation<_, (), (), 3> =
     ///     DelaunayTriangulationBuilder::new(&vertices).build()?;
@@ -1422,21 +1394,20 @@ impl<V, const D: usize> Simplex<V, D> {
     ///
     /// ```
     /// use delaunay::prelude::{construction::*, tds::*};
-    /// use delaunay::prelude::tds::Simplex;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// // Create two separate triangulations
     /// let vertices1 = vec![
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
     /// ];
     /// let vertices2 = vec![
-    ///     delaunay::vertex![1.0, 1.0, 1.0]?,
-    ///     delaunay::vertex![2.0, 1.0, 1.0]?,
-    ///     delaunay::vertex![1.0, 2.0, 1.0]?,
-    ///     delaunay::vertex![1.0, 1.0, 2.0]?,
+    ///     vertex![1.0, 1.0, 1.0]?,
+    ///     vertex![2.0, 1.0, 1.0]?,
+    ///     vertex![1.0, 2.0, 1.0]?,
+    ///     vertex![1.0, 1.0, 2.0]?,
     /// ];
     /// let dt1: DelaunayTriangulation<_, (), (), 3> =
     ///     DelaunayTriangulationBuilder::new(&vertices1).build()?;
@@ -1521,18 +1492,17 @@ impl<V, const D: usize> Simplex<V, D> {
     /// `SimplexValidationError::InvalidNeighborsLength` if neighbors are provided but don't have D+1 entries, or
     /// `SimplexValidationError::UnassignedNeighborSlot` if an assigned neighbor buffer still has an unassigned slot.
     ///
-    /// # Example
+    /// # Examples
     ///
     /// ```
     /// use delaunay::prelude::{construction::*, tds::*};
-    /// use delaunay::prelude::tds::Simplex;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
     /// ];
     /// let dt: DelaunayTriangulation<_, (), (), 3> =
     ///     DelaunayTriangulationBuilder::new(&vertices).build()?;
@@ -1556,29 +1526,7 @@ impl<V, const D: usize> Simplex<V, D> {
             });
         }
 
-        if let Some(offsets) = &self.periodic_vertex_offsets
-            && offsets.len() != self.vertices.len()
-        {
-            return Err(SimplexValidationError::PeriodicOffsetLengthMismatch {
-                expected: self.vertices.len(),
-                found: offsets.len(),
-            });
-        }
-
-        // Ordinary simplices require unique keys. Periodic simplices require
-        // unique lifted `(key, offset)` identities instead.
-        for index in 0..self.vertices.len() {
-            let is_duplicate = (0..index).any(|earlier| {
-                self.vertices[earlier] == self.vertices[index]
-                    && self
-                        .periodic_vertex_offsets
-                        .as_ref()
-                        .is_none_or(|offsets| offsets[earlier] == offsets[index])
-            });
-            if is_duplicate {
-                return Err(SimplexValidationError::DuplicateVertices);
-            }
-        }
+        validate_vertex_identities(&self.vertices, self.periodic_vertex_offsets.as_deref())?;
 
         // If neighbors are provided, enforce positional semantics: length must be D+1
         if let Some(ref neighbors) = self.neighbors
@@ -1602,6 +1550,19 @@ impl<V, const D: usize> Simplex<V, D> {
     }
 
     /// Returns the first standalone simplex validation diagnostic, if any.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// for (_, simplex) in dt.simplices() {
+    ///     assert!(simplex.simplex_diagnostic().is_none());
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
     pub fn simplex_diagnostic(&self) -> Option<SimplexValidationError> {
         self.is_valid().err()
@@ -1616,6 +1577,19 @@ impl<V, const D: usize> Simplex<V, D> {
     ///
     /// Returns a [`SimplexValidationReport`] containing all checkable simplex
     /// violations.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// for (_, simplex) in dt.simplices() {
+    ///     assert_eq!(simplex.simplex_report(), Ok(()));
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn simplex_report(&self) -> Result<(), SimplexValidationReport> {
         let mut violations = Vec::new();
 
@@ -1631,35 +1605,10 @@ impl<V, const D: usize> Simplex<V, D> {
             });
         }
 
-        let periodic_offsets_valid = self.periodic_vertex_offsets.as_ref().is_none_or(|offsets| {
-            if offsets.len() == self.vertices.len() {
-                true
-            } else {
-                violations.push(SimplexValidationError::PeriodicOffsetLengthMismatch {
-                    expected: self.vertices.len(),
-                    found: offsets.len(),
-                });
-                false
-            }
-        });
-
-        let mut duplicate_vertices = false;
-        if periodic_offsets_valid {
-            for index in 0..self.vertices.len() {
-                if (0..index).any(|earlier| {
-                    self.vertices[earlier] == self.vertices[index]
-                        && self
-                            .periodic_vertex_offsets
-                            .as_ref()
-                            .is_none_or(|offsets| offsets[earlier] == offsets[index])
-                }) {
-                    duplicate_vertices = true;
-                    break;
-                }
-            }
-        }
-        if duplicate_vertices {
-            violations.push(SimplexValidationError::DuplicateVertices);
+        if let Err(error) =
+            validate_vertex_identities(&self.vertices, self.periodic_vertex_offsets.as_deref())
+        {
+            violations.push(error);
         }
 
         if let Some(ref neighbors) = self.neighbors {
@@ -1710,20 +1659,20 @@ impl<V, const D: usize> Simplex<V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::DelaunayResult;
-    /// use delaunay::prelude::triangulation::{FastKernel, Triangulation};
+    /// use delaunay::prelude::construction::{DelaunayResult, vertex};
+    /// use delaunay::prelude::triangulation::{FastKernel, Triangulation, build_initial_simplex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// // Example 1: Comparing simplices from different TDS instances with same coordinates
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let tds1 =
-    ///     delaunay::prelude::triangulation::build_initial_simplex::<(), (), 2>(&vertices)?;
+    ///     build_initial_simplex::<(), (), 2>(&vertices)?;
     /// let tds2 =
-    ///     delaunay::prelude::triangulation::build_initial_simplex::<(), (), 2>(&vertices)?;
+    ///     build_initial_simplex::<(), (), 2>(&vertices)?;
     ///
     /// let Some((_, simplex1)) = tds1.simplices().next() else {
     ///     return Ok(());
@@ -1739,25 +1688,25 @@ impl<V, const D: usize> Simplex<V, D> {
     /// ```
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::DelaunayResult;
-    /// use delaunay::prelude::triangulation::{FastKernel, Triangulation};
+    /// use delaunay::prelude::construction::{DelaunayResult, vertex};
+    /// use delaunay::prelude::triangulation::{FastKernel, Triangulation, build_initial_simplex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// // Example 2: Comparing simplices with different coordinates returns false
     /// let vertices1 = vec![
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let vertices2 = vec![
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![2.0, 0.0]?,  // Different coordinate
-    ///     delaunay::vertex![0.0, 2.0]?,  // Different coordinate
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![2.0, 0.0]?,  // Different coordinate
+    ///     vertex![0.0, 2.0]?,  // Different coordinate
     /// ];
     /// let tds1 =
-    ///     delaunay::prelude::triangulation::build_initial_simplex::<(), (), 2>(&vertices1)?;
+    ///     build_initial_simplex::<(), (), 2>(&vertices1)?;
     /// let tds2 =
-    ///     delaunay::prelude::triangulation::build_initial_simplex::<(), (), 2>(&vertices2)?;
+    ///     build_initial_simplex::<(), (), 2>(&vertices2)?;
     ///
     /// let Some((_, simplex1)) = tds1.simplices().next() else {
     ///     return Ok(());
@@ -1938,19 +1887,27 @@ impl<V, const D: usize> Hash for Simplex<V, D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::core::collections::FastHashSet;
     use crate::core::facet::FacetError;
-    use crate::core::tds::TdsBuilder;
+    use crate::core::test_support::{
+        single_simplex_tds, single_simplex_tds_with_data, standard_simplex_vertices,
+        tds_from_specs_with_data,
+    };
     use crate::core::vertex::Vertex;
     use crate::geometry::matrix::MAX_STACK_MATRIX_DIM;
     use crate::geometry::point::Point;
     use crate::geometry::util::{circumcenter, circumradius, circumradius_with_center};
     use crate::vertex;
+
     use approx::assert_relative_eq;
     use proptest::prelude::*;
+    use slotmap::KeyData;
+
     use std::assert_matches;
-    use std::collections::{HashSet, hash_map::DefaultHasher};
-    use std::iter::once;
+    use std::collections::HashSet;
+    use std::hash::DefaultHasher;
+    use std::iter::{once, repeat_n};
 
     impl<V, const D: usize> Simplex<V, D> {
         /// Adds a vertex key in deliberately malformed topology fixtures.
@@ -1978,20 +1935,6 @@ mod tests {
     type TestVertex2D = Vertex<(), 2>;
     type CanonicalSimplexRecord = (Uuid, Vec<Uuid>, Option<Vec<Option<Uuid>>>);
 
-    fn tds_from_specs<U: Copy, V, const D: usize>(
-        vertices: &[Vertex<U, D>],
-        simplices: &[Vec<usize>],
-    ) -> Tds<U, V, D> {
-        TdsBuilder::new(vertices, simplices)
-            .simplex_data_type::<V>()
-            .build()
-            .unwrap()
-    }
-
-    fn single_simplex_tds<U: Copy, const D: usize>(vertices: &[Vertex<U, D>]) -> Tds<U, (), D> {
-        tds_from_specs(vertices, &[(0..vertices.len()).collect()])
-    }
-
     struct NonDataType(String);
 
     fn simplex_with_non_data_type_metadata<const D: usize>(
@@ -2001,7 +1944,7 @@ mod tests {
         Simplex {
             vertices: vertex_ids
                 .into_iter()
-                .map(|id| VertexKey::from(slotmap::KeyData::from_ffi(id)))
+                .map(|id| VertexKey::from(KeyData::from_ffi(id)))
                 .collect(),
             uuid: make_uuid(),
             neighbors: None,
@@ -2047,7 +1990,7 @@ mod tests {
         (0..count)
             .map(|index| {
                 let key_value = u64::try_from(index + 1).expect("test key index fits in u64");
-                VertexKey::from(slotmap::KeyData::from_ffi(key_value))
+                VertexKey::from(KeyData::from_ffi(key_value))
             })
             .collect()
     }
@@ -2242,7 +2185,7 @@ mod tests {
                     #[test]
                     fn [<$test_name _with_data>]() {
                         let vertices = $vertices;
-                        let dt: Tds<(), i32, $dim> = tds_from_specs(
+                        let dt: Tds<(), i32, $dim> = tds_from_specs_with_data(
                             &vertices,
                             &[(0..vertices.len()).collect()],
                         );
@@ -2257,7 +2200,7 @@ mod tests {
                     #[test]
                     fn [<$test_name _serialization_roundtrip>]() {
                         let vertices = $vertices;
-                        let dt: Tds<(), i32, $dim> = tds_from_specs(
+                        let dt: Tds<(), i32, $dim> = tds_from_specs_with_data(
                             &vertices,
                             &[(0..vertices.len()).collect()],
                         );
@@ -2427,24 +2370,14 @@ mod tests {
         assert!(!simplex.uuid().is_nil());
 
         // Verify all input vertices exist in the triangulation (order-independent)
-        let simplex_coords: Vec<Vec<f64>> = simplex
-            .vertices()
-            .iter()
-            .map(|&vkey| {
-                dt.vertex(vkey)
-                    .unwrap()
-                    .point()
-                    .coords()
-                    .as_slice()
-                    .to_vec()
-            })
-            .collect();
-
         for original in &vertices {
-            let original_coords = original.point().coords().as_slice();
+            let original_coords = original.point().coords();
             assert!(
-                simplex_coords.iter().any(|coords| {
-                    coords
+                simplex.vertices().iter().any(|&key| {
+                    dt.vertex(key)
+                        .unwrap()
+                        .point()
+                        .coords()
                         .iter()
                         .zip(original_coords)
                         .all(|(a, b)| (a - b).abs() < f64::EPSILON)
@@ -2461,14 +2394,8 @@ mod tests {
     #[test]
     fn simplex_from_tds_with_data() {
         // Exercise simplex data by creating a TDS-backed simplex and modifying a clone.
-        let vertices = vec![
-            vertex!([0.0, 0.0, 0.0]).unwrap(),
-            vertex!([1.0, 0.0, 0.0]).unwrap(),
-            vertex!([0.0, 1.0, 0.0]).unwrap(),
-            vertex!([0.0, 0.0, 1.0]).unwrap(),
-        ];
-
-        let dt: Tds<(), i32, 3> = tds_from_specs(&vertices, &[(0..vertices.len()).collect()]);
+        let vertices = standard_simplex_vertices();
+        let dt: Tds<(), i32, 3> = single_simplex_tds_with_data(&vertices);
 
         let (_, simplex_ref) = dt.simplices().next().unwrap();
         let mut simplex = simplex_ref.clone();
@@ -2579,7 +2506,7 @@ mod tests {
             vertex!([1.0, 1.0, 1.0]).unwrap(),
         ];
         let dt: Tds<(), (), 3> =
-            tds_from_specs(&all_vertices, &[vec![0, 1, 2, 3], vec![0, 1, 2, 4]]);
+            tds_from_specs_with_data(&all_vertices, &[vec![0, 1, 2, 3], vec![0, 1, 2, 4]]);
         let simplices: Vec<_> = dt.simplices().map(|(_, simplex)| simplex).collect();
 
         if simplices.len() >= 2 {
@@ -2629,7 +2556,7 @@ mod tests {
             vertex!([1.0, 0.0, 0.0]; data = 1).unwrap(),
             vertex!([1.0, 1.0, 1.0]; data = 2).unwrap(),
         ];
-        let dt: Tds<i32, i32, 3> = tds_from_specs(&vertices, &[(0..vertices.len()).collect()]);
+        let dt: Tds<i32, i32, 3> = single_simplex_tds_with_data(&vertices);
         let (_, simplex_ref) = dt.simplices().next().unwrap();
         let mut simplex1 = simplex_ref.clone();
         simplex1.data = Some(42);
@@ -2688,7 +2615,8 @@ mod tests {
             vertex!([0.0, 1.0]).unwrap(),
             vertex!([1.0, 1.1]).unwrap(), // break cocircular symmetry
         ];
-        let dt: Tds<(), (), 2> = tds_from_specs(&vertices, &[vec![0, 1, 2], vec![1, 3, 2]]);
+        let dt: Tds<(), (), 2> =
+            tds_from_specs_with_data(&vertices, &[vec![0, 1, 2], vec![1, 3, 2]]);
 
         let simplices: Vec<_> = dt.simplices().map(|(_, simplex)| simplex).collect();
         assert!(
@@ -2764,7 +2692,7 @@ mod tests {
             vertex!([1.0, 1.0]).unwrap(),
             vertex!([0.5, 0.5]).unwrap(),
         ];
-        let dt: Tds<(), (), 2> = tds_from_specs(
+        let dt: Tds<(), (), 2> = tds_from_specs_with_data(
             &vertices,
             &[vec![0, 1, 4], vec![1, 3, 4], vec![3, 2, 4], vec![2, 0, 4]],
         );
@@ -2865,7 +2793,7 @@ mod tests {
             vertex!([0.0, 0.0, 0.0]; data = 0).unwrap(),
         ];
         let tds: Tds<i32, i32, 3> =
-            tds_from_specs(&vertices, &[vec![0, 1, 2, 3], vec![0, 1, 2, 4]]);
+            tds_from_specs_with_data(&vertices, &[vec![0, 1, 2, 3], vec![0, 1, 2, 4]]);
         let mut simplices = tds.simplices().map(|(_, simplex)| simplex);
         let simplex = simplices.next().unwrap();
         let simplex2 = simplices.next().unwrap();
@@ -3077,13 +3005,8 @@ mod tests {
 
     #[test]
     fn simplex_data_can_be_set() {
-        let vertices = vec![
-            vertex!([0.0, 0.0, 0.0]).unwrap(),
-            vertex!([1.0, 0.0, 0.0]).unwrap(),
-            vertex!([0.0, 1.0, 0.0]).unwrap(),
-            vertex!([0.0, 0.0, 1.0]).unwrap(),
-        ];
-        let dt: Tds<(), i32, 3> = tds_from_specs(&vertices, &[(0..vertices.len()).collect()]);
+        let vertices = standard_simplex_vertices();
+        let dt: Tds<(), i32, 3> = single_simplex_tds_with_data(&vertices);
 
         let (_, simplex_ref) = dt.simplices().next().unwrap();
         let mut simplex = simplex_ref.clone();
@@ -3108,7 +3031,8 @@ mod tests {
             vertex!([0.0, 0.0, 1.0]).unwrap(),
             vertex!([1.0, 1.0, 1.0]).unwrap(),
         ];
-        let dt: Tds<(), (), 3> = tds_from_specs(&vertices, &[vec![0, 1, 2, 3], vec![1, 2, 3, 4]]);
+        let dt: Tds<(), (), 3> =
+            tds_from_specs_with_data(&vertices, &[vec![0, 1, 2, 3], vec![1, 2, 3, 4]]);
 
         // Iterate simplices from DT (clone into owned values for the hashmap).
         let mut simplices_iter = dt.simplices().map(|(_, simplex)| simplex.clone());
@@ -3145,7 +3069,7 @@ mod tests {
         let duplicate =
             Simplex::try_new_with_uuid(simplex.vertices().to_vec(), uuid, None).unwrap();
 
-        assert_matches!(Simplex::try_into_hashmap(std::iter::repeat_n(simplex.clone(), usize::MAX)),
+        assert_matches!(Simplex::try_into_hashmap(repeat_n(simplex.clone(), usize::MAX)),
             Err(TdsConstructionError::DuplicateUuid { entity: EntityKind::Simplex, uuid: id }) if id == uuid);
         assert_matches!(
             Simplex::try_into_hashmap([simplex, duplicate]),
@@ -3158,13 +3082,8 @@ mod tests {
 
     #[test]
     fn simplex_debug_format() {
-        let vertices = vec![
-            vertex!([0.0, 0.0, 0.0]).unwrap(),
-            vertex!([1.0, 0.0, 0.0]).unwrap(),
-            vertex!([0.0, 1.0, 0.0]).unwrap(),
-            vertex!([0.0, 0.0, 1.0]).unwrap(),
-        ];
-        let dt: Tds<(), i32, 3> = tds_from_specs(&vertices, &[(0..vertices.len()).collect()]);
+        let vertices = standard_simplex_vertices();
+        let dt: Tds<(), i32, 3> = single_simplex_tds_with_data(&vertices);
 
         let (_, simplex_ref) = dt.simplices().next().unwrap();
         let mut simplex = simplex_ref.clone();
@@ -3197,7 +3116,7 @@ mod tests {
             vertex!([0.0, 0.0, 1.0]).unwrap(),
             vertex!([0.2, 0.2, 0.2]).unwrap(),
         ];
-        let dt: Tds<(), (), 3> = tds_from_specs(
+        let dt: Tds<(), (), 3> = tds_from_specs_with_data(
             &vertices,
             &[
                 vec![4, 1, 2, 3],
@@ -3236,6 +3155,18 @@ mod tests {
             assert_eq!(simplex.dim(), 3);
             assert_eq!(simplex.number_of_vertices(), 4);
         }
+    }
+
+    #[test]
+    fn standalone_simplex_rejects_before_payload_decoding() {
+        let wire = serde_json::json!({"uuid": Uuid::new_v4(), "data": "not an integer"});
+        let error = serde_json::from_value::<Simplex<u32, 2>>(wire).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("standalone Simplex deserialization"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -3317,13 +3248,8 @@ mod tests {
         );
 
         // Test 2: Serialization with Some(data) includes field
-        let vertices = vec![
-            vertex!([0.0, 0.0, 0.0]).unwrap(),
-            vertex!([1.0, 0.0, 0.0]).unwrap(),
-            vertex!([0.0, 1.0, 0.0]).unwrap(),
-            vertex!([0.0, 0.0, 1.0]).unwrap(),
-        ];
-        let dt: Tds<(), i32, 3> = tds_from_specs(&vertices, &[(0..vertices.len()).collect()]);
+        let vertices = standard_simplex_vertices();
+        let dt: Tds<(), i32, 3> = single_simplex_tds_with_data(&vertices);
         let (_, simplex_ref) = dt.simplices().next().unwrap();
         let mut simplex_with_data = simplex_ref.clone();
         simplex_with_data.data = Some(42);
@@ -3605,7 +3531,7 @@ mod tests {
         let vertex4 = vertex!([0.0, 0.0, 1.0]; data = 4).unwrap(); // Need 4 vertices for 3D simplex
 
         let vertices = vec![vertex1, vertex2, vertex3, vertex4];
-        let mut dt: Tds<i32, u32, 3> = tds_from_specs(&vertices, &[vec![0, 1, 2, 3]]);
+        let mut dt: Tds<i32, u32, 3> = tds_from_specs_with_data(&vertices, &[vec![0, 1, 2, 3]]);
         let simplex_key = dt.simplices().next().unwrap().0;
 
         // Set the simplex data to a known value
@@ -3878,7 +3804,21 @@ mod tests {
         assert_eq!(misaligned.is_valid(), Err(mismatch.clone()));
         assert_eq!(
             misaligned.simplex_report().unwrap_err().violations,
-            vec![mismatch]
+            vec![mismatch.clone()]
+        );
+
+        // The last slot repeats a key but has no aligned offset to compare.
+        misaligned.vertices[3] = misaligned.vertices[0];
+        let neighbors = misaligned.ensure_neighbors_buffer_mut();
+        neighbors.fill(NeighborSlot::Boundary);
+        neighbors[2] = NeighborSlot::Unassigned;
+        assert_eq!(misaligned.is_valid(), Err(mismatch.clone()));
+        assert_eq!(
+            misaligned.simplex_report().unwrap_err().violations,
+            vec![
+                mismatch,
+                SimplexValidationError::UnassignedNeighborSlot { facet_index: 2 },
+            ]
         );
 
         let mut duplicate = Simplex::<(), 3>::try_new_periodic(keys, vec![[0; 3]; 4]).unwrap();
@@ -4261,7 +4201,7 @@ mod tests {
             vertex!([1.0, 0.0]).unwrap(),
             vertex!([0.0, 1.0]).unwrap(),
         ];
-        let mut dt: Tds<(), i32, 2> = tds_from_specs(&vertices, &[vec![0, 1, 2]]);
+        let mut dt: Tds<(), i32, 2> = tds_from_specs_with_data(&vertices, &[vec![0, 1, 2]]);
         let key = dt.simplices().next().unwrap().0;
 
         // No data initially

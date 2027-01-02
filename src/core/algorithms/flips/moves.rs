@@ -71,6 +71,14 @@ pub enum FlipDirection {
 
 impl FlipDirection {
     /// Return the opposite direction.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::flips::FlipDirection;
+    ///
+    /// assert_eq!(FlipDirection::Forward.inverse(), FlipDirection::Inverse);
+    /// ```
     #[must_use]
     pub const fn inverse(self) -> Self {
         match self {
@@ -95,12 +103,32 @@ pub enum FlipOrientationCheckStage {
 }
 impl BistellarFlipKind {
     /// Number of simplices being replaced on the current side (k).
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::flips::{BistellarFlipKind, BistellarFlipKindError};
+    ///
+    /// let move_kind = BistellarFlipKind::try_k2(3)?;
+    /// assert_eq!(move_kind.k(), 2);
+    /// # Ok::<(), BistellarFlipKindError>(())
+    /// ```
     #[must_use]
     pub const fn k(&self) -> usize {
         self.k
     }
 
     /// Dimension of the triangulation (D).
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::flips::{BistellarFlipKind, BistellarFlipKindError};
+    ///
+    /// let move_kind = BistellarFlipKind::try_k2(3)?;
+    /// assert_eq!(move_kind.d(), 3);
+    /// # Ok::<(), BistellarFlipKindError>(())
+    /// ```
     #[must_use]
     pub const fn d(&self) -> usize {
         self.d
@@ -112,6 +140,16 @@ impl BistellarFlipKind {
     ///
     /// Returns [`BistellarFlipKindError::InverseMoveSizeOverflow`] when the
     /// inverse move size cannot be represented by `usize`.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::flips::{BistellarFlipKind, BistellarFlipKindError};
+    ///
+    /// let split = BistellarFlipKind::try_k1(3)?;
+    /// assert_eq!(split.inverse().k(), 4);
+    /// # Ok::<(), BistellarFlipKindError>(())
+    /// ```
     pub const fn try_k1(d: usize) -> Result<Self, BistellarFlipKindError> {
         Self::try_from_raw(1, d)
     }
@@ -122,6 +160,16 @@ impl BistellarFlipKind {
     ///
     /// Returns [`BistellarFlipKindError::MoveSizeOutOfRange`] when a k=2 move
     /// is not defined for the supplied dimension.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::flips::{BistellarFlipKind, BistellarFlipKindError};
+    ///
+    /// let exchange = BistellarFlipKind::try_k2(3)?;
+    /// assert_eq!(exchange.inverse().k(), 3);
+    /// # Ok::<(), BistellarFlipKindError>(())
+    /// ```
     pub const fn try_k2(d: usize) -> Result<Self, BistellarFlipKindError> {
         Self::try_from_raw(2, d)
     }
@@ -132,6 +180,17 @@ impl BistellarFlipKind {
     ///
     /// Returns [`BistellarFlipKindError::MoveSizeOutOfRange`] when a k=3 move
     /// is not defined for the supplied dimension.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::flips::{BistellarFlipKind, BistellarFlipKindError};
+    ///
+    /// let exchange = BistellarFlipKind::try_k3(3)?;
+    /// assert_eq!(exchange.inverse().k(), 2);
+    /// assert!(BistellarFlipKind::try_k3(1).is_err());
+    /// # Ok::<(), BistellarFlipKindError>(())
+    /// ```
     pub const fn try_k3(d: usize) -> Result<Self, BistellarFlipKindError> {
         Self::try_from_raw(3, d)
     }
@@ -160,6 +219,17 @@ impl BistellarFlipKind {
     }
 
     /// Construct the inverse flip kind (k' = D + 2 - k).
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::flips::{BistellarFlipKind, BistellarFlipKindError};
+    ///
+    /// let forward = BistellarFlipKind::try_k2(3)?;
+    /// assert_eq!(forward.inverse(), BistellarFlipKind::try_k3(3)?);
+    /// assert_eq!(forward.inverse().inverse(), forward);
+    /// # Ok::<(), BistellarFlipKindError>(())
+    /// ```
     #[must_use]
     pub const fn inverse(self) -> Self {
         let k = if self.k <= 2 {

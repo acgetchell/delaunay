@@ -61,9 +61,12 @@ elimination cannot recover information lost while constructing that matrix.
 Delaunay also selects the perturbation order, constructs separating axes,
 matches shared labels and interprets intersection witnesses. For spherical
 distance, la-stack computes the unsigned angle and Delaunay checks the radius
-and converts the angle to arc length. Projection and radius checks use
-`la_stack::norm_factors` on ambient slices. For projection, divide each
-component by the scale and then by the scaled norm. To check the radius,
+and converts the angle to arc length. If the angle loses range on a sphere
+of radius greater than one, recover the arc in length units from scaled
+exterior products. Projection and radius checks use `la_stack::norm_factors`
+on ambient slices. Normally projection divides each component by the scale
+and then by the scaled norm. Apply the radius earlier when forming a unit
+direction would lose a representable transverse component. To check the radius,
 compare `(scale / radius) * scaled_norm` with one. Both calculations avoid
 forming a length that could overflow or round to a subnormal.
 
@@ -297,6 +300,19 @@ errors still require exact evaluation from the original coordinates.
   pivot and determinant thresholds in [circumsphere.rs](../../src/geometry/util/circumsphere.rs).
   Verify that exact replay from the original coordinates still rejects the
   singular 6D simplex for every reference vertex and accepts independent axes.
+- **[la-stack #398](https://github.com/acgetchell/la-stack/issues/398) — Correctly rounded means.**
+  [Delaunay #751](https://github.com/acgetchell/delaunay/issues/751) tracks
+  replacing the exact `1/D` weights and `rational_dot` in
+  [hull facet centroids](../../src/geometry/algorithms/convex_hull.rs) once the
+  published crate can average the original coordinates with a single rounding.
+  Check cancellation, vertex permutations and nearest-facet identity. Compare
+  ordinary and adversarial hull extraction in 2D through 5D.
+- **[la-stack #399](https://github.com/acgetchell/la-stack/issues/399) — Exact dot products over borrowed columns.**
+  [Delaunay #752](https://github.com/acgetchell/delaunay/issues/752) tracks
+  removing the column copy in [simplex intersection](../../src/geometry/util/simplex_lp.rs)
+  when the published API accepts noncontiguous rational entries. Check the
+  first improving pivot and first arithmetic error against the slice API.
+  Compare shared-face and coincident-simplex cases in 2D through 5D.
 
 ### RRT adapters to retire
 
@@ -391,11 +407,12 @@ Run the [Semgrep checks](commands.md#semgrep) and the
 - **[RRT #421](https://github.com/acgetchell/research-repo-tools/issues/421) — Rust safety headers.**
   Replace `delaunay.rust.require-forbid-unsafe-code` with the proposed
   `rrt.rust.require-forbid-unsafe-code` once it allows `#![forbid(unsafe_code)]`
-  after module docs in `src/**/*.rs`. Check that missing, commented-out,
-  conditional and nested-only headers each produce one finding per file
-  and that Rustdoc examples are excluded. Retire the
-  [dedicated fixture](../../tests/semgrep/src/project_rules/nested_forbid.rs)
-  when RRT covers those cases.
+  after module docs across the [Rust source scopes](rust/reference.md#safety).
+  Check that missing, commented-out, conditional, nested-only and `deny`-only
+  headers each produce one finding per file and that Rustdoc examples are
+  excluded. Retire the [nested header](../../tests/semgrep/src/project_rules/nested_forbid.rs)
+  and [benchmark helper](../../tests/semgrep/benches/common/safety_header.rs)
+  fixtures when RRT covers those cases.
 - **[RRT #422](https://github.com/acgetchell/research-repo-tools/issues/422) — Rust maintenance and tests.**
   Compare the [Rust fixtures](../../tests/semgrep/src/project_rules/rust_style.rs)
   for function-local imports, test-only public APIs, ignored tests, doctest

@@ -5,20 +5,26 @@
 //! - Circumradius consistency (distance from circumcenter to any vertex)
 //! - Circumradius agreement between direct and precomputed-center code paths
 //! - Exact in-sphere agreement between absolute and relative determinant paths
-//! - Volume positivity for non-degenerate simplices
-//! - Inradius positivity for non-degenerate simplices
+//! - Volume and inradius against closed forms for axis-aligned simplices
 //!
 //! Tests are generated for dimensions 2D-5D using macros to reduce duplication.
 
+#![forbid(unsafe_code)]
+
+#[path = "common/axis_aligned_simplex.rs"]
+mod axis_aligned_simplex;
 #[macro_use]
 #[path = "common/proptest_config.rs"]
 mod proptest_config;
 
 use core::array;
 
+use axis_aligned_simplex::{axis_aligned_simplex, well_conditioned_edge_length};
 use delaunay::prelude::geometry::*;
-use la_stack::Vector;
+use la_stack::{BigRational, Vector};
+use num_traits::Zero;
 use proptest::prelude::*;
+use std::cmp::Ordering;
 
 // =============================================================================
 // TEST CONFIGURATION
@@ -29,25 +35,28 @@ fn finite_coordinate() -> impl Strategy<Value = f64> {
     -100.0_f64..100.0
 }
 
-fn well_conditioned_edge_length() -> impl Strategy<Value = f64> {
-    0.25_f64..50.0
-}
-
 fn nonzero_scale() -> impl Strategy<Value = f64> {
     (-90.0_f64..90.0).prop_map(|exponent| 10.0_f64.powf(exponent))
 }
 
-fn axis_aligned_simplex<const D: usize>(base: [f64; D], side_lengths: [f64; D]) -> Vec<Point<D>> {
-    let mut simplex = Vec::with_capacity(D + 1);
-    simplex.push(Point::try_new(base).expect("finite point coordinates"));
-
-    for (axis, side_length) in side_lengths.iter().copied().enumerate() {
-        let mut coords = base;
-        coords[axis] += side_length;
-        simplex.push(Point::try_new(coords).expect("finite point coordinates"));
+/// The sphere through the origin vertex and each axis endpoint has power
+/// `sum((x_i - base_i) * (x_i - endpoint_i))`. Use the stored endpoints so
+/// rounding during fixture construction cannot turn a tie into a strict sign.
+fn axis_sphere_classification<const D: usize>(simplex: &[Point<D>], query: [f64; D]) -> InSphere {
+    let exact = |x| BigRational::from_float(x).expect("finite binary64 fixture");
+    let power: BigRational = query
+        .iter()
+        .enumerate()
+        .map(|(i, &value)| {
+            let x = exact(value);
+            (&x - exact(simplex[0].coords()[i])) * (&x - exact(simplex[i + 1].coords()[i]))
+        })
+        .sum();
+    match power.cmp(&BigRational::zero()) {
+        Ordering::Less => InSphere::INSIDE,
+        Ordering::Equal => InSphere::BOUNDARY,
+        Ordering::Greater => InSphere::OUTSIDE,
     }
-
-    simplex
 }
 
 fn prop_assert_relative_close(actual: f64, expected: f64) -> Result<(), TestCaseError> {
@@ -82,6 +91,10 @@ macro_rules! test_geometry_properties {
                         ))
                     })?;
                     let center_coords = *center.coords();
+                    for axis in 0..$dim {
+                        let offset = center_coords[axis] - base[axis];
+                        prop_assert_relative_close(offset, side_lengths[axis] / 2.0)?;
+                    }
                     let mut distances = simplex_points.iter().map(|point| {
                         let point_coords = *point.coords();
                         let diff: [f64; $dim] =
@@ -155,6 +168,8 @@ macro_rules! test_geometry_properties {
                     prop_assert!(direct > 0.0, "direct radius must be positive");
                     prop_assert!(with_center > 0.0, "precomputed-center radius must be positive");
                     prop_assert_relative_close(with_center, direct)?;
+                    let diagonal = side_lengths.into_iter().fold(0.0_f64, f64::hypot);
+                    prop_assert_relative_close(direct, diagonal / 2.0)?;
                 }
 
                 /// Property: The absolute and relative filtered-exact in-sphere
@@ -179,6 +194,7 @@ macro_rules! test_geometry_properties {
                             dim = $dim,
                         ))
                     })?;
+                    prop_assert_eq!(absolute, axis_sphere_classification(&simplex, query));
                     prop_assert_eq!(relative, absolute);
 
                     let mut reversed = simplex;
@@ -218,10 +234,10 @@ macro_rules! test_geometry_properties {
                             $dim,
                         ))
                     })?;
-                    prop_assert!(volume >= 0.0);
-                    if radius > 1e-6 {
-                        prop_assert!(volume > 0.0);
-                    }
+                    prop_assert!(radius > 0.0);
+                    prop_assert!(volume > 0.0);
+                    let factorial = (1..=$dim).map(f64::from).product::<f64>();
+                    prop_assert_relative_close(volume, side_lengths.iter().product::<f64>() / factorial)?;
                 }
 
                 /// Property: Inradius of non-degenerate simplex is positive
@@ -243,10 +259,13 @@ macro_rules! test_geometry_properties {
                             $dim,
                         ))
                     })?;
-                    prop_assert!(inrad >= 0.0);
-                    if volume > 1e-6 {
-                        prop_assert!(inrad > 0.0);
-                    }
+                    prop_assert!(volume > 0.0);
+                    prop_assert!(inrad > 0.0);
+                    // The incenter is r from each coordinate plane and from
+                    // the opposite hyperplane sum(x_i / length_i) = 1.
+                    let normal = side_lengths.map(f64::recip);
+                    let norm = normal.into_iter().fold(0.0_f64, f64::hypot);
+                    prop_assert_relative_close(inrad, (normal.iter().sum::<f64>() + norm).recip())?;
                 }
             }
         }

@@ -33,12 +33,11 @@ use criterion::{
     measurement::WallTime,
 };
 use delaunay::flips::BistellarFlips;
-use delaunay::prelude::construction::{DelaunayTriangulationBuilder, Vertex};
+use delaunay::prelude::construction::{DelaunayTriangulationBuilder, Vertex, vertices_from_points};
 use delaunay::prelude::delaunayize::{DelaunayRefinementBuilder, DelaunayizeOutcome};
 use delaunay::prelude::generators::generate_random_points_in_range_seeded;
-use delaunay::prelude::geometry::{AdaptiveKernel, CoordinateRange, ExactPredicates, Point};
+use delaunay::prelude::geometry::{AdaptiveKernel, CoordinateRange, ExactPredicates};
 use delaunay::prelude::triangulation::Triangulation;
-use delaunay::vertices_from_points;
 use std::hint::black_box;
 use std::num::NonZeroUsize;
 use std::time::Duration;
@@ -47,6 +46,9 @@ use std::time::Duration;
 #[path = "common/bench_utils.rs"]
 pub mod bench_utils;
 use bench_utils::{OrAbort, abort_benchmark};
+#[path = "common/simplex.rs"]
+mod simplex;
+use simplex::standard_simplex;
 
 const SAMPLE_SIZE: usize = 10;
 const WARM_UP_TIME: Duration = Duration::from_millis(500);
@@ -100,34 +102,15 @@ struct RepairSource<const D: usize> {
     triangulation: BenchTriangulation<D>,
 }
 
-/// Construct a finite point or abort benchmark setup.
-fn finite_point<const D: usize>(coords: [f64; D]) -> Point<D> {
-    Point::try_new(coords).or_abort()
-}
-
 /// Coordinate range used for raw generated points.
 fn point_bounds() -> CoordinateRange<f64> {
     CoordinateRange::try_new(0.0_f64, 1.0).or_abort()
 }
 
-/// Generate the minimal full-dimensional simplex points.
-fn simplex_points<const D: usize>() -> Vec<Point<D>> {
-    let mut points = Vec::with_capacity(D + 1);
-    points.push(finite_point([0.0; D]));
-
-    for axis in 0..D {
-        let mut coords = [0.0; D];
-        coords[axis] = 1.0;
-        points.push(finite_point(coords));
-    }
-
-    points
-}
-
 /// Generate a reproducible fixture vertex set.
 fn generate_vertices<const D: usize>(requested_vertices: usize, seed: u64) -> Vec<Vertex<(), D>> {
     let generated_count = requested_vertices.saturating_sub(D + 1);
-    let mut points = simplex_points::<D>();
+    let mut points = standard_simplex::<D>();
     points.extend(
         generate_random_points_in_range_seeded::<D>(generated_count, point_bounds(), seed)
             .or_abort(),
@@ -252,6 +235,31 @@ fn triangulation_element_count<const D: usize>(source: &RepairSource<D>) -> u64 
     u64::try_from(total_elements).or_abort()
 }
 
+/// Measure the same repair operation for both fixture families, excluding the clone.
+fn bench_repair_source<const D: usize>(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    id: BenchmarkId,
+    source: &RepairSource<D>,
+) where
+    AdaptiveKernel<f64>: ExactPredicates<D>,
+{
+    group.throughput(Throughput::Elements(triangulation_element_count(source)));
+    group.bench_with_input(id, source, |b, source| {
+        b.iter_batched(
+            || source.triangulation.clone(),
+            |triangulation| {
+                black_box(
+                    DelaunayRefinementBuilder::new(triangulation)
+                        .repair_by_flips()
+                        .build()
+                        .or_abort(),
+                )
+            },
+            BatchSize::SmallInput,
+        );
+    });
+}
+
 /// Register the repair cases for one dimension and input-size schedule.
 fn bench_repair_dimension<const D: usize>(
     c: &mut Criterion,
@@ -273,9 +281,8 @@ fn bench_repair_dimension<const D: usize>(
         } else {
             "delaunay"
         };
-        group.throughput(Throughput::Elements(triangulation_element_count(&source)));
-
-        group.bench_with_input(
+        bench_repair_source(
+            &mut group,
             BenchmarkId::new(
                 "delaunayize",
                 format!(
@@ -284,20 +291,6 @@ fn bench_repair_dimension<const D: usize>(
                 ),
             ),
             &source,
-            |b, source| {
-                b.iter_batched(
-                    || source.triangulation.clone(),
-                    |triangulation| {
-                        black_box(
-                            DelaunayRefinementBuilder::new(triangulation)
-                                .repair_by_flips()
-                                .build()
-                                .or_abort(),
-                        )
-                    },
-                    BatchSize::SmallInput,
-                );
-            },
         );
     }
 
@@ -319,9 +312,8 @@ fn bench_transaction_pressure_case<const D: usize>(
             min_flips: TRANSACTION_PRESSURE_MIN_FLIPS,
         },
     );
-    group.throughput(Throughput::Elements(triangulation_element_count(&source)));
-
-    group.bench_with_input(
+    bench_repair_source(
+        group,
         BenchmarkId::new(
             "repair_transaction_pressure",
             format!(
@@ -334,20 +326,6 @@ fn bench_transaction_pressure_case<const D: usize>(
             ),
         ),
         &source,
-        |b, source| {
-            b.iter_batched(
-                || source.triangulation.clone(),
-                |triangulation| {
-                    black_box(
-                        DelaunayRefinementBuilder::new(triangulation)
-                            .repair_by_flips()
-                            .build()
-                            .or_abort(),
-                    )
-                },
-                BatchSize::SmallInput,
-            );
-        },
     );
 }
 

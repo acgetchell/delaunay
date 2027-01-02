@@ -39,6 +39,16 @@ pub struct RefinementError<T, E> {
 
 impl<T, E> RefinementError<T, E> {
     /// Creates a recoverable refinement failure at a checked transition boundary.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::validation::RefinementError;
+    ///
+    /// let failure = RefinementError::new(vec![2, 4], "missing third vertex");
+    /// assert_eq!(failure.owner().len(), 2);
+    /// assert_eq!(*failure.reason(), "missing third vertex");
+    /// ```
     pub fn new(owner: T, reason: E) -> Self {
         Self {
             owner: Box::new(owner),
@@ -47,30 +57,79 @@ impl<T, E> RefinementError<T, E> {
     }
 
     /// Returns the retained input owner or builder.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::validation::RefinementError;
+    ///
+    /// let failure = RefinementError::new(vec![2, 4], "missing third vertex");
+    /// assert_eq!(failure.owner().as_slice(), &[2, 4]);
+    /// ```
     #[must_use]
     pub fn owner(&self) -> &T {
         &self.owner
     }
 
     /// Returns the typed reason the stronger proof could not be established.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::validation::RefinementError;
+    ///
+    /// let failure = RefinementError::new(vec![2, 4], "missing third vertex");
+    /// assert_eq!(*failure.reason(), "missing third vertex");
+    /// ```
     #[must_use]
     pub const fn reason(&self) -> &E {
         &self.reason
     }
 
     /// Recovers the input owner or builder and intentionally discards the diagnostic.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::validation::RefinementError;
+    ///
+    /// let failure = RefinementError::new(vec![2, 4], "missing third vertex");
+    /// let mut vertices = failure.into_owner();
+    /// vertices.push(6);
+    /// assert_eq!(vertices.len(), 3);
+    /// ```
     #[must_use]
     pub fn into_owner(self) -> T {
         *self.owner
     }
 
     /// Recovers the diagnostic and intentionally drops the input owner or builder.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::validation::RefinementError;
+    ///
+    /// let failure = RefinementError::new(vec![2, 4], "missing third vertex");
+    /// assert_eq!(failure.into_reason(), "missing third vertex");
+    /// ```
     #[must_use]
     pub fn into_reason(self) -> E {
         self.reason
     }
 
     /// Separates the input owner or builder from its typed rejection reason.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::validation::RefinementError;
+    ///
+    /// let failure = RefinementError::new(vec![2, 4], "missing third vertex");
+    /// let (vertices, reason) = failure.into_parts();
+    /// assert_eq!(vertices, [2, 4]);
+    /// assert_eq!(reason, "missing third vertex");
+    /// ```
     #[must_use]
     pub fn into_parts(self) -> (T, E) {
         (*self.owner, self.reason)

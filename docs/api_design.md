@@ -155,12 +155,11 @@ fn main() -> DelaunayResult<()> {
 
     // Incremental insertion (maintains Delaunay property)
     let new_vertex = vertex![0.5, 0.5, 0.5]?;
-    dt.insert_vertex(new_vertex)?;
+    let inserted_key = dt.insert_vertex(new_vertex)?;
 
     // Vertex deletion certifies Levels 1–5 on success and rolls back on failure.
-    if let Some((vertex_key, _)) = dt.vertices().next() {
-        dt.delete_vertex(vertex_key)?;
-    }
+    dt.delete_vertex(inserted_key)?;
+    dt.validate()?;
     Ok(())
 }
 ```
@@ -248,17 +247,14 @@ vertices, offset mismatches, topology lift/canonicalization failures, and invali
 
 ## Pachner Move API Reference
 
-The local edit API is exposed through the `PachnerMoves` trait in
-`prelude::pachner`:
+Import `PachnerMoves` from `prelude::pachner`. Calling `propose_pachner`
+checks a move against the current triangulation. You can inspect the proposal
+with `can_attempt_on` before consuming it with `attempt_on`. Both operations
+check the owner and its topology generation.
 
-The canonical public workflow is fluent and staged: parse a raw
-`PachnerMove` into a provenanced `PachnerProposal`, then dry-run or attempt the
-proposal through the proposal object. This keeps mutation explicit while
-preserving owner/generation evidence between stages.
-
-The k=2 and k=3 steps below are schematic: supply admissible interior facet
-and ridge handles from a larger triangulation. The single-simplex setup only
-demonstrates the k=1 round trip.
+This example splits one tetrahedron and reverses the split. For k=2 and k=3,
+see [the topology editing example](../examples/topology_editing.rs), which
+selects interior facets and ridges from a larger mesh.
 
 ```rust
 use delaunay::prelude::construction::{
@@ -274,48 +270,28 @@ fn main() -> DelaunayResult<()> {
         vertex![0.0, 1.0, 0.0]?,
         vertex![0.0, 0.0, 1.0]?,
     ];
-    let mut dt = DelaunayTriangulationBuilder::new(&vertices)
-        .build()?
-        .into_triangulation();
+    let mut dt = DelaunayTriangulationBuilder::new(&vertices).build_triangulation()?;
 
     // k=1 move: Insert a vertex into a simplex (splits simplex into D+1 simplices)
     let Some((simplex_key, _)) = dt.simplices().next() else {
         return Ok(());
     };
-    let info = dt
-        .propose_pachner(PachnerMove::K1Insert {
-            simplex_key,
-            vertex: vertex![0.25, 0.25, 0.25]?,
-        })?
-        .attempt_on(&mut dt)?;
+    let proposal = dt.propose_pachner(PachnerMove::K1Insert {
+        simplex_key,
+        vertex: vertex![0.25, 0.25, 0.25]?,
+    })?;
+    let preview = proposal.can_attempt_on(&dt)?;
+    assert_eq!(preview.removed_simplices.len(), 1);
+    let info = proposal.attempt_on(&mut dt)?;
+    assert_eq!(info.new_simplices.len(), 4);
 
     // k=1 inverse: Remove a vertex (collapses its star)
     let vertex_key = info.inserted_face_vertices[0];
-    dt.propose_pachner(PachnerMove::K1Remove { vertex_key })?
+    let removed = dt.propose_pachner(PachnerMove::K1Remove { vertex_key })?
         .attempt_on(&mut dt)?;
-
-    // k=2 move: Flip a facet (2 simplices ↔ D simplices)
-    let facet = /* FacetHandle */;
-    let info = dt
-        .propose_pachner(PachnerMove::K2 { facet })?
-        .attempt_on(&mut dt)?;
-
-    // k=2 inverse: Flip from an edge star (D simplices ↔ 2 simplices)
-    let edge = dt.edge_key(info.inserted_face_vertices[0], info.inserted_face_vertices[1])?;
-    dt.propose_pachner(PachnerMove::K2Inverse { edge })?
-        .attempt_on(&mut dt)?;
-
-    // k=3 move: Flip a ridge (3 simplices ↔ D-1 simplices, requires D ≥ 3)
-    let ridge = /* RidgeHandle */;
-    let info = dt
-        .propose_pachner(PachnerMove::K3 { ridge })?
-        .attempt_on(&mut dt)?;
-
-    // In 3D, K3 is a 3→2 move. Reverse it with K2 on the inserted triangle,
-    // which is a facet shared by the two new tetrahedra.
-    let facet = /* FacetHandle for info.inserted_face_vertices */;
-    dt.propose_pachner(PachnerMove::K2 { facet })?
-        .attempt_on(&mut dt)?;
+    assert_eq!(removed.removed_simplices.len(), 4);
+    assert_eq!(dt.number_of_simplices(), 1);
+    dt.validate()?;
     Ok(())
 }
 ```
@@ -419,11 +395,8 @@ synchronization or transaction design.
 Pachner moves therefore operate on `Triangulation`, the Levels 1–4 owner. After
 applying flips, you should:
 
-1. Verify the realization before requesting Level 5 certification:
-
-   ```rust
-   assert!(tri.validate_realization().is_ok()); // Level 4
-   ```
+1. Call `tri.validate_realization()?` to check Level 4 before requesting Level 5
+   certification.
 
 2. Consume the edited value with
    `DelaunayRefinementBuilder::new(tri).repair_by_flips().build()` when you need
@@ -459,19 +432,19 @@ fn edit_topology() -> DelaunayResult<Triangulation<AdaptiveKernel<f64>, (), (), 
         vertex![0.0, 1.0, 0.0]?,
         vertex![0.0, 0.0, 1.0]?,
     ];
-    let delaunay = DelaunayTriangulationBuilder::new(&vertices).build()?;
-    let mut tri = delaunay.into_triangulation();
+    let mut tri = DelaunayTriangulationBuilder::new(&vertices).build_triangulation()?;
 
     // Successful construction of these four affinely independent vertices
     // produces one tetrahedron. Keep the empty branch explicit instead of panicking.
     let Some((simplex_key, _)) = tri.simplices().next() else {
         return Ok(tri);
     };
-    let _move_result = tri.propose_pachner(PachnerMove::K1Insert {
+    let split = tri.propose_pachner(PachnerMove::K1Insert {
         simplex_key,
         vertex: vertex![0.25, 0.25, 0.25]?,
     })?
     .attempt_on(&mut tri)?;
+    assert_eq!(split.new_simplices.len(), 4);
     Ok(tri)
 }
 
@@ -515,23 +488,23 @@ Both APIs work with the same validation framework but have different guarantees:
 
 ### Validation Levels
 
-Use the appropriate validation level for your needs:
+Use the layer-specific checks to inspect one invariant. Use
+`validation_report()` to collect diagnostics across all five levels.
 
 ```rust
-// Level 2: Combinatorial Consistency only (fast)
-assert!(dt.is_valid_structure().is_ok());
+use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
 
-// Level 3: + Intrinsic PL Topology
-assert!(dt.as_triangulation().is_valid_topology().is_ok());
-
-// Level 4: + Valid Realization
-assert!(dt.as_triangulation().validate_realization().is_ok());
-
-// Level 5: + Geometric Predicates (Delaunay today)
-assert!(dt.is_valid_delaunay().is_ok());
-
-// Full diagnostic report
-let report = dt.validation_report();
+fn main() -> DelaunayResult<()> {
+    let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    let tri = dt.as_triangulation();
+    assert!(dt.is_valid_structure().is_ok());  // Level 2
+    assert!(tri.is_valid_topology().is_ok());  // Level 3
+    assert!(tri.is_valid_realization().is_ok()); // Level 4
+    assert!(dt.is_valid_delaunay().is_ok());   // Level 5
+    assert!(dt.validation_report().is_ok());
+    Ok(())
+}
 ```
 
 The free TDS-based `delaunay_violation_report`, `find_delaunay_violations`, and
@@ -563,6 +536,11 @@ Topology APIs use names to make ownership visible:
   `EdgeView<'tds>`, `RidgeView<'tds>`, `RidgeLinkView<'tds>`,
   `IncidenceView<'tds>`, `EdgeIndex<'tds, D>`, `SimplexNeighborIndex<'tds>`,
   and `TriangulationAdjacency<'tds, D>`.
+- `FacetToSimplicesIndex` owns its incidence map and borrows the TDS that
+  produced it. An entry borrows the index. A complete index covers each
+  simplex-local facet slot exactly once, including both sides of periodic
+  identifications. A local insertion check covers only the touched facet
+  stars and cannot supply evidence for whole-mesh checks.
 - Borrowed slices over canonical storage follow the same rule. For example,
   `Tds::simplex_vertices(simplex_key)` validates the key relation, then returns
   the simplex's stored `&[VertexKey]` instead of copying detached keys into a
@@ -571,7 +549,10 @@ Topology APIs use names to make ownership visible:
   may be queued, stored, or returned from snapshots, but callers must validate
   them against a live owner before reading through them. Examples include
   `VertexKey`, `SimplexKey`, `FacetHandle`, `RidgeHandle`, `EdgeKey<D>`, and
-  `TriangleHandle`.
+  `TriangleHandle`. Facet and ridge handles select slots in the current
+  simplex ordering. To queue a move across edits, create a `PachnerProposal`
+  while the intended face is current. Its owner and generation identify
+  the state in which the move was checked.
 - Proof-bearing runtime candidates such as `RidgeCandidate<D>` may validate
   local arity, uniqueness, and canonical ordering without borrowing an owner,
   but they are still detached storage-local values. Convert them to
@@ -629,8 +610,24 @@ In 2D, an edge is also a cell facet. The first public edge-to-facet bridge is
 therefore 2D-specific:
 
 ```rust
-dt.try_incident_facets_to_edge_2d(edge)
-dt.try_interior_facet_for_edge_2d(edge)
+use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
+
+fn main() -> DelaunayResult<()> {
+    let vertices = [
+        vertex![0.0, 0.0]?, vertex![1.0, 0.0]?,
+        vertex![0.0, 1.0]?, vertex![1.0, 1.0]?,
+    ];
+    let tri = DelaunayTriangulationBuilder::new(&vertices).build_triangulation()?;
+    let mut diagonals = 0;
+    for edge in tri.edges() {
+        let facets = tri.try_incident_facets_to_edge_2d(edge)?;
+        let interior = tri.try_interior_facet_for_edge_2d(edge)?;
+        assert_eq!(interior.is_some(), facets.count() == 2);
+        diagonals += usize::from(interior.is_some());
+    }
+    assert_eq!(diagonals, 1);
+    Ok(())
+}
 ```
 
 `try_incident_facets_to_edge_2d` parses the detached edge key against the
@@ -710,6 +707,8 @@ enum ExampleError {
     #[error(transparent)]
     Construction(#[from] DelaunayTriangulationConstructionError),
     #[error(transparent)]
+    Validation(#[from] delaunay::DelaunayTriangulationValidationError),
+    #[error(transparent)]
     Delaunayize(#[from] DelaunayizeError),
     #[error(transparent)]
     Coordinate(#[from] CoordinateConversionError),
@@ -732,7 +731,7 @@ fn main() -> Result<(), ExampleError> {
         .repair_by_flips()
         .build()
         .map_err(RefinementError::into_reason)?;
-    assert!(result.triangulation.validate().is_ok());
+    result.triangulation.validate()?;
     Ok(())
 }
 ```

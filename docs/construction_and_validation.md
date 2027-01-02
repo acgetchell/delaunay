@@ -707,10 +707,13 @@ Validates basic data integrity of individual vertices and simplices.
 ### Example
 
 ```rust
-use delaunay::prelude::construction::vertex;
+use delaunay::prelude::construction::{DelaunayResult, vertex};
 
-let v = vertex![0.0, 0.0, 0.0]?;
-assert!(v.is_valid().is_ok());
+fn main() -> DelaunayResult<()> {
+    let v = vertex![0.0, 0.0, 0.0]?;
+    assert!(v.is_valid().is_ok());
+    Ok(())
+}
 ```
 
 ---

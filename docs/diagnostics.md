@@ -171,11 +171,9 @@ Useful fields:
 
 ## Tracing Output
 
-The logging helper is useful when a failure is easier to inspect as a trace:
-
-```rust
-dt.debug_print_first_delaunay_violation(None);
-```
+With the `diagnostics` feature enabled, call
+`dt.debug_print_first_delaunay_violation(None)` on the triangulation in the
+[violation report example](#delaunay-violation-reports) to trace the first failure.
 
 Select `delaunay::validation::violation` at DEBUG for counts, the first
 violating simplex and witness keys, and neighbor slots. TRACE adds coordinates

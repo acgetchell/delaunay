@@ -19,12 +19,13 @@ use crate::core::facet::FacetHandle;
 use crate::core::tds::{ReplacementOperation, SimplexKey, TdsError, VertexKey};
 use crate::geometry::kernel::Kernel;
 use crate::geometry::point::Point;
-use crate::geometry::predicates::Orientation;
+use crate::geometry::predicates::{Orientation, simplex_orientation};
 use crate::geometry::quality::{QualityError, QualitySimplexVerticesError, radius_ratio};
-use crate::geometry::robust_predicates::robust_orientation;
 use crate::geometry::traits::coordinate::CoordinateConversionValue;
 use crate::triangulation::Triangulation;
-use crate::triangulation::rollback::TriangulationRollbackTransaction;
+use crate::triangulation::rollback::{
+    TriangulationRollbackTransaction, TriangulationRollbackWindow,
+};
 use crate::triangulation::validation::TriangulationValidationError;
 use crate::validation_report::InvariantError;
 use std::fmt;
@@ -92,7 +93,10 @@ impl fmt::Display for TriangulationRepairOperation {
     }
 }
 
-/// Internal vertex-removal carrier separating validation failures from operation failures.
+/// Cause of a rejected vertex removal in [`TriangulationEditError::Deletion`](crate::TriangulationEditError::Deletion).
+///
+/// Match [`Self::Invariant`] to inspect a validation failure or [`Self::Operation`]
+/// to identify the failed repair step and its insertion error.
 #[derive(Clone, Debug, Error, PartialEq)]
 #[non_exhaustive]
 pub enum VertexRemovalError {
@@ -128,7 +132,7 @@ impl From<TdsError> for VertexRemovalError {
 }
 
 /// Preserves validation layers while keeping operational failures out of `InvariantError`.
-pub fn insertion_error_to_vertex_removal_error(
+pub(crate) fn insertion_error_to_vertex_removal_error(
     error: InsertionError,
     operation: TriangulationRepairOperation,
 ) -> VertexRemovalError {
@@ -160,7 +164,7 @@ type IncidentSimplexRepairUpdates =
 /// Insertion and local repair usually touch only a handful of vertices. Keeping
 /// this scope as a small buffer preserves the explicit affected-vertex contract
 /// without adding hash-table allocation to every insertion.
-pub type IncidentRepairVertexBuffer = SmallBuffer<VertexKey, CLEANUP_OPERATION_BUFFER_SIZE>;
+pub(super) type IncidentRepairVertexBuffer = SmallBuffer<VertexKey, CLEANUP_OPERATION_BUFFER_SIZE>;
 
 /// Deferred vertex-hint update computed from the canonical incidence index.
 #[derive(Clone, Debug)]
@@ -217,7 +221,7 @@ fn quality_error_to_repair_error(simplex_key: SimplexKey, error: QualityError) -
 /// Internal result from over-shared-facet repair, including the surviving frontier
 /// that should seed local neighbor-pointer repair.
 #[derive(Debug)]
-pub struct LocalFacetRepairOutcome {
+pub(super) struct LocalFacetRepairOutcome {
     /// Number of simplices actually removed from the TDS.
     pub(crate) removed_count: usize,
     /// Surviving one-hop neighbors whose back-references may have been cleared.
@@ -229,7 +233,7 @@ pub struct LocalFacetRepairOutcome {
 /// Internal result from vertex deletion, including local simplices that should
 /// seed downstream Delaunay repair.
 #[derive(Debug)]
-pub struct VertexRemovalOutcome {
+pub(crate) struct VertexRemovalOutcome {
     /// Number of simplices actually removed from the TDS.
     pub(crate) simplices_removed: usize,
     /// Live local simplices whose facets, ridges, or neighbors changed.
@@ -277,7 +281,7 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     }
 
     /// Extends a vertex repair scope with vertices from currently live simplices.
-    pub(crate) fn extend_incident_repair_vertices_from_simplices(
+    pub(crate) fn extend_incident_repair_vertices(
         &self,
         simplex_keys: &[SimplexKey],
         affected_vertices: &mut IncidentRepairVertexBuffer,
@@ -371,7 +375,7 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     /// # Errors
     ///
     /// Returns [`TdsError::SimplexNotFound`] when the incidence index names a
-    /// removed simplex. Returns [`TdsError::InconsistentDataStructure`] when
+    /// removed simplex. Returns [`TdsError::VertexIncidenceMismatch`] when
     /// the indexed simplex does not actually contain `vertex_key`.
     fn first_indexed_incident_simplex(
         &self,
@@ -392,42 +396,21 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
             })?;
 
         if !simplex.contains_vertex(vertex_key) {
-            return Err(TdsError::InconsistentDataStructure {
-                message: format!(
-                    "Vertex-to-simplices index lists simplex {simplex_key:?} for vertex {vertex_key:?}, but the simplex does not contain that vertex"
-                ),
+            return Err(TdsError::VertexIncidenceMismatch {
+                vertex_key,
+                simplex_key,
             });
         }
 
         Ok(Some(simplex_key))
     }
-}
 
-impl<K, U, V, const D: usize> Triangulation<K, U, V, D>
-where
-    U: Copy,
-    V: Copy,
-{
     /// Repair neighbor pointers after local simplex removal without scanning the full TDS.
-    pub(crate) fn repair_neighbors_after_local_simplex_removal(
+    pub(crate) fn repair_neighbors_after_removal(
         &mut self,
         new_simplices: &SimplexKeyBuffer,
         frontier_simplices: &[SimplexKey],
     ) -> Result<usize, InsertionError> {
-        #[cfg(debug_assertions)]
-        tracing::debug!(
-            simplices = self.tds.number_of_simplices(),
-            surviving_new_simplex_seeds = new_simplices
-                .iter()
-                .filter(|&&simplex_key| self.tds.contains_simplex(simplex_key))
-                .count(),
-            frontier_simplex_seeds = frontier_simplices
-                .iter()
-                .filter(|&&simplex_key| self.tds.contains_simplex(simplex_key))
-                .count(),
-            "Before local neighbor-pointer repair"
-        );
-
         repair_neighbor_pointers_local(&mut self.tds, new_simplices, Some(frontier_simplices))
             .map_err(|source| {
                 CavityFillingError::NeighborRebuild {
@@ -441,10 +424,9 @@ where
 impl<K, U, V, const D: usize> Triangulation<K, U, V, D>
 where
     K: Kernel<D, Scalar = f64>,
-    U: Copy,
-    V: Copy,
 {
     /// Removes a vertex by clipping a supporting hull corner or filling its cavity.
+    /// The caller owns the rollback window through subsequent repair and certification.
     ///
     /// This operation maintains topological consistency by:
     /// 1. Finding all simplices containing the vertex
@@ -474,6 +456,7 @@ where
     ///
     /// # Arguments
     ///
+    /// * `transaction` - The active owner transaction, restored before fallback
     /// * `vertex_key` - Key of the vertex to remove
     ///
     /// # Returns
@@ -486,10 +469,12 @@ where
     /// Returns [`VertexRemovalError`] if a typed repair operation fails or a
     /// validation layer rejects the candidate removal.
     pub(crate) fn remove_vertex_with_repair_seeds(
-        &mut self,
+        transaction: &mut impl TriangulationRollbackWindow<K, U, V, D>,
         vertex_key: VertexKey,
     ) -> Result<VertexRemovalOutcome, VertexRemovalError> {
-        self.remove_vertex_with_proof_options(vertex_key, VertexRemovalProofOptions::default())
+        transaction
+            .triangulation_mut()
+            .remove_vertex_in_transaction(vertex_key, VertexRemovalProofOptions::default())
     }
 
     /// Publishes a general cavity deletion only after cumulative Levels 1–4 validation.
@@ -507,8 +492,22 @@ where
         .map(|outcome| outcome.simplices_removed)
     }
 
-    /// Runs vertex removal with private proof controls used by the owning rollback regression.
+    /// Owns rollback for standalone triangulation edits.
     fn remove_vertex_with_proof_options(
+        &mut self,
+        vertex_key: VertexKey,
+        proof_options: VertexRemovalProofOptions,
+    ) -> Result<VertexRemovalOutcome, VertexRemovalError> {
+        let mut transaction = TriangulationRollbackTransaction::begin(self);
+        let outcome = transaction
+            .triangulation_mut()
+            .remove_vertex_in_transaction(vertex_key, proof_options)?;
+        transaction.commit();
+        Ok(outcome)
+    }
+
+    /// Uses the caller's journal for both direct removal and fan retriangulation.
+    fn remove_vertex_in_transaction(
         &mut self,
         vertex_key: VertexKey,
         proof_options: VertexRemovalProofOptions,
@@ -634,10 +633,10 @@ where
             .iter()
             .position(|&key| key == removed_vertex)
         else {
-            return Err(TdsError::InconsistentDataStructure {
-                message: format!(
-                    "vertex-removal star simplex {simplex_key:?} omits {removed_vertex:?}"
-                ),
+            return Err(TdsError::MissingSimplexVertex {
+                vertex_key: removed_vertex,
+                simplex_key,
+                context: "vertex-removal supporting facet",
             }
             .into());
         };
@@ -655,7 +654,7 @@ where
             })
             .collect::<Result<_, _>>()?;
         let orientation = |points: &[Point<D>]| {
-            robust_orientation(points).map_err(|source| VertexRemovalError::Operation {
+            simplex_orientation(points).map_err(|source| VertexRemovalError::Operation {
                 operation: TriangulationRepairOperation::HullSupportValidation,
                 source: Box::new(InsertionError::ConflictRegion {
                     source: ConflictError::PredicateError { source },
@@ -678,7 +677,7 @@ where
         Ok(true)
     }
 
-    /// Removes a vertex through fan cavity filling and rolls back on postcondition failure.
+    /// Fills the cavity and checks postconditions inside the caller's rollback window.
     fn remove_vertex_with_fan_retriangulation(
         &mut self,
         vertex_key: VertexKey,
@@ -688,116 +687,94 @@ where
         apex_vertex_key: VertexKey,
         proof_options: VertexRemovalProofOptions,
     ) -> Result<VertexRemovalOutcome, VertexRemovalError> {
-        let mut transaction = TriangulationRollbackTransaction::begin(self);
-        let retriangulation_result = {
-            let tri = transaction.triangulation_mut();
-            (|| -> Result<VertexRemovalOutcome, VertexRemovalError> {
-                // An arbitrary fan of a vertex-star boundary is not, by
-                // itself, a proof that every D >= 4 link remains a PL
-                // sphere/ball. The mandatory publication boundary below will
-                // reject a PL-manifold commit unless that fact can be proved.
-                tri.invalidate_link_construction_provenance();
-                // Fill cavity with fan triangulation BEFORE removing old simplices
-                // Use fan triangulation that skips boundary facets which already include the apex
-                let new_simplices = tri
-                    .fan_fill_cavity(apex_vertex_key, boundary_facets)
-                    .map_err(|e| {
-                        insertion_error_to_vertex_removal_error(
-                            e,
-                            TriangulationRepairOperation::FanTriangulation,
-                        )
-                    })?;
-                tri.canonicalize_positive_orientation_for_simplices(&new_simplices)
-                    .map_err(|e| {
-                        insertion_error_to_vertex_removal_error(
-                            e,
-                            TriangulationRepairOperation::FanOrientationCanonicalization,
-                        )
-                    })?;
-
-                // Wire neighbors for the new simplices (while both old and new simplices exist)
-                let external_facets =
-                    external_facets_for_boundary(&tri.tds, simplices_to_remove, boundary_facets)
-                        .map_err(|e| {
-                            insertion_error_to_vertex_removal_error(
-                                e,
-                                TriangulationRepairOperation::ExternalFacetCollection,
-                            )
-                        })?;
-                wire_cavity_neighbors(
-                    &mut tri.tds,
-                    &new_simplices,
-                    external_facets.iter().copied(),
-                    Some(simplices_to_remove),
+        // An arbitrary fan of a vertex-star boundary is not, by
+        // itself, a proof that every D >= 4 link remains a PL
+        // sphere/ball. The mandatory publication boundary below will
+        // reject a PL-manifold commit unless that fact can be proved.
+        self.invalidate_link_construction_provenance();
+        // Fill cavity with fan triangulation BEFORE removing old simplices
+        // Use fan triangulation that skips boundary facets which already include the apex
+        let new_simplices = self
+            .fan_fill_cavity(apex_vertex_key, boundary_facets)
+            .map_err(|e| {
+                insertion_error_to_vertex_removal_error(
+                    e,
+                    TriangulationRepairOperation::FanTriangulation,
                 )
-                .map_err(|e| {
+            })?;
+        self.canonicalize_local_positive_orientation(&new_simplices)
+            .map_err(|e| {
+                insertion_error_to_vertex_removal_error(
+                    e,
+                    TriangulationRepairOperation::FanOrientationCanonicalization,
+                )
+            })?;
+
+        // Wire neighbors for the new simplices (while both old and new simplices exist)
+        let external_facets =
+            external_facets_for_boundary(&self.tds, simplices_to_remove, boundary_facets).map_err(
+                |e| {
                     insertion_error_to_vertex_removal_error(
                         e,
-                        TriangulationRepairOperation::NeighborWiring,
+                        TriangulationRepairOperation::ExternalFacetCollection,
                     )
-                })?;
+                },
+            )?;
+        wire_cavity_neighbors(
+            &mut self.tds,
+            &new_simplices,
+            external_facets.iter().copied(),
+            Some(simplices_to_remove),
+        )
+        .map_err(|e| {
+            insertion_error_to_vertex_removal_error(e, TriangulationRepairOperation::NeighborWiring)
+        })?;
 
-                // Remove the simplices containing the vertex (now that new simplices are wired up)
-                // Note: remove_simplices_by_keys() automatically clears neighbor pointers in surviving
-                // simplices that reference removed simplices (sets them to None/boundary)
-                let mut simplices_removed = tri
-                    .tds
-                    .remove_simplices_by_keys(simplices_to_remove)
-                    .map_err(|e| InvariantError::Tds {
-                    source: e.into_inner(),
-                })?;
-                let max_repair_simplices_removed = simplices_to_remove.len();
-                let mut post_repair_frontier = SimplexKeyBuffer::new();
+        // Remove the simplices containing the vertex (now that new simplices are wired up)
+        // Note: remove_simplices_by_keys() automatically clears neighbor pointers in surviving
+        // simplices that reference removed simplices (sets them to None/boundary)
+        let mut simplices_removed = self
+            .tds
+            .remove_simplices_by_keys(simplices_to_remove)
+            .map_err(|e| InvariantError::Tds {
+                source: e.into_inner(),
+            })?;
+        let max_repair_simplices_removed = simplices_to_remove.len();
+        let mut post_repair_frontier = SimplexKeyBuffer::new();
 
-                tri.repair_vertex_removal_facet_issues(
-                    &new_simplices,
-                    &mut simplices_removed,
-                    &mut post_repair_frontier,
-                    max_repair_simplices_removed,
-                )?;
+        self.repair_vertex_removal_facet_issues(
+            &new_simplices,
+            &mut simplices_removed,
+            &mut post_repair_frontier,
+            max_repair_simplices_removed,
+        )?;
 
-                tri.tds
-                    .remove_vertex(vertex_key)
-                    .map_err(|e| InvariantError::Tds {
-                        source: e.into_inner(),
-                    })?;
+        self.tds
+            .remove_vertex(vertex_key)
+            .map_err(|e| InvariantError::Tds {
+                source: e.into_inner(),
+            })?;
 
-                let surviving_new_simplices = tri.live_simplices_from(&new_simplices);
-                let validation_scope = tri.vertex_removal_validation_scope(
-                    &new_simplices,
-                    &external_facets,
-                    &post_repair_frontier,
-                );
-                tri.normalize_vertex_removal_orientation(&validation_scope)?;
-                tri.repair_affected_vertex_incidence_from_scope(
-                    affected_vertices,
-                    &validation_scope,
-                )?;
-                tri.validate_vertex_removal_postconditions(
-                    vertex_key,
-                    affected_vertices,
-                    &surviving_new_simplices,
-                    &validation_scope,
-                    proof_options,
-                )?;
+        let surviving_new_simplices = self.live_simplices_from(&new_simplices);
+        let validation_scope = self.vertex_removal_validation_scope(
+            &new_simplices,
+            &external_facets,
+            &post_repair_frontier,
+        );
+        self.normalize_vertex_removal_orientation(&validation_scope)?;
+        self.repair_scoped_vertex_incidence(affected_vertices, &validation_scope)?;
+        self.validate_vertex_removal_postconditions(
+            vertex_key,
+            affected_vertices,
+            &surviving_new_simplices,
+            &validation_scope,
+            proof_options,
+        )?;
 
-                Ok(VertexRemovalOutcome::with_repair_seed_simplices(
-                    simplices_removed,
-                    validation_scope,
-                ))
-            })()
-        };
-
-        match retriangulation_result {
-            Ok(outcome) => {
-                transaction.commit();
-                Ok(outcome)
-            }
-            Err(error) => {
-                transaction.rollback();
-                Err(error)
-            }
-        }
+        Ok(VertexRemovalOutcome::with_repair_seed_simplices(
+            simplices_removed,
+            validation_scope,
+        ))
     }
 
     /// Repairs over-shared facets introduced by vertex-removal fan filling.
@@ -820,10 +797,7 @@ where
             };
 
             #[cfg(debug_assertions)]
-            tracing::warn!(
-                "Warning: {} over-shared facets detected after vertex removal, repairing...",
-                issues.len()
-            );
+            tracing::warn!(target: "delaunay::repair", over_shared_facets = issues.len(), "repairing over-shared facets after vertex removal");
 
             let repair_outcome = self
                 .repair_local_facet_issues_with_frontier(&issues, remaining_budget)
@@ -849,11 +823,9 @@ where
             *simplices_removed += removed;
 
             #[cfg(debug_assertions)]
-            tracing::debug!(
-                "Repaired by removing {removed} additional simplices ({remaining_budget} budget remaining)"
-            );
+            tracing::debug!(target: "delaunay::repair", removed, remaining_budget, "removed additional simplices during repair");
 
-            self.repair_neighbors_after_local_simplex_removal(new_simplices, post_repair_frontier)
+            self.repair_neighbors_after_removal(new_simplices, post_repair_frontier)
                 .map_err(|e| {
                     insertion_error_to_vertex_removal_error(
                         e,
@@ -869,7 +841,7 @@ where
         validation_scope: &SimplexKeyBuffer,
     ) -> Result<(), VertexRemovalError> {
         for _ in 0..ORIENTATION_NORMALIZATION_BUDGET {
-            self.canonicalize_positive_orientation_for_simplices(validation_scope)
+            self.canonicalize_local_positive_orientation(validation_scope)
                 .map_err(|e| {
                     insertion_error_to_vertex_removal_error(
                         e,
@@ -880,7 +852,7 @@ where
                 .normalize_coherent_orientation()
                 .map_err(|source| InvariantError::Tds { source })?;
             if self
-                .validate_geometric_simplex_orientation_for_simplices(validation_scope)
+                .validate_geometric_orientation_in_scope(validation_scope)
                 .is_ok()
             {
                 return Ok(());
@@ -888,23 +860,22 @@ where
         }
 
         if self
-            .validate_geometric_simplex_orientation_for_simplices(validation_scope)
+            .validate_geometric_orientation_in_scope(validation_scope)
             .is_ok()
         {
             return Ok(());
         }
 
-        self.normalize_and_promote_positive_orientation()
-            .map_err(|e| {
-                insertion_error_to_vertex_removal_error(
-                    e,
-                    TriangulationRepairOperation::GlobalOrientationFallback,
-                )
-            })
+        self.normalize_and_promote_orientation().map_err(|e| {
+            insertion_error_to_vertex_removal_error(
+                e,
+                TriangulationRepairOperation::GlobalOrientationFallback,
+            )
+        })
     }
 
     /// Repairs incident-simplex pointers for vertices touched by vertex removal.
-    fn repair_affected_vertex_incidence_from_scope(
+    fn repair_scoped_vertex_incidence(
         &mut self,
         affected_vertices: &VertexKeySet,
         validation_scope: &SimplexKeyBuffer,
@@ -947,8 +918,7 @@ where
         Ok(())
     }
 
-    /// Removes a vertex via direct TDS mutation and rolls back unless all triangulation
-    /// invariants still hold.
+    /// Checks direct TDS removal inside the caller's rollback window.
     ///
     /// This handles fallback paths that do not retriangulate a cavity, such as isolated vertices
     /// or empty-boundary removals. Those paths can otherwise leave lower-dimensional remnants that
@@ -960,40 +930,23 @@ where
         &mut self,
         vertex_key: VertexKey,
     ) -> Result<usize, InvariantError> {
-        let mut transaction = TriangulationRollbackTransaction::begin(self);
-        let result = {
-            let tri = transaction.triangulation_mut();
-            (|| -> Result<usize, InvariantError> {
-                // Direct storage removal is not a link-preserving construction
-                // theorem. Full topology validation below must not consume the
-                // pre-removal provenance.
-                tri.invalidate_link_construction_provenance();
-                let simplices_removed =
-                    tri.tds
-                        .remove_vertex(vertex_key)
-                        .map_err(|e| InvariantError::Tds {
-                            source: e.into_inner(),
-                        })?;
-                tri.tds
-                    .is_valid()
-                    .map_err(|source| InvariantError::Tds { source })?;
-                tri.is_valid_topology()?;
-                tri.is_valid_realization()
-                    .map_err(|source| InvariantError::Realization { source })?;
-                Ok(simplices_removed)
-            })()
-        };
-
-        match result {
-            Ok(simplices_removed) => {
-                transaction.commit();
-                Ok(simplices_removed)
-            }
-            Err(error) => {
-                transaction.rollback();
-                Err(error)
-            }
-        }
+        // Direct storage removal is not a link-preserving construction
+        // theorem. Full topology validation below must not consume the
+        // pre-removal provenance.
+        self.invalidate_link_construction_provenance();
+        let simplices_removed =
+            self.tds
+                .remove_vertex(vertex_key)
+                .map_err(|e| InvariantError::Tds {
+                    source: e.into_inner(),
+                })?;
+        self.tds
+            .is_valid()
+            .map_err(|source| InvariantError::Tds { source })?;
+        self.is_valid_topology()?;
+        self.is_valid_realization()
+            .map_err(|source| InvariantError::Realization { source })?;
+        Ok(simplices_removed)
     }
 
     /// Collects boundary-star vertices whose incident simplices may change during removal.
@@ -1081,10 +1034,8 @@ where
     ) -> Result<(), VertexRemovalError> {
         if self.tds.contains_vertex_key(removed_vertex) {
             return Err(InvariantError::Tds {
-                source: TdsError::InconsistentDataStructure {
-                    message: format!(
-                        "Removed vertex {removed_vertex:?} still exists after vertex-removal finalization"
-                    ),
+                source: TdsError::RemovedVertexStillPresent {
+                    vertex_key: removed_vertex,
                 },
             }
             .into());
@@ -1110,7 +1061,7 @@ where
                     TriangulationRepairOperation::ConnectednessValidation,
                 )
             })?;
-        self.validate_mandatory_mutation_postconditions_for_simplices(validation_scope)?;
+        self.validate_local_mutation_postconditions(validation_scope)?;
         self.validate_affected_vertices_non_isolated(affected_vertices)?;
         if proof_options.corrupt_realization_before_final_check
             && let Some(&simplex_key) = validation_scope.first()
@@ -1394,8 +1345,6 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
 impl<K, U, V, const D: usize> Triangulation<K, U, V, D>
 where
     K: Kernel<D, Scalar = f64>,
-    U: Copy,
-    V: Copy,
 {
     /// Select simplices to remove for over-shared-facet repair without mutating the TDS.
     fn simplices_for_local_facet_issue_repair(
@@ -1511,7 +1460,7 @@ where
     /// Repair over-shared facets and return the local frontier for neighbor repair.
     ///
     /// An empty issue map returns an empty outcome without touching the TDS.
-    pub(crate) fn repair_local_facet_issues_with_frontier(
+    pub(super) fn repair_local_facet_issues_with_frontier(
         &mut self,
         issues: &FacetIssuesMap,
         max_simplices_removed: usize,
@@ -1537,7 +1486,7 @@ where
         // restore this evidence if a PL-manifold postcondition rejects repair.
         self.invalidate_link_construction_provenance();
         let mut affected_vertices = IncidentRepairVertexBuffer::new();
-        self.extend_incident_repair_vertices_from_simplices(&to_remove, &mut affected_vertices);
+        self.extend_incident_repair_vertices(&to_remove, &mut affected_vertices);
         let frontier_simplices = self.collect_local_repair_frontier(issues, &to_remove);
         let removed_count = self.tds.remove_simplices_by_keys(&to_remove).map_err(|e| {
             InsertionError::TopologyValidation {
@@ -1556,27 +1505,27 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::core::collections::{CavityBoundaryBuffer, NeighborBuffer};
     use crate::core::simplex::{NeighborSlot, Simplex};
     use crate::core::tds::Tds;
-    use crate::core::traits::data_type::DataType;
     use crate::core::vertex::Vertex;
     use crate::deletion::DeleteVertexError;
     use crate::geometry::kernel::FastKernel;
-    use crate::vertex;
+    use crate::tests::{capture_trace, check_retired_switch};
     use crate::{
         DelaunayTriangulation, DelaunayTriangulationValidationError,
-        TriangulationRealizationValidationError,
+        TriangulationRealizationValidationError, vertex,
     };
-    use std::assert_matches;
 
     use slotmap::KeyData;
+    use tracing::Level;
+
+    use std::assert_matches;
 
     impl<K, U, V, const D: usize> Triangulation<K, U, V, D>
     where
         K: Kernel<D, Scalar = f64>,
-        U: DataType,
-        V: DataType,
     {
         /// Exercise the internal repair on deliberately invalid test storage.
         fn repair_local_facet_issues_transactionally(
@@ -1599,7 +1548,7 @@ mod tests {
                     }
 
                     let new_simplices = SimplexKeyBuffer::new();
-                    tri.repair_neighbors_after_local_simplex_removal(
+                    tri.repair_neighbors_after_removal(
                         &new_simplices,
                         &outcome.frontier_simplices,
                     )?;
@@ -2123,6 +2072,25 @@ mod tests {
     // =========================================================================
 
     #[test]
+    fn local_facet_detection_ignores_stale_and_repeated_simplices() {
+        let (tri, [a, b, c], _, _) = build_overshared_edge_fixture();
+        let stale = SimplexKey::from(KeyData::from_ffi(0xBAD));
+        assert!(!tri.tds.contains_simplex(stale));
+        assert_eq!(
+            tri.detect_local_facet_issues(&[a, stale, b, a]).unwrap(),
+            None
+        );
+
+        let issues = tri
+            .detect_local_facet_issues(&[c, stale, a, c, b, stale, a])
+            .unwrap()
+            .expect("three distinct triangles share the edge opposite slot 2");
+        let edge = tri.tds.facet_key_for_simplex_facet(a, 2).unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[&edge].as_slice(), &[(c, 2), (a, 2), (b, 2)]);
+    }
+
+    #[test]
     fn test_detect_local_facet_issues_none_for_valid_triangulation() {
         let vertices = [
             vertex![0.0, 0.0].unwrap(),
@@ -2239,7 +2207,9 @@ mod tests {
             .unwrap();
         let mut tri = dt.into_triangulation();
 
-        let outcome = tri.remove_vertex_with_repair_seeds(vertex_key).unwrap();
+        let outcome = tri
+            .remove_vertex_with_proof_options(vertex_key, VertexRemovalProofOptions::default())
+            .unwrap();
 
         assert!(outcome.simplices_removed > 0);
         assert!(!outcome.repair_seed_simplices.is_empty());
@@ -2315,7 +2285,7 @@ mod tests {
         let simplex_count = tri.tds.number_of_simplices();
 
         let outcome = tri
-            .remove_vertex_with_repair_seeds(missing_vertex)
+            .remove_vertex_with_proof_options(missing_vertex, VertexRemovalProofOptions::default())
             .expect("missing vertex removal should be a no-op at the core repair layer");
 
         assert_eq!(outcome.simplices_removed, 0);
@@ -2343,7 +2313,7 @@ mod tests {
         let simplex_count = tri.tds.number_of_simplices();
 
         let outcome = tri
-            .remove_vertex_with_repair_seeds(isolated_vertex)
+            .remove_vertex_with_proof_options(isolated_vertex, VertexRemovalProofOptions::default())
             .expect("isolated vertex removal should restore the prior valid triangulation");
 
         assert_eq!(outcome.simplices_removed, 0);
@@ -2367,7 +2337,10 @@ mod tests {
         let vertex_count = tri.tds.number_of_vertices();
         let simplex_count = tri.tds.number_of_simplices();
 
-        let result = tri.remove_vertex_with_repair_seeds(isolated_to_remove);
+        let result = tri.remove_vertex_with_proof_options(
+            isolated_to_remove,
+            VertexRemovalProofOptions::default(),
+        );
 
         assert_matches!(
             result,
@@ -2418,7 +2391,7 @@ mod tests {
         let mut validation_scope = SimplexKeyBuffer::new();
         validation_scope.push(simplex_key);
 
-        tri.repair_affected_vertex_incidence_from_scope(&affected_vertices, &validation_scope)
+        tri.repair_scoped_vertex_incidence(&affected_vertices, &validation_scope)
             .unwrap();
 
         assert_eq!(
@@ -2438,8 +2411,7 @@ mod tests {
         affected_vertices.insert(v3);
         let validation_scope = SimplexKeyBuffer::new();
 
-        let result =
-            tri.repair_affected_vertex_incidence_from_scope(&affected_vertices, &validation_scope);
+        let result = tri.repair_scoped_vertex_incidence(&affected_vertices, &validation_scope);
 
         assert_matches!(
             result,
@@ -2476,8 +2448,8 @@ mod tests {
                 if matches!(
                     source.as_ref(),
                     InvariantError::Tds {
-                        source: TdsError::InconsistentDataStructure { .. }
-                    }
+                        source: TdsError::RemovedVertexStillPresent {vertex_key}
+                    } if *vertex_key == v0
                 )
         );
     }
@@ -2860,7 +2832,7 @@ mod tests {
 
     #[test]
     fn diagnostic_switch_keeps_neighbor_repair_local() {
-        crate::tests::check_retired_switch("DELAUNAY_FORCE_GLOBAL_NEIGHBOR_REBUILD", || {
+        check_retired_switch("DELAUNAY_FORCE_GLOBAL_NEIGHBOR_REBUILD", || {
             let (mut tri, keys, _, _) = build_overshared_edge_fixture();
             let issues = tri.detect_local_facet_issues(&keys).unwrap().unwrap();
             let repair = tri
@@ -2868,17 +2840,10 @@ mod tests {
                 .unwrap();
             // An empty frontier must leave the two unwired survivors alone.
             let seeds = SimplexKeyBuffer::new();
-            assert_eq!(
-                tri.repair_neighbors_after_local_simplex_removal(&seeds, &[])
-                    .unwrap(),
-                0
-            );
+            assert_eq!(tri.repair_neighbors_after_removal(&seeds, &[]).unwrap(), 0);
             assert!(
-                tri.repair_neighbors_after_local_simplex_removal(
-                    &seeds,
-                    &repair.frontier_simplices,
-                )
-                .unwrap()
+                tri.repair_neighbors_after_removal(&seeds, &repair.frontier_simplices,)
+                    .unwrap()
                     > 0
             );
         });
@@ -2921,13 +2886,9 @@ mod tests {
                 ..
             }
         );
-        let (result, output) =
-            crate::tests::capture_trace("delaunay", tracing::Level::TRACE, || {
-                tri.repair_neighbors_after_local_simplex_removal(
-                    &SimplexKeyBuffer::new(),
-                    &frontier,
-                )
-            });
+        let (result, output) = capture_trace("delaunay", Level::TRACE, || {
+            tri.repair_neighbors_after_removal(&SimplexKeyBuffer::new(), &frontier)
+        });
         assert_eq!(
             result,
             Err(CavityFillingError::NeighborRebuild {
@@ -2989,10 +2950,7 @@ mod tests {
         let mut new_simplices = SimplexKeyBuffer::new();
         new_simplices.extend(original_simplices);
         let repaired = tri
-            .repair_neighbors_after_local_simplex_removal(
-                &new_simplices,
-                &repair.frontier_simplices,
-            )
+            .repair_neighbors_after_removal(&new_simplices, &repair.frontier_simplices)
             .unwrap();
 
         assert!(repaired > 0);

@@ -4,27 +4,28 @@
 
 use super::{
     BistellarFlipKind, CoordinateConversionError, EdgeKey, EdgeKeyError, EntityKind,
-    EuclideanPointCache, ExternalFacetBuffer, FacetHandle, FastHashMap, FlipContext,
-    FlipContextDyn, FlipContextError, FlipDirection, FlipEdgeAdjacencyError, FlipError,
-    FlipFeasibility, FlipInfo, FlipMutationError, FlipPredicateError, FlipPredicateOperation,
-    FlipTriangleAdjacencyError, FlipValidationScope, FlipVertexAdjacencyError, GlobalTopologyModel,
-    GlobalTopologyModelAdapter, Kernel, Key, MAX_PRACTICAL_DIMENSION_SIZE, Orientation,
-    PeriodicOffsetBuffer, Point, RemovedSimplexVertexSnapshot, RepairAttemptConfig,
-    RepairDiagnostics, ReplacementOrientationPolicy, ReplacementPeriodicOffsets,
-    ReplacementSimplexVertices, RidgeHandle, Simplex, SimplexKey, SimplexKeyBuffer, SmallBuffer,
-    Tds, TdsConstructionFailure, TriangleHandle, Vertex, VertexKey, VertexKeyList,
-    apply_bistellar_flip_dynamic_raw, apply_bistellar_flip_with_k_raw,
-    collect_simplices_around_ridge, facet_vertices_from_simplex, lift_vertex_point,
-    matching_source_simplex, missing_opposite_for_simplex, once,
+    ExternalFacetBuffer, FacetHandle, FastHashMap, FlipContext, FlipContextDyn, FlipContextError,
+    FlipDirection, FlipEdgeAdjacencyError, FlipError, FlipFeasibility, FlipInfo, FlipMutationError,
+    FlipPredicateError, FlipPredicateOperation, FlipTriangleAdjacencyError, FlipValidationScope,
+    FlipVertexAdjacencyError, GlobalTopologyModel, GlobalTopologyModelAdapter, Kernel, Key,
+    MAX_PRACTICAL_DIMENSION_SIZE, Orientation, PeriodicOffsetBuffer, Point,
+    RemovedSimplexVertexSnapshot, RepairAttemptConfig, RepairDiagnostics,
+    ReplacementOrientationPolicy, ReplacementPeriodicOffsets, ReplacementSimplexVertices,
+    RidgeHandle, Simplex, SimplexKey, SimplexKeyBuffer, SmallBuffer, Tds, TdsConstructionFailure,
+    TriangleHandle, Vertex, VertexKey, VertexKeyList, apply_bistellar_flip_dynamic_raw,
+    apply_bistellar_flip_with_k_raw, collect_simplices_around_ridge, facet_vertices_from_simplex,
+    lift_vertex_point, matching_source_simplex, missing_opposite_for_simplex, once,
     periodic_offset_lifted_into_simplex, periodic_offsets_or_zero_frame,
     predicate_key_from_vertices, prepare_bistellar_flip, replacement_orientation,
-    ridge_vertices_from_simplex, robust_orientation, simplex_extras_for_ridge, vertex_point,
+    ridge_vertices_from_simplex, simplex_extras_for_ridge, vertex_point,
     vertex_point_lifted_into_simplex, vertices_to_points, vertices_to_points_with_optional_lift,
 };
 use crate::core::util::facet_keys::simplex_face_key;
+use crate::geometry::kernel::kernel_insphere;
 use crate::geometry::matrix::BigRational;
 use crate::geometry::predicates::{
-    exact_lift_insphere, exact_lift_orientation, exact_periodic_image,
+    InSphere, exact_lift_insphere, exact_lift_orientation, exact_periodic_image,
+    simplex_orientation,
 };
 use std::array::from_fn;
 
@@ -615,17 +616,16 @@ fn circuit_insphere<K: Kernel<D, Scalar = f64>, U, V, const D: usize>(
     frame_simplex: Option<SimplexKey>,
     operation: FlipPredicateOperation,
     diagnostics: &mut RepairDiagnostics,
-) -> Result<i32, FlipError> {
+) -> Result<InSphere, FlipError> {
     let on_error = |error| {
         diagnostics.record_predicate_failure();
         FlipError::from(FlipPredicateError::coordinate_conversion(operation, error))
     };
     let (points, test_point) = if matches!(topology_model, GlobalTopologyModelAdapter::Euclidean(_))
     {
-        let mut point_cache = EuclideanPointCache::new();
         (
-            point_cache.points_for_vertices(tds, predicate_vertices)?,
-            point_cache.point(tds, test_vertex)?,
+            vertices_to_points(tds, predicate_vertices)?,
+            vertex_point(tds, test_vertex)?,
         )
     } else {
         let source =
@@ -662,7 +662,7 @@ fn circuit_insphere<K: Kernel<D, Scalar = f64>, U, V, const D: usize>(
             if rounded {
                 return exact_lift_insphere(&lifted, K::PERIODIC_TIE_POLICY).map_err(on_error);
             }
-            return kernel.in_sphere(&points, &query).map_err(on_error);
+            return kernel_insphere(kernel, &points, &query).map_err(on_error);
         }
         (
             vertices_to_points_with_optional_lift(
@@ -681,7 +681,7 @@ fn circuit_insphere<K: Kernel<D, Scalar = f64>, U, V, const D: usize>(
             )?,
         )
     };
-    kernel.in_sphere(&points, &test_point).map_err(on_error)
+    kernel_insphere(kernel, &points, &test_point).map_err(on_error)
 }
 
 #[expect(
@@ -758,20 +758,20 @@ where
     )?;
 
     // Record ambiguous sites when the predicate returns boundary/uncertain.
-    if classification == 0 {
+    if classification == InSphere::BOUNDARY {
         let key = predicate_key_from_vertices(predicate_vertices, test_vertex);
         diagnostics.record_ambiguous(key);
     }
 
-    let violates = classification > 0;
-    if violates || classification == 0 {
+    let violates = classification == InSphere::INSIDE;
+    if classification != InSphere::OUTSIDE {
         tracing::trace!(target: "delaunay::repair::predicates",
             facet_vertices = ?facet_vertices,
             opposite_a = ?opposite_a,
             opposite_b = ?opposite_b,
             predicate_simplex = ?predicate_vertices,
             test_vertex = ?test_vertex,
-            classification,
+            classification = classification.sign(),
             violates,
             attempt = config.attempt,
             "delaunay_violation_k2_for_facet: insphere classification"
@@ -1216,12 +1216,12 @@ where
     )?;
 
     // Track ambiguous sites when the fast predicate returns boundary/uncertain.
-    if in_sphere == 0 {
+    if in_sphere == InSphere::BOUNDARY {
         let key = predicate_key_from_vertices(&simplex_vertices, missing);
         diagnostics.record_ambiguous(key);
     }
 
-    Ok(in_sphere > 0)
+    Ok(in_sphere == InSphere::INSIDE)
 }
 
 /// Validate a k=3 bistellar flip without mutating the TDS.
@@ -1332,8 +1332,8 @@ pub(super) fn validate_k1_insertion_realization<U, V, const D: usize>(
         })
         .map(Some);
     }
-    let simplex_orientation = robust_orientation(&simplex_points).map_err(orientation_error)?;
-    if simplex_orientation == Orientation::DEGENERATE {
+    let orientation = simplex_orientation(&simplex_points).map_err(orientation_error)?;
+    if orientation == Orientation::DEGENERATE {
         return Err(FlipError::DegenerateSimplex);
     }
     let inserted_point = k1_inserted_vertex_point_in_simplex_frame::<U, D>(
@@ -1346,9 +1346,9 @@ pub(super) fn validate_k1_insertion_realization<U, V, const D: usize>(
         simplex_key,
         simplex,
         &simplex_points,
-        simplex_orientation,
+        orientation,
         &inserted_point,
-        robust_orientation,
+        simplex_orientation,
     )?;
     Ok(None)
 }
@@ -1558,7 +1558,7 @@ pub(crate) fn validate_bistellar_flip_k1_insert<U, V, const D: usize>(
                 }
             }
 
-            match robust_orientation(&points) {
+            match simplex_orientation(&points) {
                 Ok(Orientation::POSITIVE | Orientation::NEGATIVE) => {}
                 Ok(Orientation::DEGENERATE) => return Err(FlipError::DegenerateSimplex),
                 Err(error) => {
@@ -1673,14 +1673,18 @@ pub(crate) fn validate_bistellar_flip_k1_inverse<U, V, const D: usize>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::init_tracing;
+    use super::super::support::test_support::{k3_ridge_5d, raw_k2_pair};
     use super::super::*;
     use super::*;
     use crate::core::algorithms::insertion::test_support::repair_neighbor_pointers;
-    use crate::core::tds::TdsError;
-    use crate::core::test_support::{assert_same_vertex_simplex_topology, snapshot_topology};
+    use crate::core::tds::{TdsError, VertexIncidenceIndexError};
+    use crate::core::test_support::{
+        InvalidSignKernel, assert_same_vertex_simplex_topology, snapshot_topology,
+        tds_with_square_vertices, tds_with_triangle_vertices, triangle_tds, unit_vector,
+    };
     use crate::geometry::kernel::AdaptiveKernel;
     use crate::geometry::traits::coordinate::CoordinateConversionError;
+    use crate::tests::test_tracing;
     use crate::topology::traits::{GlobalTopology, ToroidalConstructionMode};
     use crate::vertex;
     use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -2044,19 +2048,15 @@ mod tests {
         };
         assert_matches!(
             source.as_tds_error(),
-            TdsError::InconsistentDataStructure { .. }
+            TdsError::InvalidIncidenceIndex {
+                source: VertexIncidenceIndexError::VertexStillIncident { vertex_key: found, count: 1 },
+            } if *found == vertex_key
         );
         assert!(tds.contains_vertex_key(vertex_key));
         assert_eq!(tds.generation(), generation_before);
     }
 
-    /// Builds a simplex-basis vertex coordinate for dimension-generic flip tests.
-    fn unit_vector<const D: usize>(index: usize) -> [f64; D] {
-        let mut coords = [0.0; D];
-        coords[index] = 1.0;
-        coords
-    }
-    fn assert_context_has_nonzero_robust_orientation(
+    fn assert_context_has_nonzero_simplex_orientation(
         tds: &Tds<(), (), 2>,
         context: &FlipContext<2, 2>,
     ) {
@@ -2070,9 +2070,9 @@ mod tests {
                 }
             }
             let points = vertices_to_points(tds, &verts).unwrap();
-            match robust_orientation(&points) {
+            match simplex_orientation(&points) {
                 Ok(Orientation::POSITIVE | Orientation::NEGATIVE) => {}
-                other => panic!("robust_orientation must resolve to ±1, got {other:?}"),
+                other => panic!("simplex_orientation must resolve to ±1, got {other:?}"),
             }
         }
     }
@@ -2095,7 +2095,7 @@ mod tests {
     }
 
     fn dynamic_flip_rejects_bad_context_for_dimension<const D: usize>() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let mut tds: Tds<(), (), D> = Tds::empty();
         let vertices = (1..=D + 2)
             .map(|index| {
@@ -2217,17 +2217,8 @@ mod tests {
 
     #[test]
     fn test_flip_k2_2d_edge_flip() {
-        init_tracing();
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let a = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let b = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let c = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
+        let _tracing = test_tracing("warn");
+        let (mut tds, [a, b, c]) = tds_with_triangle_vertices();
         let d = tds
             .insert_vertex_with_mapping(vertex!([1.0, 0.2]).unwrap())
             .unwrap();
@@ -2276,17 +2267,8 @@ mod tests {
 
     #[test]
     fn test_flip_k2_rejects_duplicate_simplex() {
-        init_tracing();
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let a = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let b = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let c = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
+        let _tracing = test_tracing("warn");
+        let (mut tds, [a, b, c]) = tds_with_triangle_vertices();
         let d = tds
             .insert_vertex_with_mapping(vertex!([1.0, 0.2]).unwrap())
             .unwrap();
@@ -2319,7 +2301,7 @@ mod tests {
 
     #[test]
     fn test_flip_k2_rejects_inserting_existing_edge_in_3d() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let mut tds: Tds<(), (), 3> = Tds::empty();
 
         // Opposite vertices across the shared face.
@@ -2390,17 +2372,8 @@ mod tests {
 
     #[test]
     fn test_flip_k2_rejects_nonmanifold_internal_facet() {
-        init_tracing();
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v_a = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v_b = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v_c = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
+        let _tracing = test_tracing("warn");
+        let (mut tds, [v_a, v_b, v_c]) = tds_with_triangle_vertices();
         let v_d = tds
             .insert_vertex_with_mapping(vertex!([1.0, 0.2]).unwrap())
             .unwrap();
@@ -2496,7 +2469,7 @@ mod tests {
                     )
                     .unwrap();
                 }
-                let outcome = repair_delaunay_with_flips_k2_k3_attempt(
+                let outcome = attempt_k2_k3_repair(
                     &mut tds,
                     &kernel,
                     None,
@@ -2545,7 +2518,7 @@ mod tests {
 
     #[test]
     fn test_flip_k2_3d_two_to_three() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let mut tds: Tds<(), (), 3> = Tds::empty();
         let v_a = tds
             .insert_vertex_with_mapping(vertex!([0.0, 0.0, 0.0]).unwrap())
@@ -2587,7 +2560,7 @@ mod tests {
 
     #[test]
     fn test_flip_k3_3d_three_to_two() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let mut tds: Tds<(), (), 3> = Tds::empty();
         let r0 = tds
             .insert_vertex_with_mapping(vertex!([0.0, 0.0, 0.0]).unwrap())
@@ -2636,7 +2609,7 @@ mod tests {
 
     #[test]
     fn test_flip_k3_4d_three_to_three() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let mut tds: Tds<(), (), 4> = Tds::empty();
         let r0 = tds
             .insert_vertex_with_mapping(vertex!([0.0, 0.0, 0.0, 0.0]).unwrap())
@@ -2688,49 +2661,8 @@ mod tests {
 
     #[test]
     fn test_flip_k3_5d_three_to_four() {
-        init_tracing();
-        let mut tds: Tds<(), (), 5> = Tds::empty();
-        let r0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0, 0.0, 0.0, 0.0]).unwrap())
-            .unwrap();
-        let r1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0, 0.0, 0.0, 0.0]).unwrap())
-            .unwrap();
-        let r2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0, 0.0, 0.0, 0.0]).unwrap())
-            .unwrap();
-        let r3 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0, 1.0, 0.0, 0.0]).unwrap())
-            .unwrap();
-        let a = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0, 0.0, 1.0, 0.0]).unwrap())
-            .unwrap();
-        let b = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0, 0.0, 0.0, 1.0]).unwrap())
-            .unwrap();
-        let c = tds
-            .insert_vertex_with_mapping(vertex!([0.2, 0.2, 0.2, 0.2, 0.5]).unwrap())
-            .unwrap();
-
-        let c1 = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![r0, r1, r2, r3, a, b], None).unwrap(),
-            )
-            .unwrap();
-        let _c2 = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![r0, r1, r2, r3, b, c], None).unwrap(),
-            )
-            .unwrap();
-        let _c3 = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![r0, r1, r2, r3, c, a], None).unwrap(),
-            )
-            .unwrap();
-
-        repair_neighbor_pointers(&mut tds).unwrap();
-
-        let ridge = RidgeHandle::from_validated(c1, 4, 5);
+        let _tracing = test_tracing("warn");
+        let (mut tds, ridge) = k3_ridge_5d();
         let context = build_k3_flip_context(&tds, ridge).unwrap();
         let info = apply_bistellar_flip_raw(&GlobalTopology::Euclidean.model(), &mut tds, &context)
             .unwrap();
@@ -2743,20 +2675,8 @@ mod tests {
 
     #[test]
     fn test_flip_k2_boundary_facet_error_2d() {
-        init_tracing();
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let a = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let b = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let c = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-        let simplex = tds
-            .insert_simplex_with_mapping(Simplex::try_new_with_data(vec![a, b, c], None).unwrap())
-            .unwrap();
+        let _tracing = test_tracing("warn");
+        let (tds, _, simplex) = triangle_tds();
 
         let before = snapshot_topology(&tds);
         let facet = FacetHandle::from_validated(simplex, 0);
@@ -2767,7 +2687,7 @@ mod tests {
 
     #[test]
     fn test_flip_k3_invalid_ridge_multiplicity_3d() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let mut tds: Tds<(), (), 3> = Tds::empty();
         let a = tds
             .insert_vertex_with_mapping(vertex!([0.0, 0.0, 0.0]).unwrap())
@@ -2794,7 +2714,7 @@ mod tests {
 
     #[test]
     fn test_flip_k3_reports_dangling_ridge_neighbor_3d() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let mut tds: Tds<(), (), 3> = Tds::empty();
         let ridge_start = tds
             .insert_vertex_with_mapping(vertex!([0.0, 0.0, 0.0]).unwrap())
@@ -2852,38 +2772,8 @@ mod tests {
 
     #[test]
     fn test_flip_k2_inverse_invalid_edge_multiplicity_4d() {
-        init_tracing();
-        let mut tds: Tds<(), (), 4> = Tds::empty();
-        let mut shared_vertices = Vec::with_capacity(4);
-        for i in 0..4 {
-            let v = tds
-                .insert_vertex_with_mapping(vertex!(unit_vector::<4>(i)).unwrap())
-                .unwrap();
-            shared_vertices.push(v);
-        }
-
-        let opposite_a = tds
-            .insert_vertex_with_mapping(vertex!([0.0; 4]).unwrap())
-            .unwrap();
-        let opposite_b = tds
-            .insert_vertex_with_mapping(vertex!([1.0; 4]).unwrap())
-            .unwrap();
-
-        let mut vertices_with_first_opposite = shared_vertices.clone();
-        vertices_with_first_opposite.push(opposite_a);
-        let _simplex_a = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vertices_with_first_opposite, None).unwrap(),
-            )
-            .unwrap();
-
-        let mut vertices_with_second_opposite = shared_vertices.clone();
-        vertices_with_second_opposite.push(opposite_b);
-        let _simplex_b = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vertices_with_second_opposite, None).unwrap(),
-            )
-            .unwrap();
+        let _tracing = test_tracing("warn");
+        let (tds, _, [opposite_a, opposite_b]) = raw_k2_pair::<4>(1.0);
 
         let edge = EdgeKey::from_validated_endpoints(opposite_a, opposite_b);
         let err = build_k2_flip_context_from_edge(&tds, edge).unwrap_err();
@@ -2892,7 +2782,7 @@ mod tests {
 
     #[test]
     fn test_flip_k3_inverse_invalid_triangle_multiplicity_5d() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let mut tds: Tds<(), (), 5> = Tds::empty();
         let origin = tds
             .insert_vertex_with_mapping(vertex!([0.0; 5]).unwrap())
@@ -2924,38 +2814,8 @@ mod tests {
 
     #[test]
     fn test_dynamic_k2_forward_4d() {
-        init_tracing();
-        let mut tds: Tds<(), (), 4> = Tds::empty();
-        let mut shared_vertices = Vec::with_capacity(4);
-        for i in 0..4 {
-            let v = tds
-                .insert_vertex_with_mapping(vertex!(unit_vector::<4>(i)).unwrap())
-                .unwrap();
-            shared_vertices.push(v);
-        }
-
-        let opposite_a = tds
-            .insert_vertex_with_mapping(vertex!([0.0; 4]).unwrap())
-            .unwrap();
-        let opposite_b = tds
-            .insert_vertex_with_mapping(vertex!([1.0; 4]).unwrap())
-            .unwrap();
-
-        let mut vertices_with_first_opposite = shared_vertices.clone();
-        vertices_with_first_opposite.push(opposite_a);
-        let simplex_a = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vertices_with_first_opposite, None).unwrap(),
-            )
-            .unwrap();
-
-        let mut vertices_with_second_opposite = shared_vertices.clone();
-        vertices_with_second_opposite.push(opposite_b);
-        let _simplex_b = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vertices_with_second_opposite, None).unwrap(),
-            )
-            .unwrap();
+        let _tracing = test_tracing("warn");
+        let (mut tds, simplex_a, _) = raw_k2_pair::<4>(1.0);
 
         repair_neighbor_pointers(&mut tds).unwrap();
 
@@ -2978,49 +2838,8 @@ mod tests {
 
     #[test]
     fn test_dynamic_k3_forward_5d() {
-        init_tracing();
-        let mut tds: Tds<(), (), 5> = Tds::empty();
-        let r0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0, 0.0, 0.0, 0.0]).unwrap())
-            .unwrap();
-        let r1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0, 0.0, 0.0, 0.0]).unwrap())
-            .unwrap();
-        let r2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0, 0.0, 0.0, 0.0]).unwrap())
-            .unwrap();
-        let r3 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0, 1.0, 0.0, 0.0]).unwrap())
-            .unwrap();
-        let a = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0, 0.0, 1.0, 0.0]).unwrap())
-            .unwrap();
-        let b = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0, 0.0, 0.0, 1.0]).unwrap())
-            .unwrap();
-        let c = tds
-            .insert_vertex_with_mapping(vertex!([0.2, 0.2, 0.2, 0.2, 0.5]).unwrap())
-            .unwrap();
-
-        let c1 = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![r0, r1, r2, r3, a, b], None).unwrap(),
-            )
-            .unwrap();
-        let _c2 = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![r0, r1, r2, r3, b, c], None).unwrap(),
-            )
-            .unwrap();
-        let _c3 = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![r0, r1, r2, r3, c, a], None).unwrap(),
-            )
-            .unwrap();
-
-        repair_neighbor_pointers(&mut tds).unwrap();
-
-        let ridge = RidgeHandle::from_validated(c1, 4, 5);
+        let _tracing = test_tracing("warn");
+        let (mut tds, ridge) = k3_ridge_5d();
         let context = build_k3_flip_context(&tds, ridge).unwrap();
         let context_dyn = to_dynamic(context);
         let info = apply_bistellar_flip_dynamic_raw(
@@ -3039,7 +2858,7 @@ mod tests {
 
     #[test]
     fn test_k2_roundtrip_randomized_3d() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let mut rng = StdRng::seed_from_u64(0x51f1_7a2b);
 
         for _ in 0..10 {
@@ -3110,17 +2929,8 @@ mod tests {
 
     #[test]
     fn test_flip_k2_robust_kernel_near_degenerate_2d() {
-        init_tracing();
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let a = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let b = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let c = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
+        let _tracing = test_tracing("warn");
+        let (mut tds, [a, b, c]) = tds_with_triangle_vertices();
         let d = tds
             .insert_vertex_with_mapping(vertex!([1.0, 1e-9]).unwrap())
             .unwrap();
@@ -3160,8 +2970,11 @@ mod tests {
         // Center (1/4, 1/4), radius² 1/8. The raw query is inside
         // (distance² 1/32), while its shifted image is outside (41/32).
         for (mode, expected) in [
-            (ToroidalConstructionMode::Explicit, 1),
-            (ToroidalConstructionMode::PeriodicImagePoint, -1),
+            (ToroidalConstructionMode::Explicit, InSphere::INSIDE),
+            (
+                ToroidalConstructionMode::PeriodicImagePoint,
+                InSphere::OUTSIDE,
+            ),
         ] {
             let model = GlobalTopology::try_toroidal([1.0; 2], mode)
                 .unwrap()
@@ -3179,6 +2992,28 @@ mod tests {
             )
             .unwrap();
             assert_eq!(sign, expected, "{mode:?}");
+            let mut diagnostics = RepairDiagnostics::default();
+            let result = circuit_insphere(
+                &tds,
+                &InvalidSignKernel(2),
+                &model,
+                &[a, b, c],
+                d,
+                &[first, second],
+                Some(first),
+                FlipPredicateOperation::K2SimplexAInSphere,
+                &mut diagnostics,
+            );
+            assert_eq!(
+                result,
+                Err(FlipPredicateError::coordinate_conversion(
+                    FlipPredicateOperation::K2SimplexAInSphere,
+                    CoordinateConversionError::InvalidInsphereSign { sign: 2 },
+                )
+                .into()),
+                "{mode:?}"
+            );
+            assert_eq!(diagnostics.predicate_failures, 1);
         }
     }
 
@@ -3212,7 +3047,7 @@ mod tests {
     /// replacement simplex (collinear vertices in 2D).
     #[test]
     fn test_k2_flip_would_create_degenerate_simplex_degenerate() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let mut tds: Tds<(), (), 2> = Tds::empty();
         // a, c, d are collinear on the x-axis → replacement simplex {a,c,d} is degenerate
         let a = tds
@@ -3253,23 +3088,11 @@ mod tests {
     }
 
     /// Verifies that `k2_flip_would_create_degenerate_simplex` returns false for
-    /// non-degenerate simplices using `robust_orientation` (kernel-independent).
+    /// non-degenerate simplices using `simplex_orientation` (kernel-independent).
     #[test]
     fn test_k2_flip_would_create_degenerate_simplex_nondegenerate() {
-        init_tracing();
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let a = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let b = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let c = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-        let d = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 1.0]).unwrap())
-            .unwrap();
+        let _tracing = test_tracing("warn");
+        let (mut tds, [a, b, c, d]) = tds_with_square_vertices();
 
         let c1 = tds
             .insert_simplex_with_mapping(Simplex::try_new_with_data(vec![a, b, c], None).unwrap())
@@ -3283,7 +3106,7 @@ mod tests {
         let facet = FacetHandle::from_validated(c1, 2);
         let context = build_k2_flip_context(&tds, facet).unwrap();
 
-        assert_context_has_nonzero_robust_orientation(&tds, &context);
+        assert_context_has_nonzero_simplex_orientation(&tds, &context);
 
         let degenerate = k2_flip_would_create_degenerate_simplex(
             &GlobalTopology::Euclidean.model(),
@@ -3296,38 +3119,8 @@ mod tests {
 
     #[test]
     fn test_flip_k4_4d_four_to_two() {
-        init_tracing();
-        let mut tds: Tds<(), (), 4> = Tds::empty();
-        let mut shared_vertices = Vec::with_capacity(4);
-        for i in 0..4 {
-            let v = tds
-                .insert_vertex_with_mapping(vertex!(unit_vector::<4>(i)).unwrap())
-                .unwrap();
-            shared_vertices.push(v);
-        }
-
-        let opposite_a = tds
-            .insert_vertex_with_mapping(vertex!([0.0; 4]).unwrap())
-            .unwrap();
-        let opposite_b = tds
-            .insert_vertex_with_mapping(vertex!([1.0; 4]).unwrap())
-            .unwrap();
-
-        let mut vertices_with_first_opposite = shared_vertices.clone();
-        vertices_with_first_opposite.push(opposite_a);
-        let simplex_a = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vertices_with_first_opposite, None).unwrap(),
-            )
-            .unwrap();
-
-        let mut vertices_with_second_opposite = shared_vertices.clone();
-        vertices_with_second_opposite.push(opposite_b);
-        let _simplex_b = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vertices_with_second_opposite, None).unwrap(),
-            )
-            .unwrap();
+        let _tracing = test_tracing("warn");
+        let (mut tds, simplex_a, [opposite_a, opposite_b]) = raw_k2_pair::<4>(1.0);
 
         repair_neighbor_pointers(&mut tds).unwrap();
 
@@ -3356,7 +3149,7 @@ mod tests {
 
     #[test]
     fn test_flip_k5_4d_five_to_one() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let mut tds: Tds<(), (), 4> = Tds::empty();
         let origin = tds
             .insert_vertex_with_mapping(vertex!([0.0; 4]).unwrap())
@@ -3405,49 +3198,8 @@ mod tests {
 
     #[test]
     fn test_flip_k4_5d_four_to_three() {
-        init_tracing();
-        let mut tds: Tds<(), (), 5> = Tds::empty();
-        let r0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0, 0.0, 0.0, 0.0]).unwrap())
-            .unwrap();
-        let r1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0, 0.0, 0.0, 0.0]).unwrap())
-            .unwrap();
-        let r2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0, 0.0, 0.0, 0.0]).unwrap())
-            .unwrap();
-        let r3 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0, 1.0, 0.0, 0.0]).unwrap())
-            .unwrap();
-        let a = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0, 0.0, 1.0, 0.0]).unwrap())
-            .unwrap();
-        let b = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0, 0.0, 0.0, 1.0]).unwrap())
-            .unwrap();
-        let c = tds
-            .insert_vertex_with_mapping(vertex!([0.2, 0.2, 0.2, 0.2, 0.5]).unwrap())
-            .unwrap();
-
-        let c1 = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![r0, r1, r2, r3, a, b], None).unwrap(),
-            )
-            .unwrap();
-        let _c2 = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![r0, r1, r2, r3, b, c], None).unwrap(),
-            )
-            .unwrap();
-        let _c3 = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![r0, r1, r2, r3, c, a], None).unwrap(),
-            )
-            .unwrap();
-
-        repair_neighbor_pointers(&mut tds).unwrap();
-
-        let ridge = RidgeHandle::from_validated(c1, 4, 5);
+        let _tracing = test_tracing("warn");
+        let (mut tds, ridge) = k3_ridge_5d();
         let context = build_k3_flip_context(&tds, ridge).unwrap();
         let info = apply_bistellar_flip_raw(&GlobalTopology::Euclidean.model(), &mut tds, &context)
             .unwrap();
@@ -3479,38 +3231,8 @@ mod tests {
 
     #[test]
     fn test_flip_k5_5d_five_to_two() {
-        init_tracing();
-        let mut tds: Tds<(), (), 5> = Tds::empty();
-        let mut shared_vertices = Vec::with_capacity(5);
-        for i in 0..5 {
-            let v = tds
-                .insert_vertex_with_mapping(vertex!(unit_vector::<5>(i)).unwrap())
-                .unwrap();
-            shared_vertices.push(v);
-        }
-
-        let opposite_a = tds
-            .insert_vertex_with_mapping(vertex!([0.0; 5]).unwrap())
-            .unwrap();
-        let opposite_b = tds
-            .insert_vertex_with_mapping(vertex!([1.0; 5]).unwrap())
-            .unwrap();
-
-        let mut vertices_with_first_opposite = shared_vertices.clone();
-        vertices_with_first_opposite.push(opposite_a);
-        let simplex_a = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vertices_with_first_opposite, None).unwrap(),
-            )
-            .unwrap();
-
-        let mut vertices_with_second_opposite = shared_vertices.clone();
-        vertices_with_second_opposite.push(opposite_b);
-        let _simplex_b = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vertices_with_second_opposite, None).unwrap(),
-            )
-            .unwrap();
+        let _tracing = test_tracing("warn");
+        let (mut tds, simplex_a, [opposite_a, opposite_b]) = raw_k2_pair::<5>(1.0);
 
         repair_neighbor_pointers(&mut tds).unwrap();
 
@@ -3539,7 +3261,7 @@ mod tests {
 
     #[test]
     fn test_flip_k6_5d_six_to_one() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let mut tds: Tds<(), (), 5> = Tds::empty();
         let origin = tds
             .insert_vertex_with_mapping(vertex!([0.0; 5]).unwrap())
@@ -3587,21 +3309,8 @@ mod tests {
     }
     #[test]
     fn test_flip_k1_2d_roundtrip() {
-        init_tracing();
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let a = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let b = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let c = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-
-        let simplex = tds
-            .insert_simplex_with_mapping(Simplex::try_new_with_data(vec![a, b, c], None).unwrap())
-            .unwrap();
+        let _tracing = test_tracing("warn");
+        let (mut tds, _, simplex) = triangle_tds();
 
         let new_vertex = vertex!([0.2, 0.2]).unwrap();
         let new_uuid = new_vertex.uuid();

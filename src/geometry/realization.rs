@@ -47,8 +47,7 @@ use thiserror::Error;
 use crate::core::collections::{MAX_PRACTICAL_DIMENSION_SIZE, SmallBuffer, collect_bounded};
 use crate::geometry::periodic::ToroidalDomain;
 use crate::geometry::point::{Point, ValidatedCoordinates};
-use crate::geometry::predicates::Orientation;
-use crate::geometry::robust_predicates::robust_orientation;
+use crate::geometry::predicates::{Orientation, simplex_orientation};
 use crate::geometry::traits::coordinate::{CoordinateConversionError, InvalidCoordinateValue};
 use crate::geometry::util::simplex_lp::{
     IntersectionLinearProgramResult, coordinates_are_identical, intersection_of_exact_lifts,
@@ -65,6 +64,19 @@ pub type SimplexRealizationBuffer<T> = SmallBuffer<T, MAX_PRACTICAL_DIMENSION_SI
 /// witnesses can distinguish shared faces from accidental duplicate vertices.
 /// Coordinates are finite `f64` values ready to be converted into exact
 /// predicate inputs by the triangulation-level realization validator.
+///
+/// # Examples
+///
+/// ```rust
+/// use delaunay::prelude::geometry::{LabeledSimplexRealization, LabeledSimplexRealizationError};
+///
+/// let triangle = LabeledSimplexRealization::try_new(
+///     ["origin", "east", "north"], [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+/// )?;
+/// assert_eq!(triangle.labels()[1], "east");
+/// assert_eq!(triangle.coordinates()[1], [1.0, 0.0]);
+/// # Ok::<(), LabeledSimplexRealizationError>(())
+/// ```
 #[derive(Clone, Debug, PartialEq)]
 pub struct LabeledSimplexRealization<L, const D: usize> {
     labels: SimplexRealizationBuffer<L>,
@@ -212,11 +224,27 @@ impl<L, const D: usize> LabeledSimplexRealization<L, D> {
 
     /// Rehydrates a validated coordinate row as a [`Point`] without rechecking finiteness.
     pub(crate) fn point_at(&self, vertex_index: usize) -> Option<Point<D>> {
-        self.coordinates.get(vertex_index).copied().map(|coords| {
-            Point::from_validated_coordinates(
-                ValidatedCoordinates::from_prevalidated_finite_values(coords),
-            )
-        })
+        self.coordinates
+            .get(vertex_index)
+            .copied()
+            .map(Self::point_from_row)
+    }
+
+    /// Reuse the finite-coordinate guarantee established when the row entered the realization.
+    fn point_from_row(coords: [f64; D]) -> Point<D> {
+        Point::from_validated_coordinates(ValidatedCoordinates::from_prevalidated_finite_values(
+            coords,
+        ))
+    }
+
+    /// Keep all `D + 1` stored rows in simplex order when evaluating orientation.
+    fn orientation_points(&self) -> SimplexRealizationBuffer<Point<D>> {
+        let vertex_count = D + 1;
+        let mut points = SimplexRealizationBuffer::with_capacity(vertex_count);
+        for index in 0..vertex_count {
+            points.push(Self::point_from_row(self.coordinates[index]));
+        }
+        points
     }
 
     /// Returns a realization translated by integer multiples of the periodic domain.
@@ -408,18 +436,63 @@ pub struct PeriodicSimplexSpan {
 
 impl PeriodicSimplexSpan {
     /// Periodic axis whose coordinate span reaches or exceeds the period.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::geometry::{
+    ///     LabeledSimplexRealization, LabeledSimplexRealizationError, ToroidalDomain, periodic_simplex_span,
+    /// };
+    ///
+    /// let simplex = LabeledSimplexRealization::try_new(
+    ///     [0, 1, 2], [[0.0, 0.0], [1.25, 0.0], [0.0, 0.25]],
+    /// )?;
+    /// let violation = periodic_simplex_span(&simplex, &ToroidalDomain::unit());
+    /// assert_eq!(violation.map(|v| v.axis()), Some(0));
+    /// # Ok::<(), LabeledSimplexRealizationError>(())
+    /// ```
     #[must_use]
     pub const fn axis(&self) -> usize {
         self.axis
     }
 
     /// Coordinate span along [`axis`](Self::axis).
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::geometry::{
+    ///     LabeledSimplexRealization, LabeledSimplexRealizationError, ToroidalDomain, periodic_simplex_span,
+    /// };
+    ///
+    /// let simplex = LabeledSimplexRealization::try_new(
+    ///     [0, 1, 2], [[0.0, 0.0], [1.25, 0.0], [0.0, 0.25]],
+    /// )?;
+    /// let violation = periodic_simplex_span(&simplex, &ToroidalDomain::unit());
+    /// assert_eq!(violation.map(|v| v.span()), Some(1.25));
+    /// # Ok::<(), LabeledSimplexRealizationError>(())
+    /// ```
     #[must_use]
     pub const fn span(&self) -> f64 {
         self.span
     }
 
     /// Fundamental-domain period along [`axis`](Self::axis).
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::geometry::{
+    ///     LabeledSimplexRealization, LabeledSimplexRealizationError, ToroidalDomain, periodic_simplex_span,
+    /// };
+    ///
+    /// let simplex = LabeledSimplexRealization::try_new(
+    ///     [0, 1, 2], [[0.0, 0.0], [1.25, 0.0], [0.0, 0.25]],
+    /// )?;
+    /// let violation = periodic_simplex_span(&simplex, &ToroidalDomain::unit());
+    /// assert_eq!(violation.map(|v| v.period()), Some(1.0));
+    /// # Ok::<(), LabeledSimplexRealizationError>(())
+    /// ```
     #[must_use]
     pub const fn period(&self) -> f64 {
         self.period
@@ -711,10 +784,7 @@ fn intersection_result<L>(
 fn realization_orientation<L, const D: usize>(
     simplex: &LabeledSimplexRealization<L, D>,
 ) -> Option<Orientation> {
-    let points: SimplexRealizationBuffer<_> = (0..simplex.coordinates().len())
-        .filter_map(|index| simplex.point_at(index))
-        .collect();
-    robust_orientation(&points).ok()
+    simplex_orientation(&simplex.orientation_points()).ok()
 }
 
 /// Proves disjointness when one simplex lies strictly beyond a facet of another.
@@ -728,18 +798,16 @@ fn simplex_is_strictly_outside_a_facet<L, const D: usize>(
     other: &LabeledSimplexRealization<L, D>,
     basis_orientation: Orientation,
 ) -> bool {
-    let basis_points: SimplexRealizationBuffer<_> = (0..basis.coordinates().len())
-        .filter_map(|index| basis.point_at(index))
-        .collect();
+    let basis_points = basis.orientation_points();
 
     (0..basis.labels().len()).any(|basis_index| {
+        let mut replaced_points = basis_points.clone();
         (0..other.coordinates().len()).all(|other_index| {
             let Some(other_point) = other.point_at(other_index) else {
                 return false;
             };
-            let mut replaced_points = basis_points.clone();
             replaced_points[basis_index] = other_point;
-            robust_orientation(&replaced_points).is_ok_and(|orientation| {
+            simplex_orientation(&replaced_points).is_ok_and(|orientation| {
                 orientation != basis_orientation && orientation != Orientation::DEGENERATE
             })
         })
@@ -763,21 +831,19 @@ fn intersection_is_confined_by_orientation<L, const D: usize>(
         return false;
     }
 
-    let basis_points: SimplexRealizationBuffer<_> = (0..basis.coordinates().len())
-        .filter_map(|index| basis.point_at(index))
-        .collect();
+    let basis_points = basis.orientation_points();
 
     for basis_index in 0..basis.labels().len() {
         if face.in_first(basis_index) {
             continue;
         }
+        let mut replaced_points = basis_points.clone();
         for other_index in 0..other.coordinates().len() {
             let Some(other_point) = other.point_at(other_index) else {
                 return false;
             };
-            let mut replaced_points = basis_points.clone();
             replaced_points[basis_index] = other_point;
-            let Ok(replaced_orientation) = robust_orientation(&replaced_points) else {
+            let Ok(replaced_orientation) = simplex_orientation(&replaced_points) else {
                 return false;
             };
             if replaced_orientation == basis_orientation {
@@ -871,16 +937,17 @@ impl SharedFace {
 
 #[cfg(test)]
 mod tests {
-    use std::assert_matches;
+    use super::*;
+
+    use crate::geometry::matrix::{LaError, StackMatrixDispatchError};
 
     use approx::assert_abs_diff_eq;
 
-    use super::*;
+    use std::cell::Cell;
+    use std::{assert_matches, iter};
 
     #[test]
     fn intersection_result_preserves_solver_failure_and_budget() {
-        use crate::geometry::matrix::{LaError, StackMatrixDispatchError};
-
         let source = LaError::non_finite_input_matrix(2, 5);
         assert_eq!(
             intersection_result::<u8>(IntersectionLinearProgramResult::SolverFailed {
@@ -934,7 +1001,6 @@ mod tests {
 
     #[test]
     fn intersection_rechecks_mutable_labels_on_both_operands() {
-        use std::cell::Cell;
         let first = LabeledSimplexRealization::try_new(
             [0, 1, 2].map(Cell::new),
             [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
@@ -965,7 +1031,7 @@ mod tests {
 
     #[test]
     fn labeled_simplex_bounds_streamed_input() {
-        let rows = std::iter::from_fn(|| Some([0.0; 2]));
+        let rows = iter::from_fn(|| Some([0.0; 2]));
         let labels = (0..).inspect(|i| assert!(*i < 4));
         assert!(matches!(
             LabeledSimplexRealization::try_new(labels, rows),
@@ -1004,8 +1070,6 @@ mod tests {
 
     #[test]
     fn shared_face_tracks_reordered_and_mutable_labels() {
-        use std::cell::Cell;
-
         let first = LabeledSimplexRealization::try_new(
             [0, 1, 2].map(Cell::new),
             [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
@@ -1022,7 +1086,12 @@ mod tests {
         assert_eq!(validate_simplex_intersection(&first, &second), Ok(()));
         second.labels()[2].set(5);
         assert_eq!(SharedFace::try_new(&first, &second).unwrap().len(), 0);
-        assert!(validate_simplex_intersection(&first, &second).is_err());
+        assert_matches!(
+            validate_simplex_intersection(&first, &second),
+            Err(SimplexIntersectionFailure::IntersectionOutsideSharedFace { witness })
+                if witness.first_only_witness.iter().any(|label| label.get() == 1)
+                    && witness.second_only_witness.iter().any(|label| label.get() == 5)
+        );
     }
 
     #[test]

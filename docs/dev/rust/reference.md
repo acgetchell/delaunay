@@ -67,6 +67,11 @@ The crate enforces:
 #![forbid(unsafe_code)]
 ```
 
+Put this attribute after the module documentation and before the first item
+in every Rust file under `src/`, `benches/`, `examples/`, and `tests/`, including
+shared helpers. Only the deliberate rule fixtures under `tests/semgrep/` are
+exempt. Cargo enforces the package lint and `just semgrep` checks each file.
+
 Agents must never introduce:
 
 - `unsafe`
@@ -862,6 +867,17 @@ If a focused prelude has grown too broad or ambiguous, prefer fixing the
 taxonomy over preserving backwards compatibility for unrelated re-exports.
 Create a new focused prelude when a distinct workflow needs one.
 
+Name exports explicitly where an implementation module meets the public API.
+The `tds`, `algorithms`, `collections` and `query` preludes mirror their curated
+public modules. Maintain each list at the public module and inline it in the
+matching prelude so rustdoc shows the available items. Keep independently
+scoped preludes selective.
+
+The library denies `unreachable_pub` and `unnameable_types`. Use private,
+`pub(super)` or `pub(crate)` visibility for internal helpers, even inside a
+private module. Give types in public signatures an intentional public path.
+Exercise it in a downstream test or doctest, including the relevant features.
+
 Prefer focused preludes in doctests, integration tests, examples, and benchmarks
 because they make intent visible at the import site.
 
@@ -869,11 +885,13 @@ Examples:
 
 ```text
 delaunay::prelude
+delaunay::prelude::checkpoint
 delaunay::prelude::triangulation
 delaunay::prelude::construction
 delaunay::prelude::pachner
 delaunay::prelude::insertion
 delaunay::prelude::deletion
+delaunay::prelude::operations
 delaunay::prelude::repair
 delaunay::prelude::delaunayize
 delaunay::prelude::validation
@@ -882,6 +900,7 @@ delaunay::prelude::algorithms
 delaunay::prelude::geometry
 delaunay::prelude::generators
 delaunay::prelude::diagnostics
+delaunay::prelude::export
 delaunay::prelude::ordering
 delaunay::prelude::collections
 delaunay::prelude::tds
@@ -1070,6 +1089,14 @@ that version. Keep the toolchain profile minimal and the default component set
 limited to `clippy`, `rustfmt`, `rust-src`, and `llvm-tools-preview` (for
 `cargo-llvm-cov` coverage). Workflows or developers that need cross targets or
 other components should install them explicitly.
+
+Keep `trim-paths = "all"` in the development and release profiles of both the
+crate and the standalone checkpoint fixture. Cargo's `*.trim-paths.json` files
+map sanitized paths back to local source directories. Use them locally with
+LLDB's `target.source-map` or GDB's `set substitute-path`. Exclude them from
+shared artifacts. Check binaries and debug symbols separately before sharing.
+On macOS, the linker can retain local object paths in debug maps even when
+Rust source paths are remapped.
 
 The explicit `Cargo.toml` package `include` list is the crates.io distribution
 boundary. Keep it aligned with the public library, examples, benchmarks,

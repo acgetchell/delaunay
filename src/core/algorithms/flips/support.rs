@@ -173,51 +173,6 @@ pub(super) fn vertex_point<U, V, const D: usize>(
     Ok(*vertex.point())
 }
 
-/// Small per-predicate cache for Euclidean vertex coordinates.
-pub(super) struct EuclideanPointCache<const D: usize> {
-    points: SmallBuffer<(VertexKey, Point<D>), MAX_PRACTICAL_DIMENSION_SIZE>,
-}
-
-impl<const D: usize> EuclideanPointCache<D> {
-    /// Starts an empty cache for one local predicate evaluation.
-    pub(super) const fn new() -> Self {
-        Self {
-            points: SmallBuffer::new(),
-        }
-    }
-}
-
-impl<const D: usize> EuclideanPointCache<D> {
-    /// Returns a cached Euclidean point, loading it from the TDS on first use.
-    pub(super) fn point<U, V>(
-        &mut self,
-        tds: &Tds<U, V, D>,
-        vertex_key: VertexKey,
-    ) -> Result<Point<D>, FlipError> {
-        if let Some((_key, point)) = self.points.iter().find(|(key, _point)| *key == vertex_key) {
-            return Ok(*point);
-        }
-
-        let point = vertex_point(tds, vertex_key)?;
-        self.points.push((vertex_key, point));
-        Ok(point)
-    }
-
-    /// Converts a small vertex-key slice into Euclidean points while sharing cache hits.
-    pub(super) fn points_for_vertices<U, V>(
-        &mut self,
-        tds: &Tds<U, V, D>,
-        vertices: &[VertexKey],
-    ) -> Result<SmallBuffer<Point<D>, MAX_PRACTICAL_DIMENSION_SIZE>, FlipError> {
-        let mut points: SmallBuffer<Point<D>, MAX_PRACTICAL_DIMENSION_SIZE> =
-            SmallBuffer::with_capacity(vertices.len());
-        for &vertex_key in vertices {
-            points.push(self.point(tds, vertex_key)?);
-        }
-        Ok(points)
-    }
-}
-
 /// Converts vertex keys to Euclidean points for predicates that do not need a
 /// periodic frame.
 pub(super) fn vertices_to_points<U, V, const D: usize>(
@@ -544,39 +499,110 @@ pub(super) fn removed_simplex_frame(
 }
 
 #[cfg(test)]
+pub(super) mod test_support {
+    use super::super::RidgeHandle;
+    use super::{Simplex, SimplexKey, Tds, VertexKey};
+
+    use crate::core::algorithms::insertion::test_support::repair_neighbor_pointers;
+    use crate::core::test_support::{insert_standard_simplex_vertices, unit_vector};
+    use crate::vertex;
+
+    use std::iter::once;
+
+    /// Flip fixtures supply finite coordinates and a fresh identity for each vertex.
+    fn insert_vertex<const D: usize>(tds: &mut Tds<(), (), D>, coords: [f64; D]) -> VertexKey {
+        let vertex = vertex!(coords).expect("finite flip fixture coordinates");
+        tds.insert_vertex_with_mapping(vertex)
+            .expect("distinct flip fixture vertex")
+    }
+
+    /// Flip fixtures supply D + 1 distinct live keys and insert each simplex only once.
+    fn insert_simplex<const D: usize>(
+        tds: &mut Tds<(), (), D>,
+        vertices: Vec<VertexKey>,
+    ) -> SimplexKey {
+        let simplex = Simplex::try_new_with_data(vertices, None)
+            .expect("flip fixture simplex has D + 1 distinct vertices");
+        tds.insert_simplex_with_mapping(simplex)
+            .expect("distinct flip fixture simplex")
+    }
+
+    /// Store the chart offsets with the simplex so tests can distinguish periodic images.
+    pub(in crate::core::algorithms::flips) fn insert_periodic_simplex_with_offsets<
+        const D: usize,
+    >(
+        tds: &mut Tds<(), (), D>,
+        vertices: Vec<VertexKey>,
+        offsets: Vec<[i8; D]>,
+    ) -> SimplexKey {
+        let mut simplex = Simplex::try_new_with_data(vertices, None)
+            .expect("periodic flip fixture has D + 1 distinct vertices");
+        simplex
+            .set_periodic_vertex_offsets(offsets)
+            .expect("one lattice offset per fixture vertex");
+        tds.insert_simplex_with_mapping(simplex)
+            .expect("distinct periodic flip fixture simplex")
+    }
+
+    /// Break coordinate symmetries in flip fixtures with a distinct value on each axis.
+    pub(in crate::core::algorithms::flips) fn skewed_point<const D: usize>() -> [f64; D] {
+        let mut coords = [0.0; D];
+        for (i, coord) in coords.iter_mut().enumerate() {
+            let idx = f64::from(u32::try_from(i + 1).expect("index fits in u32"));
+            *coord = 0.11 * idx;
+        }
+        coords
+    }
+
+    /// Two simplices share the axis facet. Keep neighbor wiring with the
+    /// caller so the invalid inverse-edge test can exercise the raw pair.
+    pub(in crate::core::algorithms::flips) fn raw_k2_pair<const D: usize>(
+        opposite: f64,
+    ) -> (Tds<(), (), D>, SimplexKey, [VertexKey; 2]) {
+        let mut tds = Tds::empty();
+        let shared: Vec<_> = (0..D)
+            .map(|axis| insert_vertex(&mut tds, unit_vector::<D>(axis)))
+            .collect();
+        let endpoints = [[0.0; D], [opposite; D]].map(|coords| insert_vertex(&mut tds, coords));
+        let [first, _] = endpoints.map(|apex| {
+            let vertices: Vec<_> = shared.iter().copied().chain(once(apex)).collect();
+            insert_simplex(&mut tds, vertices)
+        });
+        (tds, first, endpoints)
+    }
+
+    /// Three 5D simplices cyclically link the same four-vertex ridge.
+    pub(in crate::core::algorithms::flips) fn k3_ridge_5d() -> (Tds<(), (), 5>, RidgeHandle) {
+        let mut tds = Tds::empty();
+        let [r0, r1, r2, r3, a, b]: [VertexKey; 6] = insert_standard_simplex_vertices(&mut tds)
+            .try_into()
+            .expect("a 5D simplex has six vertices");
+        let c = insert_vertex(&mut tds, [0.2, 0.2, 0.2, 0.2, 0.5]);
+        let [first, _, _] = [[a, b], [b, c], [c, a]]
+            .map(|[u, v]| insert_simplex(&mut tds, vec![r0, r1, r2, r3, u, v]));
+        repair_neighbor_pointers(&mut tds).expect("the three simplices form a cyclic ridge link");
+        (tds, RidgeHandle::from_validated(first, 4, 5))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::super::*;
+    use super::test_support::{insert_periodic_simplex_with_offsets, skewed_point};
     use super::*;
+
     use crate::core::algorithms::insertion::test_support::repair_neighbor_pointers;
+    use crate::core::test_support::{insert_standard_simplex_vertices, unit_vector};
     use crate::geometry::kernel::AdaptiveKernel;
     use crate::topology::traits::topological_space::ToroidalConstructionMode;
     use crate::vertex;
+
     use approx::assert_relative_eq;
     use slotmap::KeyData;
-    use std::assert_matches;
-    use std::iter::once;
 
-    fn unit_vector<const D: usize>(index: usize) -> [f64; D] {
-        let mut coords = [0.0; D];
-        coords[index] = 1.0;
-        coords
-    }
-    fn insert_standard_simplex_vertices<const D: usize>(
-        tds: &mut Tds<(), (), D>,
-    ) -> Vec<VertexKey> {
-        let mut vertices = Vec::with_capacity(D + 1);
-        vertices.push(
-            tds.insert_vertex_with_mapping(vertex!([0.0; D]).unwrap())
-                .unwrap(),
-        );
-        for axis in 0..D {
-            vertices.push(
-                tds.insert_vertex_with_mapping(vertex!(unit_vector::<D>(axis)).unwrap())
-                    .unwrap(),
-            );
-        }
-        vertices
-    }
+    use std::assert_matches;
+    use std::f64::consts::TAU;
+    use std::iter::once;
 
     #[test]
     fn ridge_walk_preserves_exact_multiplicity_and_bounded_prefix() {
@@ -587,7 +613,7 @@ mod tests {
         });
         let ring: Vec<_> = (0..64)
             .map(|i| {
-                let angle = f64::from(i) * std::f64::consts::TAU / 64.0;
+                let angle = f64::from(i) * TAU / 64.0;
                 tds.insert_vertex_with_mapping(vertex!([angle.cos(), angle.sin(), 0.0]).unwrap())
                     .unwrap()
             })
@@ -1138,19 +1164,7 @@ mod tests {
         if let Some(index) = vertices.iter().position(|&vkey| vkey == lifted_vertex) {
             offsets[index][0] = 1;
         }
-        let mut simplex = Simplex::try_new_with_data(vertices, None).unwrap();
-        simplex.set_periodic_vertex_offsets(offsets).unwrap();
-        tds.insert_simplex_with_mapping(simplex).unwrap()
-    }
-
-    fn insert_periodic_simplex_with_offsets<const D: usize>(
-        tds: &mut Tds<(), (), D>,
-        vertices: Vec<VertexKey>,
-        offsets: Vec<[i8; D]>,
-    ) -> SimplexKey {
-        let mut simplex = Simplex::try_new_with_data(vertices, None).unwrap();
-        simplex.set_periodic_vertex_offsets(offsets).unwrap();
-        tds.insert_simplex_with_mapping(simplex).unwrap()
+        insert_periodic_simplex_with_offsets(tds, vertices, offsets)
     }
 
     fn insert_plain_simplex<const D: usize>(
@@ -1529,15 +1543,6 @@ mod tests {
     gen_periodic_lift_helper_tests!(4);
     gen_periodic_lift_helper_tests!(5);
 
-    fn skewed_point<const D: usize>() -> [f64; D] {
-        let mut coords = [0.0; D];
-        for (i, coord) in coords.iter_mut().enumerate().take(D) {
-            let idx = f64::from(u32::try_from(i + 1).expect("index fits in u32"));
-            *coord = 0.11 * idx;
-        }
-        coords
-    }
-
     #[test]
     fn periodic_strict_insphere_survives_common_translation() {
         let delta = 2.0_f64.powi(-55);
@@ -1858,9 +1863,6 @@ mod tests {
             &mut diagnostics,
         );
 
-        assert!(
-            result.is_err(),
-            "periodic inverse predicate should not fall back to bare coordinates"
-        );
+        assert_matches!(result, Err(FlipError::InvalidFlipContext { .. }));
     }
 }

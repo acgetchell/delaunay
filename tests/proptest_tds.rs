@@ -27,22 +27,30 @@
 //! Tests that construct through the Delaunay owner use owner-level Level 2
 //! structural validation instead of borrowing the underlying storage.
 
+#![forbid(unsafe_code)]
+
+#[path = "common/high_dim_smoke.rs"]
+mod high_dim_smoke;
 #[macro_use]
 #[path = "common/proptest_config.rs"]
 mod proptest_config;
 #[path = "common/proptest_tracing.rs"]
 mod proptest_tracing;
-use proptest_tracing::{init_tracing, report_cases};
+#[path = "common/proptest_vertices.rs"]
+mod proptest_vertices;
+#[path = "../src/tests/tracing_support.rs"]
+mod tracing_support;
+#[path = "common/vertex_count.rs"]
+mod vertex_count;
+use tracing_support::test_tracing;
 
 use delaunay::prelude::collections::{SimplexVertexBuffer, SimplexVertexKeyBuffer};
 use delaunay::prelude::construction::{DelaunayTriangulation, Vertex};
 use delaunay::prelude::query::*;
 use delaunay::prelude::tds::Tds;
-use delaunay::vertices_from_points;
 use proptest::prelude::*;
-use proptest::test_runner::{Config, TestCaseError, TestRunner};
-use proptest_config::with_default_cases;
-use std::cell::RefCell;
+use proptest::test_runner::TestCaseError;
+use proptest_vertices::finite_vertices;
 use std::collections::HashSet;
 
 #[test]
@@ -64,53 +72,9 @@ fn tds_empty_does_not_require_coordinate_scalar() {
 // TEST CONFIGURATION
 // =============================================================================
 
-/// Strategy for generating finite f64 coordinates in a reasonable range
-fn finite_coordinate() -> impl Strategy<Value = f64> {
-    (-100.0..100.0).prop_filter("must be finite", |x: &f64| x.is_finite())
-}
-
-/// Strategy for generating 2D vertices
-fn vertex_2d() -> impl Strategy<Value = Point<2>> {
-    prop::array::uniform2(finite_coordinate())
-        .prop_map(|coords| Point::try_new(coords).expect("finite point coordinates"))
-}
-
-/// Strategy for generating 3D vertices
-fn vertex_3d() -> impl Strategy<Value = Point<3>> {
-    prop::array::uniform3(finite_coordinate())
-        .prop_map(|coords| Point::try_new(coords).expect("finite point coordinates"))
-}
-
-/// Strategy for generating 4D vertices
-fn vertex_4d() -> impl Strategy<Value = Point<4>> {
-    prop::array::uniform4(finite_coordinate())
-        .prop_map(|coords| Point::try_new(coords).expect("finite point coordinates"))
-}
-
-/// Strategy for generating 5D vertices
-fn vertex_5d() -> impl Strategy<Value = Point<5>> {
-    prop::array::uniform5(finite_coordinate())
-        .prop_map(|coords| Point::try_new(coords).expect("finite point coordinates"))
-}
-
-/// Strategy for generating a small collection of 2D vertices (4-10 vertices)
-fn small_vertex_set_2d() -> impl Strategy<Value = Vec<Vertex<(), 2>>> {
-    prop::collection::vec(vertex_2d(), 4..=10).prop_map(|v| vertices_from_points(&v))
-}
-
-/// Strategy for generating a small collection of 3D vertices (5-12 vertices)
-fn small_vertex_set_3d() -> impl Strategy<Value = Vec<Vertex<(), 3>>> {
-    prop::collection::vec(vertex_3d(), 5..=12).prop_map(|v| vertices_from_points(&v))
-}
-
-/// Strategy for generating a small collection of 4D vertices (6-14 vertices)
-fn small_vertex_set_4d() -> impl Strategy<Value = Vec<Vertex<(), 4>>> {
-    prop::collection::vec(vertex_4d(), 6..=14).prop_map(|v| vertices_from_points(&v))
-}
-
-/// Strategy for generating a small collection of 5D vertices (7-16 vertices)
-fn small_vertex_set_5d() -> impl Strategy<Value = Vec<Vertex<(), 5>>> {
-    prop::collection::vec(vertex_5d(), 7..=16).prop_map(|v| vertices_from_points(&v))
+/// Preserve the 2D through 5D input budgets of 4–10, 5–12, 6–14 and 7–16 vertices.
+fn small_vertex_set<const D: usize>() -> impl Strategy<Value = Vec<Vertex<(), D>>> {
+    finite_vertices::<D>(D + 2..=2 * D + 6)
 }
 
 // =============================================================================
@@ -124,7 +88,7 @@ macro_rules! gen_tds_validity {
             repo_proptest! {
                 $(#[$attr])*
                 #[test]
-                fn [<prop_tds_from_vertices_is_valid_ $dim d>](vertices in [<small_vertex_set_ $dim d>]()) {
+                fn [<prop_tds_from_vertices_is_valid_ $dim d>](vertices in small_vertex_set::<$dim>()) {
                     let dt = DelaunayTriangulation::builder(&vertices).build().map_err(|error| {
                         TestCaseError::fail(format!(
                             "{}D TDS fixture construction failed for {} generated vertices: {error:?}",
@@ -147,7 +111,7 @@ macro_rules! gen_neighbor_symmetry {
             repo_proptest! {
                 $(#[$attr])*
                 #[test]
-                fn [<prop_neighbor_symmetry_ $dim d>](vertices in [<small_vertex_set_ $dim d>]()) {
+                fn [<prop_neighbor_symmetry_ $dim d>](vertices in small_vertex_set::<$dim>()) {
                     let dt = DelaunayTriangulation::builder(&vertices).build().map_err(|error| {
                         TestCaseError::fail(format!(
                             "{}D neighbor-symmetry fixture construction failed for {} generated vertices: {error:?}",
@@ -211,7 +175,7 @@ macro_rules! gen_neighbor_index_semantics {
             repo_proptest! {
                 $(#[$attr])*
                 #[test]
-                fn [<prop_neighbor_index_semantics_ $dim d>](vertices in [<small_vertex_set_ $dim d>]()) {
+                fn [<prop_neighbor_index_semantics_ $dim d>](vertices in small_vertex_set::<$dim>()) {
                     // Use stack-allocated buffer for D facet vertices (D ≤ 7 typical)
                     let dt = DelaunayTriangulation::builder(&vertices).build().map_err(|error| {
                         TestCaseError::fail(format!(
@@ -266,7 +230,7 @@ macro_rules! gen_simplex_vertices_exist_in_tds {
             repo_proptest! {
                 $(#[$attr])*
                 #[test]
-                fn [<prop_simplex_vertices_exist_in_tds_ $dim d>](vertices in [<small_vertex_set_ $dim d>]()) {
+                fn [<prop_simplex_vertices_exist_in_tds_ $dim d>](vertices in small_vertex_set::<$dim>()) {
                     let dt = DelaunayTriangulation::builder(&vertices).build().map_err(|error| {
                         TestCaseError::fail(format!(
                             "{}D simplex-incidence fixture construction failed for {} generated vertices: {error:?}",
@@ -293,7 +257,7 @@ macro_rules! gen_no_duplicate_simplices {
             repo_proptest! {
                 $(#[$attr])*
                 #[test]
-                fn [<prop_no_duplicate_simplices_ $dim d>](vertices in [<small_vertex_set_ $dim d>]()) {
+                fn [<prop_no_duplicate_simplices_ $dim d>](vertices in small_vertex_set::<$dim>()) {
                     let dt = DelaunayTriangulation::builder(&vertices).build().map_err(|error| {
                         TestCaseError::fail(format!(
                             "{}D simplex-uniqueness fixture construction failed for {} generated vertices: {error:?}",
@@ -320,7 +284,7 @@ macro_rules! gen_dimension_consistency {
             repo_proptest! {
                 $(#[$attr])*
                 #[test]
-                fn [<prop_dimension_consistency_ $dim d>](vertices in [<small_vertex_set_ $dim d>]()) {
+                fn [<prop_dimension_consistency_ $dim d>](vertices in small_vertex_set::<$dim>()) {
                     let dt = DelaunayTriangulation::builder(&vertices).build().map_err(|error| {
                         TestCaseError::fail(format!(
                             "{}D dimension-consistency fixture construction failed for {} generated vertices: {error:?}",
@@ -343,7 +307,7 @@ macro_rules! gen_vertex_count_consistency {
             repo_proptest! {
                 $(#[$attr])*
                 #[test]
-                fn [<prop_vertex_count_consistency_ $dim d>](vertices in [<small_vertex_set_ $dim d>]()) {
+                fn [<prop_vertex_count_consistency_ $dim d>](vertices in small_vertex_set::<$dim>()) {
                     let dt = DelaunayTriangulation::builder(&vertices).build().map_err(|error| {
                         TestCaseError::fail(format!(
                             "{}D vertex-count fixture construction failed for {} generated vertices: {error:?}",
@@ -366,7 +330,7 @@ macro_rules! gen_simplex_vertex_count {
             repo_proptest! {
                 $(#[$attr])*
                 #[test]
-                fn [<prop_simplex_vertex_count_ $dim d>](vertices in [<small_vertex_set_ $dim d>]()) {
+                fn [<prop_simplex_vertex_count_ $dim d>](vertices in small_vertex_set::<$dim>()) {
                     let dt = DelaunayTriangulation::builder(&vertices).build().map_err(|error| {
                         TestCaseError::fail(format!(
                             "{}D simplex-cardinality fixture construction failed for {} generated vertices: {error:?}",
@@ -490,7 +454,7 @@ macro_rules! gen_is_valid_topology {
             repo_proptest! {
                 $(#[$attr])*
                 #[test]
-                fn [<prop_triangulation_is_valid_topology_ $dim d>](vertices in [<small_vertex_set_ $dim d>]()) {
+                fn [<prop_triangulation_is_valid_topology_ $dim d>](vertices in small_vertex_set::<$dim>()) {
                     let dt = DelaunayTriangulation::builder(&vertices).build().map_err(|error| {
                         TestCaseError::fail(format!(
                             "{}D topology fixture construction failed for {} generated vertices: {error:?}",
@@ -528,123 +492,61 @@ macro_rules! gen_high_dim_tds_smoke {
     ($dim:literal) => {
         pastey::paste! {
             #[test]
-            #[expect(
-                clippy::too_many_lines,
-                reason = "Smoke test intentionally samples several TDS invariants with rejection telemetry"
-            )]
             fn [<prop_high_dim_tds_active_smoke_ $dim d>]() {
-                #[derive(Debug, Default)]
-                struct SmokeStats {
-                    generated: usize,
-                    accepted: usize,
-                    rejected_too_few_unique: usize,
-                    construction_failures: usize,
-                }
-
-                let config = Config {
-                    max_shrink_iters: 16,
-                    ..with_default_cases(6)
-                };
-                init_tracing();
-                let target_cases = config.cases;
-                let mut runner = TestRunner::new(config);
-                let stats = RefCell::new(SmokeStats::default());
-
-                let run_result = runner.run(&[<small_vertex_set_ $dim d>](), |vertices| {
-                    let mut stats = stats.borrow_mut();
-                    stats.generated += 1;
-
-                    let unique_vertex_count = vertices
-                        .iter()
-                        .map(|vertex| vertex.point().coords().map(f64::to_bits))
-                        .collect::<HashSet<_>>()
-                        .len();
-                    if unique_vertex_count <= $dim {
-                        stats.rejected_too_few_unique += 1;
-                        return Err(TestCaseError::reject(format!(
-                            "{}D: fewer than {} coordinate-distinct generated vertices",
+                let _tracing = test_tracing("warn");
+                high_dim_smoke::run(
+                    concat!("prop_high_dim_tds_active_smoke_", stringify!($dim), "d"),
+                    &small_vertex_set::<$dim>(),
+                    |vertices| DelaunayTriangulation::builder(vertices).build(),
+                    |dt| {
+                        let structure_result = dt.is_valid_structure();
+                        prop_assert!(
+                            structure_result.is_ok(),
+                            "{}D active TDS smoke should pass structural validation: {:?}",
                             $dim,
-                            $dim + 1,
-                        )));
-                    }
+                            structure_result.err()
+                        );
+                        let topology_result = dt.as_triangulation().is_valid_topology();
+                        prop_assert!(
+                            topology_result.is_ok(),
+                            "{}D construction fixture for the active TDS smoke should satisfy owner-level Level 3 topology: {:?}",
+                            $dim,
+                            topology_result.err()
+                        );
+                        prop_assert_eq!(
+                            dt.dim(),
+                            $dim,
+                            "{}D active TDS smoke should report the expected dimension",
+                            $dim
+                        );
+                        prop_assert_eq!(
+                            dt.number_of_vertices(),
+                            dt.vertices().count(),
+                            "{}D active TDS smoke vertex count should match key iteration",
+                            $dim
+                        );
 
-                    let dt = match DelaunayTriangulation::builder(&vertices).build() {
-                        Ok(dt) => dt,
-                        Err(err) => {
-                            stats.construction_failures += 1;
-                            return Err(TestCaseError::fail(format!(
-                                "{}D: construction failed in active TDS smoke test: {err:?}",
-                                $dim
-                            )));
-                        }
-                    };
-
-                    prop_assert!(
-                        dt.is_valid_structure().is_ok(),
-                        "{}D active TDS smoke should pass structural validation: {:?}",
-                        $dim,
-                        dt.is_valid_structure().err()
-                    );
-                    let topology_result = dt.as_triangulation().is_valid_topology();
-                    prop_assert!(
-                        topology_result.is_ok(),
-                        "{}D construction fixture for the active TDS smoke should satisfy owner-level Level 3 topology: {:?}",
-                        $dim,
-                        topology_result.err()
-                    );
-                    prop_assert_eq!(
-                        dt.dim(),
-                        $dim,
-                        "{}D active TDS smoke should report the expected dimension",
-                        $dim
-                    );
-                    prop_assert_eq!(
-                        dt.number_of_vertices(),
-                        dt.vertices().count(),
-                        "{}D active TDS smoke vertex count should match key iteration",
-                        $dim
-                    );
-
-                    for (simplex_key, simplex) in dt.simplices() {
-                        if let Some(neighbors) = simplex.neighbors() {
-                            for neighbor_key in neighbors.flatten() {
-                                let reciprocal = dt
-                                    .simplex(neighbor_key)
-                                    .and_then(|neighbor| neighbor.neighbors())
-                                    .is_some_and(|mut neighbor_neighbors| {
-                                        neighbor_neighbors.any(|entry| entry == Some(simplex_key))
-                                    });
-                                prop_assert!(
-                                    reciprocal,
-                                    "{}D active TDS smoke neighbor {:?} should point back to {:?}",
-                                    $dim,
-                                    neighbor_key,
-                                    simplex_key
-                                );
+                        for (simplex_key, simplex) in dt.simplices() {
+                            if let Some(neighbors) = simplex.neighbors() {
+                                for neighbor_key in neighbors.flatten() {
+                                    let reciprocal = dt
+                                        .simplex(neighbor_key)
+                                        .and_then(|neighbor| neighbor.neighbors())
+                                        .is_some_and(|mut neighbor_neighbors| {
+                                            neighbor_neighbors.any(|entry| entry == Some(simplex_key))
+                                        });
+                                    prop_assert!(
+                                        reciprocal,
+                                        "{}D active TDS smoke neighbor {:?} should point back to {:?}",
+                                        $dim,
+                                        neighbor_key,
+                                        simplex_key
+                                    );
+                                }
                             }
                         }
-                    }
-
-                    stats.accepted += 1;
-                    Ok(())
-                });
-
-                let stats = stats.into_inner();
-                report_cases(
-                    concat!("prop_high_dim_tds_active_smoke_", stringify!($dim), "d"),
-                    target_cases,
-                    stats.generated,
-                    stats.accepted,
-                    &stats,
-                    run_result,
-                );
-                let expected_accepted = usize::try_from(target_cases)
-                    .expect("configured proptest case count should fit usize");
-                assert_eq!(
-                    stats.accepted,
-                    expected_accepted,
-                    "prop_high_dim_tds_active_smoke_{}d should accept every configured case after input admission",
-                    $dim
+                        Ok(())
+                    },
                 );
             }
         }

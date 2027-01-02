@@ -345,7 +345,7 @@ reusable = "dependabot-approve.yml"
 dprint = "0.67.2"
 gitleaks = "8.30.1"
 osv-scanner = "2.8.1"
-rumdl = "0.4.5"
+rumdl = "0.5.0"
 
 [tool.research-repo-tools.toolchain.cargo]
 cargo-audit = "0.23.0"
@@ -358,7 +358,7 @@ git-cliff = "2.14.2"
 samply = "0.13.1"
 sarif-fmt = "0.8.0"
 taplo-cli = "0.10.0"
-typos-cli = "1.53.0"
+typos-cli = "1.54.1"
 zizmor = "1.34.0"
 
 [tool.research-repo-tools.notebooks]

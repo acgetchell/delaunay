@@ -13,7 +13,7 @@ use delaunay::prelude::construction::{
 };
 use delaunay::prelude::geometry::{
     AdaptiveKernel, CircumcenterError, CoordinateConversionError, CoordinateValidationError,
-    FastKernel, Kernel, Point, RobustKernel, circumcenter, robust_insphere, robust_orientation,
+    FastKernel, Kernel, Point, RobustKernel, circumcenter, robust_insphere, simplex_orientation,
 };
 use delaunay::prelude::validation::DelaunayTriangulationValidationError;
 
@@ -72,13 +72,13 @@ fn compare_orientation_kernels() -> Result<(), NumericalRobustnessExampleError> 
     let robust = RobustKernel::<f64>::new();
     let adaptive = AdaptiveKernel::<f64>::new();
 
-    let direct_robust = robust_orientation(&collinear)?;
+    let direct_robust = simplex_orientation(&collinear)?;
     let fast_sign = fast.orientation(&collinear)?;
     let robust_sign = robust.orientation(&collinear)?;
     let adaptive_sign = adaptive.orientation(&collinear)?;
 
     println!("Collinear orientation:");
-    println!("  robust_orientation: {direct_robust:?}");
+    println!("  simplex_orientation: {direct_robust:?}");
     println!("  FastKernel sign: {fast_sign}");
     println!("  RobustKernel sign: {robust_sign}");
     println!("  AdaptiveKernel sign with SoS tie-break: {adaptive_sign}");

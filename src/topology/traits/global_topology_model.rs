@@ -94,7 +94,7 @@ fn validate_finite_coordinates<const D: usize>(
 }
 
 /// Dimension-generic topology behavior over `f64` coordinates used by core triangulation code.
-pub trait GlobalTopologyModel<const D: usize> {
+pub(crate) trait GlobalTopologyModel<const D: usize> {
     /// Returns the topology kind represented by this model.
     fn kind(&self) -> TopologyKind;
 
@@ -192,7 +192,7 @@ pub trait GlobalTopologyModel<const D: usize> {
 
 /// Euclidean behavior model (identity canonicalization/lifting).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct EuclideanModel;
+pub(crate) struct EuclideanModel;
 
 impl<const D: usize> GlobalTopologyModel<D> for EuclideanModel {
     fn kind(&self) -> TopologyKind {
@@ -237,7 +237,7 @@ impl<const D: usize> GlobalTopologyModel<D> for EuclideanModel {
 /// type applies those invariants to coordinate canonicalization and periodic
 /// orientation lifting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ToroidalModel<const D: usize> {
+pub(crate) struct ToroidalModel<const D: usize> {
     /// Validated fundamental-domain periods.
     pub domain: ToroidalDomain<D>,
     /// Construction mode controlling whether periodic offsets are meaningful.
@@ -250,7 +250,7 @@ impl<const D: usize> ToroidalModel<D> {
     /// This constructor is infallible because [`ToroidalDomain`] already proves
     /// every period is finite and strictly positive.
     #[must_use]
-    pub const fn new(domain: ToroidalDomain<D>, mode: ToroidalConstructionMode) -> Self {
+    pub(crate) const fn new(domain: ToroidalDomain<D>, mode: ToroidalConstructionMode) -> Self {
         Self { domain, mode }
     }
 }
@@ -338,7 +338,7 @@ impl<const D: usize> GlobalTopologyModel<D> for ToroidalModel<D> {
 /// Non-finite coordinates and zero-length vectors are reported as typed
 /// [`GlobalTopologyModelError`] values instead of producing `NaN` coordinates.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SphericalModel;
+pub(crate) struct SphericalModel;
 
 impl<const D: usize> GlobalTopologyModel<D> for SphericalModel {
     fn kind(&self) -> TopologyKind {
@@ -379,7 +379,7 @@ impl<const D: usize> GlobalTopologyModel<D> for SphericalModel {
 
 /// Hyperbolic behavior model scaffold.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct HyperbolicModel;
+pub(crate) struct HyperbolicModel;
 
 impl<const D: usize> GlobalTopologyModel<D> for HyperbolicModel {
     fn kind(&self) -> TopologyKind {
@@ -414,7 +414,7 @@ impl<const D: usize> GlobalTopologyModel<D> for HyperbolicModel {
 
 /// Internal adapter from public [`GlobalTopology`] metadata to concrete behavior models.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GlobalTopologyModelAdapter<const D: usize> {
+pub(crate) enum GlobalTopologyModelAdapter<const D: usize> {
     /// Euclidean behavior.
     Euclidean(EuclideanModel),
     /// Toroidal behavior.
@@ -431,7 +431,7 @@ impl<const D: usize> GlobalTopologyModelAdapter<D> {
     /// This constructor is used internally by [`GlobalTopology::model()`] to convert public
     /// topology metadata into an internal behavior model.
     #[must_use]
-    pub const fn from_global_topology(topology: GlobalTopology<D>) -> Self {
+    pub(crate) const fn from_global_topology(topology: GlobalTopology<D>) -> Self {
         match topology {
             GlobalTopology::Euclidean => Self::Euclidean(EuclideanModel),
             GlobalTopology::Toroidal { domain, mode } => {

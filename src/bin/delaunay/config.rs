@@ -7,28 +7,25 @@ use crate::{
     generate::{self, GenerateArgs, GenerateCommand},
     spherical_hero::{self, SphericalHeroArgs, SphericalHeroConfig},
     validation_demo::{self, ValidationDemoArgs, ValidationDemoConfig, ValidationDemoError},
+    vertex_count::VertexCapacityError,
 };
-
-use clap::{Parser, Subcommand};
 use delaunay::{
     VisualizationExportError,
     prelude::{
         construction::{
             DelaunayTriangulationConstructionError, SphericalDelaunayConstructionError,
         },
-        generators::RandomPointGenerationError,
+        generators::{RandomPointCountError, RandomPointGenerationError},
         geometry::{CoordinateConversionError, CoordinateRangeError},
         query::ConvexHullConstructionError,
-        tds::FacetError,
     },
 };
+
+use clap::{Parser, Subcommand};
 use thiserror::Error;
 
-use std::{
-    fmt::{self, Display},
-    io::{self, Write},
-    process::ExitCode,
-};
+use std::collections::TryReserveError;
+use std::fmt;
 
 /// Top-level command-line parser for the opt-in binary.
 #[derive(Debug, Parser)]
@@ -37,40 +34,15 @@ use std::{
     version,
     about = "Generate d-dimensional Delaunay artifacts for notebooks and scripts"
 )]
-pub struct DelaunayCliArgs {
+struct DelaunayCliArgs {
     #[command(subcommand)]
     command: DelaunayCommandArgs,
 }
 
 impl DelaunayCliArgs {
-    /// Parse raw process arguments with clap.
-    ///
-    /// Clap prints diagnostics and exits the process for malformed command
-    /// lines. Use [`Self::into_validated`] afterward to turn parsed raw values
-    /// into a command whose semantic invariants have been checked.
-    pub fn from_args() -> Self {
-        Self::parse()
-    }
-
-    /// Convert raw parsed arguments into a validated command.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CliError`] when parsed arguments are syntactically valid but
-    /// violate command semantics, such as unsupported generation dimensions,
-    /// too few vertices for the requested dimension, conflicting artifact
-    /// destinations.
-    pub fn into_validated(self) -> Result<ValidatedDelaunayCommand, CliError> {
+    fn into_validated(self) -> Result<ValidatedDelaunayCommand, CliError> {
         Ok(ValidatedDelaunayCommand(self.command.into_validated()?))
     }
-}
-
-/// Print a process-level error and return a failing exit code.
-pub fn exit_with_error(error: impl Display) -> ExitCode {
-    let stderr = io::stderr();
-    let mut handle = stderr.lock();
-    let _ = writeln!(handle, "error: {error}");
-    ExitCode::FAILURE
 }
 
 /// Validated CLI command accepted by the binary runner.
@@ -78,6 +50,12 @@ pub fn exit_with_error(error: impl Display) -> ExitCode {
 pub struct ValidatedDelaunayCommand(DelaunayCommand);
 
 impl ValidatedDelaunayCommand {
+    /// Parse process arguments and reject invalid requests before running a workflow.
+    /// Clap handles syntax diagnostics, help and version output.
+    pub fn try_from_args() -> Result<Self, CliError> {
+        DelaunayCliArgs::parse().into_validated()
+    }
+
     /// Run this validated command.
     ///
     /// # Errors
@@ -195,12 +173,26 @@ pub enum CliError {
         #[from]
         source: CoordinateRangeError<f64>,
     },
+    /// A generator-specific point-count invariant failed.
+    #[error(transparent)]
+    PointCount {
+        /// The generator constraint that rejected the requested count.
+        #[from]
+        source: RandomPointCountError,
+    },
     /// Random point generation failed.
     #[error(transparent)]
     PointGeneration {
         /// Typed point-generation source error.
         #[from]
         source: RandomPointGenerationError,
+    },
+    /// A point or vertex buffer cannot represent the requested count.
+    #[error(transparent)]
+    VertexCapacity {
+        /// The buffer capacity limit exceeded by the requested count.
+        #[from]
+        source: VertexCapacityError,
     },
     /// Point-to-vertex conversion failed.
     #[error(transparent)]
@@ -223,7 +215,7 @@ pub enum CliError {
         vertices: usize,
         /// Allocation or capacity failure.
         #[source]
-        source: std::collections::TryReserveError,
+        source: TryReserveError,
     },
     /// Spherical Delaunay construction failed.
     #[error(transparent)]
@@ -244,13 +236,6 @@ pub enum CliError {
     ConvexHull {
         /// Boxed convex-hull source error.
         source: Box<ConvexHullConstructionError>,
-    },
-    /// Facet-view extraction failed.
-    #[error(transparent)]
-    Facet {
-        /// Typed facet source error.
-        #[from]
-        source: FacetError,
     },
     /// Validation-demo generation failed or an expected invariant no longer held.
     #[error("{source}")]
@@ -500,7 +485,7 @@ mod tests {
         match command.0 {
             DelaunayCommand::ValidationDemo(config) => {
                 assert_eq!(
-                    config.output.as_ref().map(ArtifactPath::as_path),
+                    config.output().map(ArtifactPath::as_path),
                     Some(Path::new("target/notebooks/validation/demo.json"))
                 );
             }

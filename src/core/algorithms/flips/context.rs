@@ -76,24 +76,23 @@ pub struct FlipInfo<const D: usize> {
 /// ```rust
 /// use delaunay::flips::{BistellarFlips, FlipDirection};
 /// use delaunay::prelude::construction::{
-///     DelaunayResult, DelaunayTriangulationBuilder, TopologyGuarantee,
+///     DelaunayResult, DelaunayTriangulationBuilder, TopologyGuarantee, vertex,
 /// };
 ///
 /// # fn main() -> DelaunayResult<()> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0]?,
+///     vertex![0.0, 0.0]?,
+///     vertex![1.0, 0.0]?,
+///     vertex![0.0, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices)
 ///     .topology_guarantee(TopologyGuarantee::PLManifold)
-///     .build()?
-///     .into_triangulation();
+///     .build_triangulation()?;
 /// let Some((simplex_key, _)) = dt.simplices().next() else {
 ///     return Ok(());
 /// };
 ///
-/// let vertex = delaunay::vertex![0.25, 0.25]?;
+/// let vertex = vertex![0.25, 0.25]?;
 /// let feasibility = dt.can_flip_k1_insert(simplex_key, &vertex)?;
 /// assert_eq!((feasibility.kind.k(), feasibility.kind.d()), (1, 2));
 /// assert_eq!(feasibility.direction, FlipDirection::Forward);
@@ -255,7 +254,20 @@ impl TriangleHandle {
         }
     }
 
-    /// Return the triangle vertices.
+    /// Returns the three distinct keys in canonical order, independent of input order.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::flips::TriangleHandle;
+    /// use delaunay::prelude::tds::VertexKey;
+    /// use slotmap::KeyData;
+    ///
+    /// let [a, b, c] = [10, 20, 30].map(|id| VertexKey::from(KeyData::from_ffi(id)));
+    /// let triangle = TriangleHandle::try_new(c, a, b)?;
+    /// assert_eq!(triangle.vertices(), [a, b, c]);
+    /// # Ok::<(), delaunay::flips::TriangleHandleError>(())
+    /// ```
     #[must_use]
     pub const fn vertices(self) -> [VertexKey; 3] {
         [self.v0, self.v1, self.v2]
@@ -271,6 +283,11 @@ impl TryFrom<[VertexKey; 3]> for TriangleHandle {
 }
 
 /// Lightweight handle to a ridge (codimension-2 face) within a simplex.
+///
+/// The omitted indices select slots in the current simplex ordering. A
+/// reorientation can change which ridge they select while leaving the simplex
+/// key live. To find the original ridge after an edit, resolve it again using
+/// its vertices and relative periodic offsets.
 ///
 /// # Examples
 ///
@@ -289,10 +306,10 @@ impl TryFrom<[VertexKey; 3]> for TriangleHandle {
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = [
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 /// let Some((simplex_key, _)) = dt.simplices().next() else {
@@ -321,6 +338,27 @@ impl RidgeHandle {
     /// [`FlipError::MissingSimplex`] if `simplex_key` is not present in `tds`,
     /// or [`FlipError::InvalidRidgeIndex`] if either omitted index is out of
     /// bounds or both indices are the same.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::flips::RidgeHandle;
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [
+    ///     vertex![0.0, 0.0, 0.0]?, vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?, vertex![0.0, 0.0, 1.0]?,
+    /// ];
+    /// let tds = DelaunayTriangulationBuilder::new(&vertices)
+    ///     .build_triangulation()?
+    ///     .into_tds();
+    /// for key in tds.simplex_keys() {
+    ///     let ridge = RidgeHandle::try_new(&tds, key, 2, 0)?;
+    ///     assert_eq!(ridge, RidgeHandle::try_new(&tds, key, 0, 2)?);
+    ///     assert!(RidgeHandle::try_new(&tds, key, 2, 2).is_err());
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn try_new<U, V, const D: usize>(
         tds: &Tds<U, V, D>,
         simplex_key: SimplexKey,
@@ -370,18 +408,78 @@ impl RidgeHandle {
     }
 
     /// Returns the simplex key.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::flips::RidgeHandle;
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [
+    ///     vertex![0.0, 0.0, 0.0]?, vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?, vertex![0.0, 0.0, 1.0]?,
+    /// ];
+    /// let tds = DelaunayTriangulationBuilder::new(&vertices)
+    ///     .build_triangulation()?
+    ///     .into_tds();
+    /// for key in tds.simplex_keys() {
+    ///     let ridge = RidgeHandle::try_new(&tds, key, 2, 0)?;
+    ///     assert_eq!(ridge.simplex_key(), key);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
     pub const fn simplex_key(&self) -> SimplexKey {
         self.simplex_key
     }
 
     /// Returns the first omitted index.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::flips::RidgeHandle;
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [
+    ///     vertex![0.0, 0.0, 0.0]?, vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?, vertex![0.0, 0.0, 1.0]?,
+    /// ];
+    /// let tds = DelaunayTriangulationBuilder::new(&vertices)
+    ///     .build_triangulation()?
+    ///     .into_tds();
+    /// for key in tds.simplex_keys() {
+    ///     let ridge = RidgeHandle::try_new(&tds, key, 2, 0)?;
+    ///     assert_eq!(ridge.omit_a(), 0);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
     pub const fn omit_a(&self) -> u8 {
         self.omit_a
     }
 
     /// Returns the second omitted index.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::flips::RidgeHandle;
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [
+    ///     vertex![0.0, 0.0, 0.0]?, vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?, vertex![0.0, 0.0, 1.0]?,
+    /// ];
+    /// let tds = DelaunayTriangulationBuilder::new(&vertices)
+    ///     .build_triangulation()?
+    ///     .into_tds();
+    /// for key in tds.simplex_keys() {
+    ///     let ridge = RidgeHandle::try_new(&tds, key, 2, 0)?;
+    ///     assert_eq!(ridge.omit_b(), 2);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
     pub const fn omit_b(&self) -> u8 {
         self.omit_b

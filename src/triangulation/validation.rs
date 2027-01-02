@@ -112,9 +112,12 @@
 use crate::core::algorithms::insertion::{InsertionError, InsertionTopologyValidationContext};
 use crate::core::collections::{
     FacetToSimplicesMap, FastHashMap, FastHashSet, SimplexKeyBuffer, SimplexKeySet,
-    VertexKeyBuffer, fast_hash_map_with_capacity, fast_hash_set_with_capacity,
+    VertexKeyBuffer, fast_hash_set_with_capacity,
 };
-use crate::core::operations::{InsertionTelemetry, InsertionTelemetryMode, SuspicionFlags};
+use crate::core::facet_incidence::ensure_facet_index_owner;
+use crate::core::operations::{
+    InsertionTelemetry, InsertionTelemetryMode, SuspicionFlags, duration_nanos_saturating,
+};
 use crate::core::tds::{
     ReplacementConnectivity, ReplacementOperation, SimplexKey, Tds, TdsError, TdsInvariantKind,
     TdsInvariantViolation, TdsValidationReport, TopologyOwnerId, VertexKey,
@@ -127,19 +130,18 @@ use crate::topology::characteristics::validation::{
     validate_triangulation_euler_with_evidence,
 };
 use crate::topology::manifold::{
-    HighDimensionalLinkEvidence, ManifoldError, ValidatedFacetDegreeMap,
-    validate_closed_boundary_from_validated_facet_map, validate_local_pseudomanifold_for_simplices,
+    HighDimensionalLinkEvidence, ManifoldError, RidgeStarError, ValidatedFacetDegreeMap,
+    validate_closed_boundary_from_facets, validate_local_pseudomanifold,
     validate_ridge_links as validate_ridge_links_in_tds,
     validate_ridge_links_for_simplices as validate_ridge_links_for_simplices_in_tds,
-    validate_vertex_links_from_validated_facet_map_with_evidence,
+    validate_vertex_links_with_evidence,
 };
 use crate::topology::traits::topological_space::{GlobalTopology, TopologyError, TopologyKind};
 use crate::triangulation::Triangulation;
 use crate::validation_report::{
     InvariantError, InvariantKind, InvariantViolation, TriangulationValidationReport,
 };
-use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -152,8 +154,8 @@ use uuid::Uuid;
 /// # Examples
 ///
 /// ```rust
-/// use delaunay::prelude::validation::InvariantError;
-/// use delaunay::prelude::{construction::*, validation::*};
+/// use delaunay::prelude::validation::*;
+/// use delaunay::prelude::construction::*;
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -164,10 +166,10 @@ use uuid::Uuid;
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
 /// let dt: DelaunayTriangulation<_, (), (), 3> =
 ///     DelaunayTriangulationBuilder::new(&vertices).build()?;
@@ -237,6 +239,14 @@ pub enum TriangulationValidationError {
         simplex_uuid: Uuid,
         /// Facet index in the simplex.
         facet_index: usize,
+    },
+
+    /// An occupied ridge has inconsistent lifted images or link endpoints.
+    #[error("Invalid ridge star: {source}")]
+    InvalidRidgeStar {
+        /// Structured star construction failure.
+        #[source]
+        source: RidgeStarError,
     },
 
     /// A live ridge candidate did not occur in any D-simplex.
@@ -443,6 +453,19 @@ pub struct OrientationWitness<'tri> {
 
 impl OrientationWitness<'_> {
     /// Returns the number of oriented maximal simplices in the witness.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let witness = tri.orientation_witness()?;
+    /// assert_eq!(witness.len(), tri.number_of_simplices());
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
@@ -450,6 +473,19 @@ impl OrientationWitness<'_> {
     }
 
     /// Returns whether the witness contains no maximal simplices.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let witness = tri.orientation_witness()?;
+    /// assert!(!witness.is_empty());
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -457,12 +493,42 @@ impl OrientationWitness<'_> {
     }
 
     /// Returns whether `simplex_key` must be reversed relative to its stored ordering.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let witness = tri.orientation_witness()?;
+    /// for (key, _) in tri.simplices() {
+    ///     assert!(witness.is_reversed(key).is_some());
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
     pub fn is_reversed(&self, simplex_key: SimplexKey) -> Option<bool> {
         self.assignments.get(&simplex_key).copied()
     }
 
     /// Iterates over simplex keys and their required reversal states.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let witness = tri.orientation_witness()?;
+    /// for (key, reversed) in witness.iter() {
+    ///     assert_eq!(witness.is_reversed(key), Some(reversed));
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (SimplexKey, bool)> + '_ {
         self.assignments
             .iter()
@@ -516,6 +582,7 @@ impl TryFrom<ManifoldError> for TriangulationValidationError {
                 simplex_uuid,
                 facet_index,
             }),
+            ManifoldError::InvalidRidgeStar { source } => Ok(Self::InvalidRidgeStar { source }),
             ManifoldError::RidgeNotFound { ridge_vertices } => {
                 Ok(Self::RidgeNotFound { ridge_vertices })
             }
@@ -585,6 +652,8 @@ pub enum TriangulationValidationErrorKind {
     PeriodicIdentificationInNonPeriodicTopology,
     /// A requested ridge candidate was not present in any simplex.
     RidgeNotFound,
+    /// A lifted ridge star or its link was structurally inconsistent.
+    InvalidRidgeStar,
     /// A ridge link failed PL-manifold validation.
     RidgeLinkNotManifold,
     /// A vertex link failed PL-manifold validation.
@@ -620,6 +689,7 @@ impl From<&TriangulationValidationError> for TriangulationValidationErrorKind {
             TriangulationValidationError::PeriodicIdentificationInNonPeriodicTopology {
                 ..
             } => Self::PeriodicIdentificationInNonPeriodicTopology,
+            TriangulationValidationError::InvalidRidgeStar { .. } => Self::InvalidRidgeStar,
             TriangulationValidationError::RidgeNotFound { .. } => Self::RidgeNotFound,
             TriangulationValidationError::RidgeLinkNotManifold { .. } => Self::RidgeLinkNotManifold,
             TriangulationValidationError::VertexLinkNotManifold { .. } => {
@@ -651,7 +721,7 @@ impl From<&TriangulationValidationError> for TriangulationValidationErrorKind {
 /// return [`TopologyError`], so this adapter maps support-data failures back to
 /// TDS errors and semantic boundary failures back through [`ManifoldError`].
 /// Unrepresentable Euler values remain typed Level 3 failures.
-pub fn invariant_error_from_topology_error(err: TopologyError) -> InvariantError {
+pub(crate) fn invariant_error_from_topology_error(err: TopologyError) -> InvariantError {
     match err {
         TopologyError::EulerCharacteristicOutOfRange { value } => InvariantError::Triangulation {
             source: TriangulationValidationError::EulerCharacteristicOutOfRange { value },
@@ -715,6 +785,18 @@ pub enum ValidationPolicy {
 impl ValidationPolicy {
     /// Returns `true` if a global validation pass should be run given the observed
     /// [`crate::prelude::operations::SuspicionFlags`].
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::operations::SuspicionFlags;
+    /// use delaunay::prelude::validation::ValidationPolicy;
+    ///
+    /// let flags = SuspicionFlags { fallback_star_split: true, ..Default::default() };
+    /// assert!(flags.is_suspicious());
+    /// assert!(ValidationPolicy::OnSuspicion.should_validate(flags));
+    /// assert!(!ValidationPolicy::ExplicitOnly.should_validate(flags));
+    /// ```
     #[inline]
     #[must_use]
     pub const fn should_validate(&self, suspicion: SuspicionFlags) -> bool {
@@ -749,7 +831,7 @@ impl Default for ValidationPolicy {
 ///   postconditions on every commit; [`ValidationPolicy::Always`] additionally
 ///   requests a full global audit after every mutation.
 ///
-/// # Example
+/// # Examples
 ///
 /// ```rust
 /// use delaunay::prelude::{construction::*, validation::*};
@@ -765,10 +847,10 @@ impl Default for ValidationPolicy {
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
 /// let mut dt: DelaunayTriangulation<_, (), (), 3> =
 ///     DelaunayTriangulationBuilder::new(&vertices).build()?;
@@ -804,7 +886,7 @@ pub enum TopologyGuarantee {
 /// provide connectivity, but only construction workflows owned by the crate
 /// can attest that every mutation preserved PL sphere/ball links.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum TopologyConstructionProvenance {
+pub(crate) enum TopologyConstructionProvenance {
     #[default]
     Unproven,
     /// Started from a simplex and evolved through checked stellar subdivisions
@@ -842,7 +924,7 @@ impl TopologyConstructionProvenance {
 
 /// Owner-bound Level-3 evidence retained across an unchanged publication path.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TopologyCertificationEvidence {
+pub(crate) struct TopologyCertificationEvidence {
     owner: TopologyOwnerId,
     generation: u64,
     result: TopologyCheckResult,
@@ -932,6 +1014,15 @@ impl TopologyGuarantee {
     pub const DEFAULT: Self = Self::PLManifold;
 
     /// Returns `true` if this guarantee includes the PL-manifold vertex-link condition.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::TopologyGuarantee;
+    ///
+    /// assert!(TopologyGuarantee::PLManifold.requires_vertex_links());
+    /// assert!(!TopologyGuarantee::Pseudomanifold.requires_vertex_links());
+    /// ```
     #[inline]
     #[must_use]
     pub const fn requires_vertex_links(self) -> bool {
@@ -944,6 +1035,15 @@ impl TopologyGuarantee {
     /// paths use it as a changed-scope fail-fast guard, and comprehensive Level
     /// 3 validation runs it before the stronger vertex-link check. Passing this
     /// check alone does not certify a PL-manifold.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::TopologyGuarantee;
+    ///
+    /// assert!(TopologyGuarantee::PLManifold.requires_ridge_links());
+    /// assert!(!TopologyGuarantee::Pseudomanifold.requires_ridge_links());
+    /// ```
     #[inline]
     #[must_use]
     pub const fn requires_ridge_links(self) -> bool {
@@ -981,6 +1081,16 @@ impl TopologyGuarantee {
     ///
     /// `PLManifold` requires at least end-of-construction validation, so it's incompatible
     /// with `ValidationPolicy::Never`.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::validation::{TopologyGuarantee, ValidationPolicy};
+    ///
+    /// let guarantee = TopologyGuarantee::PLManifold;
+    /// assert!(guarantee.is_compatible_with_policy(ValidationPolicy::ExplicitOnly));
+    /// assert!(!guarantee.is_compatible_with_policy(ValidationPolicy::Never));
+    /// ```
     #[inline]
     #[must_use]
     pub const fn is_compatible_with_policy(self, policy: ValidationPolicy) -> bool {
@@ -1062,7 +1172,7 @@ const fn validate_configuration(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InsertionValidationWork {
+enum InsertionValidationWork {
     FullValidation,
     MandatoryMutationPostconditions,
 }
@@ -1082,6 +1192,18 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     /// # Errors
     ///
     /// Returns the first [`TdsError`] encountered by the combinatorial validator.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// tri.is_valid_structure()?;
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn is_valid_structure(&self) -> Result<(), TdsError> {
         self.tds.is_valid()
     }
@@ -1095,11 +1217,35 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     ///
     /// Returns the first [`TdsError`] encountered by element or combinatorial
     /// validation.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// tri.validate_structure()?;
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn validate_structure(&self) -> Result<(), TdsError> {
         self.tds.validate()
     }
 
     /// Returns the first actionable Level 2 Combinatorial Consistency diagnostic, if any.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// assert!(tri.structure_diagnostic().is_none());
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
     pub fn structure_diagnostic(&self) -> Option<TdsInvariantViolation> {
         self.tds.structure_diagnostic()
@@ -1114,6 +1260,18 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     ///
     /// Returns a [`TdsValidationReport`] containing all invariant
     /// violations if any structural validation step fails.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// assert!(tri.structure_report().is_ok());
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn structure_report(&self) -> Result<(), TdsValidationReport> {
         self.tds.structure_report()
     }
@@ -1124,6 +1282,19 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     ///
     /// Returns [`TopologyError`] if the facet-incidence map required for
     /// intermediate-dimensional counts cannot be built.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let counts = tri.simplex_counts();
+    /// assert!(counts.is_ok_and(|f| f.by_dim == [3, 3, 1]));
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn simplex_counts(&self) -> Result<FVector, TopologyError> {
         count_simplices(&self.tds)
     }
@@ -1134,6 +1305,19 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     ///
     /// Returns [`TopologyError`] if boundary facets cannot be classified or
     /// enumerated for this triangulation.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let boundary = tri.boundary_simplex_counts();
+    /// assert!(boundary.is_ok_and(|f| f.count(1) == 3 && f.count(2) == 0));
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn boundary_simplex_counts(&self) -> Result<FVector, TopologyError> {
         count_boundary_simplices(&self.tds, self.global_topology)
     }
@@ -1144,6 +1328,20 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     ///
     /// Returns [`TopologyError`] if facet incidence cannot be classified for
     /// the provided global topology.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    /// use delaunay::prelude::topology::validation::TopologyClassification;
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let class = tri.topology_classification_for(tri.global_topology());
+    /// std::assert_matches!(class, Ok(TopologyClassification::SingleSimplex(2)));
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn topology_classification_for(
         &self,
         global_topology: GlobalTopology<D>,
@@ -1159,6 +1357,18 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     ///
     /// Returns [`TopologyError`] if simplex counts or boundary classification
     /// cannot be computed.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// assert!(tri.euler_check().is_ok_and(|check| check.is_valid()));
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn euler_check(&self) -> Result<TopologyCheckResult, TopologyError> {
         self.euler_check_for_topology(self.global_topology)
     }
@@ -1169,6 +1379,21 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     ///
     /// Returns [`TopologyError`] if simplex counts or boundary classification
     /// cannot be computed.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{
+    ///     DelaunayError, DelaunayTriangulationBuilder, GlobalTopology, vertex,
+    /// };
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let check = tri.euler_check_for_topology(GlobalTopology::Euclidean);
+    /// assert!(check.is_ok_and(|result| result.is_valid()));
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn euler_check_for_topology(
         &self,
         global_topology: GlobalTopology<D>,
@@ -1353,7 +1578,7 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
         let facet_to_simplices = self.tds.build_facet_to_simplices_map()?;
         let validated =
             ValidatedFacetDegreeMap::try_from_facet_map(&self.tds, &facet_to_simplices)?;
-        validate_vertex_links_from_validated_facet_map_with_evidence(
+        validate_vertex_links_with_evidence(
             validated,
             self.global_topology,
             self.topology_construction_provenance.link_evidence(),
@@ -1361,6 +1586,20 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     }
 
     /// Returns the topology guarantee used for Level 3 Intrinsic PL Topology validation.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{
+    ///     DelaunayError, DelaunayTriangulationBuilder, TopologyGuarantee, vertex,
+    /// };
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// assert_eq!(tri.topology_guarantee(), TopologyGuarantee::PLManifold);
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub const fn topology_guarantee(&self) -> TopologyGuarantee {
@@ -1368,6 +1607,20 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     }
 
     /// Returns the runtime global topology metadata associated with this triangulation.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{
+    ///     DelaunayError, DelaunayTriangulationBuilder, GlobalTopology, vertex,
+    /// };
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// assert_eq!(tri.global_topology(), GlobalTopology::Euclidean);
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub const fn global_topology(&self) -> GlobalTopology<D> {
@@ -1375,6 +1628,20 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     }
 
     /// Returns the high-level topology kind (`Euclidean`, `Toroidal`, etc.).
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{
+    ///     DelaunayError, DelaunayTriangulationBuilder, TopologyKind, vertex,
+    /// };
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// assert_eq!(tri.topology_kind(), TopologyKind::Euclidean);
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub const fn topology_kind(&self) -> TopologyKind {
@@ -1460,34 +1727,28 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
         // all subsequent work when the triangulation is disconnected.
         self.validate_global_connectedness()?;
 
-        // 2. Manifold facet multiplicity (codimension-1 pseudomanifold condition)
-        //
-        // Build the facet map once and reuse it for manifold validation and Euler counting.
-        let facet_to_simplices: FacetToSimplicesMap = self.tds.build_facet_to_simplices_map()?;
-        let facet_to_simplices =
-            ValidatedFacetDegreeMap::try_from_facet_map(&self.tds, &facet_to_simplices)?;
-        let result = self.certify_topology_from_facets(facet_to_simplices)?;
+        let result = self.check_topology_after_connectivity()?;
         Ok(TopologyCertificationEvidence::new(&self.tds, result))
     }
 
-    fn validate_topology_core_from_validated_facet_map(
-        &self,
-        facet_to_simplices: ValidatedFacetDegreeMap<'_, U, V, D>,
-    ) -> Result<(), InvariantError> {
-        self.certify_topology_from_facets(facet_to_simplices)
-            .map(|_| ())
+    /// Build one complete facet map for boundary, link and Euler checks.
+    /// The aggregate report runs this even when connectedness fails.
+    fn check_topology_after_connectivity(&self) -> Result<TopologyCheckResult, InvariantError> {
+        let facets = self.tds.build_facet_to_simplices_map()?;
+        self.certify_topology_from_facets(ValidatedFacetDegreeMap::try_from_facet_map(
+            &self.tds, &facets,
+        )?)
     }
 
     fn certify_topology_from_facets(
         &self,
         facet_to_simplices: ValidatedFacetDegreeMap<'_, U, V, D>,
     ) -> Result<TopologyCheckResult, InvariantError> {
+        ensure_facet_index_owner(&self.tds, facet_to_simplices.tds())?;
+
         // 2b. Boundary manifoldness in codimension 2: the boundary must be "closed"
         // (i.e., its ridges must have degree 2 within boundary facets).
-        validate_closed_boundary_from_validated_facet_map(
-            facet_to_simplices,
-            self.global_topology,
-        )?;
+        validate_closed_boundary_from_facets(facet_to_simplices, self.global_topology)?;
 
         // 2c. Vertex incidence: reject isolated vertices before link checks so
         // callers receive the direct storage diagnostic rather than a derived
@@ -1504,7 +1765,7 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
         // ValidationPolicy controls when this global audit runs; it does not
         // weaken the mathematical guarantee being certified.
         if self.topology_guarantee.requires_vertex_links() {
-            validate_vertex_links_from_validated_facet_map_with_evidence(
+            validate_vertex_links_with_evidence(
                 facet_to_simplices,
                 self.global_topology,
                 self.topology_construction_provenance.link_evidence(),
@@ -1555,82 +1816,34 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     /// parity constraints are contradictory. Structural lookup or adjacency
     /// failures retain their Level 2 [`TdsError`] provenance through
     /// [`InvariantError::Tds`].
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// let witness = tri.orientation_witness()?;
+    /// assert_eq!(witness.len(), tri.number_of_simplices());
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn orientation_witness(&self) -> Result<OrientationWitness<'_>, InvariantError> {
-        let mut assignments: FastHashMap<SimplexKey, bool> =
-            fast_hash_map_with_capacity(self.tds.number_of_simplices());
-
-        for (root_key, _) in self.tds.simplices() {
-            if assignments.contains_key(&root_key) {
-                continue;
-            }
-
-            assignments.insert(root_key, false);
-            let mut queue = VecDeque::from([root_key]);
-
-            while let Some(simplex_key) = queue.pop_front() {
-                let reversed = assignments.get(&simplex_key).copied().ok_or_else(|| {
-                    TdsError::InconsistentDataStructure {
-                        message: format!(
-                            "Missing orientation assignment for simplex {simplex_key:?}"
-                        ),
-                    }
-                })?;
-                let simplex =
-                    self.tds
-                        .simplex(simplex_key)
-                        .ok_or_else(|| TdsError::SimplexNotFound {
-                            simplex_key,
-                            context: "intrinsic orientability traversal".to_string(),
-                        })?;
-                let Some(neighbors) = simplex.neighbor_keys() else {
-                    continue;
-                };
-
-                for (facet_index, neighbor_key) in neighbors.enumerate() {
-                    let Some(neighbor_key) = neighbor_key else {
-                        continue;
-                    };
-                    let neighbor = self.tds.simplex(neighbor_key).ok_or_else(|| {
-                        TdsError::SimplexNotFound {
-                            simplex_key: neighbor_key,
-                            context: "neighbor during intrinsic orientability traversal"
-                                .to_string(),
-                        }
-                    })?;
-
-                    let mirror_index = Tds::<U, V, D>::orientation_mirror_facet_index(
-                        simplex,
-                        facet_index,
-                        neighbor,
-                        "intrinsic orientability",
-                    )?;
-                    let (currently_coherent, _, _) = Tds::<U, V, D>::facet_permutation_parity(
-                        simplex,
-                        facet_index,
-                        neighbor,
-                        mirror_index,
-                    )?;
-                    let required_neighbor = reversed ^ !currently_coherent;
-
-                    if let Some(existing) = assignments.get(&neighbor_key) {
-                        if *existing != required_neighbor {
-                            return Err(TriangulationValidationError::NonOrientable {
-                                simplex1_key: simplex_key,
-                                simplex1_uuid: simplex.uuid(),
-                                simplex1_facet_index: facet_index,
-                                simplex2_key: neighbor_key,
-                                simplex2_uuid: neighbor.uuid(),
-                                simplex2_facet_index: mirror_index,
-                            }
-                            .into());
-                        }
-                    } else {
-                        assignments.insert(neighbor_key, required_neighbor);
-                        queue.push_back(neighbor_key);
-                    }
-                }
-            }
-        }
+        let assignments = self.tds.orientation_assignments(
+            "intrinsic orientability",
+            |_| "neighbor during intrinsic orientability traversal".to_string(),
+            |first, second| {
+                InvariantError::from(TriangulationValidationError::NonOrientable {
+                    simplex1_key: first.simplex_key,
+                    simplex1_uuid: first.simplex_uuid,
+                    simplex1_facet_index: first.facet_index,
+                    simplex2_key: second.simplex_key,
+                    simplex2_uuid: second.simplex_uuid,
+                    simplex2_facet_index: second.facet_index,
+                })
+            },
+        )?;
 
         Ok(OrientationWitness {
             assignments,
@@ -1916,11 +2129,11 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices_4d = [
-    ///     delaunay::vertex![0.0, 0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 0.0, 1.0]?,
     /// ];
     /// let dt: DelaunayTriangulation<_, (), (), 4> =
     ///     DelaunayTriangulationBuilder::new(&vertices_4d).build()?;
@@ -2009,33 +2222,11 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
             });
         }
 
-        match self.tds.build_facet_to_simplices_map() {
-            Ok(facet_to_simplices) => {
-                match ValidatedFacetDegreeMap::try_from_facet_map(&self.tds, &facet_to_simplices) {
-                    Ok(validated_facets) => {
-                        if let Err(source) =
-                            self.validate_topology_core_from_validated_facet_map(validated_facets)
-                        {
-                            violations.push(InvariantViolation {
-                                kind: InvariantKind::Topology,
-                                error: source,
-                            });
-                        }
-                    }
-                    Err(source) => {
-                        violations.push(InvariantViolation {
-                            kind: InvariantKind::Topology,
-                            error: source.into(),
-                        });
-                    }
-                }
-            }
-            Err(source) => {
-                violations.push(InvariantViolation {
-                    kind: InvariantKind::Topology,
-                    error: source.into(),
-                });
-            }
+        if let Err(error) = self.check_topology_after_connectivity() {
+            violations.push(InvariantViolation {
+                kind: InvariantKind::Topology,
+                error,
+            });
         }
 
         if violations.is_empty() {
@@ -2072,11 +2263,11 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices_4d = [
-    ///     delaunay::vertex![0.0, 0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 0.0, 1.0]?,
     /// ];
     /// let dt: DelaunayTriangulation<_, (), (), 4> =
     ///     DelaunayTriangulationBuilder::new(&vertices_4d).build()?;
@@ -2088,11 +2279,7 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     /// ```
     pub fn validate(&self) -> Result<(), InvariantError> {
         self.tds.validate()?;
-        self.validate_global_connectedness()?;
-        let facet_to_simplices: FacetToSimplicesMap = self.tds.build_facet_to_simplices_map()?;
-        let facet_to_simplices =
-            ValidatedFacetDegreeMap::try_from_facet_map(&self.tds, &facet_to_simplices)?;
-        self.validate_topology_core_from_validated_facet_map(facet_to_simplices)
+        self.validate_topology_core()
     }
 
     /// Collect diagnostics across Levels 1–3 for debugging and repair.
@@ -2112,14 +2299,14 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -2211,10 +2398,7 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
         let facet_to_simplices: FacetToSimplicesMap = self.tds.build_facet_to_simplices_map()?;
         let facet_to_simplices =
             ValidatedFacetDegreeMap::try_from_facet_map(&self.tds, &facet_to_simplices)?;
-        validate_closed_boundary_from_validated_facet_map(
-            facet_to_simplices,
-            self.global_topology,
-        )?;
+        validate_closed_boundary_from_facets(facet_to_simplices, self.global_topology)?;
 
         if self.topology_guarantee.requires_ridge_links() {
             validate_ridge_links_in_tds(&self.tds)?;
@@ -2316,7 +2500,7 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     /// [`validate_mandatory_mutation_postconditions`](Self::validate_mandatory_mutation_postconditions).
     /// See [Scoped Local Validation and Flips \[4\]](https://github.com/acgetchell/delaunay/blob/main/REFERENCES.md#scoped-local-validation-and-flips)
     /// for the local-vs-global validation tradeoff.
-    pub(crate) fn validate_mandatory_mutation_postconditions_for_simplices(
+    pub(crate) fn validate_local_mutation_postconditions(
         &self,
         simplices: &[SimplexKey],
     ) -> Result<(), InvariantError> {
@@ -2334,7 +2518,7 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
 
         self.tds
             .validate_coherent_orientation_for_simplices(simplices)?;
-        validate_local_pseudomanifold_for_simplices(&self.tds, self.global_topology, simplices)?;
+        validate_local_pseudomanifold(&self.tds, self.global_topology, simplices)?;
 
         if self.topology_guarantee.requires_ridge_links() {
             validate_ridge_links_for_simplices_in_tds(&self.tds, simplices.iter().copied())?;
@@ -2346,7 +2530,7 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
         Ok(())
     }
 
-    pub(crate) const fn validation_after_insertion_work(
+    const fn validation_after_insertion_work(
         &self,
         suspicion: SuspicionFlags,
     ) -> Option<InsertionValidationWork> {
@@ -2381,15 +2565,13 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
             InsertionValidationWork::MandatoryMutationPostconditions => local_simplices
                 .map_or_else(
                     || self.validate_mandatory_mutation_postconditions(),
-                    |simplices| {
-                        self.validate_mandatory_mutation_postconditions_for_simplices(simplices)
-                    },
+                    |simplices| self.validate_local_mutation_postconditions(simplices),
                 ),
         }
     }
 
     /// Runs post-insertion validation and records count/timing telemetry for the selected work.
-    pub(crate) fn validate_after_insertion_and_record_telemetry(
+    pub(crate) fn validate_after_insertion_with_telemetry(
         &self,
         suspicion: SuspicionFlags,
         local_simplices: &[SimplexKey],
@@ -2397,8 +2579,7 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
         telemetry_mode: InsertionTelemetryMode,
     ) -> Result<(), InvariantError> {
         let validation_work = self.validation_after_insertion_work(suspicion);
-        let validation_started =
-            validation_work.and_then(|_| start_insertion_timing(telemetry_mode));
+        let validation_started = validation_work.and_then(|_| telemetry_mode.start_timer());
         let validation_result =
             self.validate_after_insertion_with_scope(suspicion, Some(local_simplices));
 
@@ -2418,7 +2599,7 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
 fn log_validation_trigger_if_enabled(policy: ValidationPolicy, suspicion: SuspicionFlags) {
     #[cfg(debug_assertions)]
     if policy.should_validate(suspicion) && suspicion.is_suspicious() {
-        tracing::debug!("Validation triggered by {suspicion:?}");
+        tracing::debug!(target: "delaunay::validation", ?suspicion, "validation triggered");
     }
 
     // Keep the parameters "used" in release builds where the debug-only logging
@@ -2446,21 +2627,10 @@ fn record_topology_validation_telemetry(
     }
 }
 
-/// Convert a duration to nanoseconds while saturating at `u64::MAX`.
-#[inline]
-fn duration_nanos_saturating(duration: Duration) -> u64 {
-    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
-}
-
-/// Starts a wall-clock timer only when insertion telemetry will publish timings.
-#[inline]
-fn start_insertion_timing(telemetry_mode: InsertionTelemetryMode) -> Option<Instant> {
-    telemetry_mode.records_timings().then(Instant::now)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::core::algorithms::flips::{DelaunayRepairError, DelaunayRepairPostconditionFailure};
     use crate::core::algorithms::insertion::test_support::repair_neighbor_pointers;
     use crate::core::collections::{NeighborBuffer, SimplexVertexKeyBuffer};
@@ -2468,6 +2638,7 @@ mod tests {
     use crate::core::operations::InsertionOutcome;
     use crate::core::simplex::Simplex;
     use crate::core::tds::NeighborValidationError;
+    use crate::core::test_support::build_wedge_two_s2_complexes_share_vertex_tds;
     use crate::core::vertex::Vertex;
     use crate::delaunay_model::DelaunayTriangulation;
     use crate::geometry::coordinate_range::CoordinateRange;
@@ -2477,10 +2648,13 @@ mod tests {
     use crate::incremental_builder::DelaunayIncrementalBuilder;
     use crate::repair::DelaunayRepairPolicy;
     use crate::topology::traits::topological_space::ToroidalConstructionMode;
+    use crate::triangulation::construction::build_initial_simplex;
     use crate::triangulation::realization::TriangulationRealizationValidationError;
     use crate::validation::{DelaunayTriangulationValidationError, DelaunayVerificationError};
     use crate::vertex;
+
     use slotmap::KeyData;
+
     use std::{assert_matches, iter};
 
     fn synthetic_delaunay_verification_error(
@@ -3193,8 +3367,7 @@ mod tests {
             test_vertex([1.0, 0.0]),
             test_vertex([0.0, 1.0]),
         ];
-        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
-            .unwrap();
+        let tds = build_initial_simplex::<(), (), 2>(&vertices).unwrap();
         let mut tri =
             Triangulation::<FastKernel<f64>, (), (), 2>::new_with_tds(FastKernel::new(), tds);
 
@@ -3539,7 +3712,7 @@ mod tests {
         tri.invalidate_link_construction_provenance();
 
         assert_matches!(
-            tri.validate_mandatory_mutation_postconditions_for_simplices(&scope),
+            tri.validate_local_mutation_postconditions(&scope),
             Err(InvariantError::Triangulation {
                 source: TriangulationValidationError::HighDimensionalVertexLinkUnproven { .. }
             })
@@ -3808,6 +3981,27 @@ mod tests {
         ]
     );
 
+    /// A cloned owner can have matching keys but cannot supply facet evidence for this owner.
+    #[test]
+    fn topology_certification_rejects_foreign_facets() {
+        let tri = Triangulation::<FastKernel<f64>, (), (), 2>::new_with_tds(
+            FastKernel::new(),
+            build_two_triangle_disk_tds_2d(),
+        );
+        let other = tri.tds.clone();
+        let facets = other.build_facet_to_simplices_map().unwrap();
+        let proof = ValidatedFacetDegreeMap::try_from_facet_map(&other, &facets).unwrap();
+
+        assert_matches!(
+            tri.certify_topology_from_facets(proof),
+            Err(InvariantError::Tds {
+                source: TdsError::FacetError {
+                    source: FacetError::FacetIndexOwnerMismatch
+                },
+            })
+        );
+    }
+
     #[test]
     fn is_valid_topology_empty() {
         let tri: Triangulation<FastKernel<f64>, (), (), 3> =
@@ -3952,7 +4146,7 @@ mod tests {
         tri.global_topology =
             GlobalTopology::try_toroidal([1.0; 3], ToroidalConstructionMode::PeriodicImagePoint)
                 .unwrap();
-        tri.normalize_and_promote_positive_orientation().unwrap();
+        tri.normalize_and_promote_orientation().unwrap();
 
         assert!(tri.validate().is_ok(), "Levels 1-3 should pass");
         assert!(
@@ -3963,73 +4157,7 @@ mod tests {
 
     #[test]
     fn is_valid_pl_manifold_mode_rejects_wedge_at_vertex_in_2d() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-
-        let v0 = tds
-            .insert_vertex_with_mapping(test_vertex([0.0, 0.0]))
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(test_vertex([1.0, 0.0]))
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(test_vertex([0.0, 1.0]))
-            .unwrap();
-        let v3 = tds
-            .insert_vertex_with_mapping(test_vertex([1.0, 1.0]))
-            .unwrap();
-
-        let _ = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v1, v2], None).unwrap(),
-            )
-            .unwrap();
-        let _ = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v1, v3], None).unwrap(),
-            )
-            .unwrap();
-        let _ = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v2, v3], None).unwrap(),
-            )
-            .unwrap();
-        let _ = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v1, v2, v3], None).unwrap(),
-            )
-            .unwrap();
-
-        let v4 = tds
-            .insert_vertex_with_mapping(test_vertex([10.0, 10.0]))
-            .unwrap();
-        let v5 = tds
-            .insert_vertex_with_mapping(test_vertex([11.0, 10.0]))
-            .unwrap();
-        let v6 = tds
-            .insert_vertex_with_mapping(test_vertex([10.0, 11.0]))
-            .unwrap();
-
-        let _ = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v4, v5], None).unwrap(),
-            )
-            .unwrap();
-        let _ = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v4, v6], None).unwrap(),
-            )
-            .unwrap();
-        let _ = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v5, v6], None).unwrap(),
-            )
-            .unwrap();
-        let _ = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v4, v5, v6], None).unwrap(),
-            )
-            .unwrap();
-
+        let (mut tds, v0, ..) = build_wedge_two_s2_complexes_share_vertex_tds();
         repair_neighbor_pointers(&mut tds).unwrap();
 
         let mut tri =
@@ -4110,11 +4238,8 @@ mod tests {
         let facet_to_simplices = tri.tds.build_facet_to_simplices_map().unwrap();
         let facet_to_simplices =
             ValidatedFacetDegreeMap::try_from_facet_map(&tri.tds, &facet_to_simplices).unwrap();
-        validate_closed_boundary_from_validated_facet_map(
-            facet_to_simplices,
-            GlobalTopology::Euclidean,
-        )
-        .unwrap();
+        validate_closed_boundary_from_facets(facet_to_simplices, GlobalTopology::Euclidean)
+            .unwrap();
 
         tri.topology_guarantee = TopologyGuarantee::PLManifold;
 
@@ -4235,8 +4360,7 @@ mod tests {
             test_vertex([0.0, 0.0, 1.0]),
         ];
 
-        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices)
-            .unwrap();
+        let tds = build_initial_simplex::<(), (), 3>(&vertices).unwrap();
         let mut tri =
             Triangulation::<FastKernel<f64>, (), (), 3>::new_with_tds(FastKernel::new(), tds);
         tri.try_set_topology_guarantee(TopologyGuarantee::Pseudomanifold)
@@ -4329,10 +4453,7 @@ mod tests {
             test_vertex([0.0, 0.0, 1.0]),
         ];
 
-        let mut tds = crate::triangulation::construction::build_initial_simplex::<(), (), 3>(
-            &vertices_simplex_1,
-        )
-        .unwrap();
+        let mut tds = build_initial_simplex::<(), (), 3>(&vertices_simplex_1).unwrap();
         let first_simplex_key = tds.simplex_keys().next().unwrap();
 
         let v4 = tds
@@ -4468,8 +4589,7 @@ mod tests {
             test_vertex([0.0, 1.0, 0.0]),
             test_vertex([0.0, 0.0, 1.0]),
         ];
-        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices)
-            .unwrap();
+        let tds = build_initial_simplex::<(), (), 3>(&vertices).unwrap();
         let mut tri =
             Triangulation::<FastKernel<f64>, (), (), 3>::new_with_tds(FastKernel::new(), tds);
 
@@ -4494,15 +4614,12 @@ mod tests {
             test_vertex([0.0, 1.0, 0.0]),
             test_vertex([0.0, 0.0, 1.0]),
         ];
-        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices)
-            .unwrap();
+        let tds = build_initial_simplex::<(), (), 3>(&vertices).unwrap();
         let mut tri =
             Triangulation::<FastKernel<f64>, (), (), 3>::new_with_tds(FastKernel::new(), tds);
 
-        let invalid_vertex: Vertex<(), 3> = Vertex::from_validated_point_with_uuid(
+        let invalid_vertex: Vertex<(), 3> = Vertex::with_nil_uuid_for_test(
             Point::try_new([0.25, 0.25, 0.25]).expect("finite point coordinates"),
-            Uuid::nil(),
-            None,
         );
         let _ = tri.tds.insert_vertex_with_mapping(invalid_vertex).unwrap();
 
@@ -4692,7 +4809,7 @@ mod tests {
             InsertionError::TopologyValidation {
                 source: TdsError::DisconnectedReplacement {
                     operation: ReplacementOperation::Insertion,
-                    reason: crate::core::tds::ReplacementConnectivity::Empty,
+                    reason: ReplacementConnectivity::Empty,
                     visited: 0,
                     surviving: 0,
                     total: 1
@@ -4962,9 +5079,7 @@ mod tests {
             TopologyGuarantee::Pseudomanifold,
             TopologyGuarantee::PLManifold,
         ] {
-            let tds =
-                crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
-                    .unwrap();
+            let tds = build_initial_simplex::<(), (), 2>(&vertices).unwrap();
             let mut tri =
                 Triangulation::<FastKernel<f64>, (), (), 2>::new_with_tds(FastKernel::new(), tds);
             tri.try_set_validation_policy(ValidationPolicy::OnSuspicion)

@@ -14,19 +14,17 @@
 //! ```
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use delaunay::prelude::construction::{DelaunayTriangulation, Vertex};
+use delaunay::prelude::construction::{DelaunayTriangulation, Vertex, vertices_from_points};
 use delaunay::prelude::generators::generate_random_points_in_range_seeded;
 use delaunay::prelude::geometry::{AdaptiveKernel, CoordinateRange, ExactPredicates};
-use delaunay::vertices_from_points;
 use std::hint::black_box;
 use std::time::Duration;
 
 /// Shared benchmark setup error helpers.
 #[path = "common/bench_utils.rs"]
 pub mod bench_utils;
-use bench_utils::OrAbort;
+use bench_utils::{OrAbort, seed_for_case};
 
-const SEED_SALT: u64 = 0x9E37_79B9_7F4A_7C15;
 const SAMPLE_SIZE: usize = 10;
 const WARM_UP_TIME: Duration = Duration::from_millis(500);
 const MEASUREMENT_TIME: Duration = Duration::from_secs(2);
@@ -41,13 +39,6 @@ struct CloneSource<const D: usize> {
     vertex_count: usize,
     simplex_count: usize,
     triangulation: BenchTriangulation<D>,
-}
-
-/// Derive a deterministic, dimension-specific seed for one benchmark case.
-fn seed_for_case<const D: usize>(requested_vertices: usize, seed_base: u64) -> u64 {
-    let vertices = u64::try_from(requested_vertices).or_abort();
-    let dimension = u64::try_from(D).or_abort();
-    seed_base ^ vertices.wrapping_mul(SEED_SALT) ^ dimension.rotate_left(32)
 }
 
 /// Generate a reproducible vertex set for one clone-cost benchmark fixture.

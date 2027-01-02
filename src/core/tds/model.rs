@@ -217,10 +217,10 @@
 //! # fn main() -> Result<(), ExampleError> {
 //! // Create vertices for a tetrahedron
 //! let vertices = [
-//!     delaunay::vertex![0.0, 0.0, 0.0]?,
-//!     delaunay::vertex![1.0, 0.0, 0.0]?,
-//!     delaunay::vertex![0.0, 1.0, 0.0]?,
-//!     delaunay::vertex![0.0, 0.0, 1.0]?,
+//!     vertex![0.0, 0.0, 0.0]?,
+//!     vertex![1.0, 0.0, 0.0]?,
+//!     vertex![0.0, 1.0, 0.0]?,
+//!     vertex![0.0, 0.0, 1.0]?,
 //! ];
 //!
 //! // Create Delaunay triangulation
@@ -264,10 +264,10 @@
 //! # fn main() -> Result<(), ExampleError> {
 //! // Start with initial vertices
 //! let initial_vertices = [
-//!     delaunay::vertex![0.0, 0.0, 0.0]?,
-//!     delaunay::vertex![1.0, 0.0, 0.0]?,
-//!     delaunay::vertex![0.0, 1.0, 0.0]?,
-//!     delaunay::vertex![0.0, 0.0, 1.0]?,
+//!     vertex![0.0, 0.0, 0.0]?,
+//!     vertex![1.0, 0.0, 0.0]?,
+//!     vertex![0.0, 1.0, 0.0]?,
+//!     vertex![0.0, 0.0, 1.0]?,
 //! ];
 //!
 //! let mut dt = DelaunayTriangulationBuilder::new(&initial_vertices).build()?;
@@ -311,11 +311,11 @@
 //! # fn main() -> Result<(), ExampleError> {
 //! // Create 4D triangulation with 5 vertices (needed for a 4-simplex)
 //! let vertices_4d = [
-//!     delaunay::vertex![0.0, 0.0, 0.0, 0.0]?,  // Origin
-//!     delaunay::vertex![1.0, 0.0, 0.0, 0.0]?,  // Unit vector along first dimension
-//!     delaunay::vertex![0.0, 1.0, 0.0, 0.0]?,  // Unit vector along second dimension
-//!     delaunay::vertex![0.0, 0.0, 1.0, 0.0]?,  // Unit vector along third dimension
-//!     delaunay::vertex![0.0, 0.0, 0.0, 1.0]?,  // Unit vector along fourth dimension
+//!     vertex![0.0, 0.0, 0.0, 0.0]?,  // Origin
+//!     vertex![1.0, 0.0, 0.0, 0.0]?,  // Unit vector along first dimension
+//!     vertex![0.0, 1.0, 0.0, 0.0]?,  // Unit vector along second dimension
+//!     vertex![0.0, 0.0, 1.0, 0.0]?,  // Unit vector along third dimension
+//!     vertex![0.0, 0.0, 0.0, 1.0]?,  // Unit vector along fourth dimension
 //! ];
 //!
 //! let dt_4d = DelaunayTriangulationBuilder::new(&vertices_4d).build()?;
@@ -340,7 +340,9 @@ use crate::core::collections::{
     MAX_PRACTICAL_DIMENSION_SIZE, SimplexKeySet, SmallBuffer, StorageKeys, StorageMap,
     UuidToSimplexKeyMap, UuidToVertexKeyMap,
 };
-use crate::core::tds::errors::{NeighborValidationError, TdsError, TriangulationConstructionState};
+use crate::core::tds::errors::{
+    NeighborValidationError, TdsError, TriangulationConstructionState, VertexIncidenceIndexError,
+};
 use crate::core::tds::incidence::VertexIncidenceIndex;
 use crate::core::tds::rollback::TdsRollbackJournal;
 use crate::core::tds::{SimplexKey, VertexKey};
@@ -353,10 +355,7 @@ use crate::core::{
 use std::{
     fmt::Debug,
     ops::{Deref, DerefMut},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
 };
 use uuid::Uuid;
 
@@ -418,9 +417,31 @@ impl Eq for TopologyOwnerId {}
 /// ```
 pub trait TopologyOwner {
     /// Returns the runtime identity token for the canonical topology owner.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::tds::{Tds, TopologyOwner};
+    ///
+    /// let tds = Tds::<(), (), 2>::empty();
+    /// let other = Tds::<(), (), 2>::empty();
+    /// assert_ne!(tds.topology_owner_id(), other.topology_owner_id());
+    /// ```
     fn topology_owner_id(&self) -> TopologyOwnerId;
 
     /// Returns the current structural generation for the canonical topology owner.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::tds::{Tds, TopologyOwner};
+    ///
+    /// let tds = Tds::<(), (), 2>::empty();
+    /// let version = tds.topology_generation();
+    /// tds.validate()?;
+    /// assert_eq!(version, tds.topology_generation());
+    /// # Ok::<(), delaunay::prelude::tds::TdsError>(())
+    /// ```
     fn topology_generation(&self) -> u64;
 }
 
@@ -454,7 +475,7 @@ pub trait TopologyOwner {
 /// However, the core `Tds` API is designed to be **combinatorial**: most methods
 /// operate purely on keys and adjacency.
 ///
-/// # Usage
+/// # Examples
 ///
 /// `Tds` is the low-level topology container used by
 /// [`Triangulation`](crate::prelude::triangulation::Triangulation) and
@@ -492,9 +513,9 @@ pub trait TopologyOwner {
 /// # fn main() -> Result<(), ExampleError> {
 /// // Create vertices for a 2D triangulation
 /// let vertices = [
-///     delaunay::vertex![0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0]?,
-///     delaunay::vertex![0.5, 1.0]?,
+///     vertex![0.0, 0.0]?,
+///     vertex![1.0, 0.0]?,
+///     vertex![0.5, 1.0]?,
 /// ];
 ///
 /// // Create a new triangulation
@@ -568,16 +589,9 @@ pub struct Tds<U, V, const D: usize> {
     /// Note: Not serialized - only constructed triangulations should be serialized.
     pub(in crate::core::tds) construction_state: TriangulationConstructionState,
 
-    /// Generation counter for invalidating caches.
-    /// This counter is incremented whenever the triangulation structure is modified
-    /// (vertices added, simplices created/removed, etc.), allowing dependent caches to
-    /// detect when they need to refresh.
-    /// This atomic is only a version tag: it does not publish topology writes.
-    /// Topology access is synchronized by owner borrows or a caller's lock, so
-    /// relaxed ordering suffices. Clones have independent counters.
-    ///
-    /// Note: Not serialized - generation is runtime-only.
-    pub(in crate::core::tds) generation: Arc<AtomicU64>,
+    /// Runtime version of this owner's topology. Only an exclusive borrow can
+    /// advance it or restore a journal's before-image.
+    pub(in crate::core::tds) generation: u64,
 
     /// Runtime identity for cache/handle provenance checks.
     ///
@@ -608,7 +622,7 @@ where
             uuid_to_simplex_key: self.uuid_to_simplex_key.clone(),
             vertex_to_simplices: self.vertex_to_simplices.clone(),
             construction_state: self.construction_state.clone(),
-            generation: Arc::new(AtomicU64::new(self.generation.load(Ordering::Relaxed))),
+            generation: self.generation,
             identity: Arc::new(Uuid::new_v4()),
             rollback_journals: Vec::new(),
         }
@@ -822,7 +836,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     ///
     /// An iterator over `(SimplexKey, &Simplex<V, D>)` pairs.
     ///
-    /// # Example
+    /// # Examples
     ///
     /// ```
     /// use delaunay::prelude::{construction::*, tds::*};
@@ -850,10 +864,10 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -879,7 +893,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     ///
     /// An iterator over `(VertexKey, &Vertex<U, D>)` pairs.
     ///
-    /// # Example
+    /// # Examples
     ///
     /// ```
     /// use delaunay::prelude::{construction::*, tds::*};
@@ -898,9 +912,9 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.5, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.5, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -939,9 +953,9 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let keys: Vec<_> = dt.vertices().map(|(key, _)| key).collect();
@@ -978,9 +992,9 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let keys: Vec<_> = dt.simplices().map(|(key, _)| key).collect();
@@ -1024,9 +1038,9 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
@@ -1070,9 +1084,9 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
@@ -1107,9 +1121,8 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     ///
     /// Count vertices after adding them:
     ///
-    /// ```no_run
+    /// ```rust
     /// use delaunay::prelude::{construction::*, tds::*};
-    /// use delaunay::prelude::construction::DelaunayIncrementalBuilder;
     ///
     /// # #[derive(Debug, thiserror::Error)]
     /// # enum ExampleError {
@@ -1164,7 +1177,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     ///     Point::try_from([0.0, 0.0, 1.0])?,
     /// ];
     ///
-    /// let vertices = delaunay::vertices_from_points(&points);
+    /// let vertices = vertices_from_points(&points);
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// assert_eq!(dt.number_of_vertices(), 4);
     /// # Ok(())
@@ -1188,8 +1201,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     ///
     /// ```
     /// use delaunay::prelude::tds::Tds;
-    /// use delaunay::prelude::geometry::Point;
-    /// use delaunay::prelude::geometry::Coordinate;
+    /// use delaunay::prelude::geometry::{Coordinate, Point};
     ///
     /// let tds = Tds::<(), (), 3>::empty();
     /// assert_eq!(tds.dim(), -1); // Empty triangulation
@@ -1197,9 +1209,8 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     ///
     /// Dimension progression as vertices are added:
     ///
-    /// ```no_run
+    /// ```rust
     /// use delaunay::prelude::{construction::*, tds::*};
-    /// use delaunay::prelude::construction::DelaunayIncrementalBuilder;
     ///
     /// # #[derive(Debug, thiserror::Error)]
     /// # enum ExampleError {
@@ -1265,7 +1276,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     ///     Point::try_from([1.0, 0.0])?,
     ///     Point::try_from([0.5, 1.0])?,
     /// ];
-    /// let vertices_2d = delaunay::vertices_from_points(&points_2d);
+    /// let vertices_2d = vertices_from_points(&points_2d);
     /// let dt_2d = DelaunayTriangulationBuilder::new(&vertices_2d).build()?;
     /// assert_eq!(dt_2d.dim(), 2);
     ///
@@ -1277,7 +1288,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     ///     Point::try_from([0.0, 0.0, 1.0, 0.0])?,
     ///     Point::try_from([0.0, 0.0, 0.0, 1.0])?,
     /// ];
-    /// let vertices_4d = delaunay::vertices_from_points(&points_4d);
+    /// let vertices_4d = vertices_from_points(&points_4d);
     /// let dt_4d = DelaunayTriangulationBuilder::new(&vertices_4d).build()?;
     /// assert_eq!(dt_4d.dim(), 4);
     /// # Ok(())
@@ -1344,7 +1355,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     ///     Point::try_from([0.0, 0.0, 1.0])?,
     /// ];
     ///
-    /// let vertices = delaunay::vertices_from_points(&points);
+    /// let vertices = vertices_from_points(&points);
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// assert_eq!(dt.number_of_simplices(), 1); // Simplices are automatically created via triangulation
     /// # Ok(())
@@ -1376,7 +1387,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     ///     Point::try_from([0.0, 0.0, 1.0])?,
     /// ];
     ///
-    /// let vertices = delaunay::vertices_from_points(&points);
+    /// let vertices = vertices_from_points(&points);
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// assert_eq!(dt.number_of_simplices(), 1); // One tetrahedron for 4 points in 3D
     /// # Ok(())
@@ -1414,31 +1425,22 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// # Examples
     ///
     /// ```
-    /// use delaunay::prelude::{construction::*, tds::*};
+    /// use delaunay::prelude::{construction::vertex, tds::TdsBuilder};
     ///
     /// # #[derive(Debug, thiserror::Error)]
     /// # enum ExampleError {
-    /// #     #[error(transparent)] Construction(#[from] delaunay::DelaunayTriangulationConstructionError),
-    /// #     #[error(transparent)] Insertion(#[from] delaunay::prelude::insertion::InsertionError),
-    /// #     #[error(transparent)] Tds(#[from] delaunay::prelude::tds::TdsError),
-    /// #     #[error(transparent)] TdsConstruction(#[from] delaunay::prelude::tds::TdsConstructionError),
-    /// #     #[error(transparent)] Invariant(#[from] delaunay::prelude::validation::InvariantError),
-    /// #     #[error(transparent)] Facet(#[from] delaunay::prelude::tds::FacetError),
-    /// #     #[error(transparent)] Simplex(#[from] delaunay::prelude::tds::SimplexValidationError),
+    /// #     #[error(transparent)] Construction(#[from] delaunay::prelude::tds::TdsBuilderError),
     /// #     #[error(transparent)]
     /// #     Coordinate(#[from] delaunay::prelude::geometry::CoordinateConversionError),
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
-    /// let tds = DelaunayTriangulationBuilder::new(&vertices)
-    ///     .build()?
-    ///     .into_triangulation()
-    ///     .into_tds();
+    /// let tds = TdsBuilder::new(&vertices, &[vec![0, 1, 2, 3]]).build()?;
     /// assert!(tds.is_connected());
     /// # Ok(())
     /// # }
@@ -1482,21 +1484,11 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         visited.len() == total
     }
 
-    /// Increments the generation counter to invalidate dependent caches.
-    ///
-    /// This method should be called whenever the triangulation structure is modified
-    /// (vertices added, simplices created/removed, etc.). It uses relaxed memory ordering
-    /// since it's just an invalidation counter.
-    ///
-    /// # Thread Safety
-    ///
-    /// Atomicity applies only to the counter. It does not allow concurrent
-    /// topology mutation or replace exclusive access to the owner. Readers must
-    /// obtain their owner borrow through the same synchronization as its storage.
+    /// Invalidates detached topology evidence under the same exclusive borrow
+    /// used to change the underlying storage.
     #[inline]
-    pub(crate) fn bump_generation(&self) {
-        // Relaxed is fine for an invalidation counter
-        self.generation.fetch_add(1, Ordering::Relaxed);
+    pub(crate) const fn bump_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Gets the current generation value.
@@ -1506,10 +1498,9 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     ///
     /// # Thread Safety
     ///
-    /// This is a relaxed version-tag load, not a synchronization barrier for
-    /// topology data. Compare generations only for the same owner identity and
-    /// access the owner through Rust borrows or external locking. Clones have
-    /// independent counters, and a failed mutation may restore its prior value.
+    /// The owner borrow protects both the topology and its generation.
+    /// Compare generations only for the same owner identity. Clones have
+    /// independent counters, and rollback restores the prior value.
     ///
     /// # Returns
     ///
@@ -1525,8 +1516,8 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// ```
     #[inline]
     #[must_use]
-    pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Relaxed)
+    pub const fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Returns the opaque runtime identity token for this topology owner.
@@ -1623,9 +1614,9 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
@@ -1698,10 +1689,10 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// # fn main() -> Result<(), ExampleError> {
     /// // Create a triangulation with some vertices
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     ///
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
@@ -1774,10 +1765,10 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// # fn main() -> Result<(), ExampleError> {
     /// // Create a triangulation with some vertices
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     ///
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
@@ -1850,10 +1841,10 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// # fn main() -> Result<(), ExampleError> {
     /// // Create a triangulation with some vertices
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     ///
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
@@ -1891,10 +1882,10 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// # fn main() -> Result<(), ExampleError> {
     /// // Create a triangulation with some vertices
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     ///
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
@@ -1957,10 +1948,10 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// # fn main() -> Result<(), ExampleError> {
     /// // Create a triangulation with some vertices
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     ///
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
@@ -1998,10 +1989,10 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// # fn main() -> Result<(), ExampleError> {
     /// // Create a triangulation with some vertices
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     ///
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
@@ -2089,9 +2080,9 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((vertex_key, _)) = dt.vertices().next() else {
@@ -2136,9 +2127,9 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((vertex_key, _)) = dt.vertices().next() else {
@@ -2197,7 +2188,19 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         }
 
         for (simplex_key, simplex) in self.simplices.iter() {
-            vertex_to_simplices.append_unique_simplex(simplex_key, simplex.vertices())?;
+            vertex_to_simplices
+                .append_unique_simplex(simplex_key, simplex.vertices())
+                .map_err(|error| match error {
+                    // This fresh index contains every stored vertex. A missing
+                    // entry therefore proves the simplex refers to a stale key.
+                    TdsError::InvalidIncidenceIndex {
+                        source: VertexIncidenceIndexError::MissingVertex { vertex_key, .. },
+                    } => TdsError::VertexNotFound {
+                        vertex_key,
+                        context: format!("rebuilding incidence for simplex {simplex_key:?}"),
+                    },
+                    other => other,
+                })?;
         }
 
         self.vertex_to_simplices = vertex_to_simplices;
@@ -2244,6 +2247,16 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// complete [`Tds`], not an incomplete bootstrap workspace. Use
     /// [`TdsDraft`](crate::tds::TdsDraft) when vertices will be accumulated before a
     /// full-dimensional simplex exists.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::tds::Tds;
+    ///
+    /// let tds = Tds::<(), (), 2>::empty();
+    /// assert_eq!(tds.dim(), -1);
+    /// assert_eq!(tds.number_of_vertices(), 0);
+    /// ```
     #[must_use]
     pub fn empty() -> Self {
         Self::empty_with_construction_state(TriangulationConstructionState::Constructed)
@@ -2257,7 +2270,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
             uuid_to_simplex_key: UuidToSimplexKeyMap::default(),
             vertex_to_simplices: VertexIncidenceIndex::default(),
             construction_state,
-            generation: Arc::new(AtomicU64::new(0)),
+            generation: 0,
             identity: Arc::new(Uuid::new_v4()),
             rollback_journals: Vec::new(),
         }
@@ -2325,7 +2338,6 @@ mod test_support {
     use crate::vertex;
     use std::array::from_fn;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use uuid::Uuid;
 
     impl<U: Clone, V: Clone, const D: usize> Tds<U, V, D> {
@@ -2478,7 +2490,7 @@ mod test_support {
                 .clone_from(&source.vertex_to_simplices);
             self.construction_state
                 .clone_from(&source.construction_state);
-            self.generation = Arc::new(AtomicU64::new(source.generation.load(Ordering::Relaxed)));
+            self.generation = source.generation;
             self.identity = Arc::clone(&source.identity);
             self.rollback_journals.clear();
         }
@@ -2503,7 +2515,7 @@ mod test_support {
         }
 
         /// Invalidates generation-keyed caches after a test-only raw storage edit.
-        pub(crate) fn mark_topology_modified_for_test(&self) {
+        pub(crate) const fn mark_topology_modified_for_test(&mut self) {
             self.bump_generation();
         }
 
@@ -2515,6 +2527,11 @@ mod test_support {
         /// Marks otherwise accessible storage incomplete for publication-boundary tests.
         pub(crate) fn force_construction_incomplete_for_test(&mut self, vertex_count: usize) {
             self.construction_state = TriangulationConstructionState::Incomplete(vertex_count);
+        }
+
+        /// Removes a simplex UUID mapping without changing canonical simplex storage.
+        pub(crate) fn remove_simplex_uuid_mapping_for_test(&mut self, uuid: &Uuid) {
+            self.uuid_to_simplex_key.remove(uuid);
         }
 
         /// Removes a vertex UUID mapping without changing canonical vertex storage.
@@ -2597,6 +2614,7 @@ mod test_support {
 mod tests {
     use super::*;
     use crate::core::tds::{PeriodicQuotientFacetKeyDerivationFailure, TdsRollbackTransaction};
+    use crate::core::test_support::{tds_with_triangle_vertices, triangle_tds};
     use crate::vertex;
     use std::assert_matches;
 
@@ -2653,16 +2671,7 @@ mod tests {
 
     #[test]
     fn test_vertex_to_simplices_index_tracks_simplex_insertion() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [v0, v1, v2]) = tds_with_triangle_vertices();
 
         for vertex_key in [v0, v1, v2] {
             assert!(tds.vertex_to_simplices_index().contains_vertex(vertex_key));
@@ -2694,16 +2703,7 @@ mod tests {
 
     #[test]
     fn test_vertex_to_simplices_index_returns_disconnected_vertex_star() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let shared = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [shared, v1, v2]) = tds_with_triangle_vertices();
         let v3 = tds
             .insert_vertex_with_mapping(vertex!([-1.0, 0.0]).unwrap())
             .unwrap();
@@ -2734,22 +2734,7 @@ mod tests {
 
     #[test]
     fn test_facet_key_for_simplex_facet_maps_periodic_derivation_errors() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v_a = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v_b = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v_c = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-
-        let simplex_key = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v_a, v_b, v_c], None).unwrap(),
-            )
-            .unwrap();
+        let (mut tds, _, simplex_key) = triangle_tds();
         tds.simplex_mut(simplex_key)
             .unwrap()
             .set_periodic_vertex_offsets(vec![[-128_i8, 0_i8], [127_i8, 0_i8], [0_i8, 0_i8]])
@@ -2787,22 +2772,7 @@ mod tests {
 
     #[test]
     fn test_simplex_vertices_errors_on_missing_vertex_key() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-
-        let ck = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v1, v2], None).unwrap(),
-            )
-            .unwrap();
+        let (mut tds, [_, _, v2], ck) = triangle_tds();
 
         // Corrupt: remove a vertex that the simplex references.
         tds.vertices.remove(v2);
@@ -2822,7 +2792,7 @@ mod tests {
 
     #[test]
     fn test_mark_topology_modified_bumps_generation() {
-        let tds: Tds<(), (), 2> = Tds::empty();
+        let mut tds: Tds<(), (), 2> = Tds::empty();
         let gen_before = tds.generation();
         tds.mark_topology_modified_for_test();
         assert_eq!(tds.generation(), gen_before + 1);
@@ -2835,13 +2805,17 @@ mod tests {
                     #[test]
                     fn [<test_clone_uses_fresh_runtime_identity_ $dim d>]() {
                         let tds: Tds<(), (), $dim> = Tds::empty();
-                        let cloned = tds.clone();
+                        let mut cloned = tds.clone();
 
                         assert!(
                             !Arc::ptr_eq(tds.identity(), cloned.identity()),
                             "ordinary TDS clones must have distinct runtime identities"
                         );
                         assert_eq!(tds.generation(), cloned.generation());
+                        let original_generation = tds.generation();
+                        insert_test_vertex(&mut cloned, 0.0);
+                        assert_ne!(cloned.generation(), original_generation);
+                        assert_eq!(tds.generation(), original_generation);
                     }
 
                     #[test]

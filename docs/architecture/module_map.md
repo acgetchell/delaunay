@@ -75,8 +75,9 @@ algorithm machinery that operates on it:
   alongside the focused flip module.
 - `traits/` - core boundary and data trait definitions.
 - `util/` - shared helpers for UUIDs, hashing, deduplication, allocation
-  measurement, facet keys, Hilbert ordering, canonical
-  point order, and permutation parity for TDS validation and flip orientation.
+  measurement, facet keys, Hilbert ordering, canonical point order, and
+  permutation parity for TDS validation and flip orientation. Initial simplex
+  selection and Euler face counts share lexicographic combination traversal.
 - `operations.rs` - semantic classification and telemetry for topological
   operations.
 
@@ -254,11 +255,13 @@ command-line dependencies to the default library feature set:
 - `src/bin/delaunay/generate.rs`, `spherical_hero.rs`, and
   `validation_demo.rs` each own one direct artifact subcommand's raw arguments,
   validated configuration, runner, and stable exported schema.
-- `src/bin/pachner_stress/main.rs` owns the independent maintainer diagnostic,
-  including its parser, validated configuration, same-file output conflict
-  checks, telemetry, and runner.
-- `src/bin/shared/cli_output.rs` owns the two binaries' shared validated
-  destinations and path-rich serialization/output errors;
+- `src/bin/pachner_stress/config.rs` converts raw clap arguments into a
+  validated command with private run settings. `src/bin/pachner_stress/main.rs`
+  owns output conflict checks, the diagnostic runner and telemetry.
+- `src/bin/shared/vertex_count.rs` checks the capacity of both point and
+  vertex buffers before either Euclidean workflow starts.
+- `src/bin/shared/cli_output.rs` checks artifact destinations, resolves path
+  identities and publishes completed JSON files and live CSV headers.
   `src/bin/delaunay/cli_output.rs` owns the shared component's unit tests.
 
 The binary target is the workflow namespace: `delaunay` exposes `generate`,
@@ -310,6 +313,11 @@ modules and focused preludes:
 - `delaunay::algorithms`
 - `delaunay::query`
 - matching `delaunay::prelude::*` modules
+
+Each of these four public modules owns one export list. Its matching
+prelude inlines that list for rustdoc. Add internal helpers with restricted
+visibility and expose only the types and operations needed by callers.
+See the [focused prelude reference](prelude_reference.md) for import paths.
 
 Keep raw bistellar flip primitives out of preludes. User-facing local move
 workflows should use `delaunay::prelude::pachner`.

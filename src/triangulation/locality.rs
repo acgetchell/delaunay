@@ -10,13 +10,12 @@
 use crate::core::algorithms::locate::{ConflictError, find_conflict_region};
 use crate::core::collections::{FastHashSet, SimplexKeyBuffer, fast_hash_set_with_capacity};
 use crate::core::tds::{SimplexKey, Tds};
-use crate::core::traits::data_type::DataType;
 use crate::geometry::kernel::Kernel;
 use crate::geometry::point::Point;
 
 /// Local conflict-seed collection result for exterior insertion repair.
 #[must_use]
-pub struct LocalConflictSeedSimplices {
+pub(super) struct LocalConflictSeedSimplices {
     /// Live simplices that should seed local Delaunay repair.
     pub seed_simplices: SimplexKeyBuffer,
     /// Number of simplices returned by the local conflict-region search before any fallback seed.
@@ -26,7 +25,7 @@ pub struct LocalConflictSeedSimplices {
 /// Adds live, deduplicated candidate simplices to a pending local repair frontier.
 ///
 /// Returns the number of simplices newly appended to `pending_seed_simplices`.
-pub fn accumulate_live_simplex_seeds<U, V, const D: usize>(
+pub(crate) fn accumulate_live_simplex_seeds<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     candidate_seed_simplices: &[SimplexKey],
     pending_seed_simplices: &mut SimplexKeyBuffer,
@@ -45,30 +44,25 @@ pub fn accumulate_live_simplex_seeds<U, V, const D: usize>(
 /// Adds live, deduplicated candidate simplices to a compact repair seed buffer.
 ///
 /// Returns the number of simplices newly appended to `seed_simplices`.
-pub fn append_live_unique_simplex_seeds<U, V, const D: usize>(
+pub(super) fn append_live_unique_simplex_seeds<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     candidate_seed_simplices: &[SimplexKey],
     seed_simplices: &mut SimplexKeyBuffer,
 ) -> usize {
+    if candidate_seed_simplices.is_empty() {
+        return 0;
+    }
     let mut seen: FastHashSet<SimplexKey> = fast_hash_set_with_capacity(
         seed_simplices
             .len()
             .saturating_add(candidate_seed_simplices.len()),
     );
     seen.extend(seed_simplices.iter().copied());
-
-    let mut added = 0usize;
-    for &simplex_key in candidate_seed_simplices {
-        if tds.contains_simplex(simplex_key) && seen.insert(simplex_key) {
-            seed_simplices.push(simplex_key);
-            added = added.saturating_add(1);
-        }
-    }
-    added
+    accumulate_live_simplex_seeds(tds, candidate_seed_simplices, seed_simplices, &mut seen)
 }
 
 /// Retains only live, deduplicated simplices in a pending local repair frontier.
-pub fn retain_live_simplex_seeds<U, V, const D: usize>(
+pub(crate) fn retain_live_simplex_seeds<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     seed_simplices: &mut SimplexKeyBuffer,
     seen: &mut FastHashSet<SimplexKey>,
@@ -79,7 +73,7 @@ pub fn retain_live_simplex_seeds<U, V, const D: usize>(
 }
 
 /// Clears a local repair frontier and its deduplication set together.
-pub fn clear_simplex_seed_set(
+pub(crate) fn clear_simplex_seed_set(
     seed_simplices: &mut SimplexKeyBuffer,
     seen: &mut FastHashSet<SimplexKey>,
 ) {
@@ -88,7 +82,7 @@ pub fn clear_simplex_seed_set(
 }
 
 /// Retains conflict simplices and records removed simplices as local repair seeds.
-pub fn retain_simplices_and_record_removed(
+pub(super) fn retain_simplices_and_record_removed(
     conflict_simplices: &mut SimplexKeyBuffer,
     repair_seed_simplices: &mut SimplexKeyBuffer,
     mut keep_simplex: impl FnMut(SimplexKey) -> bool,
@@ -103,7 +97,7 @@ pub fn retain_simplices_and_record_removed(
 }
 
 /// Replaces conflict simplices and records simplices missing from the replacement.
-pub fn replace_simplices_and_record_removed(
+pub(super) fn replace_simplices_and_record_removed(
     conflict_simplices: &mut SimplexKeyBuffer,
     repair_seed_simplices: &mut SimplexKeyBuffer,
     replacement: SimplexKeyBuffer,
@@ -130,7 +124,7 @@ pub fn replace_simplices_and_record_removed(
 /// conflict search cannot classify the local star, for example because a
 /// simplex has invalid arity, references missing vertices, or a geometric
 /// predicate cannot be evaluated.
-pub fn collect_local_exterior_conflict_seed_simplices<K, U, V, const D: usize>(
+pub(super) fn collect_local_exterior_conflict_seed_simplices<K, U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     kernel: &K,
     point: &Point<D>,
@@ -138,8 +132,6 @@ pub fn collect_local_exterior_conflict_seed_simplices<K, U, V, const D: usize>(
 ) -> Result<LocalConflictSeedSimplices, ConflictError>
 where
     K: Kernel<D, Scalar = f64>,
-    U: DataType,
-    V: DataType,
 {
     let mut seed_simplices = SimplexKeyBuffer::new();
     if !tds.contains_simplex(terminal_simplex) {
@@ -166,10 +158,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::core::tds::TdsBuilder;
     use crate::geometry::kernel::FastKernel;
     use crate::triangulation::Triangulation;
+    use crate::triangulation::construction::build_initial_simplex;
     use crate::vertex;
+
     use slotmap::KeyData;
 
     fn simplex_triangulation_3d() -> Triangulation<FastKernel<f64>, (), (), 3> {
@@ -179,8 +174,7 @@ mod tests {
             vertex!([0.0, 1.0, 0.0]).unwrap(),
             vertex!([0.0, 0.0, 1.0]).unwrap(),
         ];
-        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices)
-            .unwrap();
+        let tds = build_initial_simplex::<(), (), 3>(&vertices).unwrap();
         Triangulation::<FastKernel<f64>, (), (), 3>::new_with_tds(FastKernel::new(), tds)
     }
 
@@ -252,30 +246,26 @@ mod tests {
             .simplices()
             .map(|(simplex_key, _)| simplex_key)
             .collect();
-        assert!(
-            all_simplices.len() >= 2,
-            "fixture should produce multiple simplices for compact seed accumulation"
-        );
+        let [a, b, c, d] = all_simplices[..] else {
+            panic!("fixture should have four triangles around the center");
+        };
 
         let stale_simplex = SimplexKey::from(KeyData::from_ffi(999_999));
         let mut seed_simplices = SimplexKeyBuffer::new();
-        seed_simplices.push(all_simplices[0]);
+        seed_simplices.extend([c, a]);
+        assert_eq!(
+            append_live_unique_simplex_seeds(&tds, &[], &mut seed_simplices),
+            0
+        );
+        assert_eq!(seed_simplices.as_slice(), &[c, a]);
         let added = append_live_unique_simplex_seeds(
             &tds,
-            &[
-                all_simplices[0],
-                all_simplices[1],
-                stale_simplex,
-                all_simplices[1],
-            ],
+            &[a, d, stale_simplex, d, c, b],
             &mut seed_simplices,
         );
 
-        assert_eq!(added, 1);
-        assert_eq!(
-            seed_simplices.iter().copied().collect::<Vec<_>>(),
-            vec![all_simplices[0], all_simplices[1],]
-        );
+        assert_eq!(added, 2);
+        assert_eq!(seed_simplices.as_slice(), &[c, a, d, b]);
     }
 
     #[test]

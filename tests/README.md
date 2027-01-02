@@ -53,7 +53,8 @@ independent consumer:
   and fails if any dependency enables `serde_json/float_roundtrip` or
   `ciborium/std`. The latter would change the decoder configuration used by
   the malformed checkpoint tests. The harness redirects `CARGO_TARGET_DIR` to
-  the repository's ignored `target/checkpoint-no-float-roundtrip/` directory.
+  `checkpoint-no-float-roundtrip/` under Cargo’s `CARGO_TARGET_TMPDIR`. This
+  keeps the fixture under the selected build target even for a read-only checkout.
   Cargo build output must never be committed under `tests/fixtures/`.
 
 The nested directory alone does not isolate Cargo features. The harness's
@@ -103,7 +104,7 @@ PROPTEST_RNG_SEED=12345 cargo test --release --test proptest_triangulation -- --
 32 cases per property. Proptest does not read [`proptest.toml`](../proptest.toml)
 directly. [Configuration tests](proptest_config.rs) keep that declaration in
 sync with the Rust default. Expensive suites may select a smaller fallback.
-`PROPTEST_CASES` overrides both defaults.
+`PROPTEST_CASES` overrides both defaults. The shared integration harness rejects zero so a property cannot pass without generating a case.
 
 For a failure, keep the minimized input and repeat the failing module with
 the original seed in place of `12345`. Use the test name to narrow the run.
@@ -120,6 +121,7 @@ fixed-bug tests in [`regressions.rs`](regressions.rs).
 
 - [Delaunay triangulation cases](proptest_delaunay_triangulation.proptest-regressions)
 - [Simulation of Simplicity cases](proptest_sos.proptest-regressions)
+- [Toroidal cases](proptest_toroidal.proptest-regressions)
 
 #### [`proptest_predicates.rs`](./proptest_predicates.rs)
 
@@ -238,7 +240,8 @@ Property-based tests for `DelaunayTriangulation` invariants (all Delaunay-specif
   - Duplicate coordinate rejection (geometric duplicate detection at insertion time)
 - **Delaunay Property**:
   - Empty circumsphere condition - No vertex lies strictly inside any simplex's circumsphere
-  - Insertion-order robustness - Levels 1–3 validity across insertion orders
+  - Insertion-order robustness through Level 5 in 2D–5D. For 3D points in general
+    position, incremental and batch construction must yield the same tetrahedra.
   - Duplicate cloud integration - Full pipeline with messy real-world inputs
 
 **Status:** ✅ Fast Delaunay property tests run in the default suite; high-dimensional variants over the 10-second budget run through `just test-slow`.
@@ -489,6 +492,8 @@ Batch runs enable `delaunay::bulk_progress` at DEBUG by default. Use
 Fixed-bug regression tests for known Delaunay construction and repair failures,
 including the issue #120 2D minimal input, issue #306 3D flip-repair cycling
 seed, and issue #307 4D bulk repair orientation case.
+The [seed 3291 fixture](fixtures/periodic_seed_3291/README.md) documents the
+periodic move and the two snapshots used to reproduce issue #668.
 
 **Run with:** `cargo test --release --test regressions`
 
@@ -520,7 +525,7 @@ Smoke test for the optional allocation measurement API.
 **Coverage:**
 
 - `count-allocations` feature wiring
-- `measure_with_result` returns the measured value
+- `prelude::diagnostics::measure_with_result` returns the measured value
 - allocation counters record an intentional allocation
 
 **Run with:** `just test-allocation`

@@ -9,6 +9,8 @@
 //! - **Periodic quality**: published simplices agree with independent Euclidean
 //!   triangle formulas after applying their lattice offsets.
 
+#![forbid(unsafe_code)]
+
 #[macro_use]
 #[path = "common/proptest_config.rs"]
 mod proptest_config;
@@ -55,6 +57,13 @@ fn coords_2d() -> impl Strategy<Value = [f64; 2]> {
 fn assert_toroidal_roundoff_contract<const D: usize>() {
     let space = ToroidalSpace::<D>::try_new([3.0; D]).unwrap();
     for axis in 0..D {
+        // Negative zero and exact negative periods represent the same chart origin.
+        for value in [-0.0, -3.0, -6.0] {
+            assert_eq!(
+                space.wrap_coord(axis, value).map(f64::to_bits),
+                Some(0.0_f64.to_bits())
+            );
+        }
         assert_eq!(
             space.wrap_coord(axis, -f64::EPSILON).map(f64::to_bits),
             Some(0.0_f64.to_bits())
@@ -118,6 +127,21 @@ fn canonicalize_roundoff_boundaries_2d_through_5d() {
 }
 
 repo_proptest! {
+    /// Integer periods and quarter-unit offsets make the lift exact. A
+    /// constant zero or clamping to the domain also satisfies idempotence.
+    #[test]
+    fn prop_canonicalize_preserves_translated_representatives(
+        quarters in prop::array::uniform2(0_u16..128),
+        shifts in prop::array::uniform2(-1024_i32..=1024),
+    ) {
+        let periods = [32.0, 64.0];
+        let space = ToroidalSpace::try_new(periods).unwrap();
+        let expected = quarters.map(|q| f64::from(q) / 4.0);
+        let mut lifted = from_fn(|i| f64::from(shifts[i]).mul_add(periods[i], expected[i]));
+        space.canonicalize_point(&mut lifted);
+        prop_assert_eq!(lifted.map(f64::to_bits), expected.map(f64::to_bits));
+    }
+
     /// Canonicalized coordinates always lie in `[0, L_i)` for every axis.
     #[test]
     fn prop_canonicalize_in_domain(domain in domain_t2(), mut coords in coords_2d()) {
@@ -168,7 +192,8 @@ repo_proptest! {
         let triangulation = build_result.expect("successful result checked above");
 
         prop_assert_eq!(triangulation.number_of_vertices(), vertices.len());
-        prop_assert!(triangulation.number_of_simplices() > 0);
+        // On a closed triangulated torus 3F = 2E and V - E + F = 0.
+        prop_assert_eq!(triangulation.number_of_simplices(), 2 * vertices.len());
         prop_assert!(triangulation.global_topology().is_periodic());
         let validation = triangulation.validate();
         prop_assert!(

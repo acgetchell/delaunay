@@ -12,35 +12,23 @@
 #[macro_use]
 #[path = "common/proptest_config.rs"]
 mod proptest_config;
+#[path = "common/proptest_vertices.rs"]
+mod proptest_vertices;
+#[path = "common/vertex_count.rs"]
+mod vertex_count;
 
 #[path = "common/full_dimensional_vertices.rs"]
 mod full_dimensional_vertices;
 
 use delaunay::prelude::construction::{
-    DelaunayIncrementalBuilder, DelaunayTriangulation, TopologyGuarantee, Vertex,
+    DelaunayIncrementalBuilder, DelaunayTriangulation, TopologyGuarantee,
 };
-use delaunay::prelude::geometry::*;
 use delaunay::prelude::insertion::InsertionOutcome;
 use delaunay::prelude::tds::Tds;
-use delaunay::vertices_from_points;
 use full_dimensional_vertices::full_dimensional_vertices;
 use proptest::prelude::*;
-use std::collections::HashSet;
-
-/// Strategy for generating finite `f64` coordinates in a reasonable range.
-fn finite_coordinate() -> impl Strategy<Value = f64> {
-    (-100.0..100.0).prop_filter("must be finite", |x: &f64| x.is_finite())
-}
-
-/// Counts coordinate-distinct inputs before construction so tamper-only
-/// properties reject only generator-domain insufficiency.
-fn unique_vertex_count<const D: usize>(vertices: &[Vertex<(), D>]) -> usize {
-    vertices
-        .iter()
-        .map(|vertex| vertex.point().coords().map(f64::to_bits))
-        .collect::<HashSet<_>>()
-        .len()
-}
+use proptest_vertices::finite_vertices;
+use vertex_count::unique_vertex_count;
 
 macro_rules! gen_orientation_construction_and_tamper_props {
     ($dim:literal, $min_vertices:literal, $max_vertices:literal $(, #[$attr:meta])*) => {
@@ -50,12 +38,7 @@ macro_rules! gen_orientation_construction_and_tamper_props {
                 $(#[$attr])*
                 #[test]
                 fn [<prop_orientation_coherent_after_construction_ $dim d>](
-                    vertices in prop::collection::vec(
-                        prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
-                        $min_vertices..=$max_vertices
-                    ).prop_map(|points| {
-                        vertices_from_points(&points)
-                    })
+                    vertices in finite_vertices::<$dim>($min_vertices..=$max_vertices)
                 ) {
                     let dt = DelaunayTriangulation::builder(&vertices)
                         .topology_guarantee(TopologyGuarantee::PLManifold)
@@ -80,12 +63,7 @@ macro_rules! gen_orientation_construction_and_tamper_props {
                 $(#[$attr])*
                 #[test]
                 fn [<prop_orientation_tamper_detected_ $dim d>](
-                    vertices in prop::collection::vec(
-                        prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
-                        $min_vertices..=$max_vertices
-                    ).prop_map(|points| {
-                        vertices_from_points(&points)
-                    })
+                    vertices in finite_vertices::<$dim>($min_vertices..=$max_vertices)
                 ) {
                     prop_assume!(unique_vertex_count(&vertices) > $dim + 1);
                     let dt = DelaunayTriangulation::builder(&vertices)

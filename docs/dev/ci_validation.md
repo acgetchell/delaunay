@@ -42,6 +42,13 @@ Every native stage verifies the compiler host before running its recipe.
 Linux uses `x86_64-unknown-linux-gnu`, macOS uses `aarch64-apple-darwin` and
 Windows uses `x86_64-pc-windows-msvc`. Installing a target alone cannot prove
 native execution. The matrix has no separate Intel macOS job.
+
+For a cross-check, `cargo check --locked --all-features --target <triple>`
+covers the library and binaries. Adding `--all-targets` also builds Criterion's
+`alloca` dependency, which needs a C compiler, archiver and headers for the
+target. A Linux container can exercise the Linux build and tests on a Mac.
+Windows execution still needs the Windows runner.
+
 Python consumer tests start independently of the Rust stages.
 Release recipe fixtures install
 isolated console entry points, including Windows `.exe`

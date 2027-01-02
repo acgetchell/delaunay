@@ -24,17 +24,27 @@ use crate::core::traits::data_type::{DataDeserialize, DataSerialize};
 use crate::core::vertex::Vertex;
 use crate::delaunay_model::DelaunayTriangulation;
 use crate::geometry::kernel::{ExactPredicates, Kernel, RobustKernel};
+use crate::geometry::point::CoordinateSeed;
 use crate::topology::characteristics::euler::{count_simplices, euler_characteristic};
 use crate::topology::traits::topological_space::{
-    GlobalTopology, TopologyError, ToroidalConstructionMode, ToroidalDomainError,
+    GlobalTopology, TopologyError, ToroidalDomainError,
 };
 use crate::triangulation::builder::TriangulationBuilderError;
+use crate::triangulation::serialization::{
+    TopologyGuaranteeWire, ToroidalConstructionModeWire, ValidationPolicyWire,
+};
 use crate::triangulation::validation::{
     TopologyCertificationEvidence, TopologyConstructionProvenance, TopologyGuarantee,
     ValidationConfigurationError, ValidationPolicy,
 };
 use crate::validation::{
     DelaunayTdsRestorationError, DelaunayTdsRestorationReason, DelaunayTriangulationValidationError,
+};
+
+use ciborium::{
+    de::Error as CiboriumDecodeError,
+    ser::Error as CiboriumEncodeError,
+    value::{Error as CiboriumValueError, Value},
 };
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
@@ -48,12 +58,10 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
-use ciborium::{
-    de::Error as CiboriumDecodeError,
-    value::{Error as CiboriumValueError, Value},
+use std::array::from_fn;
+use std::{
+    convert::Infallible, error::Error as StdError, fmt, io, marker::PhantomData, mem::size_of, str,
 };
-
-use std::{error::Error as StdError, fmt, io, marker::PhantomData, mem::size_of, str};
 
 // =============================================================================
 // CHECKPOINT VERSIONS AND PUBLIC MANIFEST TYPES
@@ -78,13 +86,25 @@ pub const DELAUNAY_CHECKPOINT_DIGEST_ALGORITHM: &str = "sha256";
 const SHA256_HEX_LENGTH: usize = 64;
 const CANONICAL_CHECKPOINT_DOMAIN: &[u8] = b"delaunay.checkpoint.canonical\0";
 
-/// Structured CBOR failures while decoding a checkpoint's embedded byte image.
+/// Structured CBOR failures while encoding or decoding a checkpoint's embedded byte image.
 ///
 /// Exhaustion of the byte slice is reported as [`io::ErrorKind::UnexpectedEof`];
 /// syntax and semantic offsets count bytes from the start of the embedded image.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DelaunayCheckpointCodecError {
+    /// The encoder rejected a value before it could be written.
+    #[error("CBOR encoder rejected a value: {detail}")]
+    ValueEncoding {
+        /// Open-ended diagnostic from the serializer.
+        detail: String,
+    },
+    /// The CBOR output writer failed.
+    #[error("CBOR output failed: {kind}")]
+    Write {
+        /// Classification of the output failure.
+        kind: io::ErrorKind,
+    },
     /// Reading the embedded byte slice failed because it is truncated.
     #[error("CBOR input failed: {kind}")]
     Io {
@@ -108,6 +128,26 @@ pub enum DelaunayCheckpointCodecError {
     /// Nested input exceeded the decoder's recursion limit.
     #[error("CBOR nesting exceeds the decoder recursion limit")]
     RecursionLimitExceeded,
+}
+
+// Ciborium's Vec writer changes its error type when a consumer enables
+// ciborium-io/std. Keep the same public error taxonomy in both feature graphs.
+impl From<CiboriumEncodeError<Infallible>> for DelaunayCheckpointCodecError {
+    fn from(error: CiboriumEncodeError<Infallible>) -> Self {
+        match error {
+            CiboriumEncodeError::Io(never) => match never {},
+            CiboriumEncodeError::Value(detail) => Self::ValueEncoding { detail },
+        }
+    }
+}
+
+impl From<CiboriumEncodeError<io::Error>> for DelaunayCheckpointCodecError {
+    fn from(error: CiboriumEncodeError<io::Error>) -> Self {
+        match error {
+            CiboriumEncodeError::Io(error) => Self::Write { kind: error.kind() },
+            CiboriumEncodeError::Value(detail) => Self::ValueEncoding { detail },
+        }
+    }
 }
 
 /// Open digest-algorithm identifier used by checkpoint manifests.
@@ -135,6 +175,16 @@ impl DelaunayCheckpointDigestAlgorithm {
     ///
     /// The current SHA-256 identifier always produces [`Self::Sha256`]; every
     /// other identifier is retained as an open, forward-compatible value.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::checkpoint::DelaunayCheckpointDigestAlgorithm as Algorithm;
+    ///
+    /// assert_eq!(Algorithm::from_identifier("sha256"), Algorithm::Sha256);
+    /// let future = Algorithm::from_identifier("example-v2");
+    /// assert_eq!(future.as_str(), "example-v2");
+    /// ```
     #[must_use]
     pub fn from_identifier(identifier: impl Into<String>) -> Self {
         let identifier = identifier.into();
@@ -227,6 +277,18 @@ pub struct DelaunayCheckpointDigest {
 /// Its alternating sum, the Euler characteristic, is a PL invariant preserved
 /// by such moves. Both are recomputed through the Level-3 topology
 /// implementation when a checkpoint is loaded.
+///
+/// # Examples
+///
+/// ```rust
+/// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+///
+/// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+/// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+/// let manifest = dt.checkpoint_manifest();
+/// assert!(manifest.is_ok_and(|m| m.f_vector == [3, 3, 1] && m.euler_characteristic == 1));
+/// # Ok::<(), DelaunayError>(())
+/// ```
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -275,48 +337,63 @@ struct DelaunayTriangulationSerializeWire<const D: usize> {
 #[serde(transparent)]
 struct ExactSlots<T, const N: usize>(Vec<T>);
 
-impl<'de, T, const N: usize> Deserialize<'de> for ExactSlots<T, N>
-where
-    T: Deserialize<'de>,
-{
-    fn deserialize<De>(deserializer: De) -> Result<Self, De::Error>
-    where
-        De: Deserializer<'de>,
-    {
-        struct ExactSlotsVisitor<T, const N: usize>(PhantomData<T>);
+/// Decode only the declared number of slots. The seed selects the numeric
+/// contract for each entry without trusting a size hint from the codec.
+struct SlotVisitor<S> {
+    expected: usize,
+    seed: fn(usize) -> S,
+}
 
-        impl<'de, T, const N: usize> Visitor<'de> for ExactSlotsVisitor<T, N>
-        where
-            T: Deserialize<'de>,
-        {
-            type Value = ExactSlots<T, N>;
+impl<'de, S: de::DeserializeSeed<'de>> Visitor<'de> for SlotVisitor<S> {
+    type Value = Vec<S::Value>;
 
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(formatter, "a sequence with exactly {N} entries")
-            }
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "a sequence with exactly {} entries",
+            self.expected
+        )
+    }
 
-            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                let mut values = Vec::new();
-                while values.len() < N {
-                    let Some(value) = sequence.next_element()? else {
-                        return Err(de::Error::invalid_length(values.len(), &self));
-                    };
-                    values.push(value);
-                }
-                if sequence.next_element::<de::IgnoredAny>()?.is_some() {
-                    return Err(de::Error::custom(format_args!(
-                        "expected a sequence with exactly {N} entries"
-                    )));
-                }
-                Ok(ExactSlots(values))
-            }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
+        let mut values = Vec::new();
+        for index in 0..self.expected {
+            let value = sequence
+                .next_element_seed((self.seed)(index))?
+                .ok_or_else(|| de::Error::invalid_length(index, &self))?;
+            values.push(value);
         }
+        if sequence.next_element::<de::IgnoredAny>()?.is_some() {
+            return Err(de::Error::invalid_length(
+                self.expected.saturating_add(1),
+                &self,
+            ));
+        }
+        Ok(values)
+    }
+}
 
+impl<'de, const N: usize> Deserialize<'de> for ExactSlots<u64, N> {
+    fn deserialize<De: Deserializer<'de>>(deserializer: De) -> Result<Self, De::Error> {
         checkpoint_arity::<N>().map_err(de::Error::custom)?;
-        deserializer.deserialize_seq(ExactSlotsVisitor(PhantomData))
+        deserializer
+            .deserialize_seq(SlotVisitor {
+                expected: N,
+                seed: |_| PhantomData::<u64>,
+            })
+            .map(Self)
+    }
+}
+
+impl<'de, const N: usize> Deserialize<'de> for ExactSlots<f64, N> {
+    fn deserialize<De: Deserializer<'de>>(deserializer: De) -> Result<Self, De::Error> {
+        checkpoint_arity::<N>().map_err(de::Error::custom)?;
+        deserializer
+            .deserialize_seq(SlotVisitor {
+                expected: N,
+                seed: CoordinateSeed,
+            })
+            .map(Self)
     }
 }
 
@@ -325,59 +402,15 @@ where
 #[serde(transparent)]
 struct DPlusOneSlots<T, const D: usize>(Vec<T>);
 
-impl<'de, T, const D: usize> Deserialize<'de> for DPlusOneSlots<T, D>
-where
-    T: Deserialize<'de>,
-{
-    fn deserialize<De>(deserializer: De) -> Result<Self, De::Error>
-    where
-        De: Deserializer<'de>,
-    {
-        struct DPlusOneVisitor<T, const D: usize> {
-            expected: usize,
-            element: PhantomData<T>,
-        }
-
-        impl<'de, T, const D: usize> Visitor<'de> for DPlusOneVisitor<T, D>
-        where
-            T: Deserialize<'de>,
-        {
-            type Value = DPlusOneSlots<T, D>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(
-                    formatter,
-                    "a sequence with exactly {} entries",
-                    self.expected
-                )
-            }
-
-            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                let expected = self.expected;
-                let mut values = Vec::new();
-                while values.len() < expected {
-                    let Some(value) = sequence.next_element()? else {
-                        return Err(de::Error::invalid_length(values.len(), &self));
-                    };
-                    values.push(value);
-                }
-                if sequence.next_element::<de::IgnoredAny>()?.is_some() {
-                    return Err(de::Error::custom(format_args!(
-                        "expected a sequence with exactly {expected} entries"
-                    )));
-                }
-                Ok(DPlusOneSlots(values))
-            }
-        }
-
+impl<'de, T: Deserialize<'de>, const D: usize> Deserialize<'de> for DPlusOneSlots<T, D> {
+    fn deserialize<De: Deserializer<'de>>(deserializer: De) -> Result<Self, De::Error> {
         let expected = checkpoint_arity::<D>().map_err(de::Error::custom)?;
-        deserializer.deserialize_seq(DPlusOneVisitor {
-            expected,
-            element: PhantomData,
-        })
+        deserializer
+            .deserialize_seq(SlotVisitor {
+                expected,
+                seed: |_| PhantomData::<T>,
+            })
+            .map(Self)
     }
 }
 
@@ -446,90 +479,6 @@ impl<'de, const D: usize> Deserialize<'de> for DecodedDelaunayCheckpointManifest
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(transparent)]
 struct TdsBytes(Vec<u8>);
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum TopologyGuaranteeWire {
-    Pseudomanifold,
-    PlManifold,
-}
-
-impl From<TopologyGuarantee> for TopologyGuaranteeWire {
-    fn from(value: TopologyGuarantee) -> Self {
-        match value {
-            TopologyGuarantee::Pseudomanifold => Self::Pseudomanifold,
-            TopologyGuarantee::PLManifold => Self::PlManifold,
-        }
-    }
-}
-
-impl From<TopologyGuaranteeWire> for TopologyGuarantee {
-    fn from(value: TopologyGuaranteeWire) -> Self {
-        match value {
-            TopologyGuaranteeWire::Pseudomanifold => Self::Pseudomanifold,
-            TopologyGuaranteeWire::PlManifold => Self::PLManifold,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ValidationPolicyWire {
-    Never,
-    ExplicitOnly,
-    OnSuspicion,
-    Always,
-    DebugOnly,
-}
-
-impl From<ValidationPolicy> for ValidationPolicyWire {
-    fn from(value: ValidationPolicy) -> Self {
-        match value {
-            ValidationPolicy::Never => Self::Never,
-            ValidationPolicy::ExplicitOnly => Self::ExplicitOnly,
-            ValidationPolicy::OnSuspicion => Self::OnSuspicion,
-            ValidationPolicy::Always => Self::Always,
-            ValidationPolicy::DebugOnly => Self::DebugOnly,
-        }
-    }
-}
-
-impl From<ValidationPolicyWire> for ValidationPolicy {
-    fn from(value: ValidationPolicyWire) -> Self {
-        match value {
-            ValidationPolicyWire::Never => Self::Never,
-            ValidationPolicyWire::ExplicitOnly => Self::ExplicitOnly,
-            ValidationPolicyWire::OnSuspicion => Self::OnSuspicion,
-            ValidationPolicyWire::Always => Self::Always,
-            ValidationPolicyWire::DebugOnly => Self::DebugOnly,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ToroidalConstructionModeWire {
-    PeriodicImagePoint,
-    Explicit,
-}
-
-impl From<ToroidalConstructionMode> for ToroidalConstructionModeWire {
-    fn from(value: ToroidalConstructionMode) -> Self {
-        match value {
-            ToroidalConstructionMode::PeriodicImagePoint => Self::PeriodicImagePoint,
-            ToroidalConstructionMode::Explicit => Self::Explicit,
-        }
-    }
-}
-
-impl From<ToroidalConstructionModeWire> for ToroidalConstructionMode {
-    fn from(value: ToroidalConstructionModeWire) -> Self {
-        match value {
-            ToroidalConstructionModeWire::PeriodicImagePoint => Self::PeriodicImagePoint,
-            ToroidalConstructionModeWire::Explicit => Self::Explicit,
-        }
-    }
-}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -1097,8 +1046,8 @@ pub enum DelaunayCheckpointError {
     /// A Serde map value was emitted without a preceding key, or vice versa.
     #[error("checkpoint payload map emitted an incomplete key/value pair")]
     IncompletePayloadMapEntry,
-    /// Canonical payload model contains a value unknown to this digest version.
-    #[error("cannot canonicalize a user payload value unknown to digest version 1")]
+    /// The payload is unsupported, malformed, or continued after a partial write.
+    #[error("cannot canonicalize an invalid or unsupported payload for digest version 1")]
     UnsupportedPayloadValue,
     /// A length or count cannot be represented by the canonical u64 format.
     #[error("canonical checkpoint length or count {value} is outside the supported u64 range")]
@@ -1178,10 +1127,11 @@ pub enum DelaunayCheckpointError {
         source: Box<DelaunayCheckpointTdsHydrationError>,
     },
     /// Encoding the already validated TDS into its embedded checkpoint image failed.
-    #[error("failed to encode the canonical checkpoint TDS image: {message}")]
+    #[error("failed to encode the canonical checkpoint TDS image: {source}")]
     TdsSerialization {
-        /// Codec diagnostic from the embedded CBOR image.
-        message: String,
+        /// Typed value rejection or writer failure.
+        #[source]
+        source: DelaunayCheckpointCodecError,
     },
     /// The embedded checkpoint TDS image is not valid CBOR for its raw schema.
     #[error("failed to decode the canonical checkpoint TDS image: {source}")]
@@ -1421,7 +1371,10 @@ impl<S: CanonicalSink> CanonicalEncoder<S> {
         mut entries: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Result<(), DelaunayCheckpointError> {
         entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        if entries.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        if entries
+            .array_windows()
+            .any(|[left, right]| left.0 == right.0)
+        {
             return Err(DelaunayCheckpointError::DuplicatePayloadMapKey);
         }
 
@@ -1562,9 +1515,15 @@ impl<'bytes> CanonicalPayloadCursor<'bytes> {
         Ok(i128::from_be_bytes(bytes))
     }
 
-    /// Reads one canonical collection length in the local address width.
+    /// Each byte, array element, or map entry needs at least one remaining byte.
+    /// Reject impossible counts before using them as allocation capacities.
     fn len(&mut self) -> Result<usize, DelaunayCheckpointError> {
-        usize::try_from(self.u64()?).map_err(|_| DelaunayCheckpointError::UnsupportedPayloadValue)
+        let len = usize::try_from(self.u64()?)
+            .map_err(|_| DelaunayCheckpointError::UnsupportedPayloadValue)?;
+        if len > self.bytes.len() - self.position {
+            return Err(DelaunayCheckpointError::UnsupportedPayloadValue);
+        }
+        Ok(len)
     }
 
     /// Reads one length-delimited canonical fragment.
@@ -1651,40 +1610,68 @@ fn decode_canonical_payload_value(
     Ok(value)
 }
 
-/// Streaming sequence state for a declared-length Serde collection.
-struct CanonicalSequence<'a, S> {
-    encoder: &'a mut CanonicalEncoder<S>,
+/// Streaming writes cannot retract a partial child. Once a write has failed,
+/// a serializer must not append a replacement to the child's prefix.
+struct SequenceProgress {
     expected: usize,
-    actual: usize,
+    written: Option<usize>,
 }
 
-impl<S: CanonicalSink> CanonicalSequence<'_, S> {
-    /// Encodes one declared sequence element and rejects writes past its promised length.
-    ///
-    /// Keeping the count check here gives every Serde sequence shape the same
-    /// public [`DelaunayCheckpointError::PayloadCollectionLengthMismatch`] classification.
-    fn element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), DelaunayCheckpointError> {
-        if self.actual == self.expected {
+impl SequenceProgress {
+    const fn new(expected: usize) -> Self {
+        Self {
+            expected,
+            written: Some(0),
+        }
+    }
+
+    fn record(
+        &mut self,
+        write: impl FnOnce() -> Result<(), DelaunayCheckpointError>,
+    ) -> Result<(), DelaunayCheckpointError> {
+        let actual = self
+            .written
+            .take()
+            .ok_or(DelaunayCheckpointError::UnsupportedPayloadValue)?;
+        if actual == self.expected {
             return Err(DelaunayCheckpointError::PayloadCollectionLengthMismatch {
                 expected: self.expected,
-                actual: self.actual + 1,
+                actual: actual + 1,
             });
         }
-        self.encoder.nested(value)?;
-        self.actual += 1;
+        write()?;
+        self.written = Some(actual + 1);
         Ok(())
     }
 
-    /// Rejects a sequence that ended before emitting its promised number of elements.
     const fn finish(self) -> Result<(), DelaunayCheckpointError> {
-        if self.actual == self.expected {
+        let Some(actual) = self.written else {
+            return Err(DelaunayCheckpointError::UnsupportedPayloadValue);
+        };
+        if actual == self.expected {
             Ok(())
         } else {
             Err(DelaunayCheckpointError::PayloadCollectionLengthMismatch {
                 expected: self.expected,
-                actual: self.actual,
+                actual,
             })
         }
+    }
+}
+
+/// Streaming sequence state for a declared-length Serde collection.
+struct CanonicalSequence<'a, S> {
+    encoder: &'a mut CanonicalEncoder<S>,
+    progress: SequenceProgress,
+}
+
+impl<S: CanonicalSink> CanonicalSequence<'_, S> {
+    fn element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), DelaunayCheckpointError> {
+        self.progress.record(|| self.encoder.nested(value))
+    }
+
+    const fn finish(self) -> Result<(), DelaunayCheckpointError> {
+        self.progress.finish()
     }
 }
 
@@ -1819,8 +1806,7 @@ enum CanonicalTupleVariant<'a, S> {
         encoder: &'a mut CanonicalEncoder<S>,
         name: &'static str,
         value: CanonicalEncoder<Vec<u8>>,
-        expected: usize,
-        actual: usize,
+        progress: SequenceProgress,
     },
     Tagged {
         encoder: &'a mut CanonicalEncoder<S>,
@@ -1837,19 +1823,9 @@ impl<S: CanonicalSink> SerializeTupleVariant for CanonicalTupleVariant<'_, S> {
     fn serialize_field<T: ?Sized + Serialize>(&mut self, field: &T) -> Result<(), Self::Error> {
         match self {
             Self::Named {
-                value,
-                expected,
-                actual,
-                ..
+                value, progress, ..
             } => {
-                if *actual == *expected {
-                    return Err(DelaunayCheckpointError::PayloadCollectionLengthMismatch {
-                        expected: *expected,
-                        actual: *actual + 1,
-                    });
-                }
-                field.serialize(&mut *value)?;
-                *actual += 1;
+                progress.record(|| field.serialize(&mut *value))?;
             }
             Self::Tagged {
                 tag,
@@ -1890,15 +1866,9 @@ impl<S: CanonicalSink> SerializeTupleVariant for CanonicalTupleVariant<'_, S> {
                 encoder,
                 name,
                 value,
-                expected,
-                actual,
+                progress,
             } => {
-                if actual != expected {
-                    return Err(DelaunayCheckpointError::PayloadCollectionLengthMismatch {
-                        expected,
-                        actual,
-                    });
-                }
+                progress.finish()?;
                 encoder.named_value(name, value.into_sink())
             }
             Self::Tagged {
@@ -2105,8 +2075,7 @@ impl<'a, S: CanonicalSink> Serializer for &'a mut CanonicalEncoder<S> {
         self.len(expected)?;
         Ok(CanonicalSequence {
             encoder: self,
-            expected,
-            actual: 0,
+            progress: SequenceProgress::new(expected),
         })
     }
 
@@ -2149,8 +2118,7 @@ impl<'a, S: CanonicalSink> Serializer for &'a mut CanonicalEncoder<S> {
                 encoder: self,
                 name: variant,
                 value,
-                expected: len,
-                actual: 0,
+                progress: SequenceProgress::new(len),
             })
         }
     }
@@ -2641,7 +2609,7 @@ where
     let mut bytes = Vec::new();
     ciborium::ser::into_writer(&prepared.into_raw(), &mut bytes).map_err(|source| {
         DelaunayCheckpointError::TdsSerialization {
-            message: source.to_string(),
+            source: source.into(),
         }
     })?;
     Ok(TdsBytes(bytes))
@@ -2922,8 +2890,8 @@ pub struct DelaunayCheckpointV1<U, V, const D: usize> {
 
 impl<'de, U, V, const D: usize> Deserialize<'de> for DelaunayCheckpointV1<U, V, D>
 where
-    U: DataDeserialize,
-    V: DataDeserialize,
+    U: Deserialize<'de>,
+    V: Deserialize<'de>,
 {
     fn deserialize<De>(deserializer: De) -> Result<Self, De::Error>
     where
@@ -3305,7 +3273,7 @@ fn vertex_signatures<U, V, const D: usize>(tds: &Tds<U, V, D>) -> Vec<(Uuid, [u6
         .map(|(_, vertex)| {
             (
                 vertex.uuid(),
-                std::array::from_fn(|axis| vertex.point().coords()[axis].to_bits()),
+                from_fn(|axis| vertex.point().coords()[axis].to_bits()),
             )
         })
         .collect::<Vec<_>>();
@@ -3414,9 +3382,7 @@ where
 
     let mut vertices = tds
         .vertices()
-        .map(|(_, vertex)| {
-            Vertex::from_validated_point_with_uuid(*vertex.point(), vertex.uuid(), None)
-        })
+        .map(|(_, vertex)| vertex.detached_with_data(None))
         .collect::<Vec<Vertex<(), D>>>();
     vertices.sort_unstable_by_key(Vertex::uuid);
     let replay: DelaunayTriangulation<K, (), (), D> = DelaunayTriangulationBuilder::new(&vertices)
@@ -3785,7 +3751,7 @@ where
 ///
 /// ```rust
 /// use delaunay::prelude::checkpoint::{DelaunayCheckpoint, DelaunayCheckpointLoadError};
-/// use delaunay::prelude::construction::DelaunayTriangulationBuilder;
+/// use delaunay::prelude::construction::{DelaunayTriangulationBuilder, vertex};
 /// use delaunay::prelude::geometry::AdaptiveKernel;
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -3800,10 +3766,10 @@ where
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 /// let json = serde_json::to_string(&dt)?;
@@ -3837,22 +3803,26 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::core::operations::DelaunayInsertionState;
     use crate::core::simplex::Simplex;
-    use crate::core::traits::data_type::DataType;
     #[cfg(feature = "count-allocations")]
     use crate::core::util::measure_with_result;
     use crate::delaunay_model::EuclideanDelaunayReportDomain;
-    use crate::delaunay_test_support::init_tracing;
     use crate::delaunayize::DelaunayRefinementBuilder;
     use crate::geometry::kernel::AdaptiveKernel;
     use crate::geometry::point::Point;
     use crate::geometry::traits::coordinate::CoordinateConversionError;
+    use crate::tests::test_tracing;
+    use crate::topology::traits::topological_space::ToroidalConstructionMode;
     use crate::triangulation::Triangulation;
     use crate::triangulation::flips::BistellarFlips;
     use crate::vertex;
+
     use ciborium::tag::Required;
-    use std::{assert_matches, cell::Cell, collections::BTreeMap};
+    use serde_json::{Deserializer as JsonDeserializer, Value as JsonValue};
+
+    use std::{assert_matches, cell::Cell, collections::BTreeMap, ptr};
 
     type TaggedPayload<const T: u64> = Vec<Required<Value, T>>;
     type TaggedOwner<const T: u64> =
@@ -3952,6 +3922,77 @@ mod tests {
         }
     }
 
+    #[test]
+    fn canonical_collection_counts_must_fit_the_fragment() {
+        for tag in [7, 8] {
+            let mut fragment = [u8::MAX; 9];
+            fragment[0] = tag;
+            assert_matches!(
+                decode_canonical_payload_value(&fragment, MAX_CBOR_PAYLOAD_DEPTH),
+                Err(DelaunayCheckpointError::UnsupportedPayloadValue)
+            );
+        }
+    }
+
+    struct IncompleteSequence(usize);
+
+    impl Serialize for IncompleteSequence {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_seq(Some(self.0))?.end()
+        }
+    }
+
+    // An application serializer can try a replacement after a child fails.
+    // The incomplete child's header must never become part of that replacement.
+    enum RetriedPayload {
+        Sequence(usize),
+        TupleVariant(usize),
+    }
+
+    impl Serialize for RetriedPayload {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            match *self {
+                Self::Sequence(len) => {
+                    let mut seq = serializer.serialize_seq(Some(1))?;
+                    if seq.serialize_element(&IncompleteSequence(len)).is_err() {
+                        seq.serialize_element(&false)?;
+                    }
+                    seq.end()
+                }
+                Self::TupleVariant(len) => {
+                    let mut tuple = serializer.serialize_tuple_variant("E", 0, "V", 1)?;
+                    if tuple.serialize_field(&IncompleteSequence(len)).is_err() {
+                        tuple.serialize_field(&false)?;
+                    }
+                    tuple.end()
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn failed_sequence_writes_cannot_reinterpret_a_replacement() {
+        for payload in [RetriedPayload::Sequence(1), RetriedPayload::TupleVariant(1)] {
+            assert_matches!(
+                PreparedPayload::capture(&payload),
+                Err(DelaunayCheckpointError::UnsupportedPayloadValue)
+            );
+        }
+    }
+
+    #[test]
+    fn failed_sequence_writes_cannot_force_allocations() {
+        for payload in [
+            RetriedPayload::Sequence(usize::MAX),
+            RetriedPayload::TupleVariant(usize::MAX),
+        ] {
+            assert_matches!(
+                PreparedPayload::capture(&payload),
+                Err(DelaunayCheckpointError::UnsupportedPayloadValue)
+            );
+        }
+    }
+
     /// Encodes one present payload through the original streaming digest path.
     fn streaming_payload_bytes<T: DataSerialize>(
         payload: &T,
@@ -4018,11 +4059,11 @@ mod tests {
         where
             S: Serializer,
         {
-            Err(serde::ser::Error::custom("payload sentinel"))
+            Err(ser::Error::custom("payload sentinel"))
         }
     }
 
-    std::thread_local! {
+    thread_local! {
         static STATEFUL_PAYLOAD_SERIALIZATIONS: Cell<u64> = const { Cell::new(0) };
     }
 
@@ -4192,7 +4233,7 @@ mod tests {
     }
 
     /// Builds a small payload-free owner used by manifest tamper tests.
-    fn triangle_checkpoint() -> serde_json::Value {
+    fn triangle_checkpoint() -> JsonValue {
         let vertices = [
             vertex!([0.0, 0.0]).unwrap(),
             vertex!([1.0, 0.0]).unwrap(),
@@ -4206,7 +4247,7 @@ mod tests {
     }
 
     /// Builds an authenticated checkpoint with integer vertex and simplex payloads.
-    fn triangle_checkpoint_with_payloads() -> serde_json::Value {
+    fn triangle_checkpoint_with_payloads() -> JsonValue {
         let vertices = [
             vertex!([0.0, 0.0]; data = 10_u32).unwrap(),
             vertex!([1.0, 0.0]; data = 20_u32).unwrap(),
@@ -4224,22 +4265,24 @@ mod tests {
     }
 
     /// Returns the typed schema-v2 load error for one corrupted 2D checkpoint.
-    fn typed_checkpoint_error(checkpoint: serde_json::Value) -> DelaunayCheckpointLoadError {
+    fn typed_checkpoint_error(checkpoint: JsonValue) -> DelaunayCheckpointLoadError {
         typed_checkpoint_error_with_payload::<(), ()>(checkpoint)
     }
 
     /// Returns a typed error for a rejected 2D checkpoint load with payloads.
     fn typed_checkpoint_error_with_payload<U, V>(
-        checkpoint: serde_json::Value,
+        checkpoint: JsonValue,
     ) -> DelaunayCheckpointLoadError
     where
-        U: DataType,
-        V: DataType,
+        U: DataDeserialize,
+        V: DataDeserialize,
     {
-        serde_json::from_value::<DelaunayCheckpoint<U, V, 2>>(checkpoint)
-            .expect("test fixture should retain a decodable bounded envelope")
-            .try_into_delaunay()
-            .expect_err("checkpoint loading must fail")
+        let parsed = serde_json::from_value::<DelaunayCheckpoint<U, V, 2>>(checkpoint)
+            .expect("test fixture should retain a decodable bounded envelope");
+        let Err(error) = parsed.try_into_delaunay() else {
+            panic!("checkpoint loading must fail");
+        };
+        error
     }
 
     fn payload_deserialization_source(error: &DelaunayCheckpointLoadError) -> &CiboriumValueError {
@@ -4262,7 +4305,7 @@ mod tests {
     }
 
     /// Mutates the embedded CBOR TDS through a JSON-shaped test value.
-    fn mutate_embedded_tds(checkpoint: &mut serde_json::Value, mutate: impl FnOnce(&mut Value)) {
+    fn mutate_embedded_tds(checkpoint: &mut JsonValue, mutate: impl FnOnce(&mut Value)) {
         let bytes = checkpoint["tds"]
             .as_array()
             .expect("JSON checkpoint should encode TDS bytes as an array")
@@ -4295,10 +4338,8 @@ mod tests {
     fn materialized_payload_bytes<T: Serialize>(
         payload: &T,
     ) -> Result<Vec<u8>, DelaunayCheckpointError> {
-        let value = Value::serialized(payload).map_err(|source| {
-            DelaunayCheckpointError::PayloadSerialization {
-                message: source.to_string(),
-            }
+        let value = Value::serialized(payload).map_err(|CiboriumValueError::Custom(message)| {
+            DelaunayCheckpointError::PayloadSerialization { message }
         })?;
         let mut encoder = CanonicalEncoder::new(Vec::new());
         encoder.tag(1);
@@ -4361,7 +4402,7 @@ mod tests {
         let error = serde_json::from_str::<DelaunayCheckpoint<(), (), { usize::MAX }>>("{}")
             .expect_err("empty envelopes must also reject the dimension first");
         assert!(error.to_string().contains(&expected.to_string()));
-        let mut deserializer = serde_json::Deserializer::from_str("{}");
+        let mut deserializer = JsonDeserializer::from_str("{}");
         let error = DelaunayCheckpoint::<(), (), { usize::MAX }>::decode(&mut deserializer)
             .expect_err("the typed decode entrypoint must reject the same dimension");
         assert!(error.to_string().contains(&expected.to_string()));
@@ -4418,7 +4459,7 @@ mod tests {
         let mut bad_shape = triangle_checkpoint();
         bad_shape["manifest"]["f_vector"] = serde_json::json!([3, 3, 1, 0]);
         let text = serde_json::to_string(&bad_shape).unwrap();
-        let mut deserializer = serde_json::Deserializer::from_str(&text);
+        let mut deserializer = JsonDeserializer::from_str(&text);
         let error = DelaunayCheckpoint::<(), (), 2>::decode(&mut deserializer)
             .expect_err("bounded f-vector visitor must reject excess entries");
         assert!(matches!(error, DelaunayCheckpointDecodeError::Codec { .. }));
@@ -4456,9 +4497,9 @@ mod tests {
 
         let checked = verify_manifest_shape::<2>(&manifest).unwrap();
 
-        assert!(std::ptr::eq(
-            std::ptr::from_ref(checked.manifest()),
-            std::ptr::from_ref(&manifest),
+        assert!(ptr::eq(
+            ptr::from_ref(checked.manifest()),
+            ptr::from_ref(&manifest),
         ));
     }
 
@@ -4470,7 +4511,7 @@ mod tests {
         let first = decoded.manifest().unwrap();
         let second = decoded.manifest().unwrap();
 
-        assert!(std::ptr::eq(first, second));
+        assert!(ptr::eq(first, second));
     }
 
     #[test]
@@ -4843,6 +4884,31 @@ mod tests {
     }
 
     #[test]
+    fn legacy_periods_preserve_integer_precision() {
+        let mut topology = serde_json::json!({
+            "kind": "toroidal", "periods": [1, 9_007_199_254_740_993_u64], "mode": "explicit"
+        });
+        let error = serde_json::from_value::<LegacyGlobalTopologyWire<2>>(topology.clone())
+            .expect_err("a rounded period changes the restored torus");
+        assert!(error.to_string().contains("9007199254740993"), "{error}");
+        assert!(error.to_string().contains("index 1"), "{error}");
+
+        topology["periods"][1] = 9_007_199_254_740_994_u64.into();
+        let decoded = serde_json::from_value::<LegacyGlobalTopologyWire<2>>(topology)
+            .unwrap()
+            .try_into_global_topology()
+            .unwrap();
+        assert_eq!(
+            decoded,
+            GlobalTopology::try_toroidal(
+                [1.0, 9_007_199_254_740_994.0],
+                ToroidalConstructionMode::Explicit
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
     fn schema_v1_loader_bounds_legacy_toroidal_periods_before_restoration() {
         let vertices = [
             vertex!([0.0, 0.0]).unwrap(),
@@ -4917,7 +4983,7 @@ mod tests {
 
     #[test]
     fn robust_deserialize_rejects_non_delaunay_connectivity() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let tds = non_delaunay_quad_tds();
         let topology_guarantee = TopologyGuaranteeWire::PlManifold;
         let global_topology = GlobalTopologyWire::Euclidean {};
@@ -5061,7 +5127,7 @@ mod tests {
 
     #[test]
     fn serde_roundtrip_uses_custom_deserialize_impl() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let vertices = [
             vertex!([0.0, 0.0, 0.0]).unwrap(),
             vertex!([1.0, 0.0, 0.0]).unwrap(),
@@ -5076,7 +5142,7 @@ mod tests {
             .unwrap();
 
         let json = serde_json::to_string(&dt).unwrap();
-        let checkpoint: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let checkpoint: JsonValue = serde_json::from_str(&json).unwrap();
         assert_eq!(checkpoint["schema_version"], 2);
         assert_eq!(checkpoint["manifest"]["manifest_version"], 1);
         assert_eq!(checkpoint["manifest"]["dimension"], 3);
@@ -5214,6 +5280,43 @@ mod tests {
                 source: DelaunayCheckpointError::TrailingTdsBytes { count: 1 },
             }
         ));
+    }
+
+    #[test]
+    fn embedded_tds_encoder_preserves_value_and_writer_categories() {
+        let rejected = "payload sentinel";
+        for source in [
+            DelaunayCheckpointCodecError::from(CiboriumEncodeError::<Infallible>::Value(
+                rejected.into(),
+            )),
+            DelaunayCheckpointCodecError::from(CiboriumEncodeError::<io::Error>::Value(
+                rejected.into(),
+            )),
+        ] {
+            assert_eq!(
+                source,
+                DelaunayCheckpointCodecError::ValueEncoding {
+                    detail: rejected.into()
+                }
+            );
+            let error = DelaunayCheckpointError::TdsSerialization {
+                source: source.clone(),
+            };
+            assert_eq!(
+                error
+                    .source()
+                    .and_then(|cause| cause.downcast_ref::<DelaunayCheckpointCodecError>()),
+                Some(&source)
+            );
+            assert!(error.to_string().contains(rejected));
+        }
+        let denied = CiboriumEncodeError::Io(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert_eq!(
+            DelaunayCheckpointCodecError::from(denied),
+            DelaunayCheckpointCodecError::Write {
+                kind: io::ErrorKind::PermissionDenied
+            }
+        );
     }
 
     #[test]
@@ -5594,7 +5697,7 @@ mod tests {
                 value = index + 1
             ))
             .unwrap();
-            let vertex = Vertex::from_validated_point_with_uuid(point, uuid, None);
+            let vertex = Vertex::try_new_with_uuid(point, uuid, None).unwrap();
             vertex_keys.push(tds.insert_vertex_with_mapping(vertex).unwrap());
         }
         let simplex_uuid = Uuid::parse_str("00000000-0000-4000-8000-000000000010").unwrap();

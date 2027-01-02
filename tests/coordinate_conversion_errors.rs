@@ -3,6 +3,8 @@
 //! This module tests that functions properly handle coordinate conversion errors
 //! when dealing with extreme values, NaN, infinity, etc.
 
+#![forbid(unsafe_code)]
+
 use delaunay::prelude::geometry::*;
 use delaunay::{
     DelaunayTriangulationConstructionError,

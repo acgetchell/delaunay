@@ -52,6 +52,18 @@ use crate::triangulation::validation::{
 ///
 /// Unpublished Levels 3–4 state remains inside the crate-private construction
 /// draft, so the public owner has no caller-selectable publication state.
+///
+/// # Examples
+///
+/// ```rust
+/// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+///
+/// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+/// let tri = DelaunayTriangulationBuilder::new(&vertices).build_triangulation()?;
+/// assert!(tri.validate_realization().is_ok());
+/// assert_eq!(tri.number_of_simplices(), 1);
+/// # Ok::<(), DelaunayError>(())
+/// ```
 #[derive(Clone, Debug)]
 pub struct Triangulation<K, U, V, const D: usize> {
     /// The geometric kernel for predicates.
@@ -108,13 +120,13 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let triangulation = DelaunayTriangulationBuilder::new(&vertices)
     ///     .build_triangulation()?;
@@ -148,7 +160,7 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     ///
     /// ```
     /// use delaunay::prelude::construction::{
-    ///     DelaunayTriangulationBuilder, DelaunayTriangulationConstructionError, Vertex,
+    ///     DelaunayTriangulationBuilder, DelaunayTriangulationConstructionError, Vertex, vertex,
     /// };
     ///
     /// # #[derive(Debug, thiserror::Error)]
@@ -162,9 +174,9 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices: [Vertex<i32, 2>; 3] = [
-    ///     delaunay::vertex![0.0, 0.0; data = 10i32]?,
-    ///     delaunay::vertex![1.0, 0.0; data = 20]?,
-    ///     delaunay::vertex![0.0, 1.0; data = 30]?,
+    ///     vertex![0.0, 0.0; data = 10i32]?,
+    ///     vertex![1.0, 0.0; data = 20]?,
+    ///     vertex![0.0, 1.0; data = 30]?,
     /// ];
     /// let mut dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let keys: Vec<_> = dt.vertices().map(|(key, _)| key).collect();
@@ -208,7 +220,7 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     ///
     /// ```
     /// use delaunay::prelude::construction::{
-    ///     DelaunayTriangulationBuilder, DelaunayTriangulationConstructionError,
+    ///     DelaunayTriangulationBuilder, DelaunayTriangulationConstructionError, vertex,
     /// };
     ///
     /// # #[derive(Debug, thiserror::Error)]
@@ -222,9 +234,9 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let mut dt = DelaunayTriangulationBuilder::new(&vertices).simplex_data_type::<i32>().build()?;
     /// let keys: Vec<_> = dt.simplices().map(|(key, _)| key).collect();
@@ -306,7 +318,7 @@ impl<K, U, V, const D: usize> DerefMut for UnverifiedTriangulation<K, U, V, D> {
 
 /// Test-only constructors for deliberately unpublished owner fixtures.
 #[cfg(test)]
-pub mod test_support {
+pub(crate) mod test_support {
     use super::*;
     use crate::geometry::kernel::Kernel;
 
@@ -418,14 +430,16 @@ mod tests {
         assert_eq!(tri.tds().number_of_vertices(), 0);
         let stale_vertex = VertexKey::from(KeyData::from_ffi(0xDEAD_BEEF));
         let stale_simplex = SimplexKey::from(KeyData::from_ffi(0xFEED_FACE));
-        assert!(
-            tri.set_vertex_data(stale_vertex, Some("vertex".to_owned()))
-                .is_err()
-        );
-        assert!(
-            tri.set_simplex_data(stale_simplex, Some("simplex".to_owned()))
-                .is_err()
-        );
+        let generation = tri.tds().generation();
+        let error = tri
+            .set_vertex_data(stale_vertex, Some("vertex".to_owned()))
+            .unwrap_err();
+        assert_matches!(error.as_tds_error(), TdsError::VertexNotFound { vertex_key, .. } if *vertex_key == stale_vertex);
+        let error = tri
+            .set_simplex_data(stale_simplex, Some("simplex".to_owned()))
+            .unwrap_err();
+        assert_matches!(error.as_tds_error(), TdsError::SimplexNotFound { simplex_key, .. } if *simplex_key == stale_simplex);
+        assert_eq!(tri.tds().generation(), generation);
 
         let tds = tri.into_tds();
         assert_eq!(tds.number_of_simplices(), 0);

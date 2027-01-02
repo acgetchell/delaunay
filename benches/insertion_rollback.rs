@@ -4,13 +4,14 @@
 
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use delaunay::prelude::algorithms::ConflictError;
-use delaunay::prelude::construction::{DelaunayTriangulation, Vertex};
+use delaunay::prelude::construction::{
+    DelaunayTriangulation, Vertex, vertex, vertices_from_points,
+};
 use delaunay::prelude::generators::generate_random_points_in_range_seeded;
 use delaunay::prelude::geometry::{
     AdaptiveKernel, CoordinateConversionError, CoordinateRange, ExactPredicates, Kernel, Point,
 };
 use delaunay::prelude::insertion::InsertionError;
-use delaunay::{vertex, vertices_from_points};
 
 #[path = "common/bench_utils.rs"]
 pub mod bench_utils;

@@ -5,16 +5,17 @@
 #![forbid(unsafe_code)]
 
 use criterion::{Criterion, criterion_group, criterion_main};
+use delaunay::prelude::construction::{dedup_vertices_exact, try_dedup_vertices_epsilon};
+use delaunay::prelude::generators::{
+    CoordinateRange, generate_poisson_points_in_range, generate_random_points_in_range_seeded,
+};
 use delaunay::prelude::geometry::{
     Coordinate, CoordinateValidationError, FiniteCheck, OrderedCmp, OrderedEq, Point,
 };
 use delaunay::prelude::ordering::{HilbertBitDepth, try_hilbert_quantize};
 use delaunay::prelude::tds::Vertex;
 use delaunay::prelude::topology::spaces::ToroidalSpace;
-use delaunay::prelude::{
-    dedup_vertices_exact, fast_hash_map_with_capacity, fast_hash_set_with_capacity,
-    try_dedup_vertices_epsilon,
-};
+use delaunay::prelude::{fast_hash_map_with_capacity, fast_hash_set_with_capacity};
 use std::cmp::Ordering;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::hint::black_box;
@@ -152,6 +153,25 @@ fn bench_coordinates<const D: usize>(c: &mut Criterion) {
     group.finish();
 }
 
+/// Compare all-accepted, budget-limited and overflowing-square workloads.
+/// Each fixture has a known output prefix of the unfiltered random stream.
+fn poisson<const D: usize>(c: &mut Criterion) {
+    let mut group = c.benchmark_group(format!("poisson/{D}d"));
+    for (name, count, bound, spacing, accepted) in [
+        ("sparse", 128, 1.0, 0.0001, 128),
+        ("shortfall", 8, 1.0, 6.0, 1),
+        ("large", 4, 1.0e180, 1.0e170, 4),
+    ] {
+        let bounds = CoordinateRange::try_new(-bound, bound).or_abort();
+        let sample =
+            |seed| generate_poisson_points_in_range::<D>(count, bounds, spacing, seed).or_abort();
+        let expected = generate_random_points_in_range_seeded::<D>(accepted, bounds, 42).or_abort();
+        assert_eq!(sample(42), expected);
+        group.bench_function(name, |b| b.iter(|| sample(black_box(42))));
+    }
+    group.finish();
+}
+
 /// Exercise the coordinate ordering contract that treats both signed zeros as equal.
 fn scalar_order(c: &mut Criterion) {
     let order = |a: f64, b: f64| {
@@ -173,6 +193,10 @@ criterion_group!(
     bench_coordinates::<2>,
     bench_coordinates::<3>,
     bench_coordinates::<4>,
-    bench_coordinates::<5>
+    bench_coordinates::<5>,
+    poisson::<2>,
+    poisson::<3>,
+    poisson::<4>,
+    poisson::<5>
 );
 criterion_main!(benches);

@@ -31,9 +31,8 @@ fn main() -> DelaunayResult<()> {
 
     let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 
-    // Optional verification (see docs/construction_and_validation.md for when to use each):
-    assert!(dt.as_triangulation().validate_realization().is_ok()); // Levels 1-4 (Valid Realization)
-    assert!(dt.is_valid_delaunay().is_ok()); // Level 5 only (Geometric Predicates: Delaunay)
+    // Verify all five levels.
+    dt.validate()?;
     Ok(())
 }
 ```
@@ -53,9 +52,10 @@ See [`construction_and_validation.md`](construction_and_validation.md) for detai
 
 ```rust
 use delaunay::prelude::construction::{
-    DelaunayIncrementalBuilder, DelaunayResult, TopologyGuarantee,
+    DelaunayIncrementalBuilder, DelaunayResult, TopologyGuarantee, vertex,
 };
 use delaunay::prelude::validation::ValidationPolicy;
+use delaunay::RefinementError;
 
 fn main() -> DelaunayResult<()> {
     let mut builder: DelaunayIncrementalBuilder<_, (), (), 3> =
@@ -63,6 +63,11 @@ fn main() -> DelaunayResult<()> {
 
     // In tests/debugging, validate global Levels 1–4 after every insertion.
     builder.try_set_validation_policy(ValidationPolicy::Always)?;
+    for point in [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]] {
+        builder.insert_vertex(vertex!(point)?)?;
+    }
+    let dt = builder.finish().map_err(RefinementError::into_reason)?;
+    assert_eq!(dt.validation_policy(), ValidationPolicy::Always);
     Ok(())
 }
 ```
@@ -116,19 +121,29 @@ The consuming `DelaunayRefinementBuilder` flip-repair workflow requires
 
 ```rust
 use delaunay::prelude::construction::{
-    ConstructionOptions, DelaunayRepairPolicy, DelaunayTriangulationBuilder,
+    ConstructionOptions, DelaunayRepairPolicy, DelaunayResult, DelaunayTriangulationBuilder, vertex,
 };
 use std::num::NonZeroUsize;
 
-fn main() {
+fn main() -> DelaunayResult<()> {
     let Some(every_four) = NonZeroUsize::new(4) else {
-        return;
+        return Ok(());
     };
     let options = ConstructionOptions::default()
         .with_batch_repair_policy(DelaunayRepairPolicy::EveryN(every_four));
 
-    let _builder = DelaunayTriangulationBuilder::<(), 3>::new(&[])
-        .construction_options(options);
+    let vertices = [
+        vertex![0.0, 0.0, 0.0]?,
+        vertex![1.0, 0.0, 0.0]?,
+        vertex![0.0, 1.0, 0.0]?,
+        vertex![0.0, 0.0, 1.0]?,
+        vertex![0.2, 0.2, 0.2]?,
+    ];
+    let dt = DelaunayTriangulationBuilder::new(&vertices)
+        .construction_options(options)
+        .build()?;
+    dt.validate()?;
+    Ok(())
 }
 ```
 
@@ -145,6 +160,8 @@ use delaunay::RefinementError;
 
 #[derive(Debug, thiserror::Error)]
 enum ConversionExampleError {
+    #[error(transparent)]
+    Validation(#[from] delaunay::DelaunayTriangulationValidationError),
     #[error(transparent)]
     Construction(#[from] DelaunayTriangulationConstructionError),
     #[error(transparent)]
@@ -166,7 +183,7 @@ fn main() -> Result<(), ConversionExampleError> {
         .repair_by_flips()
         .build()
         .map_err(RefinementError::into_reason)?;
-    assert!(converted.triangulation.validate().is_ok());
+    converted.triangulation.validate()?;
     Ok(())
 }
 ```
@@ -223,6 +240,12 @@ use delaunay::prelude::repair::DelaunayRepairError;
 #[derive(Debug, thiserror::Error)]
 enum DiagnosticExampleError {
     #[error(transparent)]
+    Repair(#[from] DelaunayizeError),
+    #[error(transparent)]
+    Validation(#[from] delaunay::DelaunayTriangulationValidationError),
+    #[error(transparent)]
+    Realization(#[from] delaunay::TriangulationRealizationValidationError),
+    #[error(transparent)]
     Construction(#[from] DelaunayTriangulationConstructionError),
     #[error(transparent)]
     Coordinate(#[from] CoordinateConversionError),
@@ -242,18 +265,16 @@ fn main() -> Result<(), DiagnosticExampleError> {
         .repair_by_flips()
         .build()
     {
-        Ok(_converted) => {}
+        Ok(converted) => converted.triangulation.validate()?,
         Err(failure) => {
             let (tri, reason) = failure.into_parts();
-            match reason {
-                DelaunayizeError::DelaunayRepairFailed {
-                    source: DelaunayRepairError::NonConvergent { diagnostics, .. },
-                } => {
-                    eprintln!("repair non-convergent: {diagnostics}");
-                    assert!(tri.validate_realization().is_ok());
-                }
-                reason => eprintln!("repair failed: {reason}"),
+            if let DelaunayizeError::DelaunayRepairFailed {
+                source: DelaunayRepairError::NonConvergent { diagnostics, .. },
+            } = &reason {
+                eprintln!("repair non-convergent: {diagnostics}");
+                tri.validate_realization()?;
             }
+            return Err(reason.into());
         }
     }
     Ok(())
@@ -284,19 +305,18 @@ fn main() -> DelaunayResult<()> {
         vertex![0.0, 1.0, 0.0]?,
         vertex![0.0, 0.0, 1.0]?,
     ];
-    let mut dt = DelaunayTriangulationBuilder::new(&vertices)
-        .build()?
-        .into_triangulation();
+    let mut dt = DelaunayTriangulationBuilder::new(&vertices).build_triangulation()?;
     let Some((simplex_key, _)) = dt.simplices().next() else {
         return Ok(());
     };
 
     let barycenter = dt.simplex_barycenter(simplex_key)?;
-    dt.propose_pachner(PachnerMove::K1Insert {
+    let split = dt.propose_pachner(PachnerMove::K1Insert {
         simplex_key,
         vertex: vertex!(*barycenter.coords())?,
     })?
     .attempt_on(&mut dt)?;
+    assert_eq!(split.new_simplices.len(), 4);
     Ok(())
 }
 ```
@@ -448,15 +468,23 @@ caller-owned secondary-map aliases instead of mutating stored user data:
 
 ```rust
 use delaunay::prelude::collections::{SimplexSecondaryMap, VertexSecondaryMap};
+use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
 
-let mut visited_simplices: SimplexSecondaryMap<bool> = SimplexSecondaryMap::new();
-let mut vertex_order: VertexSecondaryMap<usize> = VertexSecondaryMap::new();
+fn main() -> DelaunayResult<()> {
+    let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    let tri = DelaunayTriangulationBuilder::new(&vertices).build_triangulation()?;
+    let mut visited_simplices: SimplexSecondaryMap<bool> = SimplexSecondaryMap::new();
+    let mut vertex_order: VertexSecondaryMap<usize> = VertexSecondaryMap::new();
 
-for (simplex_key, _) in dt.simplices() {
-    visited_simplices.insert(simplex_key, false);
-}
-for (order, (vertex_key, _)) in dt.vertices().enumerate() {
-    vertex_order.insert(vertex_key, order);
+    for (simplex_key, _) in tri.simplices() {
+        visited_simplices.insert(simplex_key, false);
+    }
+    for (order, (vertex_key, _)) in tri.vertices().enumerate() {
+        vertex_order.insert(vertex_key, order);
+    }
+    assert_eq!(visited_simplices.len(), tri.number_of_simplices());
+    assert_eq!(vertex_order.len(), tri.number_of_vertices());
+    Ok(())
 }
 ```
 
@@ -487,6 +515,7 @@ fn main() -> DelaunayResult<()> {
         }
         InsertionOutcome::Skipped { error } => {
             println!("skipped: {error}");
+            println!("retryable? {}", error.is_retryable());
         }
     }
     Ok(())
@@ -525,13 +554,9 @@ fn main() -> DelaunayResult<()> {
         return Ok(());
     };
 
-    let _simplices_removed = dt.delete_vertex(vertex_key)?;
-
-    // Topology should still be valid:
-    assert!(dt.as_triangulation().validate().is_ok());
-
-    // Successful deletion has already certified the Delaunay property.
-    assert!(dt.is_valid_delaunay().is_ok());
+    let removed = dt.delete_vertex(vertex_key)?;
+    assert!(removed > 0);
+    dt.validate()?;
     Ok(())
 }
 ```
@@ -580,9 +605,7 @@ fn main() -> DelaunayResult<()> {
         vertex![0.0, 1.0, 0.0]?,
         vertex![0.0, 0.0, 1.0]?,
     ];
-    let mut dt = DelaunayTriangulationBuilder::new(&vertices)
-        .build()?
-        .into_triangulation();
+    let mut dt = DelaunayTriangulationBuilder::new(&vertices).build_triangulation()?;
 
     // k=1: split a simplex by inserting a vertex.
     let Some((simplex_key, _)) = dt.simplices().next() else {
@@ -605,7 +628,7 @@ fn main() -> DelaunayResult<()> {
     assert!(!removed.removed_simplices.is_empty());
 
     // Validate the stack (Levels 1–3) after topological edits.
-    assert!(dt.validate().is_ok());
+    dt.validate()?;
 
     // If you need Delaunay after edits (requires K: ExactPredicates), consume
     // `dt` with `DelaunayRefinementBuilder::new(dt).repair_by_flips().build()`;

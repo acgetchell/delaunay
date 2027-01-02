@@ -13,11 +13,16 @@
 //! cargo test --test circumsphere_debug_tools -- --nocapture
 //! ```
 
+#![forbid(unsafe_code)]
+
 use delaunay::prelude::construction::Vertex;
 use delaunay::prelude::geometry::*;
 use delaunay::vertex;
+
 use la_stack::{BigRational, Vector};
 use num_traits::{One, Zero};
+
+use std::f64::consts::FRAC_1_SQRT_2;
 use std::{assert_matches, cmp::Ordering};
 
 /// The sphere through `0,e_1,...,e_D` has center `(1/2,...,1/2)`,
@@ -210,7 +215,7 @@ fn test_2d_circumsphere() {
         [0.0, 0.0] => "vertex_origin",
         [0.5, 0.0] => "edge_midpoint",
         [0.25, 0.25] => "inside_triangle",
-        [std::f64::consts::FRAC_1_SQRT_2, 0.0] => "inside_on_axis", // x(x-1) < 0
+        [FRAC_1_SQRT_2, 0.0] => "inside_on_axis", // x(x-1) < 0
         [1e-15, 1e-15] => "numerical_precision", // test floating point precision issues
     );
 

@@ -39,8 +39,11 @@ use crate::geometry::predicates::{
 use crate::geometry::traits::coordinate::{
     CoordinateConversionError, DegenerateSimplexReason, InvalidCoordinateValue,
 };
+
 use la_stack::{PolynomialDeterminantBudget, SparsePolynomial, polynomial_determinant};
 use num_traits::Zero;
+
+use core::iter::once;
 
 // =============================================================================
 // PUBLIC API
@@ -315,11 +318,7 @@ pub fn sos_insphere_sign<const D: usize>(
         return Ok(i32::from(ordinary_sign.as_i8()));
     }
 
-    let points: Vec<_> = simplex
-        .iter()
-        .chain(core::iter::once(test))
-        .map(exact_point)
-        .collect();
+    let points: Vec<_> = simplex.iter().chain(once(test)).map(exact_point).collect();
     exact_sos_insphere(&points)
 }
 
@@ -504,6 +503,7 @@ fn polynomial_sign<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geometry::point::test_support::degenerate_simplex;
     use la_stack::{LaError, PolynomialWork};
     use std::{assert_matches, collections::BTreeMap};
 
@@ -535,26 +535,6 @@ mod tests {
             .values()
             .find(|coefficient| !coefficient.is_zero())
             .map(|coefficient| if coefficient.is_positive() { 1 } else { -1 })
-    }
-
-    /// Build D+1 co-hyperplanar points (all with last coordinate = 0).
-    ///
-    /// Construction: origin + (D−1) axis-aligned unit vectors (last coord = 0)
-    /// + a barycentric combination with weight 0.5 in each active axis.
-    fn degenerate_orient_points<const D: usize>() -> Vec<Point<D>> {
-        let mut points = Vec::with_capacity(D + 1);
-        points.push(Point::try_new([0.0; D]).expect("finite point coordinates"));
-        for i in 0..D.saturating_sub(1) {
-            let mut coords = [0.0; D];
-            coords[i] = 1.0;
-            points.push(Point::try_new(coords).expect("finite point coordinates"));
-        }
-        let mut bary = [0.0; D];
-        for c in bary.iter_mut().take(D.saturating_sub(1)) {
-            *c = 0.5;
-        }
-        points.push(Point::try_new(bary).expect("finite point coordinates"));
-        points
     }
 
     /// Build D+1 simplex points and a co-spherical test point.
@@ -601,14 +581,14 @@ mod tests {
             pastey::paste! {
                 #[test]
                 fn [<test_sos_orientation_ $dim d_degenerate_nonzero>]() {
-                    let points = degenerate_orient_points::<$dim>();
+                    let points = degenerate_simplex::<$dim>();
                     let sign = sos_orientation_sign(&points).unwrap();
                     assert!(sign == 1 || sign == -1, "SoS must return ±1, got {sign}");
                 }
 
                 #[test]
                 fn [<test_sos_orientation_ $dim d_degenerate_deterministic>]() {
-                    let points = degenerate_orient_points::<$dim>();
+                    let points = degenerate_simplex::<$dim>();
                     let s1 = sos_orientation_sign(&points).unwrap();
                     let s2 = sos_orientation_sign(&points).unwrap();
                     assert_eq!(s1, s2, "SoS must be deterministic");
@@ -616,7 +596,7 @@ mod tests {
 
                 #[test]
                 fn [<test_sos_orientation_ $dim d_translation_invariant>]() {
-                    let points = degenerate_orient_points::<$dim>();
+                    let points = degenerate_simplex::<$dim>();
                     let s1 = sos_orientation_sign(&points).unwrap();
                     let translated: Vec<_> = points.iter().map(translate_point).collect();
                     let s2 = sos_orientation_sign(&translated).unwrap();
@@ -683,7 +663,7 @@ mod tests {
 
     #[test]
     fn complete_orientation_expansion_supports_6d() {
-        let points = degenerate_orient_points::<6>();
+        let points = degenerate_simplex::<6>();
         let sign = sos_orientation_sign(&points).unwrap();
         assert!(matches!(sign, -1 | 1));
         let identical = vec![Point::try_new([0.0; 6]).unwrap(); 7];

@@ -8,7 +8,6 @@
 
 use crate::core::algorithms::insertion::InsertionError;
 use crate::core::tds::VertexKey;
-use crate::core::traits::data_type::DataType;
 use crate::core::vertex::Vertex;
 use crate::geometry::kernel::Kernel;
 use crate::topology::traits::topological_space::TopologyKind;
@@ -48,8 +47,6 @@ pub enum TriangulationEditError {
 impl<K, U, V, const D: usize> Triangulation<K, U, V, D>
 where
     K: Kernel<D, Scalar = f64>,
-    U: DataType,
-    V: DataType,
 {
     /// Inserts an exact-coordinate vertex while preserving Levels 1–4.
     ///
@@ -99,12 +96,7 @@ where
                 source: Box::new(source),
             })
     }
-}
 
-impl<K, U: Copy, V: Copy, const D: usize> Triangulation<K, U, V, D>
-where
-    K: Kernel<D, Scalar = f64>,
-{
     /// Deletes a vertex by hull clipping or cavity retriangulation, preserving Levels 1–4.
     ///
     /// Use a key from this owner. Diverged clones can assign the same slot
@@ -168,14 +160,20 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::DelaunayRefinementBuilder;
+
     use crate::core::tds::{EntityKind, Tds, TdsBuilder, TopologyOwner};
     use crate::geometry::kernel::RobustKernel;
+    use crate::refinement::RefinementError;
     use crate::triangulation::builder::TriangulationBuilder;
     use crate::triangulation::validation::ValidationPolicy;
-    use crate::{DelaunayTriangulationBuilder, vertex};
+    use crate::{
+        DelaunayRefinementBuilder, DelaunayTriangulationBuilder,
+        DelaunayTriangulationValidationError, vertex,
+    };
 
-    #[derive(Clone, Copy)]
+    use std::assert_matches;
+
+    #[derive(Clone)]
     struct Label(u8);
 
     /// Supplies a convex quadrilateral with the strictly non-Delaunay diagonal.
@@ -253,7 +251,13 @@ mod tests {
     #[test]
     fn non_delaunay_input_supports_interior_and_exterior_insertion() {
         let mut tri = non_delaunay_quad();
-        assert!(DelaunayRefinementBuilder::new(tri.clone()).build().is_err());
+        let failure = DelaunayRefinementBuilder::new(tri.clone())
+            .build()
+            .unwrap_err();
+        assert_matches!(
+            failure.into_reason(),
+            DelaunayTriangulationValidationError::VerificationFailed { .. }
+        );
         let key = tri
             .insert_vertex(vertex!([0.2, 0.3]; data = 50).unwrap())
             .unwrap();
@@ -300,7 +304,7 @@ mod tests {
     }
 
     #[test]
-    fn deletion_only_requires_copyable_labels() {
+    fn deletion_preserves_non_copy_labels_on_success_and_failure() {
         let vertices = [[0., 0.], [1., 0.], [0., 1.], [0.2, 0.2]]
             .map(|p| vertex!(p; data = Label(9)).unwrap());
         let tds = TdsBuilder::new(&vertices, &[vec![0, 1, 3], vec![1, 2, 3], vec![2, 0, 3]])
@@ -309,7 +313,7 @@ mod tests {
             .unwrap();
         let mut tri = TriangulationBuilder::new(tds, RobustKernel::new())
             .build()
-            .map_err(crate::refinement::RefinementError::into_reason)
+            .map_err(RefinementError::into_reason)
             .unwrap();
         let center = tri
             .vertices()

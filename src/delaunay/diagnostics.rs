@@ -13,9 +13,28 @@
 
 use crate::core::algorithms::flips::LocalRepairPhaseTiming;
 use crate::core::operations::InsertionTelemetry;
+use core::cmp::Reverse;
+use core::mem::DropGuard;
 
-pub use crate::triangulation::insertion::DuplicateDetectionCollector;
-use std::cell::Cell;
+#[cfg(feature = "count-allocations")]
+#[cfg_attr(docsrs, doc(cfg(feature = "count-allocations")))]
+pub use crate::core::util::measure_with_result;
+pub use crate::triangulation::insertion::{DuplicateDetectionCollector, DuplicateDetectionMetrics};
+use std::cell::{Cell, LazyCell};
+use std::fmt::{self, Debug};
+
+/// A cached callsite may evaluate fields on an unobserved thread. Only a
+/// formatter needs the value, and several layers can format the same event.
+pub(crate) fn deferred_debug<T: Debug>(collect: impl FnOnce() -> T) -> impl Debug {
+    let value = LazyCell::new(collect);
+    fmt::from_fn(move |formatter| Debug::fmt(&*value, formatter))
+}
+
+/// Memoize formatted text only if a subscriber requests the field.
+pub(crate) fn deferred_display<T: fmt::Display>(collect: impl FnOnce() -> T) -> impl fmt::Display {
+    let value = LazyCell::new(collect);
+    fmt::from_fn(move |formatter| fmt::Display::fmt(&*value, formatter))
+}
 
 /// Sampling and snapshot limits for the current thread's tracing subscriber.
 ///
@@ -85,20 +104,17 @@ impl TraceOptions {
     ///
     /// ```rust
     /// use delaunay::prelude::diagnostics::TraceOptions;
+    /// use delaunay::prelude::construction::vertex;
     ///
     /// let mut options = TraceOptions::default();
     /// options.bulk_progress_every = 50;
-    /// let result = options.scope(|| delaunay::vertex![0.1, 0.2]);
+    /// let result = options.scope(|| vertex![0.1, 0.2]);
     /// assert!(result.is_ok());
     /// ```
     pub fn scope<R>(&self, operation: impl FnOnce() -> R) -> R {
-        struct Restore(Option<TraceOptions>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                TRACE_OPTIONS.set(self.0);
-            }
-        }
-        let _restore = Restore(TRACE_OPTIONS.replace(Some(*self)));
+        let _restore = DropGuard::new(TRACE_OPTIONS.replace(Some(*self)), |previous| {
+            TRACE_OPTIONS.set(previous);
+        });
         operation()
     }
 
@@ -176,7 +192,7 @@ pub struct LocalRepairSample {
 #[derive(Debug, Default, Clone)]
 #[non_exhaustive]
 pub struct ConstructionTelemetry {
-    /// Number of transactional insertion calls with wall-clock timing.
+    /// Number of timed transactional insertion calls, including failed calls.
     pub insertion_wall_time_calls: usize,
     /// Wall-clock nanoseconds spent in transactional insertion calls.
     pub insertion_wall_time_nanos: u64,
@@ -351,8 +367,10 @@ impl ConstructionTelemetry {
     /// ```
     #[must_use]
     pub const fn has_data(&self) -> bool {
+        // Public snapshots may carry a single measurement without its call count.
         self.insertion_wall_time_calls > 0
             || self.insertion_wall_time_nanos > 0
+            || self.insertion_wall_time_nanos_max > 0
             || self.construction_total_nanos > 0
             || self.construction_preprocessing_nanos > 0
             || self.construction_insert_loop_nanos > 0
@@ -362,27 +380,68 @@ impl ConstructionTelemetry {
             || self.construction_topology_validation_nanos > 0
             || self.construction_final_delaunay_validation_nanos > 0
             || self.locate_calls > 0
+            || self.locate_walk_steps_total > 0
+            || self.locate_walk_steps_max > 0
+            || self.locate_hint_uses > 0
+            || self.locate_scan_fallbacks > 0
+            || self.located_inside > 0
+            || self.located_outside > 0
+            || self.located_on_boundary > 0
             || self.conflict_region_calls > 0
+            || self.conflict_region_simplices_total > 0
+            || self.conflict_region_simplices_max > 0
+            || self.conflict_region_nanos > 0
+            || self.conflict_region_nanos_max > 0
             || self.cavity_insertion_calls > 0
+            || self.cavity_insertion_nanos > 0
+            || self.cavity_insertion_nanos_max > 0
             || self.hull_extension_calls > 0
+            || self.hull_extension_nanos > 0
+            || self.hull_extension_nanos_max > 0
             || self.topology_validation_calls > 0
+            || self.topology_validation_nanos > 0
+            || self.topology_validation_nanos_max > 0
             || self.local_repair_calls > 0
+            || self.local_repair_nanos > 0
+            || self.local_repair_nanos_max > 0
             || self.local_repair_snapshot_nanos > 0
+            || self.local_repair_snapshot_nanos_max > 0
             || self.local_repair_attempt_nanos > 0
+            || self.local_repair_attempt_nanos_max > 0
             || self.local_repair_attempt_seed_nanos > 0
+            || self.local_repair_attempt_seed_nanos_max > 0
             || self.local_repair_attempt_facet_nanos > 0
+            || self.local_repair_attempt_facet_nanos_max > 0
             || self.local_repair_attempt_ridge_nanos > 0
+            || self.local_repair_attempt_ridge_nanos_max > 0
             || self.local_repair_attempt_edge_nanos > 0
+            || self.local_repair_attempt_edge_nanos_max > 0
             || self.local_repair_attempt_triangle_nanos > 0
+            || self.local_repair_attempt_triangle_nanos_max > 0
             || self.local_repair_postcondition_nanos > 0
+            || self.local_repair_postcondition_nanos_max > 0
             || self.local_repair_restore_nanos > 0
+            || self.local_repair_restore_nanos_max > 0
             || self.local_repair_seed_simplices_total > 0
+            || self.local_repair_seed_simplices_max > 0
+            || self.local_repair_cadence_triggers > 0
+            || self.local_repair_backlog_triggers > 0
             || self.local_repair_items_checked_total > 0
             || self.local_repair_flips_total > 0
+            || self.local_repair_flips_max > 0
+            || self.local_repair_queue_len_max > 0
             || self.local_repair_no_flip_calls > 0
             || !self.local_repair_slow_samples.is_empty()
             || self.repair_seed_accumulation_calls > 0
+            || self.repair_seed_accumulation_nanos > 0
+            || self.repair_seed_accumulation_nanos_max > 0
+            || self.repair_seed_simplices_added_total > 0
+            || self.repair_seed_simplices_added_max > 0
             || self.global_conflict_scans > 0
+            || self.global_conflict_simplices_scanned > 0
+            || self.global_conflict_simplices_found_total > 0
+            || self.global_conflict_simplices_found_max > 0
+            || self.global_conflict_scan_nanos > 0
     }
 
     /// Records the wall-clock duration of one transactional insertion call.
@@ -394,63 +453,54 @@ impl ConstructionTelemetry {
     }
 
     /// Records the wall-clock duration of the public construction entry point.
-    pub(crate) const fn record_construction_total_timing(&mut self, elapsed_nanos: u64) {
+    pub(crate) const fn record_total_timing(&mut self, elapsed_nanos: u64) {
         self.construction_total_nanos = self.construction_total_nanos.saturating_add(elapsed_nanos);
     }
 
     /// Records the wall-clock duration of construction preprocessing.
-    pub(crate) const fn record_construction_preprocessing_timing(&mut self, elapsed_nanos: u64) {
+    pub(crate) const fn record_preprocessing_timing(&mut self, elapsed_nanos: u64) {
         self.construction_preprocessing_nanos = self
             .construction_preprocessing_nanos
             .saturating_add(elapsed_nanos);
     }
 
     /// Records the wall-clock duration of the bulk insertion loop.
-    pub(crate) const fn record_construction_insert_loop_timing(&mut self, elapsed_nanos: u64) {
+    pub(crate) const fn record_insert_loop_timing(&mut self, elapsed_nanos: u64) {
         self.construction_insert_loop_nanos = self
             .construction_insert_loop_nanos
             .saturating_add(elapsed_nanos);
     }
 
     /// Records the wall-clock duration of bulk-construction finalization.
-    pub(crate) const fn record_construction_finalize_timing(&mut self, elapsed_nanos: u64) {
+    pub(crate) const fn record_finalize_timing(&mut self, elapsed_nanos: u64) {
         self.construction_finalize_nanos = self
             .construction_finalize_nanos
             .saturating_add(elapsed_nanos);
     }
 
     /// Records the wall-clock duration of seeded completion repair.
-    pub(crate) const fn record_construction_completion_repair_timing(
-        &mut self,
-        elapsed_nanos: u64,
-    ) {
+    pub(crate) const fn record_completion_repair_timing(&mut self, elapsed_nanos: u64) {
         self.construction_completion_repair_nanos = self
             .construction_completion_repair_nanos
             .saturating_add(elapsed_nanos);
     }
 
     /// Records the wall-clock duration of orientation canonicalization.
-    pub(crate) const fn record_construction_orientation_timing(&mut self, elapsed_nanos: u64) {
+    pub(crate) const fn record_orientation_timing(&mut self, elapsed_nanos: u64) {
         self.construction_orientation_nanos = self
             .construction_orientation_nanos
             .saturating_add(elapsed_nanos);
     }
 
     /// Records the wall-clock duration of final topology validation.
-    pub(crate) const fn record_construction_topology_validation_timing(
-        &mut self,
-        elapsed_nanos: u64,
-    ) {
+    pub(crate) const fn record_topology_validation_timing(&mut self, elapsed_nanos: u64) {
         self.construction_topology_validation_nanos = self
             .construction_topology_validation_nanos
             .saturating_add(elapsed_nanos);
     }
 
     /// Records the wall-clock duration of final global Delaunay validation.
-    pub(crate) const fn record_construction_final_delaunay_validation_timing(
-        &mut self,
-        elapsed_nanos: u64,
-    ) {
+    pub(crate) const fn record_final_delaunay_validation_timing(&mut self, elapsed_nanos: u64) {
         self.construction_final_delaunay_validation_nanos = self
             .construction_final_delaunay_validation_nanos
             .saturating_add(elapsed_nanos);
@@ -578,7 +628,7 @@ impl ConstructionTelemetry {
             self.local_repair_slow_samples[slowest_kept_idx] = sample;
         }
         self.local_repair_slow_samples
-            .sort_unstable_by_key(|sample| core::cmp::Reverse(sample.elapsed_nanos));
+            .sort_unstable_by_key(|sample| Reverse(sample.elapsed_nanos));
     }
 
     /// Records one bulk local-repair seed accumulation step.
@@ -698,7 +748,7 @@ impl ConstructionTelemetry {
             .insertion_wall_time_nanos_max
             .max(other.insertion_wall_time_nanos_max);
 
-        self.merge_construction_phase_timings_from(other);
+        self.merge_phase_timings_from(other);
 
         self.locate_calls = self.locate_calls.saturating_add(other.locate_calls);
         self.locate_walk_steps_total = self
@@ -783,7 +833,7 @@ impl ConstructionTelemetry {
     }
 
     /// Keeps construction-phase merge accounting isolated so aggregate merges stay readable.
-    const fn merge_construction_phase_timings_from(&mut self, other: &Self) {
+    const fn merge_phase_timings_from(&mut self, other: &Self) {
         self.construction_total_nanos = self
             .construction_total_nanos
             .saturating_add(other.construction_total_nanos);
@@ -952,6 +1002,29 @@ mod tests {
     use std::{panic::catch_unwind, thread::spawn};
 
     #[test]
+    fn telemetry_detects_partial_snapshots() {
+        for telemetry in [
+            ConstructionTelemetry {
+                global_conflict_scan_nanos: 1,
+                ..Default::default()
+            },
+            ConstructionTelemetry {
+                locate_walk_steps_max: 2,
+                ..Default::default()
+            },
+            ConstructionTelemetry {
+                local_repair_backlog_triggers: 1,
+                ..Default::default()
+            },
+        ] {
+            assert!(telemetry.has_data(), "{telemetry:?}");
+            let mut merged = ConstructionTelemetry::default();
+            merged.merge_from(&telemetry);
+            assert!(merged.has_data());
+        }
+    }
+
+    #[test]
     fn trace_budgets_are_independent_and_restore_after_unwind() {
         let outer = TraceOptions {
             ridge_limit: 2,
@@ -1044,14 +1117,14 @@ mod tests {
             postcondition_nanos: 500_000,
         });
         summary.record_repair_seed_accumulation(500_000, 7);
-        summary.record_construction_total_timing(5_000);
-        summary.record_construction_preprocessing_timing(10_000);
-        summary.record_construction_insert_loop_timing(20_000);
-        summary.record_construction_finalize_timing(30_000);
-        summary.record_construction_completion_repair_timing(40_000);
-        summary.record_construction_orientation_timing(50_000);
-        summary.record_construction_topology_validation_timing(60_000);
-        summary.record_construction_final_delaunay_validation_timing(70_000);
+        summary.record_total_timing(5_000);
+        summary.record_preprocessing_timing(10_000);
+        summary.record_insert_loop_timing(20_000);
+        summary.record_finalize_timing(30_000);
+        summary.record_completion_repair_timing(40_000);
+        summary.record_orientation_timing(50_000);
+        summary.record_topology_validation_timing(60_000);
+        summary.record_final_delaunay_validation_timing(70_000);
 
         assert!(summary.has_data());
         assert_eq!(summary.insertion_wall_time_calls, 1);
@@ -1165,8 +1238,8 @@ mod tests {
             ridge_nanos: 5,
             postcondition_nanos: 3,
         });
-        left.record_construction_insert_loop_timing(100);
-        left.record_construction_final_delaunay_validation_timing(200);
+        left.record_insert_loop_timing(100);
+        left.record_final_delaunay_validation_timing(200);
 
         let mut right = ConstructionTelemetry::default();
         right.record_local_repair_timing(30);
@@ -1195,9 +1268,9 @@ mod tests {
             ridge_nanos: 50,
             postcondition_nanos: 30,
         });
-        right.record_construction_total_timing(200);
-        right.record_construction_insert_loop_timing(300);
-        right.record_construction_final_delaunay_validation_timing(400);
+        right.record_total_timing(200);
+        right.record_insert_loop_timing(300);
+        right.record_final_delaunay_validation_timing(400);
 
         left.merge_from(&right);
 

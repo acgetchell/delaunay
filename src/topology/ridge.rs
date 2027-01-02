@@ -40,11 +40,11 @@
 
 #![forbid(unsafe_code)]
 
-use super::manifold::ManifoldError;
+use super::manifold::{ManifoldError, RidgeStarError};
+
 use crate::core::{
     collections::{
-        Entry, FastHashMap, SmallBuffer, VertexKeyBuffer, collect_bounded,
-        fast_hash_map_with_capacity,
+        FastHashMap, SmallBuffer, VertexKeyBuffer, collect_bounded, fast_hash_map_with_capacity,
     },
     tds::{SimplexKey, Tds, TdsError, VertexKey},
     vertex::Vertex,
@@ -53,8 +53,10 @@ use crate::topology::spaces::toroidal::{
     LiftedLinkEdge, LiftedVertexBuffer, LiftedVertexId, lifted_vertex_id,
     normalize_lifted_vertices, periodic_simplex_key,
 };
-use std::{fmt, ptr};
+
 use thiserror::Error;
+
+use std::{fmt, ptr};
 
 type RidgeVertexRefBuffer<'tds, U, const D: usize> = SmallBuffer<&'tds Vertex<U, D>, 8>;
 
@@ -115,9 +117,6 @@ pub enum RidgeCandidateError {
 ///
 /// ```rust
 /// use delaunay::prelude::{construction::*, topology::validation::*};
-/// use delaunay::prelude::topology::validation::{
-///     ManifoldError, RidgeCandidate, RidgeCandidateError,
-/// };
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -132,9 +131,9 @@ pub enum RidgeCandidateError {
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = [
-///     delaunay::vertex![0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0]?,
+///     vertex![0.0, 0.0]?,
+///     vertex![1.0, 0.0]?,
+///     vertex![0.0, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 ///
@@ -170,9 +169,6 @@ impl<const D: usize> RidgeCandidate<D> {
     ///
     /// ```rust
     /// use delaunay::prelude::{construction::*, topology::validation::*};
-    /// use delaunay::prelude::topology::validation::{
-    ///     RidgeCandidate, RidgeCandidateError,
-    /// };
     ///
     /// # #[derive(Debug, thiserror::Error)]
     /// # enum ExampleError {
@@ -185,10 +181,10 @@ impl<const D: usize> RidgeCandidate<D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -215,11 +211,9 @@ impl<const D: usize> RidgeCandidate<D> {
         }
 
         vertices.sort_unstable();
-        for duplicate_pair in vertices.windows(2) {
-            if duplicate_pair[0] == duplicate_pair[1] {
-                return Err(RidgeCandidateError::DuplicateVertex {
-                    vertex_key: duplicate_pair[0],
-                });
+        for &[left, right] in vertices.array_windows() {
+            if left == right {
+                return Err(RidgeCandidateError::DuplicateVertex { vertex_key: left });
             }
         }
 
@@ -234,10 +228,10 @@ impl<const D: usize> RidgeCandidate<D> {
             return Self::try_from_vertices(images.iter().map(LiftedVertexId::vertex_key));
         }
         let normalized = normalize_lifted_vertices(images);
-        for pair in normalized.windows(2) {
-            if pair[0] == pair[1] {
+        for [left, right] in normalized.array_windows() {
+            if left == right {
                 return Err(RidgeCandidateError::DuplicateVertex {
-                    vertex_key: pair[0].vertex_key(),
+                    vertex_key: left.vertex_key(),
                 });
             }
         }
@@ -262,10 +256,10 @@ impl<const D: usize> RidgeCandidate<D> {
     /// # use std::num::NonZeroUsize;
     /// # fn main() -> DelaunayResult<()> {
     /// # let sites = [
-    /// #     delaunay::vertex![0.1, 0.2]?, delaunay::vertex![0.4, 0.7]?,
-    /// #     delaunay::vertex![0.7, 0.3]?, delaunay::vertex![0.2, 0.9]?,
-    /// #     delaunay::vertex![0.8, 0.6]?, delaunay::vertex![0.5, 0.1]?,
-    /// #     delaunay::vertex![0.3, 0.5]?,
+    /// #     vertex![0.1, 0.2]?, vertex![0.4, 0.7]?,
+    /// #     vertex![0.7, 0.3]?, vertex![0.2, 0.9]?,
+    /// #     vertex![0.8, 0.6]?, vertex![0.5, 0.1]?,
+    /// #     vertex![0.3, 0.5]?,
     /// # ];
     /// # let Some(attempts) = NonZeroUsize::new(24) else { unreachable!() };
     /// # let options = ConstructionOptions::default().with_retry_policy(RetryPolicy::Shuffled {
@@ -298,9 +292,6 @@ impl<const D: usize> RidgeCandidate<D> {
     ///
     /// ```rust
     /// use delaunay::prelude::{construction::*, topology::validation::*};
-    /// use delaunay::prelude::topology::validation::{
-    ///     RidgeCandidate, RidgeCandidateError,
-    /// };
     ///
     /// # #[derive(Debug, thiserror::Error)]
     /// # enum ExampleError {
@@ -313,10 +304,10 @@ impl<const D: usize> RidgeCandidate<D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -336,9 +327,6 @@ impl<const D: usize> RidgeCandidate<D> {
     ///
     /// ```rust
     /// use delaunay::prelude::{construction::*, topology::validation::*};
-    /// use delaunay::prelude::topology::validation::{
-    ///     RidgeCandidate, RidgeCandidateError,
-    /// };
     ///
     /// # #[derive(Debug, thiserror::Error)]
     /// # enum ExampleError {
@@ -351,10 +339,10 @@ impl<const D: usize> RidgeCandidate<D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -381,9 +369,6 @@ impl<const D: usize> RidgeCandidate<D> {
     ///
     /// ```rust
     /// use delaunay::prelude::{construction::*, topology::validation::*};
-    /// use delaunay::prelude::topology::validation::{
-    ///     ManifoldError, RidgeCandidate, RidgeCandidateError,
-    /// };
     ///
     /// # #[derive(Debug, thiserror::Error)]
     /// # enum ExampleError {
@@ -398,9 +383,9 @@ impl<const D: usize> RidgeCandidate<D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -432,9 +417,6 @@ impl<const D: usize> RidgeCandidate<D> {
     ///
     /// ```rust
     /// use delaunay::prelude::{construction::*, topology::validation::*};
-    /// use delaunay::prelude::topology::validation::{
-    ///     ManifoldError, RidgeCandidate, RidgeCandidateError,
-    /// };
     ///
     /// # #[derive(Debug, thiserror::Error)]
     /// # enum ExampleError {
@@ -449,9 +431,9 @@ impl<const D: usize> RidgeCandidate<D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -475,6 +457,22 @@ impl<const D: usize> RidgeCandidate<D> {
 /// candidate's vertices are live in one borrowed [`Tds`], but it deliberately
 /// permits empty incident D-simplex support. Use [`RidgeView`] when the API
 /// requires a ridge that is known to exist in the triangulation.
+///
+/// # Examples
+///
+/// ```rust
+/// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+///
+/// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+/// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+/// let tri = dt.as_triangulation();
+/// for ridge in tri.ridges() {
+///     let query = tri.ridge_query(&ridge?)?;
+///     assert_eq!(query.vertices().len(), 1);
+///     assert_eq!(query.incident_simplices().len(), 1);
+/// }
+/// # Ok::<(), DelaunayError>(())
+/// ```
 #[must_use]
 pub struct RidgeQuery<'tds, U, V, const D: usize> {
     tds: &'tds Tds<U, V, D>,
@@ -499,9 +497,6 @@ impl<'tds, U, V, const D: usize> RidgeQuery<'tds, U, V, D> {
     ///
     /// ```rust
     /// use delaunay::prelude::{construction::*, topology::validation::*};
-    /// use delaunay::prelude::topology::validation::{
-    ///     ManifoldError, RidgeCandidate, RidgeCandidateError, RidgeQuery,
-    /// };
     ///
     /// # #[derive(Debug, thiserror::Error)]
     /// # enum ExampleError {
@@ -516,9 +511,9 @@ impl<'tds, U, V, const D: usize> RidgeQuery<'tds, U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -555,6 +550,22 @@ impl<'tds, U, V, const D: usize> RidgeQuery<'tds, U, V, D> {
     }
 
     /// Returns the validated ridge candidate represented by this query.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// for ridge in tri.ridges() {
+    ///     let ridge = ridge?;
+    ///     let query = tri.ridge_query(&ridge)?;
+    ///     assert_eq!(query.ridge_candidate(), &ridge);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub const fn ridge_candidate(&self) -> &RidgeCandidate<D> {
@@ -562,6 +573,22 @@ impl<'tds, U, V, const D: usize> RidgeQuery<'tds, U, V, D> {
     }
 
     /// Returns the ridge vertex keys in canonical order.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// for ridge in tri.ridges() {
+    ///     let ridge = ridge?;
+    ///     let query = tri.ridge_query(&ridge)?;
+    ///     assert_eq!(query.vertex_keys(), ridge.as_slice());
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub fn vertex_keys(&self) -> &[VertexKey] {
@@ -569,6 +596,24 @@ impl<'tds, U, V, const D: usize> RidgeQuery<'tds, U, V, D> {
     }
 
     /// Returns borrowed ridge vertices in canonical key order.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// for ridge in tri.ridges() {
+    ///     let ridge = ridge?;
+    ///     let query = tri.ridge_query(&ridge)?;
+    ///     // A 2D ridge consists of one vertex.
+    ///     let vertex = query.vertices()[0];
+    ///     assert_eq!(tri.vertex_uuid_from_key(ridge.as_slice()[0]), Some(vertex.uuid()));
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub fn vertices(&self) -> &[&'tds Vertex<U, D>] {
@@ -581,6 +626,22 @@ impl<'tds, U, V, const D: usize> RidgeQuery<'tds, U, V, D> {
     /// star** by taking faces ([Lickorish, §2](https://arxiv.org/html/math/9911256v1)).
     /// Faces are implicit; this may be empty even for an isolated live vertex.
     /// See the [closed/open-star example](crate::topology::ridge#closed-stars-and-links).
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// for ridge in tri.ridges() {
+    ///     let ridge = ridge?;
+    ///     let query = tri.ridge_query(&ridge)?;
+    ///     assert_eq!(query.incident_simplices().len(), 1);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub fn incident_simplices(&self) -> &[SimplexKey] {
@@ -602,9 +663,6 @@ impl<'tds, U, V, const D: usize> RidgeQuery<'tds, U, V, D> {
     ///
     /// ```rust
     /// use delaunay::prelude::{construction::*, topology::validation::*};
-    /// use delaunay::prelude::topology::validation::{
-    ///     ManifoldError, RidgeCandidate, RidgeCandidateError,
-    /// };
     ///
     /// # #[derive(Debug, thiserror::Error)]
     /// # enum ExampleError {
@@ -619,9 +677,9 @@ impl<'tds, U, V, const D: usize> RidgeQuery<'tds, U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -633,7 +691,65 @@ impl<'tds, U, V, const D: usize> RidgeQuery<'tds, U, V, D> {
     /// # }
     /// ```
     pub fn links(&self) -> Result<SmallBuffer<RidgeLinkView<'tds, U, V, D>, 8>, ManifoldError> {
-        ridge_links_from_star(self.tds, &self.ridge_candidate, &self.star_simplices)
+        let mut links = SmallBuffer::new();
+        if self.star_simplices.is_empty() {
+            return Ok(links);
+        }
+
+        // An image-specific query already filtered this star against its target.
+        // A bare ridge with no periodic offsets has only the base image.
+        if let Some(target) = self.ridge_candidate.lifted_vertices() {
+            links.push(self.link_for_image(
+                target.iter().cloned().collect(),
+                self.star_simplices.clone(),
+            )?);
+        } else if self.star_simplices.iter().all(|&key| {
+            self.tds.simplex(key).is_some_and(|simplex| {
+                simplex.vertices().len() == D + 1 && simplex.periodic_vertex_offsets().is_none()
+            })
+        }) {
+            let mut base: LiftedVertexBuffer = self
+                .ridge_candidate
+                .iter()
+                .map(LiftedVertexId::base)
+                .collect();
+            base.sort_unstable();
+            links.push(self.link_for_image(base, self.star_simplices.clone())?);
+        } else {
+            // A simplex can contribute to several images. Enumeration normalizes
+            // and deduplicates them per simplex, retaining the query's star order.
+            let mut stars: FastHashMap<LiftedVertexBuffer, SmallBuffer<SimplexKey, 8>> =
+                FastHashMap::default();
+            for &key in &self.star_simplices {
+                for image in
+                    simplex_lifted_ridge_vertex_images(self.tds, key, &self.ridge_candidate)?
+                {
+                    stars.entry(image).or_default().push(key);
+                }
+            }
+            for (image, star) in stars {
+                links.push(self.link_for_image(image, star)?);
+            }
+            links.sort_unstable_by(|a, b| a.lifted_ridge_vertices.cmp(&b.lifted_ridge_vertices));
+        }
+        Ok(links)
+    }
+
+    /// Check every link edge, including repeated occurrences of a quotient vertex.
+    fn link_for_image(
+        &self,
+        lifted_ridge_vertices: LiftedVertexBuffer,
+        star_simplices: SmallBuffer<SimplexKey, 8>,
+    ) -> Result<RidgeLinkView<'tds, U, V, D>, ManifoldError> {
+        let link_edges =
+            lifted_link_edges_from_star(self.tds, &lifted_ridge_vertices, &star_simplices)?;
+        Ok(RidgeLinkView {
+            tds: self.tds,
+            quotient_ridge_candidate: self.ridge_candidate.clone(),
+            lifted_ridge_vertices,
+            star_simplices,
+            link_edges,
+        })
     }
 }
 
@@ -672,12 +788,27 @@ impl<U, V, const D: usize> Eq for RidgeQuery<'_, U, V, D> {}
 /// maximal D-simplex support of its closed star proven during construction.
 /// See the [closed/open-star convention](crate::topology::ridge#closed-stars-and-links).
 /// Persist stable vertex UUIDs or a full TDS snapshot instead of serializing ridge views.
+///
+/// # Examples
+///
+/// ```rust
+/// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+///
+/// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+/// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+/// let tri = dt.as_triangulation();
+/// for ridge in tri.ridges() {
+///     let view = tri.ridge_view(&ridge?)?;
+///     let links = view.links()?;
+///     assert_eq!(links.len(), 1);
+///     assert_eq!(links[0].edges().len(), 1);
+/// }
+/// # Ok::<(), DelaunayError>(())
+/// ```
 #[must_use]
 pub struct RidgeView<'tds, U, V, const D: usize> {
-    tds: &'tds Tds<U, V, D>,
-    ridge_candidate: RidgeCandidate<D>,
-    vertices: RidgeVertexRefBuffer<'tds, U, D>,
-    star_simplices: SmallBuffer<SimplexKey, 8>,
+    /// Resolved against one TDS and checked to have a nonempty star.
+    query: RidgeQuery<'tds, U, V, D>,
 }
 
 impl<'tds, U, V, const D: usize> RidgeView<'tds, U, V, D> {
@@ -696,9 +827,6 @@ impl<'tds, U, V, const D: usize> RidgeView<'tds, U, V, D> {
     ///
     /// ```rust
     /// use delaunay::prelude::{construction::*, topology::validation::*};
-    /// use delaunay::prelude::topology::validation::{
-    ///     ManifoldError, RidgeCandidate, RidgeCandidateError, RidgeView,
-    /// };
     ///
     /// # #[derive(Debug, thiserror::Error)]
     /// # enum ExampleError {
@@ -713,9 +841,9 @@ impl<'tds, U, V, const D: usize> RidgeView<'tds, U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -730,39 +858,84 @@ impl<'tds, U, V, const D: usize> RidgeView<'tds, U, V, D> {
         ridge_candidate: RidgeCandidate<D>,
     ) -> Result<Self, ManifoldError> {
         let query = RidgeQuery::try_new(tds, ridge_candidate)?;
-        if query.star_simplices.is_empty() {
+        if query.incident_simplices().is_empty() {
             return Err(ManifoldError::RidgeNotFound {
-                ridge_vertices: query.ridge_candidate.as_slice().iter().copied().collect(),
+                ridge_vertices: query.vertex_keys().iter().copied().collect(),
             });
         }
 
-        Ok(Self {
-            tds: query.tds,
-            ridge_candidate: query.ridge_candidate,
-            vertices: query.vertices,
-            star_simplices: query.star_simplices,
-        })
+        Ok(Self { query })
     }
 
     /// Returns the validated ridge candidate represented by this view.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// for ridge in tri.ridges() {
+    ///     let ridge = ridge?;
+    ///     let view = tri.ridge_view(&ridge)?;
+    ///     assert_eq!(view.ridge_candidate(), &ridge);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub const fn ridge_candidate(&self) -> &RidgeCandidate<D> {
-        &self.ridge_candidate
+        self.query.ridge_candidate()
     }
 
     /// Returns the ridge vertex keys in canonical order.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// for ridge in tri.ridges() {
+    ///     let ridge = ridge?;
+    ///     let view = tri.ridge_view(&ridge)?;
+    ///     assert_eq!(view.vertex_keys(), ridge.as_slice());
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub fn vertex_keys(&self) -> &[VertexKey] {
-        self.ridge_candidate.as_slice()
+        self.query.vertex_keys()
     }
 
     /// Returns borrowed ridge vertices in canonical key order.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// for ridge in tri.ridges() {
+    ///     let ridge = ridge?;
+    ///     let view = tri.ridge_view(&ridge)?;
+    ///     // A 2D ridge consists of one vertex.
+    ///     let vertex = view.vertices()[0];
+    ///     assert_eq!(tri.vertex_uuid_from_key(ridge.as_slice()[0]), Some(vertex.uuid()));
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub fn vertices(&self) -> &[&'tds Vertex<U, D>] {
-        self.vertices.as_slice()
+        self.query.vertices()
     }
 
     /// Returns all D-simplices incident to this ridge.
@@ -770,10 +943,26 @@ impl<'tds, U, V, const D: usize> RidgeView<'tds, U, V, D> {
     /// These generate the **closed star** by taking all faces, following
     /// [Lickorish, §2](https://arxiv.org/html/math/9911256v1). Faces are implicit;
     /// see the [closed/open-star example](crate::topology::ridge#closed-stars-and-links).
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// for ridge in tri.ridges() {
+    ///     let ridge = ridge?;
+    ///     let view = tri.ridge_view(&ridge)?;
+    ///     assert_eq!(view.incident_simplices().len(), 1);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub fn incident_simplices(&self) -> &[SimplexKey] {
-        self.star_simplices.as_slice()
+        self.query.incident_simplices()
     }
 
     /// Returns the lifted links represented by this quotient-space ridge.
@@ -791,9 +980,6 @@ impl<'tds, U, V, const D: usize> RidgeView<'tds, U, V, D> {
     ///
     /// ```rust
     /// use delaunay::prelude::{construction::*, topology::validation::*};
-    /// use delaunay::prelude::topology::validation::{
-    ///     ManifoldError, RidgeCandidate, RidgeCandidateError,
-    /// };
     ///
     /// # #[derive(Debug, thiserror::Error)]
     /// # enum ExampleError {
@@ -808,9 +994,9 @@ impl<'tds, U, V, const D: usize> RidgeView<'tds, U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -822,15 +1008,15 @@ impl<'tds, U, V, const D: usize> RidgeView<'tds, U, V, D> {
     /// # }
     /// ```
     pub fn links(&self) -> Result<SmallBuffer<RidgeLinkView<'tds, U, V, D>, 8>, ManifoldError> {
-        ridge_links_from_star(self.tds, &self.ridge_candidate, &self.star_simplices)
+        self.query.links()
     }
 }
 
 impl<U, V, const D: usize> fmt::Debug for RidgeView<'_, U, V, D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RidgeView")
-            .field("ridge_candidate", &self.ridge_candidate)
-            .field("star_simplices", &self.star_simplices)
+            .field("ridge_candidate", self.ridge_candidate())
+            .field("star_simplices", &self.incident_simplices())
             .field("dimension", &D)
             .finish()
     }
@@ -839,19 +1025,14 @@ impl<U, V, const D: usize> fmt::Debug for RidgeView<'_, U, V, D> {
 impl<U, V, const D: usize> Clone for RidgeView<'_, U, V, D> {
     fn clone(&self) -> Self {
         Self {
-            tds: self.tds,
-            ridge_candidate: self.ridge_candidate.clone(),
-            vertices: self.vertices.clone(),
-            star_simplices: self.star_simplices.clone(),
+            query: self.query.clone(),
         }
     }
 }
 
 impl<U, V, const D: usize> PartialEq for RidgeView<'_, U, V, D> {
     fn eq(&self, other: &Self) -> bool {
-        ptr::eq(self.tds, other.tds)
-            && self.ridge_candidate == other.ridge_candidate
-            && self.star_simplices == other.star_simplices
+        self.query == other.query && self.incident_simplices() == other.incident_simplices()
     }
 }
 
@@ -872,9 +1053,6 @@ impl<U, V, const D: usize> Eq for RidgeView<'_, U, V, D> {}
 ///
 /// ```rust
 /// use delaunay::prelude::{construction::*, topology::validation::*};
-/// use delaunay::prelude::topology::validation::{
-///     ManifoldError, RidgeCandidate, RidgeCandidateError,
-/// };
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -889,9 +1067,9 @@ impl<U, V, const D: usize> Eq for RidgeView<'_, U, V, D> {}
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = [
-///     delaunay::vertex![0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0]?,
+///     vertex![0.0, 0.0]?,
+///     vertex![1.0, 0.0]?,
+///     vertex![0.0, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 ///
@@ -918,6 +1096,25 @@ pub struct RidgeLinkView<'tds, U, V, const D: usize> {
 
 impl<U, V, const D: usize> RidgeLinkView<'_, U, V, D> {
     /// Returns the quotient-space ridge candidate that produced this link.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// for ridge in tri.ridges() {
+    ///     let ridge = ridge?;
+    ///     let view = tri.ridge_view(&ridge)?;
+    ///     let links = view.links()?;
+    ///     assert_eq!(links.len(), 1);
+    ///     let link = &links[0];
+    ///     assert_eq!(link.quotient_ridge_candidate(), &ridge);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub const fn quotient_ridge_candidate(&self) -> &RidgeCandidate<D> {
@@ -925,6 +1122,25 @@ impl<U, V, const D: usize> RidgeLinkView<'_, U, V, D> {
     }
 
     /// Returns the lifted ridge vertices for this particular link image.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// for ridge in tri.ridges() {
+    ///     let ridge = ridge?;
+    ///     let view = tri.ridge_view(&ridge)?;
+    ///     let links = view.links()?;
+    ///     assert_eq!(links.len(), 1);
+    ///     let link = &links[0];
+    ///     assert!(link.lifted_ridge_vertices().iter().all(|v| v.is_base()));
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub fn lifted_ridge_vertices(&self) -> &[LiftedVertexId] {
@@ -936,6 +1152,25 @@ impl<U, V, const D: usize> RidgeLinkView<'_, U, V, D> {
     /// This is maximal support of its **closed star**, with faces implicit,
     /// following [Lickorish, §2](https://arxiv.org/html/math/9911256v1).
     /// See the [closed/open-star example](crate::topology::ridge#closed-stars-and-links).
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// for ridge in tri.ridges() {
+    ///     let ridge = ridge?;
+    ///     let view = tri.ridge_view(&ridge)?;
+    ///     let links = view.links()?;
+    ///     assert_eq!(links.len(), 1);
+    ///     let link = &links[0];
+    ///     assert_eq!(link.incident_simplices(), view.incident_simplices());
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub fn incident_simplices(&self) -> &[SimplexKey] {
@@ -947,6 +1182,26 @@ impl<U, V, const D: usize> RidgeLinkView<'_, U, V, D> {
     /// These are the maximal simplices of `lk(A, K)` in the lifted complex.
     /// Each edge's endpoints and the empty simplex are implicit. Preserve the
     /// lifted identities when interpreting periodic links.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// for ridge in tri.ridges() {
+    ///     let ridge = ridge?;
+    ///     let view = tri.ridge_view(&ridge)?;
+    ///     let links = view.links()?;
+    ///     assert_eq!(links.len(), 1);
+    ///     let link = &links[0];
+    ///     // In a single triangle, the link of a vertex is the opposite edge.
+    ///     assert_eq!(link.edges().len(), 1);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub fn edges(&self) -> &[LiftedLinkEdge] {
@@ -1015,70 +1270,7 @@ fn resolve_ridge_vertices<'tds, U, V, const D: usize>(
     Ok(vertices)
 }
 
-/// Groups a quotient ridge star into one view per lifted ridge image.
-///
-/// Periodic triangulations can represent several covering-space ridge images
-/// with one quotient [`RidgeCandidate`]. This helper preserves those images so
-/// [`RidgeQuery::links`] and [`RidgeView::links`] do not collapse distinct
-/// toroidal link components.
-fn ridge_links_from_star<'tds, U, V, const D: usize>(
-    tds: &'tds Tds<U, V, D>,
-    ridge_candidate: &RidgeCandidate<D>,
-    incident_simplices: &[SimplexKey],
-) -> Result<SmallBuffer<RidgeLinkView<'tds, U, V, D>, 8>, ManifoldError> {
-    let mut ridge_to_star: FastHashMap<u64, RidgeStar> =
-        fast_hash_map_with_capacity(incident_simplices.len().max(1));
-
-    for &simplex_key in incident_simplices {
-        let lifted_vertex_images = if let Some(target) = ridge_candidate.lifted_vertices() {
-            // The query already restricted the star to this exact image.
-            core::iter::once(target.iter().cloned().collect()).collect()
-        } else {
-            simplex_lifted_ridge_vertex_images(tds, simplex_key, ridge_candidate)?
-        };
-        for lifted_vertices in lifted_vertex_images {
-            let ridge_key = periodic_simplex_key(&lifted_vertices);
-            match ridge_to_star.entry(ridge_key) {
-                Entry::Occupied(_) => {}
-                Entry::Vacant(entry) => {
-                    let star_simplices = periodic_aware_ridge_star(
-                        tds,
-                        ridge_key,
-                        &lifted_vertices,
-                        ridge_candidate.as_slice(),
-                    )?;
-                    entry.insert(RidgeStar {
-                        ridge_vertices: lifted_vertices,
-                        star_simplices,
-                    });
-                }
-            }
-        }
-    }
-
-    let mut links: SmallBuffer<RidgeLinkView<'tds, U, V, D>, 8> = SmallBuffer::new();
-    for star in ridge_to_star.into_values() {
-        let link_edges =
-            lifted_link_edges_from_star(tds, &star.ridge_vertices, &star.star_simplices)?;
-        links.push(RidgeLinkView {
-            tds,
-            quotient_ridge_candidate: ridge_candidate.clone(),
-            lifted_ridge_vertices: star.ridge_vertices,
-            star_simplices: star.star_simplices,
-            link_edges,
-        });
-    }
-
-    links.sort_unstable_by(|a, b| {
-        a.lifted_ridge_vertices
-            .as_slice()
-            .cmp(b.lifted_ridge_vertices.as_slice())
-    });
-    Ok(links)
-}
-
-/// Parses a lifted ridge star into the lifted link edges stored by
-/// [`RidgeLinkView`].
+/// Converts every checked link edge into a canonical lifted pair.
 fn lifted_link_edges_from_star<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     ridge_vertices: &[LiftedVertexId],
@@ -1206,10 +1398,10 @@ fn simplex_lifted_ridge_vertex_images<U, V, const D: usize>(
         }
 
         if lifted_occurrences.is_empty() {
-            return Err(TdsError::InconsistentDataStructure {
-                message: format!(
-                    "ridge view simplex {simplex_key:?} does not contain ridge vertex {vertex_key:?}"
-                ),
+            return Err(TdsError::MissingSimplexVertex {
+                simplex_key,
+                vertex_key,
+                context: "ridge view",
             }
             .into());
         }
@@ -1294,13 +1486,12 @@ pub(crate) fn ridge_link_edges_from_star<U, V, const D: usize>(
         let simplex_vertex_images =
             normalized_simplex_vertices_for_lifted_target(tds, simplex_key, ridge_vertices)?;
         if simplex_vertex_images.is_empty() {
-            return Err(TdsError::InconsistentDataStructure {
-                message: format!(
-                    "ridge star simplex {simplex_key:?} does not contain normalized ridge vertices \
-                     {ridge_vertices:?}"
-                ),
-            }
-            .into());
+            return Err(ManifoldError::InvalidRidgeStar {
+                source: RidgeStarError::MissingLiftedRidge {
+                    simplex_key,
+                    ridge_vertices: ridge_vertices.to_vec(),
+                },
+            });
         }
 
         for simplex_vertices in simplex_vertex_images {
@@ -1323,13 +1514,12 @@ pub(crate) fn ridge_link_edges_from_star<U, V, const D: usize>(
             }
 
             if link_vertices[0] == link_vertices[1] {
-                return Err(TdsError::InconsistentDataStructure {
-                    message: format!(
-                        "Ridge link edge is a self-loop: link vertex {vk:?} repeated (simplex_key={simplex_key:?})",
-                        vk = link_vertices[0],
-                    ),
-                }
-                .into());
+                return Err(ManifoldError::InvalidRidgeStar {
+                    source: RidgeStarError::LinkSelfLoop {
+                        simplex_key,
+                        vertex: link_vertices[0].clone(),
+                    },
+                });
             }
 
             link_edges.push((link_vertices[0].clone(), link_vertices[1].clone()));
@@ -1665,16 +1855,13 @@ pub(crate) fn periodic_aware_ridge_star<U, V, const D: usize>(
     }
 
     if star_simplices.is_empty() {
-        return Err(TdsError::InconsistentDataStructure {
-            message: format!(
-                "periodic offset filtering produced empty star for ridge \
-                 {ridge_key:016x}: {count} candidate simplices were all excluded \
-                 (lifted ridge vertices: {lifted:?})",
-                count = all_star_simplices.len(),
-                lifted = lifted_vertices,
-            ),
-        }
-        .into());
+        return Err(ManifoldError::InvalidRidgeStar {
+            source: RidgeStarError::EmptyPeriodicStar {
+                ridge_key,
+                ridge_vertices: lifted_vertices.to_vec(),
+                candidate_count: all_star_simplices.len(),
+            },
+        });
     }
 
     Ok(star_simplices)
@@ -1689,10 +1876,11 @@ mod tests {
         facet::facet_key_from_vertices,
         simplex::Simplex,
         tds::TdsBuilder,
+        test_support::build_wedge_two_s2_complexes_share_vertex_tds,
     };
     use crate::vertex;
     use slotmap::{Key, KeyData};
-    use std::{collections::BTreeSet, iter};
+    use std::{assert_matches, collections::BTreeSet, iter};
 
     type Face = BTreeSet<VertexKey>;
     type Complex = BTreeSet<Face>;
@@ -1892,79 +2080,6 @@ mod tests {
             .unwrap();
 
         (tds, [v0, v1, v2, v3, v4], [c1, c2])
-    }
-
-    fn build_wedge_two_s2_complexes_share_vertex_tds()
-    -> (Tds<(), (), 2>, VertexKey, SimplexKey, SimplexKey) {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-
-        let v0 = tds
-            .insert_vertex_with_mapping(test_vertex([0.0, 0.0]))
-            .unwrap();
-
-        let v1 = tds
-            .insert_vertex_with_mapping(test_vertex([1.0, 0.0]))
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(test_vertex([0.0, 1.0]))
-            .unwrap();
-        let v3 = tds
-            .insert_vertex_with_mapping(test_vertex([1.0, 1.0]))
-            .unwrap();
-
-        let c012 = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v1, v2], None).unwrap(),
-            )
-            .unwrap();
-        let _c013 = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v1, v3], None).unwrap(),
-            )
-            .unwrap();
-        let _c023 = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v2, v3], None).unwrap(),
-            )
-            .unwrap();
-        let c123 = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v1, v2, v3], None).unwrap(),
-            )
-            .unwrap();
-
-        let v4 = tds
-            .insert_vertex_with_mapping(test_vertex([10.0, 10.0]))
-            .unwrap();
-        let v5 = tds
-            .insert_vertex_with_mapping(test_vertex([11.0, 10.0]))
-            .unwrap();
-        let v6 = tds
-            .insert_vertex_with_mapping(test_vertex([10.0, 11.0]))
-            .unwrap();
-
-        let _c045 = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v4, v5], None).unwrap(),
-            )
-            .unwrap();
-        let _c046 = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v4, v6], None).unwrap(),
-            )
-            .unwrap();
-        let _c056 = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v5, v6], None).unwrap(),
-            )
-            .unwrap();
-        let _c456 = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v4, v5, v6], None).unwrap(),
-            )
-            .unwrap();
-
-        (tds, v0, c012, c123)
     }
 
     macro_rules! closed_star_tests {
@@ -2217,6 +2332,25 @@ mod tests {
             }),
             "one lifted ridge image should be normalized against the translated occurrence"
         );
+
+        let query = ridge_candidate.query(&tds).unwrap();
+        let links = query.links().unwrap();
+        assert_eq!(links.len(), images.len());
+        assert!(links[0].lifted_ridge_vertices() < links[1].lifted_ridge_vertices());
+        for link in links {
+            let target = link.lifted_ridge_vertices();
+            assert!(images.iter().any(|image| image.as_slice() == target));
+            let specific = RidgeCandidate::<3>::try_from_images(target).unwrap();
+            let specific_query = specific.query(&tds).unwrap();
+            let specific_links = specific_query.links().unwrap();
+            assert_eq!(specific_links.len(), 1);
+            assert_eq!(link.incident_simplices(), &[simplex_key]);
+            assert_eq!(
+                specific_links[0].incident_simplices(),
+                link.incident_simplices()
+            );
+            assert_eq!(specific_links[0].edges(), link.edges());
+        }
     }
 
     #[test]
@@ -2433,17 +2567,15 @@ mod tests {
             simplex.push_vertex_key(v1);
         }
 
-        match ridge_link_edges_from_star(&tds, &simplex(&[v0]), &[simplex_key]) {
-            Err(ManifoldError::Tds {
-                source: TdsError::InconsistentDataStructure { message },
-            }) => {
-                assert!(
-                    message.contains("self-loop"),
-                    "Unexpected message: {message}"
-                );
+        assert_eq!(
+            ridge_link_edges_from_star(&tds, &simplex(&[v0]), &[simplex_key]).unwrap_err(),
+            ManifoldError::InvalidRidgeStar {
+                source: RidgeStarError::LinkSelfLoop {
+                    simplex_key,
+                    vertex: LiftedVertexId::base(v1)
+                }
             }
-            other => panic!("Expected self-loop edge error, got {other:?}"),
-        }
+        );
     }
 
     #[test]
@@ -2758,21 +2890,42 @@ mod tests {
         let v0 = VertexKey::from(KeyData::from_ffi(1));
         let v1 = VertexKey::from(KeyData::from_ffi(2));
         let v2 = VertexKey::from(KeyData::from_ffi(3));
-        assert!(matches!(
+        assert_matches!(
             RidgeCandidate::<3>::try_from_vertices(iter::repeat_n(v0, usize::MAX)),
             Err(RidgeCandidateError::WrongArity {
+                dimension: 3,
+                expected: 2,
                 actual: usize::MAX,
-                ..
             })
-        ));
+        );
+        // An infinite repeat advertises a saturated lower bound. Check the
+        // reported bound separately from the number of keys actually read.
+        let mut reads = 0;
         let endless = iter::repeat(v0).enumerate().map(|(i, v)| {
             assert!(i < 3);
+            reads += 1;
             v
         });
-        assert!(RidgeCandidate::<3>::try_from_vertices(endless).is_err());
+        assert_matches!(
+            RidgeCandidate::<3>::try_from_vertices(endless),
+            Err(RidgeCandidateError::WrongArity {
+                dimension: 3,
+                expected: 2,
+                actual: usize::MAX,
+            })
+        );
+        assert_eq!(reads, 3);
         let filtered = [v0, v1, v2, v0, v1].into_iter().filter(|_| true);
         let error = RidgeCandidate::<3>::try_from_vertices(filtered).unwrap_err();
-        assert!(error.to_string().contains("expected 2, got at least 3"));
+        assert_matches!(
+            error,
+            RidgeCandidateError::WrongArity {
+                dimension: 3,
+                expected: 2,
+                actual: 3,
+            }
+        );
+        assert!(error.to_string().contains("at least 3"));
         match RidgeCandidate::<3>::try_from_vertices([v0, v1, v2]) {
             Err(RidgeCandidateError::WrongArity {
                 expected, actual, ..
@@ -2942,16 +3095,15 @@ mod tests {
         .into_iter()
         .collect();
 
-        match periodic_aware_ridge_star(&tds, 0x42, &lifted, &bare) {
-            Err(ManifoldError::Tds {
-                source: TdsError::InconsistentDataStructure { ref message },
-            }) => {
-                assert!(
-                    message.contains("empty star"),
-                    "error should mention empty star: {message}"
-                );
+        assert_eq!(
+            periodic_aware_ridge_star(&tds, 0x42, &lifted, &bare).unwrap_err(),
+            ManifoldError::InvalidRidgeStar {
+                source: RidgeStarError::EmptyPeriodicStar {
+                    ridge_key: 0x42,
+                    ridge_vertices: lifted.to_vec(),
+                    candidate_count: 1
+                }
             }
-            other => panic!("Expected InconsistentDataStructure (empty star), got {other:?}"),
-        }
+        );
     }
 }

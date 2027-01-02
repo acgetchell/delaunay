@@ -10,7 +10,7 @@ use delaunay::{
     prelude::{
         construction::{DelaunayTriangulationBuilder, TopologyGuarantee},
         generators::{
-            RandomPointCount, generate_random_points_in_ball_seeded,
+            RandomPointCount, RandomPointCountError, generate_random_points_in_ball_seeded,
             generate_random_points_in_range_seeded,
         },
         geometry::{CoordinateRange, ExactPredicates, RobustKernel},
@@ -24,6 +24,7 @@ use uuid::Uuid;
 use crate::{
     cli_output::{ArtifactPath, write_json_output},
     config::{CliError, VertexCountTarget},
+    vertex_count::check_vertex_capacity,
 };
 
 const DEFAULT_GENERATE_DIMENSION: usize = 3;
@@ -58,10 +59,10 @@ pub struct GenerateArgs {
     /// Output object to generate.
     #[arg(value_enum, default_value = "triangulation")]
     kind: GenerateKind,
-    /// Dimension to generate.
+    /// Euclidean dimension (2 through 5).
     #[arg(short = 'd', long, default_value_t = DEFAULT_GENERATE_DIMENSION)]
     dimension: usize,
-    /// Number of random input vertices.
+    /// Number of random input vertices (at least dimension + 1).
     #[arg(short = 'n', long, default_value_t = DEFAULT_GENERATE_VERTICES)]
     vertices: usize,
     /// Random point distribution.
@@ -70,7 +71,7 @@ pub struct GenerateArgs {
     /// Random seed.
     #[arg(long, default_value_t = DEFAULT_GENERATE_SEED)]
     seed: u64,
-    /// Write JSON to a file instead of stdout.
+    /// Write JSON to a new or regular file instead of stdout.
     #[arg(short, long)]
     output: Option<PathBuf>,
 }
@@ -112,14 +113,17 @@ impl<const D: usize> GenerateConfig<D> {
     fn try_new(args: GenerateArgs) -> Result<Self, CliError> {
         let minimum = RandomPointCount::<D>::minimum()
             .ok_or(CliError::UnsupportedGenerateDimension { dimension: D })?;
-        let vertices = NonZeroUsize::new(args.vertices)
-            .and_then(|vertices| RandomPointCount::try_new(vertices).ok())
-            .ok_or(CliError::TooFewVertices {
-                target: VertexCountTarget::EuclideanGeneration { dimension: D },
-                vertices: args.vertices,
-                minimum,
-            })?;
-
+        let too_few = || CliError::TooFewVertices {
+            target: VertexCountTarget::EuclideanGeneration { dimension: D },
+            vertices: args.vertices,
+            minimum,
+        };
+        let count = NonZeroUsize::new(args.vertices).ok_or_else(too_few)?;
+        let vertices = RandomPointCount::try_new(count).map_err(|error| match error {
+            RandomPointCountError::InsufficientPoints { .. } => too_few(),
+            other => CliError::from(other),
+        })?;
+        check_vertex_capacity::<D>(vertices.as_nonzero())?;
         Ok(Self {
             kind: args.kind,
             vertices,
@@ -231,13 +235,13 @@ fn build_convex_hull_export<const D: usize>(
                 .vertices()
                 .map(|vertex| (vertex.uuid(), vertex.point().coords().to_vec()))
                 .unzip();
-            Ok::<_, CliError>(ConvexHullFacetRecord {
+            ConvexHullFacetRecord {
                 index,
                 vertex_ids,
                 coordinates,
-            })
+            }
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Vec<_>>();
 
     Ok(ConvexHullExport {
         schema: CONVEX_HULL_EXPORT_SCHEMA,

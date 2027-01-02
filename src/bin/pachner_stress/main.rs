@@ -5,18 +5,20 @@
 
 #[path = "../shared/cli_output.rs"]
 mod cli_output;
+mod config;
+#[path = "../shared/vertex_count.rs"]
+mod vertex_count;
 
-use std::{
-    fmt::{self, Display},
-    fs::{self, File, OpenOptions},
-    io::{self, BufWriter, Write},
-    num::NonZeroUsize,
-    path::{Component, Path, PathBuf},
-    process::ExitCode,
-    time::Instant,
+use crate::{
+    cli_output::{
+        ArtifactOutputError, ArtifactPath, ArtifactPathIdentity, artifact_path_identity,
+        exit_with_error, write_json_output,
+    },
+    config::{
+        PachnerStressCommand, PachnerStressConfig, PachnerStressDimension, PachnerStressMode,
+    },
+    vertex_count::VertexCapacityError,
 };
-
-use clap::{Parser, ValueEnum};
 use delaunay::{
     InvariantError,
     flips::{FlipEdgeAdjacencyError, FlipFailureKind},
@@ -37,192 +39,31 @@ use delaunay::{
     },
     vertices_from_points,
 };
+
 use num_traits::ToPrimitive;
 use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
 use serde::Serialize;
 
-use crate::cli_output::{ArtifactOutputError, ArtifactPath, write_json_output};
+use std::{
+    fmt::{self, Display},
+    fs::{self, File, OpenOptions},
+    io::{self, BufWriter, Write},
+    path::{Path, PathBuf},
+    process::{self, ExitCode},
+    time::Instant,
+};
 
 type PachnerStressTriangulation<const D: usize> = Triangulation<RobustKernel<f64>, (), (), D>;
 
-const DEFAULT_3D_VERTICES: usize = 10_000;
-const DEFAULT_4D_VERTICES: usize = 1_000;
-const DEFAULT_ATTEMPTS: usize = 100_000;
-const DEFAULT_KEY_REFRESH_EVERY: usize = 256;
-const DEFAULT_RETRY_ATTEMPTS: usize = 24;
-const DEFAULT_VALIDATE_EVERY: usize = 1_000;
 const PACHNER_STRESS_VALIDATION_SCOPE_LABEL: &str = "topology";
 const PACHNER_STRESS_EXPORT_SCHEMA: &str = "delaunay.pachner_stress";
 const PACHNER_STRESS_EXPORT_SCHEMA_VERSION: u32 = 2;
 const ARTIFACT_COLLISION_PROBE_ATTEMPTS: u32 = 128;
-const DEFAULT_VERTEX_GROWTH_DIVISOR: usize = 10;
-const DEFAULT_VERTEX_SHRINK_DIVISOR: usize = 20;
-
-/// Raw command-line arguments for the `pachner-stress` diagnostic binary.
-#[derive(Debug, Parser)]
-#[command(
-    name = "pachner-stress",
-    version,
-    about = "Run validated Pachner-move stress diagnostics"
-)]
-struct PachnerStressArgs {
-    /// Stress dimension.
-    #[arg(long, value_enum, default_value = "3d")]
-    dimension: PachnerStressDimension,
-    /// Stress workload to execute.
-    #[arg(long, value_enum, default_value = "round-trip")]
-    mode: PachnerStressMode,
-    /// Initial vertex count. Defaults to 10000 in 3D and 1000 in 4D.
-    #[arg(long)]
-    vertices: Option<usize>,
-    /// Workload steps: a pair in round-trip mode or one proposal in random-walk mode.
-    #[arg(long, default_value_t = DEFAULT_ATTEMPTS)]
-    attempts: usize,
-    /// Validation and progress-reporting cadence.
-    #[arg(long, default_value_t = DEFAULT_VALIDATE_EVERY)]
-    validate_every: usize,
-    /// Cached-key refresh cadence.
-    #[arg(long, default_value_t = DEFAULT_KEY_REFRESH_EVERY)]
-    key_refresh_every: usize,
-    /// Randomized construction retry attempts.
-    #[arg(long, default_value_t = DEFAULT_RETRY_ATTEMPTS)]
-    retry_attempts: usize,
-    /// Random seed. Defaults to a dimension-specific seed.
-    #[arg(long)]
-    seed: Option<u64>,
-    /// Write periodic progress rows to CSV.
-    #[arg(long)]
-    progress_csv: Option<PathBuf>,
-    /// Write final run summary JSON.
-    #[arg(long)]
-    summary_json: Option<PathBuf>,
-    /// Suppress stdout telemetry.
-    #[arg(long)]
-    quiet: bool,
-}
-
-impl PachnerStressArgs {
-    /// Convert raw stress-test options into invariant-bearing run settings.
-    fn into_validated(self) -> Result<PachnerStressCommand, PachnerStressError> {
-        let config = PachnerStressConfig::try_new(PachnerStressConfigInput {
-            mode: self.mode,
-            dimension: self.dimension,
-            vertex_count: self
-                .vertices
-                .unwrap_or_else(|| self.dimension.default_vertices()),
-            move_attempts: positive_nonzero(PachnerStressCountArgument::Attempts, self.attempts)?,
-            validate_every: positive_nonzero(
-                PachnerStressCountArgument::ValidateEvery,
-                self.validate_every,
-            )?,
-            key_refresh_every: positive_nonzero(
-                PachnerStressCountArgument::KeyRefreshEvery,
-                self.key_refresh_every,
-            )?,
-            retry_attempts: positive_nonzero(
-                PachnerStressCountArgument::RetryAttempts,
-                self.retry_attempts,
-            )?,
-            seed: self.seed.unwrap_or_else(|| self.dimension.default_seed()),
-        })?;
-        let artifacts =
-            PachnerStressArtifacts::try_new(self.progress_csv, self.summary_json, !self.quiet)?;
-        Ok(PachnerStressCommand { config, artifacts })
-    }
-}
 
 fn main() -> ExitCode {
-    let command = match PachnerStressArgs::parse().into_validated() {
-        Ok(command) => command,
-        Err(error) => return exit_with_error(error),
-    };
-
-    run(&command).map_or_else(exit_with_error, |()| ExitCode::SUCCESS)
-}
-
-fn exit_with_error(error: impl Display) -> ExitCode {
-    let stderr = io::stderr();
-    let mut handle = stderr.lock();
-    let _ = writeln!(handle, "error: {error}");
-    ExitCode::FAILURE
-}
-
-/// Opaque validated Pachner stress command accepted by the CLI dispatcher.
-#[derive(Debug)]
-struct PachnerStressCommand {
-    config: PachnerStressConfig,
-    artifacts: PachnerStressArtifacts,
-}
-
-/// Execute one validated Pachner stress command.
-fn run(command: &PachnerStressCommand) -> Result<(), PachnerStressError> {
-    run_pachner_stress(command.config, &command.artifacts).map(|_| ())
-}
-
-/// Supported dimensions for the manual Pachner stress diagnostic.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
-enum PachnerStressDimension {
-    /// Three-dimensional Pachner stress case.
-    #[value(name = "3d", alias = "3")]
-    Three,
-    /// Four-dimensional Pachner stress case.
-    #[value(name = "4d", alias = "4")]
-    Four,
-}
-
-impl PachnerStressDimension {
-    /// Return the dimension as a const-generic runtime value for diagnostics.
-    const fn value(self) -> usize {
-        match self {
-            Self::Three => 3,
-            Self::Four => 4,
-        }
-    }
-
-    /// Return the label used in telemetry and artifact names.
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Three => "3d",
-            Self::Four => "4d",
-        }
-    }
-
-    /// Return the default vertex count for this dimension.
-    const fn default_vertices(self) -> usize {
-        match self {
-            Self::Three => DEFAULT_3D_VERTICES,
-            Self::Four => DEFAULT_4D_VERTICES,
-        }
-    }
-
-    /// Return the default RNG seed for this dimension.
-    const fn default_seed(self) -> u64 {
-        match self {
-            Self::Three => 0x0253_0000_0000_0003,
-            Self::Four => 0x0253_0000_0000_0004,
-        }
-    }
-}
-
-/// Pachner stress workload selected by the CLI.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
-enum PachnerStressMode {
-    /// Apply a forward move and immediately apply its inverse witness.
-    #[value(name = "round-trip")]
-    RoundTrip,
-    /// Apply accepted valid moves over an evolving triangulation.
-    #[value(name = "random-walk")]
-    RandomWalk,
-}
-
-impl PachnerStressMode {
-    /// Return the label used in telemetry and artifacts.
-    const fn label(self) -> &'static str {
-        match self {
-            Self::RoundTrip => "round-trip",
-            Self::RandomWalk => "random-walk",
-        }
-    }
+    PachnerStressCommand::try_from_args()
+        .and_then(|command| command.run())
+        .map_or_else(exit_with_error, |()| ExitCode::SUCCESS)
 }
 
 /// Positive count arguments validated by the Pachner stress diagnostic.
@@ -329,95 +170,6 @@ impl Display for PachnerStressArtifactProbeOperation {
     }
 }
 
-/// Configuration for one exact Pachner stress workload.
-#[derive(Clone, Copy, Debug)]
-struct PachnerStressConfig {
-    mode: PachnerStressMode,
-    dimension: PachnerStressDimension,
-    pub vertex_count: NonZeroUsize,
-    move_attempts: NonZeroUsize,
-    validate_every: NonZeroUsize,
-    key_refresh_every: NonZeroUsize,
-    retry_attempts: NonZeroUsize,
-    min_vertex_count: usize,
-    max_vertex_count: usize,
-    seed: u64,
-}
-
-/// Validated constructor input for one Pachner stress workload.
-#[derive(Clone, Copy, Debug)]
-struct PachnerStressConfigInput {
-    pub mode: PachnerStressMode,
-    pub dimension: PachnerStressDimension,
-    pub vertex_count: usize,
-    pub move_attempts: NonZeroUsize,
-    pub validate_every: NonZeroUsize,
-    pub key_refresh_every: NonZeroUsize,
-    pub retry_attempts: NonZeroUsize,
-    pub seed: u64,
-}
-
-impl PachnerStressConfig {
-    /// Build a validated stress configuration from command-line values.
-    fn try_new(input: PachnerStressConfigInput) -> Result<Self, PachnerStressError> {
-        let minimum_vertices = input.dimension.value() + 1;
-        let vertex_count = validated_nonzero_count(
-            input.vertex_count,
-            |vertex_count| vertex_count.get() >= minimum_vertices,
-            || PachnerStressError::TooFewVertices {
-                dimension: input.dimension.value(),
-                vertices: input.vertex_count,
-                minimum: minimum_vertices,
-            },
-        )?;
-        let validate_every = input.validate_every.min(input.move_attempts);
-        let growth_slack =
-            (vertex_count.get() / DEFAULT_VERTEX_GROWTH_DIVISOR).max(input.dimension.value() + 1);
-        let shrink_slack = vertex_count.get() / DEFAULT_VERTEX_SHRINK_DIVISOR;
-
-        Ok(Self {
-            mode: input.mode,
-            dimension: input.dimension,
-            vertex_count,
-            move_attempts: input.move_attempts,
-            validate_every,
-            key_refresh_every: input.key_refresh_every,
-            retry_attempts: input.retry_attempts,
-            min_vertex_count: vertex_count
-                .get()
-                .saturating_sub(shrink_slack)
-                .max(input.dimension.value() + 1),
-            max_vertex_count: vertex_count.get().saturating_add(growth_slack),
-            seed: input.seed,
-        })
-    }
-
-    /// Positive number of workload steps in this exact workload.
-    pub const fn move_attempts(self) -> NonZeroUsize {
-        self.move_attempts
-    }
-
-    /// Positive periodic validation cadence.
-    pub const fn validate_every(self) -> NonZeroUsize {
-        self.validate_every
-    }
-
-    /// Positive cached-key refresh cadence.
-    pub const fn key_refresh_every(self) -> NonZeroUsize {
-        self.key_refresh_every
-    }
-
-    /// Retry attempts for randomized Delaunay construction.
-    pub const fn retry_attempts(self) -> NonZeroUsize {
-        self.retry_attempts
-    }
-
-    /// Stable dimension label written to telemetry and artifacts.
-    const fn label(self) -> &'static str {
-        self.dimension.label()
-    }
-}
-
 /// Artifact paths and stdout behavior for one diagnostic run.
 #[derive(Debug)]
 struct PachnerStressArtifacts {
@@ -435,9 +187,6 @@ impl PachnerStressArtifacts {
     ) -> Result<Self, PachnerStressError> {
         let progress_csv = progress_csv.map(ArtifactPath::try_new).transpose()?;
         let summary_json = summary_json.map(ArtifactPath::try_new).transpose()?;
-        if let (Some(progress), None) = (&progress_csv, &summary_json) {
-            artifact_path_identity(progress.as_path())?;
-        }
         if let (Some(progress_csv), Some(summary_json)) = (&progress_csv, &summary_json)
             && artifact_paths_conflict(progress_csv, summary_json)?
         {
@@ -447,19 +196,6 @@ impl PachnerStressArtifacts {
             });
         }
 
-        if let Some(summary) = &summary_json {
-            // Resolve only the parent so a symlink at the leaf stays visible.
-            // Argument validation must not create a canceled directory.
-            let path = summary.as_path();
-            let parent = artifact_path_identity(path.parent().unwrap_or_else(|| Path::new(".")))?;
-            let resolved = parent.existing_prefix.join(parent.missing_suffix).join(
-                path.file_name()
-                    .ok_or_else(|| ArtifactOutputError::UnsupportedDestination {
-                        path: path.to_owned(),
-                    })?,
-            );
-            ArtifactPath::try_new(resolved)?.json_destination_permissions()?;
-        }
         Ok(Self {
             progress_csv,
             summary_json,
@@ -563,82 +299,6 @@ fn artifact_paths_conflict(
     )
 }
 
-/// Exact path identity split at the first missing filesystem component.
-#[derive(Debug, Eq, PartialEq)]
-struct ArtifactPathIdentity {
-    existing_prefix: PathBuf,
-    missing_suffix: PathBuf,
-}
-
-/// Resolve the existing filesystem anchor while retaining every missing component exactly.
-fn artifact_path_identity(path: &Path) -> Result<ArtifactPathIdentity, PachnerStressError> {
-    let absolute = if path.is_absolute() {
-        path.to_owned()
-    } else {
-        let working_directory = std::env::current_dir()
-            .map_err(|source| PachnerStressError::ArtifactWorkingDirectory { source })?;
-        working_directory.join(path)
-    };
-    canonicalize_existing_prefix(&absolute)
-}
-
-/// Canonicalize only components whose filesystem identity already exists.
-fn canonicalize_existing_prefix(path: &Path) -> Result<ArtifactPathIdentity, PachnerStressError> {
-    let mut existing_prefix = PathBuf::new();
-    let mut missing_suffix = PathBuf::new();
-
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if missing_suffix.as_os_str().is_empty() {
-                    existing_prefix.pop();
-                } else {
-                    missing_suffix.pop();
-                }
-            }
-            Component::Prefix(_) | Component::RootDir => {
-                existing_prefix.push(component.as_os_str());
-            }
-            Component::Normal(name) if missing_suffix.as_os_str().is_empty() => {
-                let candidate = existing_prefix.join(name);
-                // A dangling symlink is an existing entry, not a new output name.
-                // Canonicalization must reject it before either artifact is opened.
-                match fs::symlink_metadata(&candidate) {
-                    Ok(_) => {
-                        existing_prefix = fs::canonicalize(&candidate).map_err(|source| {
-                            PachnerStressError::ArtifactResolveIdentity {
-                                path: candidate,
-                                source,
-                            }
-                        })?;
-                    }
-                    Err(source) if source.kind() == io::ErrorKind::NotFound => {
-                        missing_suffix.push(name);
-                    }
-                    Err(source) => {
-                        return Err(PachnerStressError::ArtifactInspect {
-                            path: candidate,
-                            source,
-                        });
-                    }
-                }
-            }
-            Component::Normal(name) => missing_suffix.push(name),
-        }
-    }
-
-    if existing_prefix.as_os_str().is_empty() {
-        return Err(PachnerStressError::ArtifactUnresolvablePath {
-            path: path.to_owned(),
-        });
-    }
-    Ok(ArtifactPathIdentity {
-        existing_prefix,
-        missing_suffix,
-    })
-}
-
 /// Compare the filesystem identities that own two exact missing suffixes.
 fn existing_prefixes_match(
     first: &ArtifactPathIdentity,
@@ -669,7 +329,7 @@ fn probe_missing_artifact_collision(
         return Ok(false);
     }
     if !fs::metadata(existing_prefix)
-        .map_err(|source| PachnerStressError::ArtifactInspect {
+        .map_err(|source| ArtifactOutputError::Inspect {
             path: existing_prefix.to_owned(),
             source,
         })?
@@ -733,7 +393,7 @@ impl ArtifactCollisionProbe {
         for attempt in 0..ARTIFACT_COLLISION_PROBE_ATTEMPTS {
             let directory = parent.join(format!(
                 ".pachner-stress-path-probe-{}-{attempt}",
-                std::process::id()
+                process::id()
             ));
             match fs::create_dir(&directory) {
                 Ok(()) => {
@@ -890,30 +550,30 @@ struct ProgressArtifact {
 }
 
 impl PachnerStressReporter {
-    /// Create the requested file sinks and emit a CSV header when needed.
-    fn try_new(artifacts: &PachnerStressArtifacts) -> Result<Self, PachnerStressError> {
-        // Set up both destinations and recheck the summary before truncating a CSV.
+    /// Start setup telemetry without opening the progress destination.
+    const fn new(stdout: bool) -> Self {
+        Self {
+            stdout,
+            progress: None,
+        }
+    }
+
+    /// Publish a fresh progress header only after initial topology validation.
+    fn start_progress(
+        &mut self,
+        artifacts: &PachnerStressArtifacts,
+    ) -> Result<(), PachnerStressError> {
         if let Some(summary) = &artifacts.summary_json {
             summary.create_parent()?;
-            if let Some(progress) = &artifacts.progress_csv {
-                progress.create_parent()?;
-            }
-            summary.json_destination_permissions()?;
+            summary.preflight()?;
         }
-        let progress = artifacts
-            .progress_csv
-            .as_ref()
-            .map(|path| {
-                Ok::<_, PachnerStressError>(ProgressArtifact {
-                    path: path.clone(),
-                    writer: create_progress_writer(path)?,
-                })
-            })
-            .transpose()?;
-        Ok(Self {
-            stdout: artifacts.stdout,
-            progress,
-        })
+        if let Some(path) = &artifacts.progress_csv {
+            self.progress = Some(ProgressArtifact {
+                path: path.clone(),
+                writer: create_progress_writer(path)?,
+            });
+        }
+        Ok(())
     }
 
     /// Emit initial triangulation metadata.
@@ -952,9 +612,9 @@ impl PachnerStressReporter {
             write!(
                 handle,
                 "pachner_stress_stage dimension={} label={} mode={} validation_scope={} stage={stage}",
-                config.dimension.value(),
+                config.dimension().value(),
                 config.label(),
-                config.mode.label(),
+                config.mode().label(),
                 PACHNER_STRESS_VALIDATION_SCOPE_LABEL
             )
             .map_err(PachnerStressError::stdout)?;
@@ -985,9 +645,9 @@ impl PachnerStressReporter {
                  proposal_attempts={} accepted_mutations={} candidate_misses={} proposal_rejections={} validations={} \
                  validation_nanos={} acceptance_rate={:.6} vertices={} simplices={}",
                 PACHNER_STRESS_EXPORT_SCHEMA_VERSION,
-                config.dimension.value(),
+                config.dimension().value(),
                 config.label(),
-                config.mode.label(),
+                config.mode().label(),
                 PACHNER_STRESS_VALIDATION_SCOPE_LABEL,
                 progress.sequence,
                 progress.completed_steps,
@@ -1010,9 +670,9 @@ impl PachnerStressReporter {
                 progress_artifact.writer,
                 "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.6},{},{}",
                 PACHNER_STRESS_EXPORT_SCHEMA_VERSION,
-                config.dimension.value(),
+                config.dimension().value(),
                 config.label(),
-                config.mode.label(),
+                config.mode().label(),
                 PACHNER_STRESS_VALIDATION_SCOPE_LABEL,
                 progress.sequence,
                 progress.completed_steps,
@@ -1054,9 +714,9 @@ impl PachnerStressReporter {
                  proposal_attempts={} accepted_mutations={} candidate_misses={} proposal_rejections={} validations={} validation_nanos={} \
                  elapsed_nanos={} proposals_per_second={} final_vertices={} final_simplices={}",
                 PACHNER_STRESS_EXPORT_SCHEMA_VERSION,
-                config.dimension.value(),
+                config.dimension().value(),
                 config.label(),
-                config.mode.label(),
+                config.mode().label(),
                 PACHNER_STRESS_VALIDATION_SCOPE_LABEL,
                 report.sequence,
                 report.completed_steps,
@@ -1104,13 +764,12 @@ impl<const D: usize> MoveSampler<D> {
     fn try_from_triangulation(
         dt: &PachnerStressTriangulation<D>,
     ) -> Result<Self, PachnerStressError> {
-        let mut sampler = Self::default();
-        sampler.refresh(dt)?;
-        Ok(sampler)
+        Self::default().refresh(dt)
     }
 
-    /// Refresh cached keys after enough accepted moves may have stale candidates.
-    fn refresh(&mut self, dt: &PachnerStressTriangulation<D>) -> Result<(), PachnerStressError> {
+    /// Reuse the buffers, but publish them together only after both fallible
+    /// traversals succeed. A failed refresh consumes the partial sampler.
+    fn refresh(mut self, dt: &PachnerStressTriangulation<D>) -> Result<Self, PachnerStressError> {
         self.simplex_keys.clear();
         self.simplex_keys
             .extend(dt.simplices().map(|(simplex_key, _)| simplex_key));
@@ -1131,7 +790,7 @@ impl<const D: usize> MoveSampler<D> {
         for ridge in dt.ridge_handles() {
             self.ridge_handles.push(ridge?);
         }
-        Ok(())
+        Ok(self)
     }
 
     /// Select a cached simplex key uniformly from the last refresh.
@@ -1174,7 +833,7 @@ fn run_pachner_stress(
     config: PachnerStressConfig,
     artifacts: &PachnerStressArtifacts,
 ) -> Result<PachnerStressSummary, PachnerStressError> {
-    match config.dimension {
+    match config.dimension() {
         PachnerStressDimension::Three => run_pachner_stress_dimension::<3>(config, artifacts),
         PachnerStressDimension::Four => run_pachner_stress_dimension::<4>(config, artifacts),
     }
@@ -1188,21 +847,22 @@ fn run_pachner_stress_dimension<const D: usize>(
 where
     RobustKernel<f64>: ExactPredicates<D>,
 {
-    let mut reporter = PachnerStressReporter::try_new(artifacts)?;
+    let mut reporter = PachnerStressReporter::new(artifacts.stdout);
     let mut tri = build_pachner_stress_dt::<D>(config, &reporter)?;
     let source = PachnerStressSource {
         dimension: D,
         label: config.label(),
-        mode: config.mode.label(),
+        mode: config.mode().label(),
         validation_scope: PACHNER_STRESS_VALIDATION_SCOPE_LABEL,
         vertices: tri.number_of_vertices(),
         simplices: tri.number_of_simplices(),
-        seed: config.seed,
+        seed: config.seed(),
     };
     reporter.emit_source(source)?;
+    reporter.start_progress(artifacts)?;
 
     let start = Instant::now();
-    let counters = match config.mode {
+    let counters = match config.mode() {
         PachnerStressMode::RoundTrip => {
             run_pachner_round_trip_sequence(&mut tri, config, 1, Some(&mut reporter))?
         }
@@ -1234,16 +894,16 @@ where
         schema_version: PACHNER_STRESS_EXPORT_SCHEMA_VERSION,
         dimension: D,
         label: config.label(),
-        mode: config.mode.label(),
+        mode: config.mode().label(),
         validation_scope: PACHNER_STRESS_VALIDATION_SCOPE_LABEL,
-        configured_vertices: config.vertex_count.get(),
+        configured_vertices: config.vertex_count().get(),
         configured_steps: config.move_attempts().get(),
         validate_every: config.validate_every().get(),
         key_refresh_every: config.key_refresh_every().get(),
         retry_attempts: config.retry_attempts().get(),
-        min_vertex_count: config.min_vertex_count,
-        max_vertex_count: config.max_vertex_count,
-        seed: config.seed,
+        min_vertex_count: config.min_vertex_count(),
+        max_vertex_count: config.max_vertex_count(),
+        seed: config.seed(),
         source,
         report,
     };
@@ -1264,19 +924,19 @@ where
     reporter.emit_stage(
         config,
         "generate_points_start",
-        Some(config.vertex_count.get()),
+        Some(config.vertex_count().get()),
         None,
     )?;
     let points = generate_random_points_in_range_seeded::<D>(
-        config.vertex_count.get(),
+        config.vertex_count().get(),
         stress_bounds()?,
-        config.seed,
+        config.seed(),
     )?;
     reporter.emit_stage(config, "convert_vertices_start", Some(points.len()), None)?;
     let vertices = vertices_from_points(&points);
     let options = ConstructionOptions::default().with_retry_policy(RetryPolicy::Shuffled {
         attempts: config.retry_attempts(),
-        base_seed: Some(config.seed ^ 0xC0DE_0253_C0DE_0253),
+        base_seed: Some(config.seed() ^ 0xC0DE_0253_C0DE_0253),
     });
 
     reporter.emit_stage(config, "construction_start", Some(vertices.len()), None)?;
@@ -1291,14 +951,7 @@ where
         Some(tri.number_of_vertices()),
         Some(tri.number_of_simplices()),
     )?;
-    validate_stress_topology_state(&tri, || {
-        format!(
-            "initial Pachner stress state dimension={D} label={} mode={} seed={}",
-            config.label(),
-            config.mode.label(),
-            config.seed
-        )
-    })?;
+    validate_stress_topology_state(&tri, || StressValidationContext::Initial { config })?;
     reporter.emit_stage(
         config,
         "initial_topology_validation_done",
@@ -1308,6 +961,30 @@ where
     Ok(tri)
 }
 
+/// Count a sampled candidate once, whether rejected during proposal or at
+/// the mutation boundary. Inverse moves must succeed and bypass this policy.
+fn attempt_candidate<const D: usize>(
+    dt: &mut PachnerStressTriangulation<D>,
+    request: PachnerMove<(), D>,
+    counters: &mut PachnerStressCounters,
+) -> Result<Option<PachnerMoveResult<D>>, FlipError> {
+    let outcome = match dt.propose_pachner(request) {
+        Ok(proposal) => proposal.attempt_on(dt),
+        Err(error) => Err(error),
+    };
+    match outcome {
+        Ok(applied) => {
+            counters.record_accepted_mutation();
+            Ok(Some(applied))
+        }
+        Err(error) if expected_candidate_rejection(&error) => {
+            counters.record_proposal_rejection();
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Execute forward/inverse Pachner pairs and validate periodically.
 fn run_pachner_round_trip_sequence<const D: usize>(
     dt: &mut PachnerStressTriangulation<D>,
@@ -1315,13 +992,13 @@ fn run_pachner_round_trip_sequence<const D: usize>(
     sequence: usize,
     mut reporter: Option<&mut PachnerStressReporter>,
 ) -> Result<PachnerStressCounters, PachnerStressError> {
-    let mut rng = StdRng::seed_from_u64(config.seed ^ 0x0253_0253_5252_2525);
+    let mut rng = StdRng::seed_from_u64(config.seed() ^ 0x0253_0253_5252_2525);
     let mut sampler = MoveSampler::try_from_triangulation(dt)?;
     let mut counters = PachnerStressCounters::default();
 
     for step in 1..=config.move_attempts().get() {
         if step > 1 && step.is_multiple_of(config.key_refresh_every().get()) {
-            sampler.refresh(dt)?;
+            sampler = sampler.refresh(dt)?;
         }
         let Some(request) = random_round_trip_move(dt, &sampler, &mut rng) else {
             counters.candidate_misses = counters.candidate_misses.saturating_add(1);
@@ -1329,20 +1006,10 @@ fn run_pachner_round_trip_sequence<const D: usize>(
             continue;
         };
 
-        match dt
-            .propose_pachner(request)
-            .and_then(|proposal| proposal.attempt_on(dt))
-        {
-            Ok(forward) => {
-                counters.record_accepted_mutation();
-                let inverse = inverse_move_from_forward_result(dt, &forward)?;
-                let _inverse_result = dt.propose_pachner(inverse)?.attempt_on(dt)?;
-                counters.record_accepted_mutation();
-            }
-            Err(error) if expected_candidate_rejection(&error) => {
-                counters.record_proposal_rejection();
-            }
-            Err(error) => return Err(error.into()),
+        if let Some(forward) = attempt_candidate(dt, request, &mut counters)? {
+            let inverse = inverse_move_from_forward_result(dt, &forward)?;
+            let _inverse_result = dt.propose_pachner(inverse)?.attempt_on(dt)?;
+            counters.record_accepted_mutation();
         }
 
         maybe_validate_stress_step(dt, config, step, &mut counters, &mut reporter, sequence)?;
@@ -1358,13 +1025,13 @@ fn run_pachner_random_walk_sequence<const D: usize>(
     sequence: usize,
     mut reporter: Option<&mut PachnerStressReporter>,
 ) -> Result<PachnerStressCounters, PachnerStressError> {
-    let mut rng = StdRng::seed_from_u64(config.seed ^ 0x0253_0253_0253_0253);
+    let mut rng = StdRng::seed_from_u64(config.seed() ^ 0x0253_0253_0253_0253);
     let mut sampler = MoveSampler::try_from_triangulation(dt)?;
     let mut counters = PachnerStressCounters::default();
 
     for step in 1..=config.move_attempts().get() {
         if step > 1 && step.is_multiple_of(config.key_refresh_every().get()) {
-            sampler.refresh(dt)?;
+            sampler = sampler.refresh(dt)?;
         }
         let Some(request) = random_pachner_move(dt, &sampler, &mut rng, config) else {
             counters.candidate_misses = counters.candidate_misses.saturating_add(1);
@@ -1372,16 +1039,7 @@ fn run_pachner_random_walk_sequence<const D: usize>(
             continue;
         };
 
-        match dt
-            .propose_pachner(request)
-            .and_then(|proposal| proposal.attempt_on(dt))
-        {
-            Ok(_) => counters.record_accepted_mutation(),
-            Err(error) if expected_candidate_rejection(&error) => {
-                counters.record_proposal_rejection();
-            }
-            Err(error) => return Err(error.into()),
-        }
+        attempt_candidate(dt, request, &mut counters)?;
 
         maybe_validate_stress_step(dt, config, step, &mut counters, &mut reporter, sequence)?;
     }
@@ -1429,7 +1087,11 @@ fn validate_stress_step<const D: usize>(
     sequence: usize,
 ) -> Result<(), PachnerStressError> {
     let validation_start = Instant::now();
-    validate_stress_topology_state(dt, || stress_validation_context(config, step, *counters))?;
+    validate_stress_topology_state(dt, || StressValidationContext::Progress {
+        config,
+        completed_steps: step,
+        counters: *counters,
+    })?;
     counters.validation_nanos = counters
         .validation_nanos
         .saturating_add(validation_start.elapsed().as_nanos());
@@ -1464,11 +1126,11 @@ fn stress_bounds() -> Result<CoordinateRange<f64>, CoordinateRangeError<f64>> {
 /// Validate the intrinsic topology invariants Pachner moves are expected to preserve.
 fn validate_stress_topology_state<const D: usize>(
     dt: &PachnerStressTriangulation<D>,
-    context: impl FnOnce() -> String,
+    context: impl FnOnce() -> StressValidationContext,
 ) -> Result<(), PachnerStressError> {
     if let Err(source) = dt.validate() {
         return Err(PachnerStressError::TopologyValidation {
-            context: context(),
+            context: Box::new(context()),
             source: Box::new(source),
         });
     }
@@ -1498,24 +1160,49 @@ fn stress_acceptance_rate(counters: PachnerStressCounters) -> Result<f64, Pachne
     }
 }
 
-/// Build a compact diagnostic validation context from flat stress counters.
-fn stress_validation_context(
-    config: PachnerStressConfig,
-    step: usize,
-    counters: PachnerStressCounters,
-) -> String {
-    format!(
-        "Pachner stress validation label={} mode={} completed_steps={} configured_steps={} \
-         proposal_attempts={} accepted_mutations={} candidate_misses={} proposal_rejections={}",
-        config.label(),
-        config.mode.label(),
-        step,
-        config.move_attempts().get(),
-        counters.proposal_attempts,
-        counters.accepted_mutations,
-        counters.candidate_misses,
-        counters.proposal_rejections
-    )
+/// Capture replay inputs and progress only when topology validation fails.
+#[derive(Debug)]
+enum StressValidationContext {
+    Initial {
+        config: PachnerStressConfig,
+    },
+    Progress {
+        config: PachnerStressConfig,
+        completed_steps: usize,
+        counters: PachnerStressCounters,
+    },
+}
+
+impl Display for StressValidationContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Initial { config } => write!(
+                f,
+                "initial Pachner stress state dimension={} label={} mode={} seed={}",
+                config.dimension().value(),
+                config.label(),
+                config.mode().label(),
+                config.seed(),
+            ),
+            Self::Progress {
+                config,
+                completed_steps,
+                counters,
+            } => write!(
+                f,
+                "Pachner stress validation label={} mode={} seed={} completed_steps={completed_steps} configured_steps={} \
+                 proposal_attempts={} accepted_mutations={} candidate_misses={} proposal_rejections={}",
+                config.label(),
+                config.mode().label(),
+                config.seed(),
+                config.move_attempts().get(),
+                counters.proposal_attempts,
+                counters.accepted_mutations,
+                counters.candidate_misses,
+                counters.proposal_rejections,
+            ),
+        }
+    }
 }
 
 /// Choose a forward move whose inverse can be derived from its result.
@@ -1547,9 +1234,9 @@ fn random_pachner_move<const D: usize>(
     let move_kind_count = if D >= 4 { 6 } else { 5 };
     let mut move_kind = rng.random_range(0..move_kind_count);
     let vertex_count = dt.number_of_vertices();
-    if vertex_count >= config.max_vertex_count && move_kind == 0 {
+    if vertex_count >= config.max_vertex_count() && move_kind == 0 {
         move_kind = 1;
-    } else if vertex_count <= config.min_vertex_count && move_kind == 1 {
+    } else if vertex_count <= config.min_vertex_count() && move_kind == 1 {
         move_kind = 0;
     }
 
@@ -1686,12 +1373,8 @@ fn three_distinct_indices(rng: &mut (impl Rng + ?Sized), len: usize) -> Option<[
 
 /// Open a progress CSV and write its stable header.
 fn create_progress_writer(path: &ArtifactPath) -> Result<BufWriter<File>, PachnerStressError> {
-    path.create_parent()?;
-    let file = File::create(path.as_path()).map_err(|source| ArtifactOutputError::Open {
-        path: path.as_path().to_owned(),
-        source,
-    })?;
-    let mut writer = BufWriter::new(file);
+    let mut temporary = path.stage()?;
+    let writer = temporary.as_file_mut();
     writeln!(
         writer,
         "schema_version,dimension,label,mode,validation_scope,sequence,completed_steps,configured_steps,\
@@ -1703,7 +1386,7 @@ fn create_progress_writer(path: &ArtifactPath) -> Result<BufWriter<File>, Pachne
         source,
     })?;
     writer.flush().map_err(|source| path.flush_error(source))?;
-    Ok(writer)
+    Ok(BufWriter::new(path.publish(temporary)?))
 }
 
 /// Write the stable run-level summary JSON artifact.
@@ -1747,39 +1430,11 @@ enum PachnerStressError {
         source: ArtifactOutputError,
     },
 
-    /// The process working directory could not be read for path comparison.
-    #[error("failed to resolve the working directory for an artifact path: {source}")]
-    ArtifactWorkingDirectory {
-        /// Underlying operating-system error.
-        #[source]
-        source: io::Error,
-    },
-
-    /// A diagnostic artifact path component could not be inspected.
-    #[error("failed to inspect artifact path {path:?}: {source}")]
-    ArtifactInspect {
-        /// Path being inspected.
-        path: PathBuf,
-        /// Underlying operating-system error.
-        #[source]
-        source: io::Error,
-    },
-
-    /// No existing ancestor could anchor an artifact identity.
-    #[error("artifact path has no resolvable existing ancestor: {path:?}")]
-    ArtifactUnresolvablePath {
-        /// Rejected path.
-        path: PathBuf,
-    },
-
-    /// An existing path prefix could not be canonicalized.
-    #[error("failed to resolve artifact path identity for {path:?}: {source}")]
-    ArtifactResolveIdentity {
-        /// Existing prefix being canonicalized.
-        path: PathBuf,
-        /// Underlying operating-system error.
-        #[source]
-        source: io::Error,
+    /// A point or vertex buffer cannot represent the requested count.
+    #[error(transparent)]
+    VertexCapacity {
+        #[from]
+        source: VertexCapacityError,
     },
 
     /// Two existing diagnostic destinations could not be compared.
@@ -1879,7 +1534,7 @@ enum PachnerStressError {
     #[error("{context}: topology validation failed: {source}")]
     TopologyValidation {
         /// Diagnostic workload context.
-        context: String,
+        context: Box<StressValidationContext>,
         /// Underlying invariant error.
         #[source]
         source: Box<InvariantError>,
@@ -1893,8 +1548,8 @@ enum PachnerStressError {
         source: FacetError,
     },
 
-    /// A committed Pachner proposal failed.
-    #[error("Pachner proposal commit failed: {source}")]
+    /// Proposal or application failed outside the expected candidate rejections.
+    #[error("Pachner move failed: {source}")]
     Flip {
         /// Underlying flip error.
         #[from]
@@ -1955,90 +1610,19 @@ impl PachnerStressError {
     }
 }
 
-/// Convert a raw positive count into `NonZeroUsize`.
-fn positive_nonzero(
-    argument: PachnerStressCountArgument,
-    value: usize,
-) -> Result<NonZeroUsize, PachnerStressError> {
-    NonZeroUsize::new(value).ok_or(PachnerStressError::NonPositive { argument, value })
-}
-
-/// Parses a raw count once while preserving the caller's typed threshold error.
-///
-/// CLI commands use this so zero and below-minimum counts report the same
-/// domain-specific "too few vertices" diagnostic instead of leaking
-/// `NonZeroUsize` parsing as a separate user-facing error class.
-fn validated_nonzero_count<E>(
-    value: usize,
-    is_valid: impl FnOnce(NonZeroUsize) -> bool,
-    error: impl FnOnce() -> E,
-) -> Result<NonZeroUsize, E> {
-    NonZeroUsize::new(value)
-        .filter(|count| is_valid(*count))
-        .ok_or_else(error)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use approx::assert_relative_eq;
+    use tempfile::tempdir;
+
     use std::assert_matches;
-    use std::time::{SystemTime, UNIX_EPOCH};
     #[cfg(unix)]
     use std::{
         ffi::OsString,
         os::unix::{ffi::OsStringExt, fs::symlink},
     };
-
-    fn target_artifact_path(label: &str, extension: &str) -> PathBuf {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock should be after UNIX epoch")
-            .as_nanos();
-        PathBuf::from("target")
-            .join("pachner-stress-tests")
-            .join(format!("{label}-{stamp}.{extension}"))
-    }
-
-    #[test]
-    fn positive_count_errors_preserve_typed_argument() {
-        let error = positive_nonzero(PachnerStressCountArgument::ValidateEvery, 0)
-            .expect_err("zero should fail positive-count validation");
-
-        let PachnerStressError::NonPositive { argument, value } = error else {
-            panic!("expected NonPositive error, got {error:?}");
-        };
-        assert_eq!(argument, PachnerStressCountArgument::ValidateEvery);
-        assert_eq!(argument.to_string(), "--validate-every");
-        assert_eq!(value, 0);
-    }
-
-    #[test]
-    fn zero_vertices_preserve_typed_too_few_vertices_error() {
-        let error = PachnerStressConfig::try_new(PachnerStressConfigInput {
-            mode: PachnerStressMode::RoundTrip,
-            dimension: PachnerStressDimension::Three,
-            vertex_count: 0,
-            move_attempts: NonZeroUsize::new(2).expect("literal is nonzero"),
-            validate_every: NonZeroUsize::new(1).expect("literal is nonzero"),
-            key_refresh_every: NonZeroUsize::new(7).expect("literal is nonzero"),
-            retry_attempts: NonZeroUsize::new(4).expect("literal is nonzero"),
-            seed: 42,
-        })
-        .expect_err("zero vertices should fail Pachner stress validation");
-
-        let PachnerStressError::TooFewVertices {
-            dimension,
-            vertices,
-            minimum,
-        } = error
-        else {
-            panic!("expected TooFewVertices error, got {error:?}");
-        };
-        assert_eq!(dimension, 3);
-        assert_eq!(vertices, 0);
-        assert_eq!(minimum, 4);
-    }
 
     #[test]
     fn inserted_face_arity_errors_preserve_typed_context() {
@@ -2064,6 +1648,77 @@ mod tests {
         assert_eq!(context.to_string(), "forward Pachner move");
         assert_eq!(expected.to_string(), "1, 2, or 3");
         assert_eq!(actual, 4);
+    }
+
+    #[test]
+    fn sampled_moves_count_rejections_and_commits_separately() {
+        let vertices = [
+            vertex![0.0, 0.0].unwrap(),
+            vertex![1.0, 0.0].unwrap(),
+            vertex![0.0, 1.0].unwrap(),
+        ];
+        let mut tri = DelaunayTriangulationBuilder::new(&vertices)
+            .build_triangulation_with_kernel(&RobustKernel::new())
+            .unwrap();
+        let sampler = MoveSampler::try_from_triangulation(&tri).unwrap();
+        let mut counters = PachnerStressCounters::default();
+        let generation = tri.topology_generation();
+        let simplex_key = tri.simplices().next().unwrap().0;
+        let facet = tri.facet_handle(simplex_key, 0).unwrap();
+        let boundary = PachnerMove::K2 { facet };
+        assert_eq!(
+            attempt_candidate(&mut tri, boundary, &mut counters),
+            Ok(None)
+        );
+        assert_eq!(tri.topology_generation(), generation);
+        assert_eq!(tri.number_of_simplices(), 1);
+        assert_eq!(counters.proposal_attempts, 1);
+        assert_eq!(counters.proposal_rejections, 1);
+        assert_eq!(counters.accepted_mutations, 0);
+
+        let keys: Vec<_> = tri.vertices().map(|(key, _)| key).collect();
+        let triangle = TriangleHandle::try_new(keys[0], keys[1], keys[2]).unwrap();
+        let unsupported = PachnerMove::K3Inverse { triangle };
+        assert_matches!(
+            attempt_candidate(&mut tri, unsupported, &mut counters),
+            Err(FlipError::UnsupportedDimension { .. })
+        );
+        assert_eq!(tri.topology_generation(), generation);
+        assert_eq!(counters.proposal_attempts, 1);
+
+        let request = PachnerMove::K1Insert {
+            simplex_key,
+            vertex: vertex![0.25, 0.25].unwrap(),
+        };
+        let applied = attempt_candidate(&mut tri, request, &mut counters)
+            .unwrap()
+            .expect("interior split must commit");
+        assert_eq!(applied.new_simplices.len(), 3);
+        assert_eq!(tri.number_of_simplices(), 3);
+        let refreshed = sampler.refresh(&tri).unwrap();
+        assert!(!refreshed.simplex_keys.contains(&simplex_key));
+        assert_eq!(refreshed.simplex_keys.len(), applied.new_simplices.len());
+        assert!(
+            applied
+                .new_simplices
+                .iter()
+                .all(|key| refreshed.simplex_keys.contains(key))
+        );
+        assert_eq!(refreshed.vertex_keys.len(), 4);
+        assert_eq!(refreshed.edge_keys.len(), 6);
+        assert_eq!(refreshed.facet_handles.len(), tri.facets().count());
+        assert!(
+            refreshed
+                .facet_handles
+                .iter()
+                .all(|&facet| tri.facet_view(facet).is_ok())
+        );
+        // The sampler exposes ridge handles only from 3D onward.
+        assert_eq!(refreshed.ridge_handles, []);
+        tri.validate_realization().unwrap();
+        assert_eq!(counters.proposal_attempts, 2);
+        assert_eq!(counters.proposal_rejections, 1);
+        assert_eq!(counters.accepted_mutations, 1);
     }
 
     #[test]
@@ -2094,7 +1749,7 @@ mod tests {
 
     #[test]
     fn canceled_csv_parent_respects_filesystem_aliases() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let csv = dir.path().join("progress.csv");
         fs::write(&csv, b"original").unwrap();
         let case_insensitive = dir.path().join("PROGRESS.csv").exists();
@@ -2119,7 +1774,7 @@ mod tests {
 
     #[test]
     fn rejected_summary_leaves_canceled_parents_absent() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         fs::create_dir(dir.path().join("existing-dir")).unwrap();
         assert!(
             PachnerStressArtifacts::try_new(
@@ -2134,7 +1789,7 @@ mod tests {
 
     #[test]
     fn preflight_protects_existing_outputs_from_missing_parent_aliases() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir().unwrap();
         let first = directory.path().join("progress.csv");
         let second = directory.path().join("summary.json");
         fs::write(&first, b"saved").unwrap();
@@ -2191,7 +1846,8 @@ mod tests {
 
     #[test]
     fn reject_nested_artifacts_before_creating_either_output() {
-        let parent = target_artifact_path("nested-outputs", "json");
+        let scratch = tempdir().expect("scratch directory should be created");
+        let parent = scratch.path().join("summary.json");
         let child = parent.join("progress.csv");
         for (progress, summary) in [(&child, &parent), (&parent, &child)] {
             assert_matches!(
@@ -2208,7 +1864,8 @@ mod tests {
 
     #[test]
     fn lexical_aliases_share_one_diagnostic_artifact_identity() {
-        let directory = target_artifact_path("lexical-alias", "dir");
+        let scratch = tempdir().expect("scratch directory should be created");
+        let directory = scratch.path().join("missing");
         let direct = ArtifactPath::try_new(directory.join("summary.json"))
             .expect("direct output path should validate");
         let alias = ArtifactPath::try_new(directory.join("nested/../summary.json"))
@@ -2222,8 +1879,8 @@ mod tests {
 
     #[test]
     fn distinct_missing_names_keep_distinct_artifact_identities() {
-        let directory = target_artifact_path("distinct-missing", "dir");
-        fs::create_dir_all(&directory).expect("scratch directory should be created");
+        let scratch = tempdir().expect("scratch directory should be created");
+        let directory = scratch.path();
         let first = ArtifactPath::try_new(directory.join("progress.csv"))
             .expect("first output path should validate");
         let second = ArtifactPath::try_new(directory.join("summary.json"))
@@ -2233,15 +1890,13 @@ mod tests {
             !artifact_paths_conflict(&first, &second)
                 .expect("distinct diagnostic artifact identities should compare")
         );
-
-        fs::remove_dir_all(directory).expect("scratch directory should be removed");
     }
 
     #[cfg(unix)]
     #[test]
     fn non_utf8_missing_names_keep_exact_artifact_identities() {
-        let directory = target_artifact_path("non-utf8-missing", "dir");
-        fs::create_dir_all(&directory).expect("scratch directory should be created");
+        let scratch = tempdir().expect("scratch directory should be created");
+        let directory = scratch.path();
         let first_name = OsString::from_vec(vec![b'a', 0xfe, b'.', b'c', b's', b'v']);
         let second_name = OsString::from_vec(vec![b'a', 0xff, b'.', b'c', b's', b'v']);
         let first = directory.join(first_name);
@@ -2253,14 +1908,12 @@ mod tests {
             artifact_path_identity(&second)
                 .expect("second non-UTF-8 artifact identity should resolve")
         );
-
-        fs::remove_dir_all(directory).expect("scratch directory should be removed");
     }
 
     #[test]
     fn missing_name_collisions_follow_the_destination_filesystem_case_rules() {
-        let directory = target_artifact_path("case-sensitive-missing", "dir");
-        fs::create_dir_all(&directory).expect("scratch directory should be created");
+        let scratch = tempdir().expect("scratch directory should be created");
+        let directory = scratch.path();
         let case_probe_upper = directory.join("CaseProbe");
         let case_probe_lower = directory.join("caseprobe");
         fs::write(&case_probe_upper, b"upper").expect("case probe should be created");
@@ -2288,14 +1941,12 @@ mod tests {
                 .expect("filesystem-aware diagnostic artifact identities should compare"),
             !case_sensitive
         );
-
-        fs::remove_dir_all(directory).expect("scratch directory should be removed");
     }
 
     #[test]
     fn existing_hard_link_aliases_share_one_diagnostic_artifact_identity() {
-        let directory = target_artifact_path("hard-link-alias", "dir");
-        fs::create_dir_all(&directory).expect("scratch directory should be created");
+        let scratch = tempdir().expect("scratch directory should be created");
+        let directory = scratch.path();
         let original = directory.join("original.json");
         let alias = directory.join("alias.json");
         fs::write(&original, b"fixture").expect("scratch artifact should be written");
@@ -2307,26 +1958,26 @@ mod tests {
             artifact_paths_conflict(&original, &alias)
                 .expect("existing diagnostic artifact identities should compare")
         );
-
-        fs::remove_dir_all(directory).expect("scratch hard-link fixture should be removed");
     }
 
     #[cfg(unix)]
     #[test]
     fn dangling_symlink_artifacts_are_rejected_before_storage() {
-        let directory = target_artifact_path("dangling-symlink", "dir");
-        fs::create_dir_all(&directory).expect("scratch directory should be created");
+        let scratch = tempdir().expect("scratch directory should be created");
+        let directory = scratch.path();
         let direct = directory.join("summary.json");
         let alias = directory.join("progress.csv");
         symlink(Path::new("summary.json"), &alias)
             .expect("scratch dangling symlink should be created");
-        let expected_path = fs::canonicalize(&directory)
+        let expected_path = fs::canonicalize(directory)
             .expect("scratch directory should resolve")
             .join("progress.csv");
 
         assert!(matches!(
             PachnerStressArtifacts::try_new(Some(alias.clone()), None, false),
-            Err(PachnerStressError::ArtifactResolveIdentity { .. })
+            Err(PachnerStressError::Artifact {
+                source: ArtifactOutputError::ResolveIdentity { .. }
+            })
         ));
         assert!(!direct.exists());
 
@@ -2337,8 +1988,11 @@ mod tests {
             let error =
                 PachnerStressArtifacts::try_new(Some(progress_path), Some(summary_path), false)
                     .expect_err("dangling symlinks must fail before artifact creation");
-            let PachnerStressError::ArtifactResolveIdentity { path, source } = error else {
-                panic!("expected ArtifactResolveIdentity error, got {error:?}");
+            let PachnerStressError::Artifact {
+                source: ArtifactOutputError::ResolveIdentity { path, source },
+            } = error
+            else {
+                panic!("expected ResolveIdentity error, got {error:?}");
             };
             assert_eq!(path, expected_path);
             assert_eq!(source.kind(), io::ErrorKind::NotFound);
@@ -2348,14 +2002,13 @@ mod tests {
                 Path::new("summary.json")
             );
         }
-
-        fs::remove_dir_all(directory).expect("scratch symlink fixture should be removed");
     }
 
     #[cfg(unix)]
     #[test]
     fn symlinked_prefixes_share_one_missing_diagnostic_artifact_identity() {
-        let directory = target_artifact_path("symlink-prefix-alias", "dir");
+        let scratch = tempdir().expect("scratch directory should be created");
+        let directory = scratch.path();
         let real_directory = directory.join("real");
         let alias_directory = directory.join("alias");
         fs::create_dir_all(&real_directory).expect("real scratch directory should be created");
@@ -2370,14 +2023,13 @@ mod tests {
             artifact_paths_conflict(&direct, &alias)
                 .expect("symlinked diagnostic artifact identities should compare")
         );
-
-        fs::remove_dir_all(directory).expect("scratch symlink fixture should be removed");
     }
 
     #[cfg(unix)]
     #[test]
     fn parent_traversal_resolves_existing_symlink_components_first() {
-        let directory = target_artifact_path("symlink-parent-alias", "dir");
+        let scratch = tempdir().expect("scratch directory should be created");
+        let directory = scratch.path();
         let real_directory = directory.join("real");
         let nested_directory = real_directory.join("nested");
         let alias_directory = directory.join("alias");
@@ -2393,13 +2045,12 @@ mod tests {
             artifact_paths_conflict(&direct, &alias)
                 .expect("symlink-parent diagnostic artifact identities should compare")
         );
-
-        fs::remove_dir_all(directory).expect("scratch symlink fixture should be removed");
     }
 
     #[test]
     fn progress_writer_flushes_header_on_create() {
-        let path = target_artifact_path("progress-header", "csv");
+        let scratch = tempdir().expect("scratch directory should be created");
+        let path = scratch.path().join("nested/progress.csv");
         let artifact_path =
             ArtifactPath::try_new(path.clone()).expect("progress path should validate");
         let writer = create_progress_writer(&artifact_path)
@@ -2420,50 +2071,6 @@ mod tests {
              proposal_attempts,accepted_mutations,candidate_misses,proposal_rejections,validations,\
              validation_nanos,acceptance_rate,vertices,simplices\n"
         );
-        fs::remove_file(path).expect("progress CSV fixture should be removed");
-    }
-
-    #[test]
-    fn config_clamps_validate_every_to_move_attempts() {
-        let config = PachnerStressConfig::try_new(PachnerStressConfigInput {
-            mode: PachnerStressMode::RoundTrip,
-            dimension: PachnerStressDimension::Three,
-            vertex_count: 5,
-            move_attempts: NonZeroUsize::new(2).expect("literal is nonzero"),
-            validate_every: NonZeroUsize::new(100).expect("literal is nonzero"),
-            key_refresh_every: NonZeroUsize::new(7).expect("literal is nonzero"),
-            retry_attempts: NonZeroUsize::new(4).expect("literal is nonzero"),
-            seed: 42,
-        })
-        .expect("valid 3D Pachner stress config should build");
-
-        assert_eq!(config.vertex_count.get(), 5);
-        assert_eq!(config.move_attempts().get(), 2);
-        assert_eq!(config.validate_every().get(), 2);
-        assert_eq!(config.key_refresh_every().get(), 7);
-        assert_eq!(config.retry_attempts().get(), 4);
-    }
-
-    #[test]
-    fn attempts_accept_the_full_usize_domain_in_both_modes() {
-        let maximum = usize::MAX.to_string();
-        for mode in ["round-trip", "random-walk"] {
-            let args = PachnerStressArgs::try_parse_from([
-                "pachner-stress",
-                "--mode",
-                mode,
-                "--vertices",
-                "4",
-                "--attempts",
-                maximum.as_str(),
-            ])
-            .expect("usize::MAX should parse as a raw attempt count");
-            let command = args
-                .into_validated()
-                .expect("usize::MAX should remain valid through semantic parsing");
-
-            assert_eq!(command.config.move_attempts().get(), usize::MAX);
-        }
     }
 
     #[test]

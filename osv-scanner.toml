@@ -1,5 +1,0 @@
-# Remove this exception as soon as uv.lock includes Pillow 13.1.0 or later.
-[[IgnoredVulns]]
-id = "GHSA-rr9w-vmjp-9cg9"
-effectiveUntil = 2027-01-12
-reason = "Awaiting Pillow 13.1.0. Notebook-only dependency through Matplotlib. No direct ImageMath usage."

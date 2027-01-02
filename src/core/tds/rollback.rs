@@ -12,7 +12,6 @@ use std::hash::Hash;
 use std::marker::PhantomData;
 use std::mem::needs_drop;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
 /// Move-safe handle for a journal that crosses an internal proof transition.
@@ -57,7 +56,7 @@ struct JournalEntries<K, V> {
     keys: Option<FastHashSet<K>>,
 }
 
-impl<K: Copy + Eq + Hash, V> JournalEntries<K, V> {
+impl<K, V> JournalEntries<K, V> {
     const fn new() -> Self {
         Self {
             records: Vec::new(),
@@ -65,20 +64,26 @@ impl<K: Copy + Eq + Hash, V> JournalEntries<K, V> {
         }
     }
 
-    fn contains(&self, key: K) -> bool {
+    fn contains(&self, key: &K) -> bool
+    where
+        K: Eq + Hash,
+    {
         self.keys.as_ref().map_or_else(
-            || self.records.iter().any(|(candidate, _)| *candidate == key),
-            |keys| keys.contains(&key),
+            || self.records.iter().any(|(candidate, _)| candidate == key),
+            |keys| keys.contains(key),
         )
     }
 
-    fn record(&mut self, key: K, capture: impl FnOnce() -> V) {
+    fn record(&mut self, key: K, capture: impl FnOnce() -> V)
+    where
+        K: Copy + Eq + Hash,
+    {
         const LINEAR_LIMIT: usize = 16;
         if let Some(keys) = &mut self.keys {
             if !keys.insert(key) {
                 return;
             }
-        } else if self.contains(key) {
+        } else if self.contains(&key) {
             return;
         }
         self.records.push((key, capture()));
@@ -186,7 +191,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         let Some(journal) = self.rollback_journals.last_mut() else {
             return;
         };
-        if !journal.inserted_vertices.contains(key)
+        if !journal.inserted_vertices.contains(&key)
             && let Some(vertex) = self.vertices.get(key)
         {
             journal
@@ -200,7 +205,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         let Some(journal) = self.rollback_journals.last_mut() else {
             return;
         };
-        if !journal.inserted_simplices.contains(key)
+        if !journal.inserted_simplices.contains(&key)
             && let Some(simplex) = self.simplices.get(key)
         {
             journal
@@ -232,7 +237,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         if self
             .rollback_journals
             .last()
-            .is_none_or(|journal| journal.inserted_simplices.contains(key))
+            .is_none_or(|journal| journal.inserted_simplices.contains(&key))
         {
             let removed = self.simplices.remove(key)?;
             let uuid = removed.uuid();
@@ -263,7 +268,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         if self
             .rollback_journals
             .last()
-            .is_none_or(|journal| journal.inserted_vertices.contains(key))
+            .is_none_or(|journal| journal.inserted_vertices.contains(&key))
         {
             return self.vertices.remove(key);
         }
@@ -346,8 +351,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         }
 
         self.construction_state = journal.initial_construction_state;
-        self.generation
-            .store(journal.initial_generation, Ordering::Relaxed);
+        self.generation = journal.initial_generation;
         drop((discarded_simplices, discarded_vertices));
     }
 
@@ -376,11 +380,11 @@ impl<U, V, const D: usize> Tds<U, V, D> {
 
         let removed_parent_inserted_simplices: Vec<_> = journal
             .removed_simplices
-            .extract_if(.., |(key, _)| parent.inserted_simplices.contains(*key))
+            .extract_if(.., |(key, _)| parent.inserted_simplices.contains(key))
             .collect();
         let removed_parent_inserted_vertices: Vec<_> = journal
             .removed_vertices
-            .extract_if(.., |(key, _)| parent.inserted_vertices.contains(*key))
+            .extract_if(.., |(key, _)| parent.inserted_vertices.contains(key))
             .collect();
         for &(key, _) in &removed_parent_inserted_simplices {
             self.simplices.finalize_tombstone(key);
@@ -402,12 +406,12 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         parent.removed_vertices.extend(journal.removed_vertices);
         parent.removed_simplices.extend(journal.removed_simplices);
         for (key, image) in journal.vertex_before_images.records {
-            if !parent.inserted_vertices.contains(key) {
+            if !parent.inserted_vertices.contains(&key) {
                 parent.vertex_before_images.record(key, || image);
             }
         }
         for (key, image) in journal.simplex_before_images.records {
-            if !parent.inserted_simplices.contains(key) {
+            if !parent.inserted_simplices.contains(&key) {
                 parent.simplex_before_images.record(key, || image);
             }
         }
@@ -517,23 +521,31 @@ impl<U, V, const D: usize> TdsOwnerRollbackTransaction<'_, Tds<U, V, D>, U, V, D
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    use serde::Serialize;
+
     /// Owned metadata that deliberately cannot be copied or cloned.
-    #[derive(Debug, PartialEq, serde::Serialize)]
+    #[derive(Debug, PartialEq, Serialize)]
     pub(crate) struct NonClonePayload(pub u32);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::core::collections::FastHashMap;
     use crate::core::tds::rollback::test_support::NonClonePayload;
     use crate::core::tds::{TdsBuilder, TdsSnapshot};
     use crate::core::traits::DataSerialize;
     use crate::geometry::point::Point;
     use crate::vertex;
-    use std::sync::atomic::AtomicUsize;
 
-    #[derive(Debug, serde::Serialize)]
+    use serde::Serialize;
+    use serde_json::Value;
+
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug, Serialize)]
     struct PanicsOnDrop;
 
     impl Drop for PanicsOnDrop {
@@ -551,7 +563,7 @@ mod tests {
         }
         for key in 0..128 {
             entries.record(key, || panic!("lost a first write"));
-            assert!(entries.contains(key));
+            assert!(entries.contains(&key));
         }
         assert!(entries.keys.is_some());
         assert_eq!(
@@ -569,7 +581,7 @@ mod tests {
             let initial = tds.generation();
             let vertex = vertex![0.0, 0.0; data = PanicsOnDrop].unwrap();
             let uuid = vertex.uuid();
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let result = catch_unwind(AssertUnwindSafe(|| {
                 let mut transaction = TdsRollbackTransaction::begin(&mut tds);
                 transaction
                     .tds_mut()
@@ -608,7 +620,7 @@ mod tests {
         let key = tds
             .insert_vertex_with_mapping(vertex![0.0, 0.0; data = PanicsOnDrop].unwrap())
             .unwrap();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let result = catch_unwind(AssertUnwindSafe(|| {
             let mut transaction = TdsRollbackTransaction::begin(&mut tds);
             transaction.tds_mut().remove_vertex(key).unwrap();
             transaction.commit();
@@ -632,7 +644,7 @@ mod tests {
     /// Independent persisted and runtime state, not the journal's own before-images.
     #[derive(Debug, PartialEq)]
     struct OwnerStateEvidence {
-        serialized: serde_json::Value,
+        serialized: Value,
         vertex_hints: Vec<(VertexKey, Option<SimplexKey>)>,
         simplex_keys: Vec<SimplexKey>,
         vertex_mapping: FastHashMap<Uuid, VertexKey>,
@@ -728,6 +740,27 @@ mod tests {
                 .tds_mut()
                 .insert_vertex_with_mapping(vertex![[4.0; D]; data = NonClonePayload(90)].unwrap())
                 .unwrap();
+            // Attach a parent-created simplex across the face opposite the origin.
+            // Removing vertex 1 in the child then mixes an original tombstone
+            // with a new simplex that must be finalized on the child's commit.
+            let owner = transaction.tds_mut();
+            let mut corners: Vec<_> = owner
+                .vertices()
+                .filter_map(|(key, vertex)| {
+                    let slot = usize::try_from(vertex.data()?.0).unwrap();
+                    (1..=D).contains(&slot).then_some(key)
+                })
+                .collect();
+            corners.push(parent_key);
+            let parent_simplex = owner
+                .insert_simplex_with_mapping(
+                    Simplex::try_new_with_data(corners, Some(NonClonePayload(1010))).unwrap(),
+                )
+                .unwrap();
+            owner.assign_neighbors().unwrap();
+            owner.assign_incident_simplices().unwrap();
+            owner.normalize_coherent_orientation().unwrap();
+            owner.validate().unwrap();
             let savepoint = transaction.tds_mut().begin_rollback_savepoint();
             transaction.tds_mut().remove_vertex(removable).unwrap();
             transaction.tds_mut().remove_vertex(parent_key).unwrap();
@@ -736,6 +769,8 @@ mod tests {
                 .insert_vertex_with_mapping(vertex![[5.0; D]; data = NonClonePayload(91)].unwrap())
                 .unwrap();
             transaction.tds_mut().commit_savepoint(savepoint);
+            assert!(!transaction.tds_mut().contains_simplex(parent_simplex));
+            assert_eq!(transaction.tds_mut().number_of_simplices(), 1);
             assert!(transaction.tds_mut().vertex(removable).is_none());
             assert!(transaction.tds_mut().vertex(parent_key).is_none());
             assert!(transaction.tds_mut().vertex(child_key).is_some());

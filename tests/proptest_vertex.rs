@@ -10,18 +10,23 @@
 //!
 //! Tests are generated for dimensions 2D-5D using macros to reduce duplication.
 
+#![forbid(unsafe_code)]
+
 #[macro_use]
 #[path = "common/proptest_config.rs"]
 mod proptest_config;
 
 use delaunay::prelude::construction::{Vertex, VertexValidationError};
-use delaunay::prelude::geometry::{CoordinateConversionError, Point};
+use delaunay::prelude::geometry::{CoordinateConversionError, InvalidCoordinateValue, Point};
 use delaunay::prelude::tds::UuidValidationError;
+
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseResult;
-use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
 use uuid::Uuid;
+
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 // =============================================================================
 // TEST CONFIGURATION
@@ -43,7 +48,7 @@ fn non_finite_coordinate() -> impl Strategy<Value = f64> {
 
 /// Hash a vertex for testing hash consistency.
 fn hash_of<T: Hash>(value: &T) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = DefaultHasher::new();
     value.hash(&mut hasher);
     hasher.finish()
 }
@@ -135,10 +140,11 @@ macro_rules! test_vertex_properties {
                     let v1: Vertex<(), $dim> = Vertex::<(), _>::try_new(coords1).unwrap();
                     let v2: Vertex<(), $dim> = Vertex::<(), _>::try_new(coords2).unwrap();
 
-                    // If coordinates differ (component-wise), vertices should not be equal
-                    if coords1.iter().zip(coords2.iter()).any(|(a, b)| (a - b).abs() > 1e-12) {
-                        prop_assert_ne!(v1, v2, "{}D: Vertices with different coords should not be equal", $dim);
-                    }
+                    let equal = coords1.partial_cmp(&coords2) == Some(Ordering::Equal);
+                    prop_assert_eq!(v1 == v2, equal);
+                    let mut neighbor = coords1;
+                    neighbor[$dim - 1] = neighbor[$dim - 1].next_up();
+                    prop_assert_ne!(v1, Vertex::<(), _>::try_new(neighbor).unwrap());
                 }
 
                 /// Property: UUIDs are unique across generated vertices
@@ -228,13 +234,7 @@ macro_rules! test_vertex_properties {
                     let point = vertex.point();
                     let point_coords = *point.coords();
 
-                    for (i, (&coord, &point_coord)) in coords.iter().zip(point_coords.iter()).enumerate() {
-                        prop_assert!(
-                            (coord - point_coord).abs() < 1e-10,
-                            "{}D: Coordinate {} should match: {} vs {}",
-                            $dim, i, coord, point_coord
-                        );
-                    }
+                    prop_assert_eq!(point_coords.map(f64::to_bits), coords.map(|x| (x + 0.0).to_bits()));
                 }
 
                 /// Property: Vertices can be converted to coordinate arrays
@@ -243,13 +243,7 @@ macro_rules! test_vertex_properties {
                     let vertex: Vertex<(), $dim> = Vertex::<(), _>::try_new(coords).unwrap();
                     let array: [f64; $dim] = vertex.into();
 
-                    for (i, (&original, &converted)) in coords.iter().zip(array.iter()).enumerate() {
-                        prop_assert!(
-                            (original - converted).abs() < 1e-10,
-                            "{}D: Array conversion should preserve coordinate {}: {} vs {}",
-                            $dim, i, original, converted
-                        );
-                    }
+                    prop_assert_eq!(array.map(f64::to_bits), coords.map(|x| (x + 0.0).to_bits()));
                 }
             }
         }
@@ -273,36 +267,20 @@ repo_proptest! {
         let mut coords = [valid_coord; 2];
         coords[non_finite_index] = non_finite_coord;
 
-        let vertex_result = Vertex::<(), 2>::try_new(coords);
-        prop_assert!(
-            matches!(
-                vertex_result,
-                Err(CoordinateConversionError::NonFiniteValue {
-                    coordinate_index,
-                    ..
-                }) if coordinate_index == non_finite_index
-            ),
-            "Vertex::try_new should reject non-finite coordinates at index {non_finite_index}"
-        );
-
-        let vertex_with_data_result = Vertex::<i32, 2>::try_new_with_data(coords, 7);
-        prop_assert!(
-            matches!(
-                vertex_with_data_result,
-                Err(CoordinateConversionError::NonFiniteValue {
-                    coordinate_index,
-                    ..
-                }) if coordinate_index == non_finite_index
-            ),
-            "Vertex::try_new_with_data should reject non-finite coordinates at index {non_finite_index}"
-        );
-
-        // The lower-level point boundary should reject the same coordinate set.
-        let point_result: Result<Point<2>, _> = Point::try_from(coords);
-        prop_assert!(
-            point_result.is_err(),
-            "Point construction should reject the same non-finite coordinates"
-        );
+        let coordinate_value = if non_finite_coord.is_nan() {
+            InvalidCoordinateValue::Nan
+        } else if non_finite_coord.is_sign_positive() {
+            InvalidCoordinateValue::PositiveInfinity
+        } else {
+            InvalidCoordinateValue::NegativeInfinity
+        };
+        let expected = CoordinateConversionError::NonFiniteValue {
+            coordinate_index: non_finite_index,
+            coordinate_value,
+        };
+        prop_assert_eq!(&Vertex::<(), 2>::try_new(coords).unwrap_err(), &expected);
+        prop_assert_eq!(&Vertex::<i32, 2>::try_new_with_data(coords, 7).unwrap_err(), &expected);
+        prop_assert_eq!(Point::<2>::try_from(coords).unwrap_err(), expected);
     }
 
 

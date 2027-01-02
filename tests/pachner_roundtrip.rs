@@ -155,8 +155,8 @@ fn stale_k1_remove_request_fails_without_mutating_topology() {
 fn pachner_proposal_rejects_different_topology_owner_without_mutating() {
     let tri = build_minimal_simplex_dt::<2>();
     let simplex_key = first_simplex_generic(&tri);
-    let vertex: Vertex<(), 2> = vertex!(simplex_centroid_generic(&tri, simplex_key))
-        .expect("simplex centroid should be valid");
+    let vertex: Vertex<(), 2> =
+        vertex!(simplex_centroid(&tri, simplex_key)).expect("simplex centroid should be valid");
     let proposal = tri
         .propose_pachner(PachnerMove::K1Insert {
             simplex_key,
@@ -612,9 +612,8 @@ where
     DelaunayTriangulationBuilder::new(&vertices)
         .topology_guarantee(TopologyGuarantee::PLManifold)
         .construction_options(options)
-        .build_with_kernel(&RobustKernel::new())
+        .build_triangulation_with_kernel(&RobustKernel::new())
         .unwrap_or_else(|err| panic!("{D}D minimal simplex fixture should build: {err}"))
-        .into_triangulation()
 }
 
 /// Returns the origin plus coordinate unit vectors as a nondegenerate D-simplex.
@@ -656,9 +655,8 @@ fn build_single_triangle_dt_2d() -> Tri2 {
 
     DelaunayTriangulationBuilder::new(&vertices)
         .topology_guarantee(TopologyGuarantee::PLManifold)
-        .build_with_kernel(&RobustKernel::new())
+        .build_triangulation_with_kernel(&RobustKernel::new())
         .expect("single-triangle fixture should build")
-        .into_triangulation()
 }
 
 /// Searches the 2D fixture for an edge facet whose public k=2 move succeeds.
@@ -815,7 +813,7 @@ where
 {
     let tri = build_minimal_simplex_dt::<D>();
     let simplex_key = first_simplex_generic(&tri);
-    let vertex: Vertex<(), D> = vertex!(simplex_centroid_generic(&tri, simplex_key))
+    let vertex: Vertex<(), D> = vertex!(simplex_centroid(&tri, simplex_key))
         .unwrap_or_else(|err| panic!("{D}D simplex centroid should be finite: {err}"));
     let vertex_uuid = vertex.uuid();
     let pachner_move = PachnerMove::K1Insert {
@@ -896,8 +894,8 @@ fn first_simplex_generic<const D: usize>(tri: &Tri<D>) -> SimplexKey {
         .expect("fixture should contain simplices")
 }
 
-/// Computes a simplex centroid for generic dimension smoke tests.
-fn simplex_centroid_generic<const D: usize>(tri: &Tri<D>, simplex_key: SimplexKey) -> [f64; D] {
+/// Computes a simplex centroid for k=1 insertion.
+fn simplex_centroid<const D: usize>(tri: &Tri<D>, simplex_key: SimplexKey) -> [f64; D] {
     *tri.simplex_barycenter(simplex_key)
         .expect("simplex key should have a finite barycenter")
         .coords()
@@ -1184,13 +1182,6 @@ fn first_simplex(tri: &Tri4) -> SimplexKey {
         .next()
         .map(|(simplex_key, _)| simplex_key)
         .expect("stable fixture should contain simplices")
-}
-
-/// Computes an interior-ish point for k=1 insertion into a known simplex.
-fn simplex_centroid(tri: &Tri4, simplex_key: SimplexKey) -> [f64; 4] {
-    *tri.simplex_barycenter(simplex_key)
-        .expect("simplex key should have a finite barycenter")
-        .coords()
 }
 
 /// Applies a k=1 insert/remove pair and checks the reported move metadata.

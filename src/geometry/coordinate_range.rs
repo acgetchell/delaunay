@@ -4,6 +4,7 @@
 
 use crate::geometry::traits::coordinate::FiniteCheck;
 pub use crate::geometry::traits::coordinate::InvalidCoordinateValue;
+use core::cmp::Ordering;
 use core::fmt::{self, Debug, Display};
 
 /// Identifies which coordinate-range bound failed validation.
@@ -158,9 +159,9 @@ where
         }
 
         let ordering = match min.partial_cmp(&max) {
-            Some(core::cmp::Ordering::Less) => return Ok(Self { min, max }),
-            Some(core::cmp::Ordering::Equal) => CoordinateRangeOrdering::Equal,
-            Some(core::cmp::Ordering::Greater) => CoordinateRangeOrdering::Decreasing,
+            Some(Ordering::Less) => return Ok(Self { min, max }),
+            Some(Ordering::Equal) => CoordinateRangeOrdering::Equal,
+            Some(Ordering::Greater) => CoordinateRangeOrdering::Decreasing,
             None => CoordinateRangeOrdering::Incomparable,
         };
 
@@ -232,6 +233,15 @@ impl<T> CoordinateRange<T> {
     }
 }
 
+impl CoordinateRange<f64> {
+    /// Strictly ordered finite endpoints guarantee positive width, but
+    /// subtraction can still overflow when the endpoints have opposite signs.
+    pub(crate) const fn finite_width(self) -> Option<f64> {
+        let width = self.max - self.min;
+        if width.is_finite() { Some(width) } else { None }
+    }
+}
+
 impl<T> TryFrom<(T, T)> for CoordinateRange<T>
 where
     T: Debug + FiniteCheck + PartialOrd,
@@ -263,6 +273,7 @@ mod tests {
     };
     use crate::geometry::traits::coordinate::FiniteCheck;
     use approx::assert_relative_eq;
+    use core::cmp::Ordering;
     use std::assert_matches;
 
     #[derive(Debug, PartialEq, PartialOrd)]
@@ -287,7 +298,7 @@ mod tests {
     struct IncomparableFiniteScalar(i32);
 
     impl PartialOrd for IncomparableFiniteScalar {
-        fn partial_cmp(&self, _other: &Self) -> Option<core::cmp::Ordering> {
+        fn partial_cmp(&self, _other: &Self) -> Option<Ordering> {
             None
         }
     }
@@ -340,6 +351,19 @@ mod tests {
         assert_relative_eq!(converted.max(), range.max(), epsilon = f64::EPSILON);
         assert_relative_eq!(raw_bounds.0, -2.0, epsilon = f64::EPSILON);
         assert_relative_eq!(raw_bounds.1, 3.5, epsilon = f64::EPSILON);
+    }
+
+    /// Accept extreme finite widths, including subnormals, while detecting subtraction overflow.
+    #[test]
+    fn finite_width_distinguishes_extreme_representable_spans_from_overflow() {
+        for (min, max, expected) in [
+            (0.0, f64::from_bits(1), Some(f64::from_bits(1))),
+            (-f64::MAX, 0.0, Some(f64::MAX)),
+            (-f64::MAX, f64::MAX, None),
+        ] {
+            let range = CoordinateRange::try_new(min, max).unwrap();
+            assert_eq!(range.finite_width(), expected);
+        }
     }
 
     #[test]

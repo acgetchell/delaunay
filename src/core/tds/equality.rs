@@ -87,27 +87,20 @@ impl<U, V, const D: usize> PartialEq for Tds<U, V, D> {
 mod tests {
     use crate::core::collections::PeriodicOffsetBuffer;
     use crate::core::tds::{Tds, TdsBuilder, VertexKey};
+    use crate::core::test_support::standard_simplex_vertices;
     use crate::core::vertex::Vertex;
     use crate::vertex;
+
     use slotmap::KeyData;
+
+    use std::iter::once;
 
     // =========================================================================
     // VALIDATION ERROR PATHS
     // =========================================================================
 
-    fn standard_vertices<const D: usize>() -> Vec<Vertex<(), D>> {
-        let mut vertices = Vec::with_capacity(D + 1);
-        vertices.push(vertex!([0.0; D]).unwrap());
-        for axis in 0..D {
-            let mut coords = [0.0; D];
-            coords[axis] = 1.0;
-            vertices.push(vertex!(coords).unwrap());
-        }
-        vertices
-    }
-
     fn standard_vertices_with_extra<const D: usize>() -> Vec<Vertex<(), D>> {
-        let mut vertices = standard_vertices::<D>();
+        let mut vertices = standard_simplex_vertices::<D>();
         vertices.push(vertex!([0.1; D]).unwrap());
         vertices
     }
@@ -116,14 +109,14 @@ mod tests {
         let vertices = if with_interior_vertex {
             standard_vertices_with_extra::<D>()
         } else {
-            standard_vertices::<D>()
+            standard_simplex_vertices::<D>()
         };
         let simplices = if with_interior_vertex {
             (0..=D)
                 .map(|omitted| {
                     (0..=D)
                         .filter(|&index| index != omitted)
-                        .chain(std::iter::once(D + 1))
+                        .chain(once(D + 1))
                         .collect()
                 })
                 .collect::<Vec<Vec<usize>>>()
@@ -135,7 +128,7 @@ mod tests {
 
     /// Builds the same lifted simplex with fresh UUIDs and reversed local keys.
     fn periodic_tds<const D: usize>(reverse: bool, shift: i8) -> Tds<(), (), D> {
-        let mut vertices = standard_vertices::<D>();
+        let mut vertices = standard_simplex_vertices::<D>();
         if reverse {
             vertices.reverse();
         }

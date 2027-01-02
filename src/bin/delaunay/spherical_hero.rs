@@ -2,16 +2,17 @@
 
 //! Deterministic spherical-hero artifact command for the CLI.
 
-use std::{num::NonZeroU32, path::PathBuf};
-
-use clap::Args;
-use delaunay::prelude::construction::SphericalDelaunayBuilder;
-use serde::Serialize;
-
 use crate::{
     cli_output::{ArtifactPath, write_json_output},
     config::{CliError, VertexCountTarget},
 };
+use delaunay::prelude::construction::SphericalDelaunayBuilder;
+
+use clap::Args;
+use serde::Serialize;
+
+use std::f64::consts::PI;
+use std::{num::NonZeroU32, path::PathBuf};
 
 const SPHERICAL_HERO_EXPORT_SCHEMA: &str = "delaunay.spherical_hero";
 const SPHERICAL_HERO_EXPORT_SCHEMA_VERSION: u32 = 1;
@@ -19,10 +20,10 @@ const SPHERICAL_HERO_EXPORT_SCHEMA_VERSION: u32 = 1;
 /// Raw command-line arguments for `delaunay spherical-hero`.
 #[derive(Debug, Args)]
 pub struct SphericalHeroArgs {
-    /// Number of deterministic Fibonacci-sphere vertices.
+    /// Number of deterministic Fibonacci-sphere vertices (4 through 4294967295).
     #[arg(short = 'n', long, default_value_t = 160)]
     vertices: usize,
-    /// Write JSON to a file instead of stdout.
+    /// Write JSON to a new or regular file instead of stdout.
     #[arg(short, long)]
     output: Option<PathBuf>,
 }
@@ -82,7 +83,7 @@ fn spherical_buffer(vertices: usize) -> Result<Vec<[f64; 3]>, CliError> {
 pub fn run(config: &SphericalHeroConfig) -> Result<(), CliError> {
     let vertex_count = config.vertices.get();
     let count = f64::from(vertex_count);
-    let golden_angle = std::f64::consts::PI * (3.0 - 5.0_f64.sqrt());
+    let golden_angle = PI * (3.0 - 5.0_f64.sqrt());
     let mut points = spherical_buffer(vertex_count as usize)?;
     points.extend((0..vertex_count).map(|index| {
         let position = f64::from(index) + 0.5;

@@ -9,31 +9,35 @@
 
 #![forbid(unsafe_code)]
 
+use super::repair_queue::{RepairProgress, log_facet_skip};
 use super::{
-    AllFacetsIter, BistellarFlipKind, DataType, DelaunayRepairError,
-    DelaunayRepairPostconditionFailure, DelaunayRepairVerificationContext, Duration, EdgeKey,
-    FacetHandle, FastHashMap, FastHashSet, FlipContext, FlipDirection, FlipError, FlipSignature,
-    GlobalTopology, GlobalTopologyModelAdapter, Instant, Kernel, LastAppliedFlip,
-    MAX_REPEAT_SIGNATURE, RepairAttemptConfig, RepairDiagnostics, RepairQueueOrder, RepairQueues,
-    RidgeHandle, RobustKernel, SimplexKey, SimplexKeyBuffer, Tds, TdsRollbackTransaction,
-    TdsRollbackWindow, TopologicalOperation, TopologyGuarantee, TriangleHandle, VecDeque,
-    VertexKey, apply_delaunay_flip_k2, build_k2_flip_context, build_k2_flip_context_from_edge,
+    AllFacetsIter, BistellarFlipKind, DelaunayRepairError, DelaunayRepairPostconditionFailure,
+    DelaunayRepairVerificationContext, Duration, EdgeKey, FacetHandle, FastHashMap, FastHashSet,
+    FlipContext, FlipDirection, FlipError, FlipSignature, GlobalTopology,
+    GlobalTopologyModelAdapter, Instant, Kernel, LastAppliedFlip, MAX_REPEAT_SIGNATURE,
+    RepairAttemptConfig, RepairDiagnostics, RepairQueueOrder, RepairQueues, RidgeHandle,
+    RobustKernel, SimplexKey, SimplexKeyBuffer, Tds, TdsRollbackTransaction, TdsRollbackWindow,
+    TopologicalOperation, TopologyGuarantee, TriangleHandle, VecDeque, VertexKey,
+    apply_delaunay_flip_k2, build_k2_flip_context, build_k2_flip_context_from_edge,
     build_k3_flip_context, debug_postcondition_facet_context, debug_ridge_context,
     default_max_flips, delaunay_violation_k2_for_facet, delaunay_violation_k3_for_ridge,
-    duration_nanos_saturating, emit_repair_debug_summary, enqueue_facet, enqueue_simplex_facets,
-    flip_signature, flip_would_create_degenerate_simplex, is_delaunay_violation_k2,
-    is_delaunay_violation_k3, k2_flip_would_create_degenerate_simplex, non_convergent_error,
-    pop_queue, preparation::build_k3_flip_context_from_triangle_key, removed_simplex_frame,
+    emit_repair_debug_summary, enqueue_facet, enqueue_simplex_facets, flip_signature,
+    flip_would_create_degenerate_simplex, is_delaunay_violation_k2, is_delaunay_violation_k3,
+    k2_flip_would_create_degenerate_simplex, non_convergent_error, pop_queue,
+    preparation::build_k3_flip_context_from_triangle_key, removed_simplex_frame,
     repair_flip_is_unavailable, ridge_vertices_from_simplex, run_next_edge_repair_step,
     run_next_facet_repair_step, run_next_ridge_repair_step, run_next_triangle_repair_step,
     seed_repair_queues, validate_delaunay_flip_dynamic,
 };
+
 #[cfg(feature = "count-calls")]
 use crate::call_counts::Operation;
+use crate::core::operations::duration_nanos_saturating;
 use crate::core::util::facet_keys::simplex_face_key;
+use crate::diagnostics::{count_diagnostic_work, deferred_debug};
 
 /// Run a single flip-repair attempt using k=2 (and k=3 in 3D+).
-pub(super) fn repair_delaunay_with_flips_k2_k3_attempt<K, U, V, const D: usize>(
+pub(super) fn attempt_k2_k3_repair<K, U, V, const D: usize>(
     tds: &mut Tds<U, V, D>,
     kernel: &K,
     seed_simplices: Option<&[SimplexKey]>,
@@ -42,21 +46,12 @@ pub(super) fn repair_delaunay_with_flips_k2_k3_attempt<K, U, V, const D: usize>(
 ) -> Result<RepairAttemptOutcome, DelaunayRepairError>
 where
     K: Kernel<D, Scalar = f64>,
-    U: DataType,
-    V: DataType,
 {
-    repair_delaunay_with_flips_k2_k3_attempt_timed(
-        tds,
-        kernel,
-        seed_simplices,
-        global_topology,
-        config,
-        None,
-    )
+    attempt_k2_k3_repair_timed(tds, kernel, seed_simplices, global_topology, config, None)
 }
 
 /// Run a single flip-repair attempt while reporting queue-family timings.
-pub(super) fn repair_delaunay_with_flips_k2_k3_attempt_timed<K, U, V, const D: usize>(
+pub(super) fn attempt_k2_k3_repair_timed<K, U, V, const D: usize>(
     tds: &mut Tds<U, V, D>,
     kernel: &K,
     seed_simplices: Option<&[SimplexKey]>,
@@ -66,40 +61,28 @@ pub(super) fn repair_delaunay_with_flips_k2_k3_attempt_timed<K, U, V, const D: u
 ) -> Result<RepairAttemptOutcome, DelaunayRepairError>
 where
     K: Kernel<D, Scalar = f64>,
-    U: DataType,
-    V: DataType,
 {
     if D < 2 {
         return Err(FlipError::UnsupportedDimension { dimension: D }.into());
     }
     let topology_model = global_topology.model();
     if D == 2 {
-        return repair_delaunay_with_flips_k2_attempt(
-            tds,
-            kernel,
-            seed_simplices,
-            &topology_model,
-            config,
-            timing,
-        );
+        return attempt_k2_repair(tds, kernel, seed_simplices, &topology_model, config, timing);
     }
 
     let max_flips = config
         .max_flips_override
         .unwrap_or_else(|| default_max_flips::<D>(tds.number_of_simplices()));
 
-    let mut stats = DelaunayRepairStats::default();
-    let mut diagnostics = RepairDiagnostics::default();
-    let mut queues = RepairQueues::new();
-    let mut last_applied_flip: Option<LastAppliedFlip> = None;
+    let mut progress = RepairProgress::default();
+    let mut queues = RepairQueues::default();
     let seed_timer = PhaseTimer::start(
         timing.as_deref_mut(),
         LocalRepairPhaseTiming::record_attempt_seed,
     );
-    let used_full_reseed = seed_repair_queues(tds, seed_simplices, &mut queues, &mut stats)?;
+    let used_full_reseed =
+        seed_repair_queues(tds, seed_simplices, &mut queues, &mut progress.stats)?;
     drop(seed_timer);
-    let mut touched_simplices = SimplexKeyBuffer::new();
-    let mut touched_simplex_set = FastHashSet::<SimplexKey>::default();
     let mut prefer_secondary = false;
 
     macro_rules! timed_step {
@@ -111,13 +94,9 @@ where
                 kernel,
                 &topology_model,
                 &mut queues,
-                &mut stats,
+                &mut progress,
                 max_flips,
                 config,
-                &mut diagnostics,
-                &mut last_applied_flip,
-                &mut touched_simplices,
-                &mut touched_simplex_set,
             )?
         }};
     }
@@ -142,6 +121,27 @@ where
             prefer_secondary = false;
         }
     }
+    Ok(complete_attempt(
+        progress.stats,
+        &progress.diagnostics,
+        config,
+        max_flips,
+        progress.last_applied_flip,
+        progress.touched_simplices,
+        used_full_reseed,
+    ))
+}
+
+/// Both repair schedules publish the same per-attempt diagnostics.
+fn complete_attempt(
+    stats: DelaunayRepairStats,
+    diagnostics: &RepairDiagnostics,
+    config: &RepairAttemptConfig,
+    max_flips: usize,
+    last_applied_flip: Option<LastAppliedFlip>,
+    touched_simplices: SimplexKeyBuffer,
+    used_full_reseed: bool,
+) -> RepairAttemptOutcome {
     #[cfg(feature = "count-calls")]
     Operation::RepairTrace.record(None);
     tracing::trace!(
@@ -155,16 +155,15 @@ where
         cycles = diagnostics.cycle_detections,
         "repair attempt finished"
     );
-    emit_repair_debug_summary("attempt_done", &stats, &diagnostics, config, max_flips);
-
-    Ok(RepairAttemptOutcome {
-        postcondition_required: repair_postcondition_required(&stats, &diagnostics),
+    emit_repair_debug_summary("attempt_done", &stats, diagnostics, config, max_flips);
+    RepairAttemptOutcome {
+        postcondition_required: repair_postcondition_required(&stats, diagnostics),
         ridge_debug_emitted: diagnostics.ridge_debug_emitted,
         stats,
         last_applied_flip,
         touched_simplices,
         used_full_reseed,
-    })
+    }
 }
 
 /// Detect repeated flip signatures and abort on cycles.
@@ -210,11 +209,7 @@ pub(super) fn check_flip_cycle<U, V, const D: usize>(
     stats: &DelaunayRepairStats,
     max_flips: usize,
     config: &RepairAttemptConfig,
-) -> Result<FlipSignature, DelaunayRepairError>
-where
-    U: DataType,
-    V: DataType,
-{
+) -> Result<FlipSignature, DelaunayRepairError> {
     let repeats = diagnostics
         .flip_signature_counts
         .get(&context.signature)
@@ -223,37 +218,27 @@ where
     if repeats >= MAX_REPEAT_SIGNATURE {
         #[cfg(feature = "count-calls")]
         Operation::RepairTrace.record(None);
-        if tracing::event_enabled!(
-            target: "delaunay::repair", tracing::Level::TRACE,
-            message, signature, repeats, flips, max_flips, attempt, order, k, direction,
-            removed_face, inserted_face,
-        ) {
-            let removed_details: Vec<_> = context
-                .removed_face_vertices
-                .iter()
-                .filter_map(|&vkey| tds.vertex(vkey).map(|v| (vkey, *v.point())))
-                .collect();
-            let inserted_details: Vec<_> = context
-                .inserted_face_vertices
-                .iter()
-                .filter_map(|&vkey| tds.vertex(vkey).map(|v| (vkey, *v.point())))
-                .collect();
-
-            tracing::trace!(
-                target: "delaunay::repair",
-                signature = %context.signature,
-                repeats,
-                flips = stats.flips_performed,
-                max_flips,
-                attempt = config.attempt,
-                order = ?config.queue_order,
-                k = context.kind.k(),
-                direction = ?context.direction,
-                removed_face = ?removed_details,
-                inserted_face = ?inserted_details,
-                "cycle abort"
-            );
-        }
+        // Each validated face is bounded by the flip's dimension.
+        let coordinates = |keys: &[VertexKey]| {
+            count_diagnostic_work!(CYCLE_COLLECTIONS);
+            keys.iter()
+                .map(|&key| (key, tds.vertex(key).map(|vertex| *vertex.point())))
+                .collect::<Vec<_>>()
+        };
+        tracing::trace!(
+            target: "delaunay::repair",
+            signature = %context.signature,
+            repeats,
+            flips = stats.flips_performed,
+            max_flips,
+            attempt = config.attempt,
+            order = ?config.queue_order,
+            k = context.kind.k(),
+            direction = ?context.direction,
+            removed_face = ?deferred_debug(|| coordinates(context.removed_face_vertices)),
+            inserted_face = ?deferred_debug(|| coordinates(context.inserted_face_vertices)),
+            "cycle abort"
+        );
         diagnostics.record_cycle_abort(context.signature);
         return Err(non_convergent_error(max_flips, stats, diagnostics, config));
     }
@@ -478,7 +463,7 @@ impl<'a> PhaseTimer<'a> {
         record: fn(&mut LocalRepairPhaseTiming, Duration),
     ) -> Option<Self> {
         let timing = timing?;
-        crate::diagnostics::count_diagnostic_work!(PHASE_STARTS);
+        count_diagnostic_work!(PHASE_STARTS);
         Some(Self {
             timing,
             record,
@@ -593,7 +578,7 @@ pub(super) fn repair_run_from_attempt(outcome: RepairAttemptOutcome) -> Delaunay
     clippy::too_many_lines,
     reason = "Repair loop contains inline tracing and queue handling for diagnostics"
 )]
-pub(super) fn repair_delaunay_with_flips_k2_attempt<K, U, V, const D: usize>(
+pub(super) fn attempt_k2_repair<K, U, V, const D: usize>(
     tds: &mut Tds<U, V, D>,
     kernel: &K,
     seed_simplices: Option<&[SimplexKey]>,
@@ -603,8 +588,6 @@ pub(super) fn repair_delaunay_with_flips_k2_attempt<K, U, V, const D: usize>(
 ) -> Result<RepairAttemptOutcome, DelaunayRepairError>
 where
     K: Kernel<D, Scalar = f64>,
-    U: DataType,
-    V: DataType,
 {
     if D < 2 {
         return Err(FlipError::UnsupportedDimension { dimension: D }.into());
@@ -730,7 +713,7 @@ where
         let applied = match apply_delaunay_flip_k2(topology_model, tds, &context) {
             Ok(applied) => applied,
             Err(err) if repair_flip_is_unavailable(&err) => {
-                super::repair_queue::log_facet_skip(facet, &context, &err);
+                log_facet_skip(facet, &context, &err);
                 continue;
             }
             Err(e) => return Err(e.into()),
@@ -756,29 +739,15 @@ where
             )?;
         }
     }
-    #[cfg(feature = "count-calls")]
-    Operation::RepairTrace.record(None);
-    tracing::trace!(
-        target: "delaunay::repair",
-        attempt = config.attempt,
-        checked = stats.facets_checked,
-        flips = stats.flips_performed,
-        max_queue = stats.max_queue_len,
-        ambiguous = diagnostics.ambiguous_predicates,
-        predicate_failures = diagnostics.predicate_failures,
-        cycles = diagnostics.cycle_detections,
-        "repair attempt finished"
-    );
-    emit_repair_debug_summary("attempt_done", &stats, &diagnostics, config, max_flips);
-
-    Ok(RepairAttemptOutcome {
-        postcondition_required: repair_postcondition_required(&stats, &diagnostics),
-        ridge_debug_emitted: diagnostics.ridge_debug_emitted,
+    Ok(complete_attempt(
         stats,
+        &diagnostics,
+        config,
+        max_flips,
         last_applied_flip,
         touched_simplices,
         used_full_reseed,
-    })
+    ))
 }
 
 /// Repair Delaunay violations using k=2 queues, k=3 queues in 3D,
@@ -798,10 +767,8 @@ pub(crate) fn repair_delaunay_with_flips_k2_k3<K, U, V, const D: usize>(
 ) -> Result<DelaunayRepairStats, DelaunayRepairError>
 where
     K: Kernel<D, Scalar = f64>,
-    U: DataType,
-    V: DataType,
 {
-    repair_delaunay_with_flips_k2_k3_run(
+    run_k2_k3_repair(
         tds,
         kernel,
         seed_simplices,
@@ -820,15 +787,13 @@ pub(super) fn run_full_reseed_retry<K, U, V, W, const D: usize>(
 ) -> Result<DelaunayRepairRun, DelaunayRepairError>
 where
     K: Kernel<D, Scalar = f64>,
-    U: DataType,
-    V: DataType,
     W: TdsRollbackWindow<U, V, D>,
 {
     transaction.restore_rollback_tds();
     let retry_seed_simplices = None;
     let topology_model = global_topology.model();
     let attempt_result = if D == 2 {
-        repair_delaunay_with_flips_k2_attempt(
+        attempt_k2_repair(
             transaction.rollback_tds_mut(),
             kernel,
             retry_seed_simplices,
@@ -837,7 +802,7 @@ where
             None,
         )
     } else {
-        repair_delaunay_with_flips_k2_k3_attempt(
+        attempt_k2_k3_repair(
             transaction.rollback_tds_mut(),
             kernel,
             retry_seed_simplices,
@@ -865,7 +830,7 @@ where
 ///
 /// Returns a [`DelaunayRepairError`] if the repair fails to converge or an underlying
 /// flip operation encounters an unrecoverable error.
-pub(crate) fn repair_delaunay_with_flips_k2_k3_run<K, U, V, const D: usize>(
+pub(crate) fn run_k2_k3_repair<K, U, V, const D: usize>(
     tds: &mut Tds<U, V, D>,
     kernel: &K,
     seed_simplices: Option<&[SimplexKey]>,
@@ -875,11 +840,9 @@ pub(crate) fn repair_delaunay_with_flips_k2_k3_run<K, U, V, const D: usize>(
 ) -> Result<DelaunayRepairRun, DelaunayRepairError>
 where
     K: Kernel<D, Scalar = f64>,
-    U: DataType,
-    V: DataType,
 {
     let mut transaction = TdsRollbackTransaction::begin(tds);
-    match repair_delaunay_with_flips_k2_k3_run_in_transaction(
+    match run_k2_k3_repair_in_transaction(
         &mut transaction,
         kernel,
         seed_simplices,
@@ -903,7 +866,7 @@ where
 /// This lets a higher proof transition retain the same snapshot through
 /// orientation normalization and final Level 5 certification. The caller must
 /// commit on complete success or roll back before publishing any failure.
-pub(crate) fn repair_delaunay_with_flips_k2_k3_run_in_transaction<K, U, V, W, const D: usize>(
+pub(crate) fn run_k2_k3_repair_in_transaction<K, U, V, W, const D: usize>(
     transaction: &mut W,
     kernel: &K,
     seed_simplices: Option<&[SimplexKey]>,
@@ -913,8 +876,6 @@ pub(crate) fn repair_delaunay_with_flips_k2_k3_run_in_transaction<K, U, V, W, co
 ) -> Result<DelaunayRepairRun, DelaunayRepairError>
 where
     K: Kernel<D, Scalar = f64>,
-    U: DataType,
-    V: DataType,
     W: TdsRollbackWindow<U, V, D>,
 {
     if D < 2 {
@@ -943,7 +904,7 @@ where
     let topology_model = global_topology.model();
 
     let attempt1_result = if D == 2 {
-        repair_delaunay_with_flips_k2_attempt(
+        attempt_k2_repair(
             transaction.rollback_tds_mut(),
             kernel,
             seed_simplices,
@@ -952,7 +913,7 @@ where
             None,
         )
     } else {
-        repair_delaunay_with_flips_k2_k3_attempt(
+        attempt_k2_k3_repair(
             transaction.rollback_tds_mut(),
             kernel,
             seed_simplices,
@@ -985,8 +946,6 @@ pub(crate) fn complete_first_repair_attempt<K, U, V, W, const D: usize>(
 ) -> Result<DelaunayRepairRun, DelaunayRepairError>
 where
     K: Kernel<D, Scalar = f64>,
-    U: DataType,
-    V: DataType,
     W: TdsRollbackWindow<U, V, D>,
 {
     match first_attempt {
@@ -1068,17 +1027,11 @@ pub(crate) fn repair_delaunay_local_single_pass<K, U, V, const D: usize>(
 ) -> Result<DelaunayRepairStats, DelaunayRepairError>
 where
     K: Kernel<D, Scalar = f64>,
-    U: DataType,
-    V: DataType,
 {
     repair_delaunay_local_single_pass_timed(tds, kernel, seed_simplices, max_flips, None)
 }
 
 /// Run a seeded, bounded repair pass while reporting phase timing to the caller.
-#[expect(
-    clippy::too_many_lines,
-    reason = "bounded two-attempt repair keeps rollback, retry, and postcondition timing together"
-)]
 pub(crate) fn repair_delaunay_local_single_pass_timed<K, U, V, const D: usize>(
     tds: &mut Tds<U, V, D>,
     kernel: &K,
@@ -1088,177 +1041,100 @@ pub(crate) fn repair_delaunay_local_single_pass_timed<K, U, V, const D: usize>(
 ) -> Result<DelaunayRepairStats, DelaunayRepairError>
 where
     K: Kernel<D, Scalar = f64>,
-    U: DataType,
-    V: DataType,
 {
     if let Some(timing) = timing.as_deref_mut() {
         *timing = LocalRepairPhaseTiming::default();
     }
-    let global_topology = GlobalTopology::DEFAULT;
-    // Two-attempt strategy: FIFO then LIFO queue ordering.
-    // Predicate correctness depends on the caller supplying a kernel with
-    // exact predicates (e.g. `AdaptiveKernel` or `RobustKernel`);
-    // the retry exists only to escape queue-order-dependent flip cycles.
-    let attempt1 = RepairAttemptConfig {
+    // Changing queue order can break flip cycles. Predicate correctness still
+    // depends on the caller supplying an exact-predicate kernel. Both attempts
+    // start at the same journal boundary.
+    let mut config = RepairAttemptConfig {
         attempt: 1,
         queue_order: RepairQueueOrder::Fifo,
         max_flips_override: Some(max_flips),
     };
-    let attempt2 = RepairAttemptConfig {
-        attempt: 2,
-        queue_order: RepairQueueOrder::Lifo,
-        max_flips_override: Some(max_flips),
-    };
-    // Snapshot so a failed attempt does not leave the TDS in a partially-modified state.
-    let timer = PhaseTimer::start(
-        timing.as_deref_mut(),
-        LocalRepairPhaseTiming::record_snapshot,
-    );
-    let mut transaction = TdsRollbackTransaction::begin(tds);
-    drop(timer);
-
-    let attempt1_result = {
-        let mut timer = PhaseTimer::start(
+    let mut transaction = {
+        let _timer = PhaseTimer::start(
             timing.as_deref_mut(),
-            LocalRepairPhaseTiming::record_attempt,
+            LocalRepairPhaseTiming::record_snapshot,
         );
-        repair_delaunay_with_flips_k2_k3_attempt_timed(
-            transaction.tds_mut(),
-            kernel,
-            Some(seed_simplices),
-            global_topology,
-            &attempt1,
-            timer.as_mut().map(|t| &mut *t.timing),
-        )
+        TdsRollbackTransaction::begin(tds)
     };
 
-    match attempt1_result {
-        Ok(outcome) => {
-            // D>=4 bulk construction uses local repair as a bounded stabilizer
-            // and performs strict final validation after construction. Replaying
-            // the same local queues after every successful repair adds quadratic
-            // predicate work without strengthening the final correctness gate.
-            if !outcome.postcondition_required || D >= 4 {
-                let stats = outcome.stats;
-                transaction.commit();
-                return Ok(stats);
-            }
-            let postcondition_frontier =
-                local_postcondition_frontier(seed_simplices, &outcome.touched_simplices);
-            let timer = PhaseTimer::start(
+    let result = loop {
+        let attempt = {
+            let mut timer = PhaseTimer::start(
                 timing.as_deref_mut(),
-                LocalRepairPhaseTiming::record_postcondition,
+                LocalRepairPhaseTiming::record_attempt,
             );
-            let postcondition_result = verify_local_repair_postcondition(
+            attempt_k2_k3_repair_timed(
                 transaction.tds_mut(),
                 kernel,
-                &postcondition_frontier,
-                Some(&outcome),
-            );
-            drop(timer);
-            if postcondition_result.is_ok() {
-                let stats = outcome.stats;
-                transaction.commit();
-                return Ok(stats);
+                Some(seed_simplices),
+                GlobalTopology::DEFAULT,
+                &config,
+                timer.as_mut().map(|t| &mut *t.timing),
+            )
+        };
+        let (failure, reason) = match attempt {
+            Ok(outcome) => {
+                // In D >= 4 bulk repair is a bounded stabilizer. Replaying the
+                // queues here costs quadratic work before strict final validation.
+                if !outcome.postcondition_required || D >= 4 {
+                    break Ok(outcome.stats);
+                }
+                let frontier =
+                    local_postcondition_frontier(seed_simplices, &outcome.touched_simplices);
+                let check = {
+                    let _timer = PhaseTimer::start(
+                        timing.as_deref_mut(),
+                        LocalRepairPhaseTiming::record_postcondition,
+                    );
+                    verify_local_repair_postcondition(
+                        transaction.tds_mut(),
+                        kernel,
+                        &frontier,
+                        Some(&outcome),
+                    )
+                };
+                match check {
+                    Ok(()) => break Ok(outcome.stats),
+                    Err(error) => (error, "local attempt 1 postcondition failed; retrying LIFO"),
+                }
             }
-            #[cfg(feature = "count-calls")]
-            Operation::RepairTrace.record(None);
-            tracing::trace!(
-                target: "delaunay::repair",
-                "local attempt 1 postcondition failed; retrying LIFO"
-            );
+            Err(error @ DelaunayRepairError::NonConvergent { .. }) => {
+                (error, "local attempt 1 non-convergent; retrying LIFO")
+            }
+            Err(error) => break Err(error),
+        };
+        if config.queue_order == RepairQueueOrder::Lifo {
+            break Err(failure);
         }
-        Err(DelaunayRepairError::NonConvergent { .. }) => {
-            #[cfg(feature = "count-calls")]
-            Operation::RepairTrace.record(None);
-            tracing::trace!(
-                target: "delaunay::repair",
-                "local attempt 1 non-convergent; retrying LIFO"
-            );
-        }
-        Err(err) => {
-            let timer = PhaseTimer::start(
+        #[cfg(feature = "count-calls")]
+        Operation::RepairTrace.record(None);
+        tracing::trace!(target: "delaunay::repair", "{reason}");
+        {
+            let _timer = PhaseTimer::start(
                 timing.as_deref_mut(),
                 LocalRepairPhaseTiming::record_restore,
             );
-            transaction.rollback();
-            drop(timer);
-            return Err(err);
+            transaction.restore();
         }
-    }
-    let timer = PhaseTimer::start(
-        timing.as_deref_mut(),
-        LocalRepairPhaseTiming::record_restore,
-    );
-    transaction.restore();
-    drop(timer);
-
-    let attempt2_result = {
-        let mut timer = PhaseTimer::start(
-            timing.as_deref_mut(),
-            LocalRepairPhaseTiming::record_attempt,
-        );
-        repair_delaunay_with_flips_k2_k3_attempt_timed(
-            transaction.tds_mut(),
-            kernel,
-            Some(seed_simplices),
-            global_topology,
-            &attempt2,
-            timer.as_mut().map(|t| &mut *t.timing),
-        )
+        config = RepairAttemptConfig {
+            attempt: 2,
+            queue_order: RepairQueueOrder::Lifo,
+            ..config
+        };
     };
 
-    match attempt2_result {
-        Ok(outcome) => {
-            // See attempt 1: D>=4 local postconditions are deferred to the
-            // construction finalization/validation path.
-            if !outcome.postcondition_required || D >= 4 {
-                let stats = outcome.stats;
-                transaction.commit();
-                return Ok(stats);
-            }
-            let postcondition_frontier =
-                local_postcondition_frontier(seed_simplices, &outcome.touched_simplices);
-            let timer = PhaseTimer::start(
-                timing.as_deref_mut(),
-                LocalRepairPhaseTiming::record_postcondition,
-            );
-            let postcondition_result = verify_local_repair_postcondition(
-                transaction.tds_mut(),
-                kernel,
-                &postcondition_frontier,
-                Some(&outcome),
-            );
-            drop(timer);
-            match postcondition_result {
-                Ok(()) => {
-                    let stats = outcome.stats;
-                    transaction.commit();
-                    Ok(stats)
-                }
-                Err(verifier_err) => {
-                    // Postcondition failed: restore the TDS so callers that
-                    // soft-fail receive a structurally valid triangulation.
-                    let timer = PhaseTimer::start(
-                        timing.as_deref_mut(),
-                        LocalRepairPhaseTiming::record_restore,
-                    );
-                    transaction.rollback();
-                    drop(timer);
-                    Err(verifier_err)
-                }
-            }
-        }
-        Err(err) => {
-            // On failure, restore the TDS to the pre-repair journal boundary so callers that
-            // soft-fail (e.g. D≥4 bulk construction) receive a structurally valid
-            // triangulation rather than a partially-modified one.
-            let timer = PhaseTimer::start(timing, LocalRepairPhaseTiming::record_restore);
-            transaction.rollback();
-            drop(timer);
-            Err(err)
-        }
+    // A soft failure must never expose a partially repaired owner.
+    if result.is_ok() {
+        transaction.commit();
+    } else {
+        let _timer = PhaseTimer::start(timing, LocalRepairPhaseTiming::record_restore);
+        transaction.rollback();
     }
+    result
 }
 
 /// Crate-internal TDS verifier for the local Delaunay flip normal form.
@@ -1277,7 +1153,7 @@ where
 /// verification cannot evaluate the local predicates. For degenerate Euclidean
 /// point sets, failure of this stronger normal-form check does not by itself
 /// disprove the empty-circumsphere property.
-pub(crate) fn verify_tds_via_flip_predicates_assuming_connected<K, U, V, const D: usize>(
+pub(crate) fn verify_connected_tds_with_flips<K, U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     kernel: &K,
     global_topology: GlobalTopology<D>,
@@ -1313,7 +1189,7 @@ where
 ///
 /// Returns any [`DelaunayRepairError`] surfaced by the topology-aware local
 /// verifier, including predicate, connectivity, and postcondition failures.
-pub(crate) fn verify_complete_euclidean_tds_via_robust_flip_predicates<U, V, const D: usize>(
+pub(crate) fn verify_euclidean_tds_with_robust_flips<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
 ) -> Result<(), DelaunayRepairError> {
     verify_delaunay_with_topology(tds, &RobustKernel::new(), GlobalTopology::Euclidean)
@@ -1435,7 +1311,7 @@ where
     let mut stats = DelaunayRepairStats::default();
     let last_applied_flip = attempt.and_then(|attempt| attempt.last_applied_flip.as_ref());
     let mut diagnostics = postcondition_diagnostics(attempt);
-    let mut queues = RepairQueues::new();
+    let mut queues = RepairQueues::default();
     let _ = seed_repair_queues(tds, seed_simplices, &mut queues, &mut stats)?;
     #[cfg(feature = "count-calls")]
     Operation::RepairTrace.record(None);
@@ -1997,22 +1873,32 @@ pub(super) const FLIP_SIGNATURE_WINDOW: usize = 4096;
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::init_tracing;
     use super::super::*;
     use super::*;
+
     use crate::core::algorithms::insertion::test_support::repair_neighbor_pointers;
     use crate::core::tds::TdsBuilder;
     use crate::core::test_support::snapshot_topology;
+    use crate::diagnostics::TraceOptions;
     use crate::geometry::kernel::{AdaptiveKernel, FastKernel};
     use crate::geometry::point::Point;
     use crate::geometry::traits::coordinate::CoordinateConversionError;
+    use crate::tests::{capture_filtered_trace, capture_trace, test_tracing};
     use crate::vertex;
+
     use slotmap::KeyData;
-    use std::assert_matches;
+    use tracing::Level;
+    use tracing::subscriber::{NoSubscriber, with_default};
+    use tracing_subscriber::filter::LevelFilter;
+    use tracing_subscriber::registry;
+
+    use std::cell::Cell;
     use std::iter::once;
+    use std::{assert_matches, thread};
 
     thread_local! {
-        pub(super) static PHASE_STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static CYCLE_COLLECTIONS: Cell<usize> = const { Cell::new(0) };
+        pub(super) static PHASE_STARTS: Cell<usize> = const { Cell::new(0) };
     }
 
     /// Verifies a deliberately raw TDS fixture through local Delaunay predicates.
@@ -2022,8 +1908,6 @@ mod tests {
     ) -> Result<(), DelaunayRepairError>
     where
         K: Kernel<D, Scalar = f64>,
-        U: DataType,
-        V: DataType,
     {
         verify_delaunay_with_topology(tds, kernel, GlobalTopology::DEFAULT)
     }
@@ -2043,6 +1927,95 @@ mod tests {
 
     fn synthetic_simplex_key(index: u64) -> SimplexKey {
         SimplexKey::from(KeyData::from_ffi(index))
+    }
+
+    /// Keep face collection lazy when a cycle aborts without formatting the diagnostic.
+    #[test]
+    fn cycle_abort_collects_faces_only_for_formatters() {
+        let tds = two_triangle_tds();
+        let keys: Vec<_> = tds.vertex_keys().collect();
+        let removed = [keys[0], keys[3]];
+        let inserted = [keys[1], keys[2]];
+        let context = FlipCycleContext::from_validated_flip(
+            BistellarFlipKind::from_validated(2, 2),
+            FlipDirection::Forward,
+            &removed,
+            &inserted,
+        );
+        let check = || {
+            let mut diagnostics = RepairDiagnostics::default();
+            diagnostics
+                .flip_signature_counts
+                .insert(context.signature, MAX_REPEAT_SIGNATURE);
+            let before = CYCLE_COLLECTIONS.get();
+            let error = check_flip_cycle(
+                &tds,
+                context,
+                &mut diagnostics,
+                &DelaunayRepairStats::default(),
+                1000,
+                &RepairAttemptConfig {
+                    attempt: 1,
+                    queue_order: RepairQueueOrder::Fifo,
+                    max_flips_override: None,
+                },
+            )
+            .unwrap_err();
+            assert_matches!(error, DelaunayRepairError::NonConvergent { .. });
+            assert_eq!(diagnostics.cycle_detections, 1);
+            (error, CYCLE_COLLECTIONS.get() - before)
+        };
+        let (expected, collected) = with_default(NoSubscriber::default(), check);
+        assert_eq!(collected, 0);
+        let (error, collected) = with_default(registry(), check);
+        assert_eq!(error, expected);
+        assert_eq!(collected, 0);
+        for level in [Level::DEBUG, Level::TRACE] {
+            let ((error, collected), log) = capture_trace("delaunay::repair", level, check);
+            assert_eq!(error, expected);
+            assert_eq!(collected, if level == Level::TRACE { 2 } else { 0 });
+            assert_eq!(log.contains("removed_face"), level == Level::TRACE);
+        }
+
+        // Keep both dispatchers alive while the other thread aborts the same move.
+        let ((error, collected), log) = capture_trace("delaunay::repair", Level::TRACE, || {
+            thread::scope(|scope| {
+                let off = scope.spawn(|| {
+                    let ((error, collected), log) = capture_filtered_trace(LevelFilter::OFF, check);
+                    assert_eq!(log, "");
+                    assert_eq!(error, expected);
+                    assert_eq!(collected, 0);
+                });
+                let result = check();
+                off.join().unwrap();
+                result
+            })
+        });
+        assert_eq!(error, expected);
+        assert_eq!(collected, 2);
+        assert_eq!(log.matches("cycle abort").count(), 1);
+        assert_eq!(check().1, 0);
+    }
+
+    /// Limiting stale seed output must leave the repair queues and counters unchanged.
+    #[test]
+    fn stale_seed_tracing_limits_output_without_changing_the_reseed() {
+        let tds = two_triangle_tds();
+        let stale = [synthetic_simplex_key(999); 17];
+        let seed = || {
+            let mut queues = RepairQueues::default();
+            let mut stats = DelaunayRepairStats::default();
+            assert!(seed_repair_queues(&tds, Some(&stale), &mut queues, &mut stats).unwrap());
+            assert!(!queues.facet_queue.is_empty());
+            (queues.facet_queue, stats.max_queue_len)
+        };
+        let (baseline, quiet) = capture_trace("delaunay::repair", Level::DEBUG, seed);
+        let (observed, trace) = capture_trace("delaunay::repair", Level::TRACE, seed);
+        assert_eq!(quiet, "");
+        assert_eq!(observed, baseline);
+        assert_eq!(trace.matches("missing seed").count(), 8, "{trace}");
+        assert!(trace.contains("missing_omitted=9"), "{trace}");
+        assert!(trace.contains("sample_omitted=9"), "{trace}");
     }
 
     /// Models a deterministic positive perturbation of an exact cospherical tie.
@@ -2157,18 +2130,13 @@ mod tests {
                 .unwrap_err()
         };
         let original = verify();
-        for level in [tracing::Level::DEBUG, tracing::Level::TRACE] {
-            let (error, output) =
-                crate::tests::capture_trace("delaunay::repair::facets", level, verify);
+        for level in [Level::DEBUG, Level::TRACE] {
+            let (error, output) = capture_trace("delaunay::repair::facets", level, verify);
             assert_eq!(error, original);
             assert!(!error.to_string().contains("-0.5"));
             assert!(output.contains("facet="), "{output}");
             assert!(output.contains("k=2"), "{output}");
-            assert_eq!(
-                output.contains("-0.5"),
-                level == tracing::Level::TRACE,
-                "{output}"
-            );
+            assert_eq!(output.contains("-0.5"), level == Level::TRACE, "{output}");
         }
     }
 
@@ -2242,51 +2210,35 @@ mod tests {
         assert!(repair_postcondition_required(&stats, &diagnostics));
     }
 
+    /// The ABC circle has center (1/2, 1/2) and squared radius 1/2.
+    /// Of the original four candidates only (0.2, 0.9) lies inside.
+    fn diagonal_fixture(point: [f64; 2]) -> (Tds<(), (), 2>, [VertexKey; 2]) {
+        let mut tds = Tds::empty();
+        let [start, end, first, second] =
+            [[0.0, 0.0], [1.0, 1.0], [1.0, 0.0], point].map(|coords| {
+                tds.insert_vertex_with_mapping(vertex!(coords).unwrap())
+                    .unwrap()
+            });
+        for opposite in [first, second] {
+            let simplex = Simplex::try_new_with_data(vec![start, end, opposite], None).unwrap();
+            tds.insert_simplex_with_mapping(simplex).unwrap();
+        }
+        repair_neighbor_pointers(&mut tds).unwrap();
+        (tds, [first, second])
+    }
+
+    /// Require the local k=2 violation the flip should fix so unrelated failures cannot pass.
+    fn assert_local_violation(result: Result<(), DelaunayRepairError>) {
+        assert_matches!(result, Err(DelaunayRepairError::PostconditionFailed { reason })
+            if matches!(*reason, DelaunayRepairPostconditionFailure::LocalK2Violation { .. }));
+    }
+
     #[test]
     fn test_repair_delaunay_flips_non_delaunay_edge_2d() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let kernel = AdaptiveKernel::<f64>::new();
-        let a_coords = [0.0, 0.0];
-        let b_coords = [1.0, 1.0];
-        let c_coords = [1.0, 0.0];
-        let d_candidates = [[0.0, 1.2], [0.1, 1.1], [0.2, 0.9], [-0.1, 1.3]];
-
-        let mut tds = None;
-        for d_coords in d_candidates {
-            let mut candidate: Tds<(), (), 2> = Tds::empty();
-            let a = candidate
-                .insert_vertex_with_mapping(vertex!(a_coords).unwrap())
-                .unwrap();
-            let b = candidate
-                .insert_vertex_with_mapping(vertex!(b_coords).unwrap())
-                .unwrap();
-            let c = candidate
-                .insert_vertex_with_mapping(vertex!(c_coords).unwrap())
-                .unwrap();
-            let d = candidate
-                .insert_vertex_with_mapping(vertex!(d_coords).unwrap())
-                .unwrap();
-
-            let _c1 = candidate
-                .insert_simplex_with_mapping(
-                    Simplex::try_new_with_data(vec![a, b, c], None).unwrap(),
-                )
-                .unwrap();
-            let _c2 = candidate
-                .insert_simplex_with_mapping(
-                    Simplex::try_new_with_data(vec![a, b, d], None).unwrap(),
-                )
-                .unwrap();
-
-            repair_neighbor_pointers(&mut candidate).unwrap();
-
-            if verify_tds_via_flip_predicates(&candidate, &kernel).is_err() {
-                tds = Some(candidate);
-                break;
-            }
-        }
-
-        let mut tds = tds.expect("expected a non-Delaunay configuration from candidates");
+        let (mut tds, new_diagonal) = diagonal_fixture([0.2, 0.9]);
+        assert_local_violation(verify_tds_via_flip_predicates(&tds, &kernel));
 
         let stats = repair_delaunay_with_flips_k2_k3(
             &mut tds,
@@ -2298,55 +2250,23 @@ mod tests {
         )
         .unwrap();
 
-        assert!(stats.flips_performed > 0);
-        assert!(verify_tds_via_flip_predicates(&tds, &kernel).is_ok());
-        assert!(tds.is_valid().is_ok());
+        assert_eq!(stats.flips_performed, 1);
+        assert_eq!(tds.number_of_simplices(), 2);
+        for (_, triangle) in tds.simplices() {
+            assert!(new_diagonal.iter().all(|v| triangle.vertices().contains(v)));
+        }
+        verify_tds_via_flip_predicates(&tds, &kernel).unwrap();
+        tds.is_valid().unwrap();
     }
 
     /// Verifies that `max_flips_override: Some(0)` causes immediate `NonConvergent` when
     /// there is at least one Delaunay violation requiring a flip.
     #[test]
     fn test_repair_max_flips_override_caps_repair() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let kernel = AdaptiveKernel::<f64>::new();
-        let d_candidates = [[0.0, 1.2], [0.1, 1.1], [0.2, 0.9], [-0.1, 1.3]];
-
-        let mut tds = None;
-        for d_coords in d_candidates {
-            let mut candidate: Tds<(), (), 2> = Tds::empty();
-            let a = candidate
-                .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-                .unwrap();
-            let b = candidate
-                .insert_vertex_with_mapping(vertex!([1.0, 1.0]).unwrap())
-                .unwrap();
-            let c = candidate
-                .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-                .unwrap();
-            let d = candidate
-                .insert_vertex_with_mapping(vertex!(d_coords).unwrap())
-                .unwrap();
-
-            let _c1 = candidate
-                .insert_simplex_with_mapping(
-                    Simplex::try_new_with_data(vec![a, b, c], None).unwrap(),
-                )
-                .unwrap();
-            let _c2 = candidate
-                .insert_simplex_with_mapping(
-                    Simplex::try_new_with_data(vec![a, b, d], None).unwrap(),
-                )
-                .unwrap();
-
-            repair_neighbor_pointers(&mut candidate).unwrap();
-
-            if verify_tds_via_flip_predicates(&candidate, &kernel).is_err() {
-                tds = Some(candidate);
-                break;
-            }
-        }
-
-        let mut tds = tds.expect("expected a non-Delaunay configuration from candidates");
+        let (mut tds, _) = diagonal_fixture([0.2, 0.9]);
+        assert_local_violation(verify_tds_via_flip_predicates(&tds, &kernel));
         let before = snapshot_topology(&tds);
 
         // With max_flips=0 the repair must fail immediately with zero flips performed
@@ -2387,7 +2307,7 @@ mod tests {
         reason = "vertex names a-e mirror standard simplex labelling in geometry tests"
     )]
     fn test_repair_max_flips_override_caps_repair_3d() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let kernel = AdaptiveKernel::<f64>::new();
 
         let mut tds: Tds<(), (), 3> = Tds::empty();
@@ -2421,10 +2341,7 @@ mod tests {
         repair_neighbor_pointers(&mut tds).unwrap();
 
         // The fixture must be non-Delaunay for this test to be meaningful.
-        assert!(
-            verify_tds_via_flip_predicates(&tds, &kernel).is_err(),
-            "3D fixture must be non-Delaunay (e inside circumsphere of {{a,b,c,d}})"
-        );
+        assert_local_violation(verify_tds_via_flip_predicates(&tds, &kernel));
 
         let before = snapshot_topology(&tds);
         let seeds: Vec<_> = tds.simplex_keys().collect();
@@ -2467,57 +2384,19 @@ mod tests {
 
     #[test]
     fn test_verify_tds_via_flip_predicates_reports_non_delaunay_2d() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let kernel = FastKernel::<f64>::new();
-        let a_coords = [0.0, 0.0];
-        let b_coords = [1.0, 1.0];
-        let c_coords = [1.0, 0.0];
-        let d_candidates = [[0.0, 1.2], [0.1, 1.1], [0.2, 0.9], [-0.1, 1.3]];
-
-        let mut tds = None;
-        for d_coords in d_candidates {
-            let mut candidate: Tds<(), (), 2> = Tds::empty();
-            let a = candidate
-                .insert_vertex_with_mapping(vertex!(a_coords).unwrap())
-                .unwrap();
-            let b = candidate
-                .insert_vertex_with_mapping(vertex!(b_coords).unwrap())
-                .unwrap();
-            let c = candidate
-                .insert_vertex_with_mapping(vertex!(c_coords).unwrap())
-                .unwrap();
-            let d = candidate
-                .insert_vertex_with_mapping(vertex!(d_coords).unwrap())
-                .unwrap();
-
-            let _c1 = candidate
-                .insert_simplex_with_mapping(
-                    Simplex::try_new_with_data(vec![a, b, c], None).unwrap(),
-                )
-                .unwrap();
-            let _c2 = candidate
-                .insert_simplex_with_mapping(
-                    Simplex::try_new_with_data(vec![a, b, d], None).unwrap(),
-                )
-                .unwrap();
-
-            repair_neighbor_pointers(&mut candidate).unwrap();
-
-            if verify_tds_via_flip_predicates(&candidate, &kernel).is_err() {
-                tds = Some(candidate);
-                break;
-            }
+        for point in [[0.0, 1.2], [0.1, 1.1], [-0.1, 1.3]] {
+            let (tds, _) = diagonal_fixture(point);
+            verify_tds_via_flip_predicates(&tds, &kernel).unwrap();
         }
-
-        let tds = tds.expect("expected a non-Delaunay configuration from candidates");
-        let result = verify_tds_via_flip_predicates(&tds, &kernel);
-
-        assert_matches!(result, Err(DelaunayRepairError::PostconditionFailed { .. }));
+        let (tds, _) = diagonal_fixture([0.2, 0.9]);
+        assert_local_violation(verify_tds_via_flip_predicates(&tds, &kernel));
     }
 
     #[test]
     fn test_repair_delaunay_with_flips_rejects_unsupported_dimension_1d() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let mut tds: Tds<(), (), 1> = Tds::empty();
         let kernel = AdaptiveKernel::<f64>::new();
 
@@ -2561,67 +2440,63 @@ mod tests {
             .into_iter()
             .flat_map(|min| [(min, false), (min, true)])
         {
-            let options = crate::diagnostics::TraceOptions {
+            let options = TraceOptions {
                 ridge_limit: 1,
                 ridge_min_multiplicity: minimum,
                 ..Default::default()
             };
-            let (error, output) = crate::tests::capture_trace(
-                "delaunay::repair::ridge",
-                tracing::Level::TRACE,
-                || {
-                    options.scope(|| {
-                        let mut queue_diagnostics = RepairDiagnostics::default();
-                        if already_spent && minimum > 3 {
-                            // Model a previous larger eligible fan. This fixture's
-                            // three-cell star must not claim a sample at four.
-                            queue_diagnostics.ridge_debug_emitted = 1;
-                        } else if already_spent {
-                            debug_ridge_context(
-                                &tds,
-                                RidgeHandle::from_validated(seeds[0], 0, 1),
-                                Some(3),
-                                &mut queue_diagnostics,
-                                None,
-                            );
-                        }
-                        let outcome = RepairAttemptOutcome {
-                            postcondition_required: true,
-                            stats: DelaunayRepairStats::default(),
-                            ridge_debug_emitted: queue_diagnostics.ridge_debug_emitted,
-                            last_applied_flip: None,
-                            touched_simplices: SimplexKeyBuffer::new(),
-                            used_full_reseed: false,
-                        };
-                        // The full verifier visits k=2 first and detects this same
-                        // violation there. Exercise the k=3 phase directly.
-                        let mut queues = RepairQueues::new();
-                        seed_repair_queues(
+            let (error, output) = capture_trace("delaunay::repair::ridge", Level::TRACE, || {
+                options.scope(|| {
+                    let mut queue_diagnostics = RepairDiagnostics::default();
+                    if already_spent && minimum > 3 {
+                        // Model a previous larger eligible fan. This fixture's
+                        // three-cell star must not claim a sample at four.
+                        queue_diagnostics.ridge_debug_emitted = 1;
+                    } else if already_spent {
+                        debug_ridge_context(
                             &tds,
-                            Some(&seeds),
-                            &mut queues,
-                            &mut DelaunayRepairStats::default(),
-                        )
-                        .unwrap();
-                        let config = RepairAttemptConfig {
-                            attempt: 1,
-                            queue_order: RepairQueueOrder::Fifo,
-                            max_flips_override: None,
-                        };
-                        verify_postcondition_k3_ridges(
-                            &tds,
-                            &AdaptiveKernel::new(),
-                            &GlobalTopology::DEFAULT.model(),
-                            &mut queues.ridge_queue,
-                            &config,
-                            &mut postcondition_diagnostics(Some(&outcome)),
-                            PostconditionMode::Repair,
+                            RidgeHandle::from_validated(seeds[0], 0, 1),
+                            Some(3),
+                            &mut queue_diagnostics,
                             None,
-                        )
-                        .unwrap_err()
-                    })
-                },
-            );
+                        );
+                    }
+                    let outcome = RepairAttemptOutcome {
+                        postcondition_required: true,
+                        stats: DelaunayRepairStats::default(),
+                        ridge_debug_emitted: queue_diagnostics.ridge_debug_emitted,
+                        last_applied_flip: None,
+                        touched_simplices: SimplexKeyBuffer::new(),
+                        used_full_reseed: false,
+                    };
+                    // The full verifier visits k=2 first and detects this same
+                    // violation there. Exercise the k=3 phase directly.
+                    let mut queues = RepairQueues::default();
+                    seed_repair_queues(
+                        &tds,
+                        Some(&seeds),
+                        &mut queues,
+                        &mut DelaunayRepairStats::default(),
+                    )
+                    .unwrap();
+                    let config = RepairAttemptConfig {
+                        attempt: 1,
+                        queue_order: RepairQueueOrder::Fifo,
+                        max_flips_override: None,
+                    };
+                    verify_postcondition_k3_ridges(
+                        &tds,
+                        &AdaptiveKernel::new(),
+                        &GlobalTopology::DEFAULT.model(),
+                        &mut queues.ridge_queue,
+                        &config,
+                        &mut postcondition_diagnostics(Some(&outcome)),
+                        PostconditionMode::Repair,
+                        None,
+                    )
+                    .unwrap_err()
+                })
+            });
             assert_matches!(error, DelaunayRepairError::PostconditionFailed { reason }
                 if matches!(*reason, DelaunayRepairPostconditionFailure::LocalK3Violation { .. }));
             let eligible = minimum <= 3;
@@ -2666,7 +2541,7 @@ mod tests {
 
     #[test]
     fn test_repair_run_full_reseed_preserves_mutation_frontier() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let tds = two_triangle_tds();
         let local_simplex = tds.simplex_keys().next().unwrap();
         let outcome = RepairAttemptOutcome {
@@ -2691,7 +2566,7 @@ mod tests {
 
     #[test]
     fn test_repair_k2_empty_seed_does_not_full_reseed() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let mut tds = two_triangle_tds();
         let before = snapshot_topology(&tds);
         let kernel = AdaptiveKernel::<f64>::new();
@@ -2703,7 +2578,7 @@ mod tests {
         let empty_seeds: &[SimplexKey] = &[];
 
         let topology_model = GlobalTopology::DEFAULT.model();
-        let outcome = repair_delaunay_with_flips_k2_attempt(
+        let outcome = attempt_k2_repair(
             &mut tds,
             &kernel,
             Some(empty_seeds),
@@ -2721,7 +2596,7 @@ mod tests {
 
     #[test]
     fn test_repair_queue_k2_local_seed() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let mut tds = two_triangle_tds();
         let kernel = AdaptiveKernel::<f64>::new();
 

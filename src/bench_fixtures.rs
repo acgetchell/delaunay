@@ -21,10 +21,11 @@ pub mod pl_manifold {
     use crate::geometry::traits::coordinate::CoordinateConversionError;
     use crate::geometry::util::safe_usize_to_scalar;
     use crate::topology::manifold::{
-        ManifoldError, ValidatedFacetDegreeMap, validate_closed_boundary_from_validated_facet_map,
-        validate_ridge_links, validate_vertex_links_from_validated_facet_map,
+        ManifoldError, ValidatedFacetDegreeMap, validate_closed_boundary_from_facets,
+        validate_ridge_links, validate_vertex_links_from_facets,
     };
     use crate::topology::traits::topological_space::GlobalTopology;
+
     use thiserror::Error;
 
     /// Fixture for benchmarking facet over-sharing repair plus orphan cleanup in 3D.
@@ -491,10 +492,7 @@ pub mod pl_manifold {
         let facet_to_simplices = tds.build_facet_to_simplices_map()?;
         let facet_to_simplices =
             ValidatedFacetDegreeMap::try_from_facet_map(tds, &facet_to_simplices)?;
-        validate_closed_boundary_from_validated_facet_map(
-            facet_to_simplices,
-            GlobalTopology::Euclidean,
-        )
+        validate_closed_boundary_from_facets(facet_to_simplices, GlobalTopology::Euclidean)
     }
 
     /// Validates the vertex-link stage through the same parsed facet-degree proof.
@@ -504,10 +502,7 @@ pub mod pl_manifold {
         let facet_to_simplices = tds.build_facet_to_simplices_map()?;
         let facet_to_simplices =
             ValidatedFacetDegreeMap::try_from_facet_map(tds, &facet_to_simplices)?;
-        validate_vertex_links_from_validated_facet_map(
-            facet_to_simplices,
-            GlobalTopology::Euclidean,
-        )
+        validate_vertex_links_from_facets(facet_to_simplices, GlobalTopology::Euclidean)
     }
 
     /// Inserts one independent cluster with two tetrahedra sharing an edge but no facet.
@@ -684,7 +679,7 @@ pub mod pl_manifold {
             cluster_index,
             source,
         })?;
-        tds.insert_simplex_with_mapping_prechecked_topology(simplex)
+        tds.insert_simplex_with_prechecked_topology(simplex)
             .map(|_| ())
             .map_err(|source| PlManifoldRepairFixtureError::SimplexInsert {
                 cluster_index,

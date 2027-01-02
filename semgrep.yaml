@@ -435,6 +435,11 @@ rules:
     paths:
       include:
         - "/src/**/*.rs"
+        - "/benches/**/*.rs"
+        - "/examples/**/*.rs"
+        - "/tests/**/*.rs"
+      exclude:
+        - "/tests/semgrep/**"
     # Rust block comments nest. Brackets inside strings and character
     # literals do not end an attribute. Match a complete character before
     # falling back to a lifetime's apostrophe. Raw strings close with the
@@ -2545,7 +2550,7 @@ rules:
     pattern-either:
       - pattern-regex: '\bfn\s+validate_constructed_triangulation\b'
       - pattern-regex: '(?s)\.build_with_kernel\s*\([^)]*\)\s*\.map\s*\(\s*DelaunayTriangulation::into_triangulation\s*\)'
-      - pattern-regex: '(?s)\bfn\s+build_workspace_with_kernel_options(?:_and_statistics)?\b[^{};]*->\s*Result\s*<[^{};]*\bSelf\b'
+      - pattern-regex: '(?s)\bfn\s+build_workspace(?:_with_stats)?\b[^{};]*->\s*Result\s*<[^{};]*\bSelf\b'
 
   - id: delaunay.rust.no-unproven-triangulation-assembly-storage
     languages:

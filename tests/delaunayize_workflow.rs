@@ -6,6 +6,10 @@
 //! - Repeat-run determinism for outcome stats
 //! - Cross-crate prelude exports and typed error payloads
 
+#![forbid(unsafe_code)]
+
+#[path = "../src/tests/tracing_support.rs"]
+mod tracing_support;
 use delaunay::prelude::construction::{
     DelaunayTriangulation, TopologyGuarantee, TriangulationConstructionError, Vertex,
 };
@@ -14,15 +18,15 @@ use delaunay::prelude::geometry::AdaptiveKernel;
 use delaunay::prelude::pachner::{PachnerMove, PachnerMoves};
 use delaunay::prelude::triangulation::Triangulation;
 use delaunay::vertex;
+
+use tracing_support::test_tracing;
+
+use std::assert_matches;
 use std::{error::Error, mem::size_of};
 
 // =============================================================================
 // HELPER FUNCTIONS
 // =============================================================================
-
-fn init_tracing() {
-    let _ = tracing_subscriber::fmt::try_init();
-}
 
 type StableTriangulation3 = Triangulation<AdaptiveKernel<f64>, (), (), 3>;
 
@@ -77,7 +81,7 @@ fn apply_first_delaunay_breaking_k2_flip(dt: &mut StableTriangulation3) -> bool 
 
 #[test]
 fn test_repeat_run_determinism_2d() {
-    init_tracing();
+    let _tracing = test_tracing("error");
     let vertices = vec![
         vertex!([0.0, 0.0]).unwrap(),
         vertex!([1.0, 0.0]).unwrap(),
@@ -125,7 +129,7 @@ fn test_repeat_run_determinism_2d() {
 
 #[test]
 fn test_vertex_count_preserved_after_delaunayize() {
-    init_tracing();
+    let _tracing = test_tracing("error");
     let vertices = vec![
         vertex!([0.0, 0.0, 0.0]).unwrap(),
         vertex!([1.0, 0.0, 0.0]).unwrap(),
@@ -169,7 +173,7 @@ fn test_vertex_count_preserved_after_delaunayize() {
 /// `delaunayize` restores it.
 #[test]
 fn test_flip_breaks_delaunay_then_delaunayize_restores() {
-    init_tracing();
+    let _tracing = test_tracing("error");
     let vertices = stable_3d_flip_vertices();
     let dt = DelaunayTriangulation::builder(&vertices).build().unwrap();
     assert!(dt.validate().is_ok(), "Should start valid");
@@ -247,7 +251,7 @@ fn fallback_does_not_bypass_flip_topology_precondition() {
         .expect_err("a weaker topology guarantee must not enter flip repair or fallback");
 
     let (triangulation, reason) = error.into_parts();
-    std::assert_matches!(
+    assert_matches!(
         reason,
         DelaunayizeError::FlipTopologyNotAdmissible {
             found: TopologyGuarantee::Pseudomanifold,
@@ -321,7 +325,7 @@ fn test_prelude_exports_error_payloads() {
 /// and return the unchanged Levels 1–4 owner.
 #[test]
 fn zero_flip_budget_is_forwarded_and_rolls_back() {
-    init_tracing();
+    let _tracing = test_tracing("error");
     let vertices = stable_3d_flip_vertices();
     let dt = DelaunayTriangulation::builder(&vertices).build().unwrap();
     let mut triangulation = dt.into_triangulation();
@@ -341,7 +345,7 @@ fn zero_flip_budget_is_forwarded_and_rolls_back() {
         .expect_err("zero budget must reject a non-Delaunay triangulation");
     let (triangulation, reason) = failure.into_parts();
 
-    std::assert_matches!(
+    assert_matches!(
         reason,
         DelaunayizeError::DelaunayRepairFailed {
             source: DelaunayRepairError::NonConvergent {

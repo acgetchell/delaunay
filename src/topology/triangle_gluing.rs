@@ -145,6 +145,7 @@ pub enum CellId {
 
 /// An edge with a reference direction from the first endpoint to the second.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Edge {
     /// Identity of this edge occurrence.
     pub id: EdgeId,
@@ -154,6 +155,7 @@ pub struct Edge {
 
 /// One directed use of an edge in a triangle's boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EdgeUse {
     /// Identity of the edge occurrence.
     pub edge: EdgeId,
@@ -163,6 +165,7 @@ pub struct EdgeUse {
 
 /// A triangle with three directed edge uses in cyclic order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Triangle {
     /// Identity of this triangle.
     pub id: TriangleId,
@@ -172,6 +175,7 @@ pub struct Triangle {
 
 /// Cell records for construction or an edit. Records may be given in any order.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Cells {
     /// Vertex identities.
     pub vertices: Vec<VertexId>,
@@ -222,6 +226,9 @@ pub struct Component {
 /// the same edge ID and give identified corners the same vertex ID. Those
 /// caller-supplied identities persist through edits and serialization. Serde
 /// uses a versioned envelope and revalidates the cells during deserialization.
+///
+/// See [`Self::try_new`] for a disk built from one triangle. Use
+/// [`Self::components`] to inspect the resulting Euler characteristic and boundary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TriangleGluing {
     cells: Cells,
@@ -277,6 +284,8 @@ impl TriangleGluing {
 
     /// Borrows the validated records in ascending identity order within each kind.
     ///
+    /// # Examples
+    ///
     /// ```rust
     /// use delaunay::prelude::topology::triangle_gluing::{Cells, TriangleGluing, TriangleGluingError};
     /// # fn main() -> Result<(), TriangleGluingError> {
@@ -291,6 +300,8 @@ impl TriangleGluing {
     }
 
     /// Borrows the component summaries in order of their smallest triangle ID.
+    ///
+    /// # Examples
     ///
     /// ```rust
     /// use delaunay::prelude::topology::triangle_gluing::{Cells, TriangleGluing, TriangleGluingError};
@@ -311,6 +322,8 @@ impl TriangleGluing {
     ///
     /// Returns [`TriangleGluingError::NonOrientable`] for the first
     /// nonorientable component, in component order.
+    ///
+    /// # Examples
     ///
     /// ```rust
     /// use delaunay::prelude::topology::triangle_gluing::{Cells, TriangleGluing, TriangleGluingError};
@@ -427,9 +440,9 @@ type Adjacency<K> = BTreeMap<K, Vec<K>>;
 /// Canonicalizes records so equality and persistence depend on cell identities.
 fn sort_unique<T>(records: &mut [T], id: impl Fn(&T) -> CellId) -> Result<(), TriangleGluingError> {
     records.sort_unstable_by_key(&id);
-    for pair in records.windows(2) {
-        let cell = id(&pair[0]);
-        if cell == id(&pair[1]) {
+    for [left, right] in records.array_windows() {
+        let cell = id(left);
+        if cell == id(right) {
             return Err(TriangleGluingError::DuplicateCell { cell });
         }
     }

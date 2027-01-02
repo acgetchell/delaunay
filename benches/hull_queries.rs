@@ -1,6 +1,8 @@
 //! Boundary enumeration on large 3D fixtures and hull snapshots in 2D through 6D.
 //! Manual diagnostics; excluded from the curated release-signal experiment.
 
+#![forbid(unsafe_code)]
+
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use delaunay::prelude::construction::DelaunayTriangulationBuilder;
 use delaunay::prelude::geometry::{AdaptiveKernel, ExactPredicates};
@@ -9,10 +11,10 @@ use std::{hint::black_box, sync::OnceLock};
 #[path = "common/bench_utils.rs"]
 pub mod bench_utils;
 #[path = "common/profiling_fixtures.rs"]
-mod profiling_fixtures;
+pub mod profiling_fixtures;
 use bench_utils::OrAbort;
 use profiling_fixtures::{
-    DEFAULT_SEED, PointDistribution, bench_time, criterion_config, gen_points, is_dev_mode,
+    PointDistribution, bench_time, benchmark_seed, criterion_config, gen_points, is_dev_mode,
     validated_fixture, vertices_from_points,
 };
 
@@ -25,7 +27,7 @@ where
     group.measurement_time(bench_time(5));
     let fixture = OnceLock::new();
     let prepare = || {
-        let dt = validated_fixture::<D>(count, DEFAULT_SEED);
+        let dt = validated_fixture::<D>(count, benchmark_seed());
         let expected = dt
             .boundary_facets()
             .or_abort()
@@ -46,18 +48,18 @@ where
 
 /// Shares validated immutable geometry across the selected read-only operations.
 fn bench_hull_queries(c: &mut Criterion) {
+    let count = if is_dev_mode() { 3_000 } else { 10_000 };
     bench_snapshot::<2>(c, 100);
     bench_snapshot::<3>(c, 40);
     bench_snapshot::<4>(c, 20);
     bench_snapshot::<5>(c, 12);
     bench_snapshot::<6>(c, 9);
 
-    let count = if is_dev_mode() { 3_000 } else { 10_000 };
     let fixture = OnceLock::new();
     let mut group = c.benchmark_group("algorithmic_bottlenecks");
     group.measurement_time(bench_time(15));
     let prepare = || {
-        let points = gen_points::<3>(count, PointDistribution::Random, DEFAULT_SEED);
+        let points = gen_points::<3>(count, PointDistribution::Random, benchmark_seed());
         let vertices = vertices_from_points(&points);
         let dt = DelaunayTriangulationBuilder::new(&vertices)
             .build()

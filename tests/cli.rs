@@ -1,23 +1,27 @@
 #![forbid(unsafe_code)]
 
-//! Integration tests for the opt-in `delaunay` companion binary.
+//! Integration tests for both opt-in diagnostic binaries.
 
 #[cfg(feature = "cli")]
 mod cli_tests {
-    use approx::assert_abs_diff_eq;
-    use ciborium::value::Value as CborValue;
     use delaunay::prelude::checkpoint::{
         DELAUNAY_CHECKPOINT_SCHEMA_VERSION, DelaunayCheckpointManifest,
     };
     use delaunay::prelude::construction::DelaunayTriangulation;
     use delaunay::prelude::geometry::RobustKernel;
+
+    use approx::assert_abs_diff_eq;
+    use ciborium::value::Value as CborValue;
     use serde_json::{Value, from_slice, from_value};
+    use tempfile::tempdir;
+
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
     use std::{
         collections::HashSet,
         fs,
-        path::{Path, PathBuf},
+        path::Path,
         process::{Command, Output},
-        time::{SystemTime, UNIX_EPOCH},
     };
 
     fn delaunay_command() -> Command {
@@ -38,6 +42,30 @@ mod cli_tests {
     fn run_pachner_stress(args: &[&str]) -> Output {
         pachner_stress_command()
             .args(args)
+            .output()
+            .expect("pachner-stress binary should run")
+    }
+
+    /// Pass the destination as a native path so tests exercise the actual CLI path handling.
+    fn run_cli_with_output(args: &[&str], path: &Path) -> Output {
+        delaunay_command()
+            .args(args)
+            .arg("--output")
+            .arg(path)
+            .output()
+            .expect("delaunay binary should run")
+    }
+
+    /// Run the stress binary with the same artifact arguments across preflight failure cases.
+    fn run_stress_with_artifacts(args: &[&str], progress: Option<&Path>, summary: &Path) -> Output {
+        let mut command = pachner_stress_command();
+        command.args(args);
+        if let Some(path) = progress {
+            command.arg("--progress-csv").arg(path);
+        }
+        command
+            .arg("--summary-json")
+            .arg(summary)
             .output()
             .expect("pachner-stress binary should run")
     }
@@ -166,20 +194,6 @@ mod cli_tests {
             assert_eq!(referenced_ids.len(), dimension + 1);
             assert!(referenced_ids.is_subset(&vertex_ids));
         }
-    }
-
-    fn target_artifact_path(label: &str, extension: &str) -> PathBuf {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock should be after UNIX epoch")
-            .as_nanos();
-        PathBuf::from("target")
-            .join("cli-tests")
-            .join(format!("{label}-{stamp}.{extension}"))
-    }
-
-    fn target_json_path(label: &str) -> PathBuf {
-        target_artifact_path(label, "json")
     }
 
     fn file_json(path: &Path) -> Value {
@@ -415,14 +429,9 @@ mod cli_tests {
 
     #[test]
     fn spherical_hero_writes_requested_json_artifact() {
-        let path = target_json_path("spherical-hero");
-        let output = run_cli(&[
-            "spherical-hero",
-            "--vertices",
-            "8",
-            "--output",
-            path.to_str().expect("target path should be UTF-8"),
-        ]);
+        let directory = tempdir().expect("artifact directory should be created");
+        let path = directory.path().join("spherical-hero.json");
+        let output = run_cli_with_output(&["spherical-hero", "--vertices", "8"], &path);
         assert_success(&output);
         assert!(
             output.stdout.is_empty(),
@@ -461,7 +470,7 @@ mod cli_tests {
 
     #[test]
     fn generate_triangulation_writes_requested_json_artifact() {
-        let directory = tempfile::tempdir().expect("artifact directory should be created");
+        let directory = tempdir().expect("artifact directory should be created");
         let path = directory.path().join("triangulation.json");
         let output = delaunay_command()
             .current_dir(directory.path())
@@ -491,19 +500,21 @@ mod cli_tests {
 
     #[test]
     fn generate_triangulation_supports_dimension_four() {
-        let path = target_json_path("generate-triangulation-4d");
-        let output = run_cli(&[
-            "generate",
-            "triangulation",
-            "--dimension",
-            "4",
-            "--vertices",
-            "6",
-            "--seed",
-            "4",
-            "--output",
-            path.to_str().expect("target path should be UTF-8"),
-        ]);
+        let directory = tempdir().expect("artifact directory should be created");
+        let path = directory.path().join("generate-triangulation-4d.json");
+        let output = run_cli_with_output(
+            &[
+                "generate",
+                "triangulation",
+                "--dimension",
+                "4",
+                "--vertices",
+                "6",
+                "--seed",
+                "4",
+            ],
+            &path,
+        );
         assert_success(&output);
         let json = file_json(&path);
         assert_generated_triangulation_json(&json, 4, 6);
@@ -519,19 +530,21 @@ mod cli_tests {
 
     #[test]
     fn generate_triangulation_supports_dimension_five() {
-        let path = target_json_path("generate-triangulation-5d");
-        let output = run_cli(&[
-            "generate",
-            "triangulation",
-            "--dimension",
-            "5",
-            "--vertices",
-            "7",
-            "--seed",
-            "5",
-            "--output",
-            path.to_str().expect("target path should be UTF-8"),
-        ]);
+        let directory = tempdir().expect("artifact directory should be created");
+        let path = directory.path().join("generate-triangulation-5d.json");
+        let output = run_cli_with_output(
+            &[
+                "generate",
+                "triangulation",
+                "--dimension",
+                "5",
+                "--vertices",
+                "7",
+                "--seed",
+                "5",
+            ],
+            &path,
+        );
         assert_success(&output);
         let json = file_json(&path);
         assert_generated_triangulation_json(&json, 5, 7);
@@ -547,12 +560,9 @@ mod cli_tests {
 
     #[test]
     fn validation_demo_writes_requested_json_artifact() {
-        let path = target_json_path("validation-demo");
-        let output = run_cli(&[
-            "validation-demo",
-            "--output",
-            path.to_str().expect("target path should be UTF-8"),
-        ]);
+        let directory = tempdir().expect("artifact directory should be created");
+        let path = directory.path().join("validation-demo.json");
+        let output = run_cli_with_output(&["validation-demo"], &path);
         assert_success(&output);
         assert!(
             output.stdout.is_empty(),
@@ -573,51 +583,44 @@ mod cli_tests {
 
     #[test]
     fn unsupported_artifact_errors_name_the_requested_destination() {
-        let path = target_artifact_path("validation-demo-directory", "dir");
+        let directory = tempdir().expect("artifact directory should be created");
+        let path = directory.path().join("validation-demo-directory");
         fs::create_dir_all(&path).expect("output-directory fixture should be created");
-        let output = run_cli(&[
-            "validation-demo",
-            "--output",
-            path.to_str().expect("target path should be UTF-8"),
-        ]);
+        let output = run_cli_with_output(&["validation-demo"], &path);
 
         assert_exit_code(&output, 1);
         assert_stderr_contains(&output, "must be a regular file or a new path");
-        assert_stderr_contains(
-            &output,
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .expect("fixture file name should be UTF-8"),
-        );
+        assert_stderr_contains(&output, "validation-demo-directory");
     }
 
     #[test]
     fn pachner_stress_validates_the_final_partial_interval_in_4d() {
-        let summary = target_json_path("stress-final-4d");
-        let progress = target_artifact_path("stress-final-4d", "csv");
-        let output = run_pachner_stress(&[
-            "--dimension",
-            "4d",
-            "--mode",
-            "round-trip",
-            "--vertices",
-            "6",
-            "--attempts",
-            "3",
-            "--validate-every",
-            "2",
-            "--key-refresh-every",
-            "1",
-            "--retry-attempts",
-            "4",
-            "--seed",
-            "7",
-            "--quiet",
-            "--progress-csv",
-            progress.to_str().unwrap(),
-            "--summary-json",
-            summary.to_str().unwrap(),
-        ]);
+        let directory = tempdir().expect("artifact directory should be created");
+        let summary = directory.path().join("stress-final-4d.json");
+        let progress = directory.path().join("stress-final-4d.csv");
+        let output = run_stress_with_artifacts(
+            &[
+                "--dimension",
+                "4d",
+                "--mode",
+                "round-trip",
+                "--vertices",
+                "6",
+                "--attempts",
+                "3",
+                "--validate-every",
+                "2",
+                "--key-refresh-every",
+                "1",
+                "--retry-attempts",
+                "4",
+                "--seed",
+                "7",
+                "--quiet",
+            ],
+            Some(&progress),
+            &summary,
+        );
         assert_success(&output);
         let json = file_json(&summary);
         assert_eq!(json["dimension"], 4);
@@ -634,31 +637,32 @@ mod cli_tests {
 
     #[test]
     fn pachner_stress_accepts_small_quiet_summary_run() {
-        let summary_path = target_json_path("pachner-stress-summary");
-        let progress_path = target_artifact_path("pachner-stress-progress", "csv");
-        let output = run_pachner_stress(&[
-            "--dimension",
-            "3d",
-            "--mode",
-            "round-trip",
-            "--vertices",
-            "5",
-            "--attempts",
-            "2",
-            "--validate-every",
-            "1",
-            "--key-refresh-every",
-            "1",
-            "--retry-attempts",
-            "4",
-            "--seed",
-            "7",
-            "--quiet",
-            "--progress-csv",
-            progress_path.to_str().expect("target path should be UTF-8"),
-            "--summary-json",
-            summary_path.to_str().expect("target path should be UTF-8"),
-        ]);
+        let directory = tempdir().expect("artifact directory should be created");
+        let summary_path = directory.path().join("pachner-stress-summary.json");
+        let progress_path = directory.path().join("pachner-stress-progress.csv");
+        let output = run_stress_with_artifacts(
+            &[
+                "--dimension",
+                "3d",
+                "--mode",
+                "round-trip",
+                "--vertices",
+                "5",
+                "--attempts",
+                "2",
+                "--validate-every",
+                "1",
+                "--key-refresh-every",
+                "1",
+                "--retry-attempts",
+                "4",
+                "--seed",
+                "7",
+                "--quiet",
+            ],
+            Some(&progress_path),
+            &summary_path,
+        );
         assert_success(&output);
         assert!(
             output.stdout.is_empty(),
@@ -738,28 +742,33 @@ mod cli_tests {
 
     #[test]
     fn pachner_stress_accepts_small_random_walk_summary_run() {
-        let summary_path = target_json_path("pachner-stress-random-walk-summary");
-        let output = run_pachner_stress(&[
-            "--dimension",
-            "3d",
-            "--mode",
-            "random-walk",
-            "--vertices",
-            "5",
-            "--attempts",
-            "2",
-            "--validate-every",
-            "1",
-            "--key-refresh-every",
-            "1",
-            "--retry-attempts",
-            "4",
-            "--seed",
-            "7",
-            "--quiet",
-            "--summary-json",
-            summary_path.to_str().expect("target path should be UTF-8"),
-        ]);
+        let directory = tempdir().expect("artifact directory should be created");
+        let summary_path = directory
+            .path()
+            .join("pachner-stress-random-walk-summary.json");
+        let output = run_stress_with_artifacts(
+            &[
+                "--dimension",
+                "3d",
+                "--mode",
+                "random-walk",
+                "--vertices",
+                "5",
+                "--attempts",
+                "2",
+                "--validate-every",
+                "1",
+                "--key-refresh-every",
+                "1",
+                "--retry-attempts",
+                "4",
+                "--seed",
+                "7",
+                "--quiet",
+            ],
+            None,
+            &summary_path,
+        );
         assert_success(&output);
         assert!(
             output.stdout.is_empty(),
@@ -860,24 +869,25 @@ mod cli_tests {
 
     #[test]
     fn generate_rejects_oversized_point_count_without_panicking() {
-        let directory = tempfile::tempdir().expect("artifact directory should be created");
+        let directory = tempdir().expect("artifact directory should be created");
         let path = directory.path().join("triangulation.json");
         let original = b"existing artifact";
         fs::write(&path, original).expect("existing artifact should be written");
         let vertices = usize::MAX.to_string();
         for dimension in ["2", "3", "4", "5"] {
             for distribution in ["cube", "ball"] {
-                let output = run_cli(&[
-                    "generate",
-                    "--dimension",
-                    dimension,
-                    "--vertices",
-                    &vertices,
-                    "--distribution",
-                    distribution,
-                    "--output",
-                    path.to_str().expect("target path should be UTF-8"),
-                ]);
+                let output = run_cli_with_output(
+                    &[
+                        "generate",
+                        "--dimension",
+                        dimension,
+                        "--vertices",
+                        &vertices,
+                        "--distribution",
+                        distribution,
+                    ],
+                    &path,
+                );
                 assert_exit_code(&output, 1);
                 assert_stderr_contains(
                     &output,
@@ -971,9 +981,131 @@ mod cli_tests {
         assert_stderr_contains(&output, "3D stress requires at least 4 vertices, got 0");
     }
 
+    /// Reject impossible buffer sizes before opening an existing progress file.
+    #[test]
+    fn preflight_rejects_impossible_stress_buffers_before_output() {
+        let directory = tempdir().unwrap();
+        let progress = directory.path().join("progress.csv");
+        fs::write(&progress, b"previous run\n").unwrap();
+        for dimension in ["3d", "4d"] {
+            let output = pachner_stress_command()
+                .current_dir(directory.path())
+                .args([
+                    "--dimension",
+                    dimension,
+                    "--vertices",
+                    &usize::MAX.to_string(),
+                ])
+                .args(["--attempts", "1", "--progress-csv", "progress.csv"])
+                .args(["--summary-json", "new/summary.json"])
+                .output()
+                .unwrap();
+            assert_exit_code(&output, 1);
+            assert_stderr_contains(&output, "Cannot reserve buffer");
+            assert_eq!(fs::read(&progress).unwrap(), b"previous run\n");
+            assert!(!directory.path().join("new").exists());
+            assert_eq!(output.stdout, [] as [u8; 0]);
+        }
+    }
+
+    /// Replacing the progress path must preserve other hard links to the old file.
+    #[test]
+    fn progress_publication_replaces_only_the_requested_file() {
+        let directory = tempdir().unwrap();
+        let original = directory.path().join("previous.csv");
+        let progress = directory.path().join("progress.csv");
+        fs::write(&original, b"previous run\n").unwrap();
+        fs::hard_link(&original, &progress).unwrap();
+        let output = pachner_stress_command()
+            .current_dir(directory.path())
+            .args(["--vertices", "5", "--attempts", "2", "--seed", "7"])
+            .args(["--quiet", "--progress-csv", "progress.csv"])
+            .output()
+            .unwrap();
+        assert_success(&output);
+        assert_eq!(output.stdout, [] as [u8; 0]);
+        assert_eq!(fs::read(&original).unwrap(), b"previous run\n");
+        let csv = fs::read_to_string(&progress).unwrap();
+        assert!(csv.starts_with("schema_version,dimension,"));
+        assert_eq!(csv.lines().count(), 2);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
+
+    /// Reject a symlink destination before any progress write can reach its target.
+    #[cfg(unix)]
+    #[test]
+    fn preflight_rejects_progress_symlinks_without_touching_the_target() {
+        let directory = tempdir().unwrap();
+        let target = directory.path().join("existing.csv");
+        fs::write(&target, b"previous run\n").unwrap();
+        let alias = directory.path().join("progress.csv");
+        symlink(&target, &alias).unwrap();
+        for path in ["progress.csv", "missing/../progress.csv"] {
+            let output = pachner_stress_command()
+                .current_dir(directory.path())
+                .args(["--vertices", "5", "--attempts", "2", "--seed", "7"])
+                .args(["--progress-csv", path, "--summary-json", "new/summary.json"])
+                .output()
+                .unwrap();
+            assert_exit_code(&output, 1);
+            assert_stderr_contains(&output, "must be a regular file");
+            assert_eq!(fs::read(&target).unwrap(), b"previous run\n");
+            assert!(alias.is_symlink());
+            assert!(!directory.path().join("new").exists());
+            assert!(!directory.path().join("missing").exists());
+            assert_eq!(output.stdout, [] as [u8; 0]);
+        }
+    }
+
+    /// A parent component cannot cancel an ordinary file during path validation.
+    #[test]
+    fn preflight_rejects_parent_traversal_through_a_regular_file() {
+        let directory = tempdir().unwrap();
+        let existing = directory.path().join("existing");
+        fs::write(&existing, b"untouched").unwrap();
+        let output = delaunay_command()
+            .current_dir(directory.path())
+            .args([
+                "validation-demo",
+                "--output",
+                "missing/../existing/../output.json",
+            ])
+            .output()
+            .unwrap();
+        assert_exit_code(&output, 1);
+        assert_stderr_contains(&output, "existing");
+        assert_eq!(output.stdout, [] as [u8; 0]);
+        assert_eq!(fs::read(existing).unwrap(), b"untouched");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    /// Validate the JSON destination before creating directories canceled by parent traversal.
+    #[test]
+    fn preflight_checks_json_destinations_before_creating_canceled_parents() {
+        let directory = tempdir().unwrap();
+        fs::create_dir(directory.path().join("reports")).unwrap();
+        for args in [
+            &["generate", "--vertices", "5"][..],
+            &["spherical-hero", "--vertices", "8"],
+            &["validation-demo"],
+        ] {
+            let output = delaunay_command()
+                .current_dir(directory.path())
+                .args(args)
+                .args(["--output", "missing/../reports"])
+                .output()
+                .unwrap();
+            assert_exit_code(&output, 1);
+            assert_stderr_contains(&output, "must be a regular file");
+            assert_stderr_contains(&output, "reports");
+            assert_eq!(output.stdout, [] as [u8; 0]);
+            assert!(!directory.path().join("missing").exists());
+        }
+    }
+
     #[test]
     fn pachner_stress_checks_resolved_summary_before_overwriting_progress() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir().unwrap();
         let reports = directory.path().join("reports");
         let progress = directory.path().join("progress.csv");
         fs::create_dir(&reports).unwrap();
@@ -1023,10 +1155,9 @@ mod cli_tests {
 
     #[test]
     fn pachner_stress_rejects_duplicate_artifact_paths() {
-        let path = target_json_path("pachner-stress-duplicate-artifact");
-        let path = path.to_str().expect("target path should be UTF-8");
-        let output =
-            run_pachner_stress(&["--quiet", "--progress-csv", path, "--summary-json", path]);
+        let directory = tempdir().expect("artifact directory should be created");
+        let path = directory.path().join("shared.json");
+        let output = run_stress_with_artifacts(&["--quiet"], Some(&path), &path);
 
         assert_exit_code(&output, 1);
         assert_stderr_contains(
@@ -1037,24 +1168,10 @@ mod cli_tests {
 
     #[test]
     fn pachner_stress_rejects_lexically_aliased_artifact_paths() {
-        let direct = target_json_path("pachner-stress-aliased-artifact");
-        let alias = direct
-            .parent()
-            .expect("target artifact should have a parent")
-            .join("missing")
-            .join("..")
-            .join(
-                direct
-                    .file_name()
-                    .expect("target artifact should have a file name"),
-            );
-        let output = run_pachner_stress(&[
-            "--quiet",
-            "--progress-csv",
-            direct.to_str().expect("target path should be UTF-8"),
-            "--summary-json",
-            alias.to_str().expect("target path should be UTF-8"),
-        ]);
+        let directory = tempdir().expect("artifact directory should be created");
+        let direct = directory.path().join("shared.json");
+        let alias = directory.path().join("missing/../shared.json");
+        let output = run_stress_with_artifacts(&["--quiet"], Some(&direct), &alias);
 
         assert_exit_code(&output, 1);
         assert_stderr_contains(&output, "progress CSV");

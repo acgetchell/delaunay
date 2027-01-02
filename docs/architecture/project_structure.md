@@ -99,9 +99,11 @@ delaunay/
 │   │   │   ├── spherical_hero.rs
 │   │   │   └── validation_demo.rs
 │   │   ├── pachner_stress/
+│   │   │   ├── config.rs
 │   │   │   └── main.rs
 │   │   └── shared/
-│   │       └── cli_output.rs
+│   │       ├── cli_output.rs
+│   │       └── vertex_count.rs
 │   ├── core/
 │   ├── delaunay/
 │   ├── geometry/

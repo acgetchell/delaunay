@@ -29,7 +29,7 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
 
 /// Spatial-index policy for a Delaunay-level rollback transaction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DelaunaySpatialIndexRollback {
+pub(crate) enum DelaunaySpatialIndexRollback {
     /// Restore the pre-transaction spatial index exactly.
     Restore,
     /// Drop the index on rollback so it can be rebuilt lazily.
@@ -39,7 +39,7 @@ pub enum DelaunaySpatialIndexRollback {
 /// Scoped rollback guard for Delaunay-level mutations that must restore TDS
 /// state together with topology configuration, provenance, insertion, and cache state.
 #[must_use = "rollback transactions restore on drop unless explicitly committed or rolled back"]
-pub struct DelaunayRollbackTransaction<'dt, K, U, V, const D: usize> {
+pub(crate) struct DelaunayRollbackTransaction<'dt, K, U, V, const D: usize> {
     tds_transaction: TdsOwnerRollbackTransaction<'dt, DelaunayTriangulation<K, U, V, D>, U, V, D>,
     insertion_state_snapshot: DelaunayInsertionState,
     spatial_index_snapshot: Option<HashGridIndex<D>>,
@@ -48,7 +48,6 @@ pub struct DelaunayRollbackTransaction<'dt, K, U, V, const D: usize> {
     topology_guarantee_snapshot: TopologyGuarantee,
     global_topology_snapshot: GlobalTopology<D>,
     validation_policy_snapshot: ValidationPolicy,
-    spatial_index_rollback: DelaunaySpatialIndexRollback,
 }
 
 impl<'dt, K, U, V, const D: usize> DelaunayRollbackTransaction<'dt, K, U, V, D> {
@@ -77,7 +76,6 @@ impl<'dt, K, U, V, const D: usize> DelaunayRollbackTransaction<'dt, K, U, V, D> 
             topology_guarantee_snapshot,
             global_topology_snapshot,
             validation_policy_snapshot,
-            spatial_index_rollback,
         }
     }
 
@@ -88,7 +86,12 @@ impl<'dt, K, U, V, const D: usize> DelaunayRollbackTransaction<'dt, K, U, V, D> 
 
     /// Restores all owner-coupled rollback state and keeps the transaction open.
     pub(super) fn restore(&mut self) {
-        // Restore owner metadata before the journal can release user payloads.
+        self.restore_metadata(self.spatial_index_snapshot.clone());
+        self.tds_transaction.restore();
+    }
+
+    /// Restore owner metadata before the journal can release user payloads.
+    fn restore_metadata(&mut self, spatial_index: Option<HashGridIndex<D>>) {
         let owner = self.tds_transaction.owner_mut();
         owner.insertion_state = self.insertion_state_snapshot;
         owner.euclidean_report_domain = self.euclidean_report_domain_snapshot;
@@ -96,11 +99,7 @@ impl<'dt, K, U, V, const D: usize> DelaunayRollbackTransaction<'dt, K, U, V, D> 
         owner.tri.topology_guarantee = self.topology_guarantee_snapshot;
         owner.tri.global_topology = self.global_topology_snapshot;
         owner.tri.validation_policy = self.validation_policy_snapshot;
-        owner.spatial_index = match self.spatial_index_rollback {
-            DelaunaySpatialIndexRollback::Restore => self.spatial_index_snapshot.clone(),
-            DelaunaySpatialIndexRollback::Invalidate => None,
-        };
-        self.tds_transaction.restore();
+        owner.spatial_index = spatial_index;
     }
 
     /// Commits the mutation, preventing the drop guard from restoring the snapshot.
@@ -109,17 +108,18 @@ impl<'dt, K, U, V, const D: usize> DelaunayRollbackTransaction<'dt, K, U, V, D> 
     }
 
     /// Restores the snapshot and closes the transaction.
-    pub(super) fn rollback(mut self) {
-        self.restore();
-        self.tds_transaction.commit_in_place();
+    pub(super) fn rollback(self) {
+        drop(self);
     }
 }
 
 impl<K, U, V, const D: usize> Drop for DelaunayRollbackTransaction<'_, K, U, V, D> {
     fn drop(&mut self) {
         if !self.tds_transaction.is_finished() {
-            self.restore();
-            self.tds_transaction.commit_in_place();
+            // The inner guard rolls the journal back after this method returns.
+            // Only a retry needs a second copy of the saved grid.
+            let spatial_index = self.spatial_index_snapshot.take();
+            self.restore_metadata(spatial_index);
         }
     }
 }
@@ -150,7 +150,7 @@ mod tests {
     use crate::core::collections::spatial_hash_grid::test_support::HashGridIndexSnapshot;
     use crate::core::tds::rollback::test_support::NonClonePayload;
     use crate::core::tds::{TdsSnapshot, VertexKey};
-    use crate::core::vertex::Vertex;
+    use crate::core::test_support::standard_simplex_vertices;
     use crate::geometry::kernel::{AdaptiveKernel, ExactPredicates};
     use crate::vertex;
 
@@ -180,22 +180,11 @@ mod tests {
         owner.tri.topology_construction_provenance = TopologyConstructionProvenance::Unproven;
     }
 
-    fn simplex_vertices<const D: usize>() -> Vec<Vertex<(), D>> {
-        let mut vertices = Vec::with_capacity(D + 1);
-        vertices.push(vertex!([0.0; D]).unwrap());
-        for axis in 0..D {
-            let mut coords = [0.0; D];
-            coords[axis] = 1.0;
-            vertices.push(vertex!(coords).unwrap());
-        }
-        vertices
-    }
-
     fn test_triangulation<const D: usize>() -> TestDelaunay<D>
     where
         AdaptiveKernel<f64>: ExactPredicates<D>,
     {
-        let vertices = simplex_vertices::<D>();
+        let vertices = standard_simplex_vertices::<D>();
         let original = DelaunayTriangulation::builder(&vertices).build().unwrap();
         let mut tds = TdsSnapshot::try_from_validated_tds(&original.tri.tds)
             .unwrap()
@@ -440,6 +429,15 @@ mod tests {
             configuration(transaction.delaunay_mut()),
             configuration_before
         );
+        assert_eq!(
+            transaction
+                .delaunay_mut()
+                .spatial_index
+                .as_ref()
+                .map(HashGridIndex::<D>::debug_snapshot),
+            spatial_index_before
+        );
+        transaction.delaunay_mut().spatial_index = None;
         change_configuration(transaction.delaunay_mut());
         transaction.rollback();
 

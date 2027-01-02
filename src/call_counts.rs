@@ -3,7 +3,9 @@
 //! Counts include rejected calls and nested operations. Read each worker's
 //! counters separately. Collect timings in a separate uninstrumented build.
 //!
-//! ```
+//! # Examples
+//!
+//! ```rust
 //! use delaunay::call_counts::{self, Dimension, Operation};
 //! use delaunay::prelude::geometry::{CircumcenterError, Point, simplex_volume};
 //!
@@ -130,6 +132,19 @@ impl Operation {
 }
 
 /// Counts since the last reset or snapshot, saturating at `u64::MAX`.
+///
+/// # Examples
+///
+/// ```rust
+/// use delaunay::call_counts::{reset, take};
+/// use delaunay::prelude::geometry::simplex_volume;
+///
+/// reset();
+/// assert!(simplex_volume::<2>(&[]).is_err());
+/// let interval = take();
+/// assert!(interval.iter().next().is_some());
+/// assert!(take().iter().next().is_none());
+/// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CallCounts {
     values: [[u64; BUCKETS]; OPERATIONS.len()],
@@ -138,7 +153,9 @@ pub struct CallCounts {
 impl CallCounts {
     /// Returns a bucket's count. Dimensions above six share the higher bucket.
     ///
-    /// ```
+    /// # Examples
+    ///
+    /// ```rust
     /// use delaunay::call_counts::{Dimension, Operation, reset, take};
     /// use delaunay::prelude::geometry::simplex_volume;
     ///
@@ -155,7 +172,9 @@ impl CallCounts {
 
     /// Visits nonzero counts in operation and dimension order.
     ///
-    /// ```
+    /// # Examples
+    ///
+    /// ```rust
     /// use delaunay::call_counts::{Dimension, Operation, reset, take};
     /// use delaunay::prelude::geometry::simplex_volume;
     ///
@@ -183,7 +202,9 @@ impl CallCounts {
 
 /// Returns the calling thread's counters and clears them for the next phase.
 ///
-/// ```
+/// # Examples
+///
+/// ```rust
 /// use delaunay::call_counts::take;
 /// use delaunay::prelude::geometry::simplex_volume;
 ///
@@ -201,7 +222,9 @@ pub fn take() -> CallCounts {
 
 /// Starts a fresh interval on this thread, discarding previous counts.
 ///
-/// ```
+/// # Examples
+///
+/// ```rust
 /// use delaunay::call_counts::{reset, take};
 /// use delaunay::prelude::geometry::simplex_volume;
 ///
@@ -218,6 +241,7 @@ mod tests {
     use super::{COUNTS, Dimension, OPERATIONS, Operation, reset, take};
     use crate::core::util::hilbert::{HilbertBitDepth, try_hilbert_quantize};
     use crate::geometry::{InSphere, Point, insphere};
+    use std::thread::spawn;
 
     /// Equal predicate results can take different paths through the exact fallback.
     #[test]
@@ -241,7 +265,7 @@ mod tests {
         let bits = HilbertBitDepth::try_new(4).unwrap();
         reset();
         assert!(try_hilbert_quantize(&[0.; 2], (1., 0.), bits).is_err());
-        let other = std::thread::spawn(move || {
+        let other = spawn(move || {
             assert_eq!(take().iter().count(), 0);
             assert_eq!(
                 try_hilbert_quantize(&[0.; 3], (0., 1.), bits).unwrap(),

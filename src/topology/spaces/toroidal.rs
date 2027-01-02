@@ -60,9 +60,9 @@ use std::{
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = [
-///     delaunay::vertex![0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0]?,
+///     vertex![0.0, 0.0]?,
+///     vertex![1.0, 0.0]?,
+///     vertex![0.0, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 ///
@@ -100,6 +100,26 @@ impl LiftedVertexId {
     }
 
     /// Returns the quotient-space vertex key represented by this lifted image.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// for ridge in tri.ridges() {
+    ///     let ridge = ridge?;
+    ///     let view = tri.ridge_view(&ridge)?;
+    ///     let links = view.links()?;
+    ///     assert_eq!(links.len(), 1);
+    ///     let link = &links[0];
+    ///     let image = &link.lifted_ridge_vertices()[0];
+    ///     assert_eq!(image.vertex_key(), ridge.as_slice()[0]);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub const fn vertex_key(&self) -> VertexKey {
@@ -110,6 +130,27 @@ impl LiftedVertexId {
     ///
     /// An empty slice means the base image. Offsets are interpreted relative to
     /// the local anchor used by the topology query that produced this value.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// for ridge in tri.ridges() {
+    ///     let ridge = ridge?;
+    ///     let view = tri.ridge_view(&ridge)?;
+    ///     let links = view.links()?;
+    ///     assert_eq!(links.len(), 1);
+    ///     let link = &links[0];
+    ///     let image = &link.lifted_ridge_vertices()[0];
+    ///     // A Euclidean ridge needs no periodic translation.
+    ///     assert!(image.offset().is_empty());
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub fn offset(&self) -> &[i16] {
@@ -117,6 +158,26 @@ impl LiftedVertexId {
     }
 
     /// Returns whether this is the base image of its quotient vertex.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// for ridge in tri.ridges() {
+    ///     let ridge = ridge?;
+    ///     let view = tri.ridge_view(&ridge)?;
+    ///     let links = view.links()?;
+    ///     assert_eq!(links.len(), 1);
+    ///     let link = &links[0];
+    ///     let image = &link.lifted_ridge_vertices()[0];
+    ///     assert!(image.is_base());
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub const fn is_base(&self) -> bool {
@@ -154,9 +215,9 @@ impl LiftedVertexId {
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = [
-///     delaunay::vertex![0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0]?,
+///     vertex![0.0, 0.0]?,
+///     vertex![1.0, 0.0]?,
+///     vertex![0.0, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 ///
@@ -187,6 +248,27 @@ impl LiftedLinkEdge {
     }
 
     /// Returns the lifted endpoints in canonical order.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// for ridge in tri.ridges() {
+    ///     let ridge = ridge?;
+    ///     let view = tri.ridge_view(&ridge)?;
+    ///     let links = view.links()?;
+    ///     assert_eq!(links.len(), 1);
+    ///     let link = &links[0];
+    ///     let edge = &link.edges()[0];
+    ///     let (a, b) = edge.endpoints();
+    ///     assert_ne!(a, b);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub const fn endpoints(&self) -> (&LiftedVertexId, &LiftedVertexId) {
@@ -197,6 +279,27 @@ impl LiftedLinkEdge {
     ///
     /// This intentionally discards periodic image identity. Use
     /// [`Self::endpoints`] when lifted topology matters.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// for ridge in tri.ridges() {
+    ///     let ridge = ridge?;
+    ///     let view = tri.ridge_view(&ridge)?;
+    ///     let links = view.links()?;
+    ///     assert_eq!(links.len(), 1);
+    ///     let link = &links[0];
+    ///     let edge = &link.edges()[0];
+    ///     let (a, b) = edge.vertex_keys();
+    ///     assert!(!ridge.as_slice().contains(&a) && !ridge.as_slice().contains(&b));
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub const fn vertex_keys(&self) -> (VertexKey, VertexKey) {
@@ -204,6 +307,27 @@ impl LiftedLinkEdge {
     }
 
     /// Returns whether the lifted edge collapses to one quotient-space vertex.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// for ridge in tri.ridges() {
+    ///     let ridge = ridge?;
+    ///     let view = tri.ridge_view(&ridge)?;
+    ///     let links = view.links()?;
+    ///     assert_eq!(links.len(), 1);
+    ///     let link = &links[0];
+    ///     let edge = &link.edges()[0];
+    ///     // Euclidean vertices have a single image each.
+    ///     assert!(!edge.is_quotient_self_loop());
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub fn is_quotient_self_loop(&self) -> bool {
@@ -295,10 +419,10 @@ pub(crate) fn anchored_lifted_simplex_key(lifted_vertices: &[LiftedVertexId]) ->
         return facet_key_from_vertices(&bare_vertices);
     }
 
-    let mut keys: LiftedVertexBuffer = lifted_vertices.iter().cloned().collect();
+    let mut keys: SmallBuffer<_, 8> = lifted_vertices.iter().collect();
     keys.sort_unstable();
     let mut hasher = FastHasher::default();
-    for key in &keys {
+    for key in keys {
         key.hash(&mut hasher);
     }
     hasher.finish()
@@ -472,9 +596,10 @@ impl<const D: usize> ToroidalSpace<D> {
     /// Wraps a single coordinate value into the fundamental domain `[0, L_axis)`
     /// using `rem_euclid` arithmetic.
     ///
-    /// Applies `rem_euclid(domain[axis])`, mapping a rounded upper endpoint back
-    /// to zero so the result stays in the half-open domain. Returns `None` if
-    /// `axis` is out of range or `value` is not finite.
+    /// Applies `rem_euclid(domain[axis])`. Exact multiples and a rounded upper
+    /// endpoint map to positive zero, giving the origin a unique representation
+    /// in the half-open domain. Returns `None` if `axis` is out of range or
+    /// `value` is not finite.
     ///
     /// # Arguments
     ///

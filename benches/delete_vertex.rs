@@ -24,25 +24,28 @@
 //! cargo bench --profile perf --bench delete_vertex
 //! ```
 
-use std::{hint::black_box, time::Duration};
-
-use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use delaunay::TopologyGuarantee;
-use delaunay::prelude::construction::{DelaunayTriangulation, Vertex};
+use delaunay::prelude::construction::{
+    DelaunayTriangulation, TopologyGuarantee, Vertex, vertices_from_points,
+};
 use delaunay::prelude::deletion::DeleteVertexError;
 use delaunay::prelude::generators::generate_random_points_in_range_seeded;
 use delaunay::prelude::geometry::{AdaptiveKernel, CoordinateRange, ExactPredicates, Point};
-use delaunay::prelude::tds::VertexKey;
+use delaunay::prelude::tds::{TopologyOwner, VertexKey};
 use delaunay::prelude::triangulation::TriangulationValidationError;
 use delaunay::prelude::validation::InvariantError;
-use delaunay::tds::TopologyOwner;
-use delaunay::vertices_from_points;
+
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use la_stack::Vector;
+
+use std::{hint::black_box, time::Duration};
 
 /// Shared benchmark setup error helpers.
 #[path = "common/bench_utils.rs"]
 pub mod bench_utils;
 use bench_utils::{OrAbort, OrAbortWithContext, abort_benchmark};
+#[path = "common/simplex.rs"]
+mod simplex;
+use simplex::{finite_point, standard_simplex};
 
 const INTERIOR_RADIUS_MIN: f64 = 0.15;
 const INTERIOR_RADIUS_SPAN: f64 = 0.70;
@@ -50,10 +53,6 @@ const NEAR_DEGENERATE_EPSILON: f64 = 1.0e-10;
 const COSPHERICAL_CENTER: f64 = 0.5;
 const COSPHERICAL_RADIUS: f64 = 0.25;
 const LARGE_COORDINATE_SCALE: f64 = 1.0e6;
-
-fn finite_point<const D: usize>(coords: [f64; D]) -> Point<D> {
-    Point::try_new(coords).or_abort()
-}
 
 fn interior_bounds() -> CoordinateRange<f64> {
     CoordinateRange::try_new(0.0_f64, 1.0).or_abort()
@@ -111,7 +110,7 @@ fn generate_vertices<const D: usize>(
     fixture_kind: FixtureKind,
 ) -> Vec<Vertex<(), D>> {
     let generated_count = requested_vertices.saturating_sub(D + 1);
-    let mut points = simplex_points::<D>();
+    let mut points = standard_simplex::<D>();
     let generated_points = match fixture_kind {
         FixtureKind::Interior => generate_interior_points(generated_count, seed),
         FixtureKind::Cospherical => generate_cospherical_points(generated_count, seed),
@@ -207,23 +206,9 @@ fn generate_large_coordinate_points<const D: usize>(count: usize, seed: u64) -> 
     points
 }
 
-/// Generate the minimal full-dimensional simplex points.
-fn simplex_points<const D: usize>() -> Vec<Point<D>> {
-    let mut points = Vec::with_capacity(D + 1);
-    points.push(finite_point([0.0; D]));
-
-    for axis in 0..D {
-        let mut coords = [0.0; D];
-        coords[axis] = 1.0;
-        points.push(finite_point(coords));
-    }
-
-    points
-}
-
 /// Generate the minimal full-dimensional simplex for the rollback benchmark.
 fn simplex_vertices<const D: usize>() -> Vec<Vertex<(), D>> {
-    vertices_from_points(&simplex_points::<D>())
+    vertices_from_points(&standard_simplex::<D>())
 }
 
 /// Deterministic radial coordinate for a point inside the canonical simplex.
@@ -327,7 +312,7 @@ fn build_inverse_k1_source<const D: usize>() -> DeletionSource<D>
 where
     AdaptiveKernel<f64>: ExactPredicates<D>,
 {
-    let mut points = simplex_points::<D>();
+    let mut points = standard_simplex::<D>();
     // Positive coordinates with sum 0.4 in 4D or 0.5 in 5D establish a strictly
     // interior point, with a large margin relative to floating-point rounding.
     points.push(finite_point([0.1; D]));

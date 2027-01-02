@@ -15,8 +15,7 @@
 //! - Bootstrap phase (< D+1 vertices)
 //! - Post-bootstrap phase (≥ D+1 vertices)
 
-use delaunay::vertex;
-use std::assert_matches;
+#![forbid(unsafe_code)]
 
 use delaunay::prelude::construction::{
     DelaunayIncrementalBuilder, DelaunayIncrementalBuilderError, TopologyGuarantee, Vertex,
@@ -24,29 +23,38 @@ use delaunay::prelude::construction::{
 use delaunay::prelude::geometry::{AdaptiveKernel, CoordinateValues, ExactPredicates};
 use delaunay::prelude::insertion::{InsertionError, InsertionOutcome};
 use delaunay::prelude::tds::TdsDraft;
+use delaunay::{RefinementError, vertex};
+
+use std::assert_matches;
 
 #[test]
 fn incremental_boundary_retry_preserves_identity_and_reports_changed_point() {
+    struct Label(u32);
     let mut builder =
-        DelaunayIncrementalBuilder::<AdaptiveKernel<f64>, u32, (), 3>::with_kernel_and_topology_guarantee(
+        DelaunayIncrementalBuilder::<AdaptiveKernel<f64>, Label, (), 3>::with_kernel_and_topology_guarantee(
             AdaptiveKernel::new(), TopologyGuarantee::PLManifold,
         );
     for coords in [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]] {
         builder
-            .insert_vertex(vertex!(coords; data = 0).unwrap())
+            .insert_vertex(vertex!(coords; data = Label(0)).unwrap())
             .unwrap();
     }
-    let input = vertex![0.25, 0.25, 0.; data = 42].unwrap();
+    let input = vertex![0.25, 0.25, 0.; data = Label(42)].unwrap();
+    let uuid = input.uuid();
+    let coords = input.point().coords().map(f64::to_bits);
+    let label = input.data().unwrap().0;
     let (inserted, stats) = builder.insert_with_statistics(input).unwrap();
     let stored = builder.vertex(inserted.vertex_key).unwrap();
-    assert_eq!(stored.uuid(), input.uuid());
-    assert_eq!(stored.data(), input.data());
+    assert_eq!(stored.uuid(), uuid);
+    assert_eq!(stored.data().unwrap().0, label);
     assert!(stats.used_perturbation(), "{stats:?}");
-    assert_ne!(
-        stored.point().coords().map(f64::to_bits),
-        input.point().coords().map(f64::to_bits)
-    );
-    builder.finish().unwrap().validate().unwrap();
+    assert_ne!(stored.point().coords().map(f64::to_bits), coords);
+    builder
+        .finish()
+        .map_err(RefinementError::into_reason)
+        .unwrap()
+        .validate()
+        .unwrap();
 }
 
 fn unit_simplex_vertices<const D: usize>() -> Vec<Vertex<(), D>> {
@@ -64,14 +72,11 @@ where
     AdaptiveKernel<f64>: ExactPredicates<D>,
 {
     let mut source = TdsDraft::<usize, (), D>::new();
-    let keys: Vec<_> = unit_simplex_vertices::<D>()
-        .iter()
-        .enumerate()
-        .map(|(index, v)| {
-            let vertex = vertex!(*v.point().coords(); data = index).unwrap();
-            source.insert_vertex(vertex).unwrap()
-        })
-        .collect();
+    let mut keys = Vec::with_capacity(D + 1);
+    for (index, v) in unit_simplex_vertices::<D>().iter().enumerate() {
+        let vertex = vertex!(*v.point().coords(); data = index).unwrap();
+        keys.push(source.insert_vertex(vertex).unwrap());
+    }
     source.insert_simplex(keys.clone()).unwrap();
     let published = source.finish().unwrap();
 

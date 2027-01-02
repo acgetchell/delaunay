@@ -1,5 +1,7 @@
 //! Independent analytical and metamorphic evidence for spherical arc lengths.
 
+#![forbid(unsafe_code)]
+
 use std::f64::consts::PI;
 
 use approx::assert_relative_eq;
@@ -158,6 +160,86 @@ fn spherical_distance_matches_independent_dense_angles() -> Result<(), Spherical
     check::<3>()?;
     check::<4>()?;
     check::<5>()
+}
+
+#[test]
+fn large_sphere_preserves_arcs_smaller_than_one_unit_of_binary64_angle() {
+    // R * atan(h/R) rounds to h. The leading correction is h³/(3R²),
+    // far below half an ulp of h, although h/R itself rounds to zero.
+    fn check<const D: usize>() {
+        let radius = 2.0_f64.powi(600);
+        let height = 2.0_f64.powi(-600);
+        let metric = SphericalMetric::<D>::try_new(radius).unwrap();
+        let axis = planar_point::<D>([radius, 0.0], radius);
+        for sign in [-1.0, 1.0] {
+            let nearby = planar_point::<D>([radius, sign * height], radius);
+            assert_eq!(nearby.coords()[D].to_bits(), (sign * height).to_bits());
+            for (a, b) in [(&axis, &nearby), (&nearby, &axis)] {
+                assert_eq!(
+                    metric.try_distance(a, b).unwrap().to_bits(),
+                    height.to_bits()
+                );
+            }
+        }
+        // Two different offsets can also have the same rounded unit direction.
+        let offset = 2.0_f64.powi(-450);
+        let a = planar_point::<D>([radius, offset], radius);
+        let b = planar_point::<D>([radius, offset.next_up()], radius);
+        assert_eq!(
+            metric.try_distance(&a, &b).unwrap().to_bits(),
+            (offset.next_up() - offset).to_bits()
+        );
+
+        let scaled = planar_point::<D>([2.0_f64.powi(-20), f64::from_bits(1)], radius);
+        assert_eq!(
+            metric.try_distance(&axis, &scaled).unwrap().to_bits(),
+            2.0_f64.powi(-454).to_bits()
+        );
+    }
+    check::<2>();
+    check::<3>();
+    check::<4>();
+    check::<5>();
+}
+
+#[test]
+fn tiny_transverse_components_round_only_after_scaling() {
+    let tiny = f64::from_bits(1);
+    let radius = 1.5;
+    let point = planar_point::<2>([2.0_f64.powi(-20), tiny], radius);
+    assert_eq!(point.coords()[2].to_bits(), 3 << 19);
+    // The radius divided by the input scale overflows, yet the projected
+    // component is exactly 2^(1023 + 2 - 1074).
+    let point = planar_point::<2>([0.25, tiny], 2.0_f64.powi(1023));
+    assert_eq!(point.coords()[2].to_bits(), 2.0_f64.powi(-49).to_bits());
+}
+
+#[test]
+fn subnormal_arc_rounds_after_combining_all_axes() {
+    // Three transverse offsets of one subnormal unit have length sqrt(3)
+    // units. Rounding the partial norm after every axis gives one unit.
+    let tiny = f64::from_bits(1);
+    let radius = 2.0_f64.powi(600);
+    let metric = SphericalMetric::<3>::try_new(radius).unwrap();
+    let axis = planar_point::<3>([radius, 0.0], radius);
+    let nearby = metric.canonicalize([radius, tiny, tiny, tiny]).unwrap();
+    assert_eq!(metric.try_distance(&axis, &nearby).unwrap().to_bits(), 2);
+}
+
+#[test]
+fn diagonal_at_maximum_radius_preserves_a_transverse_offset() {
+    // The shared diagonal gives two large equal products. Their difference
+    // vanishes and the angle is atan(tiny / sqrt(2)).
+    let metric = SphericalMetric::<2>::try_new(f64::MAX).unwrap();
+    let tiny = f64::from_bits(1);
+    let a = metric.canonicalize([1.0, 1.0, 0.0]).unwrap();
+    let b = metric.canonicalize([1.0, 1.0, tiny]).unwrap();
+    assert_relative_eq!(
+        metric.try_distance(&a, &b).unwrap(),
+        (f64::MAX * tiny) / 2.0_f64.sqrt(),
+        epsilon = 0.0,
+        max_relative = 8.0 * f64::EPSILON
+    );
 }
 
 #[test]

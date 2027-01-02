@@ -83,7 +83,6 @@ pub(crate) fn stable_facet_identifier_from_vertex_uuids(vertex_uuids: &[Uuid]) -
 ///
 /// ```
 /// use delaunay::prelude::{construction::*, tds::*};
-/// use delaunay::prelude::tds::checked_facet_key_from_vertex_keys;
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -96,10 +95,10 @@ pub(crate) fn stable_facet_identifier_from_vertex_uuids(vertex_uuids: &[Uuid]) -
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 ///
@@ -253,61 +252,41 @@ pub(crate) fn periodic_facet_key_from_lifted_vertices<const D: usize>(
     Ok(stable_hash_u64_slice(packed_signature.as_slice()))
 }
 
-/// Verifies facet index consistency between two neighboring simplices.
+/// Checks whether a facet of the first simplex has a matching key in the second.
 ///
-/// This function checks that a shared facet computed from both simplices' perspectives
-/// produces the same facet key, which is critical for catching subtle neighbor
-/// assignment errors in triangulation algorithms.
-///
-/// # Arguments
-///
-/// * `tds` - The triangulation data structure
-/// * `simplex1_key` - Key of the first simplex
-/// * `simplex2_key` - Key of the second (neighboring) simplex
-/// * `facet_idx` - Index of the facet in simplex1 that should match a facet in simplex2
-///
-/// # Returns
-///
-/// `Ok(true)` if a matching facet is found in simplex2 with the same facet key.
-/// `Ok(false)` if no matching facet is found.
-/// `Err(FacetError)` if there's an error accessing simplex or facet data.
+/// `facet_idx` is the zero-based index of the opposite vertex in the first
+/// simplex. The second simplex can use a different local index for that facet.
+/// Returns `Ok(false)` if none of its facet keys match.
 ///
 /// # Errors
 ///
-/// Returns `FacetError` if:
-/// - Either simplex cannot be found in the TDS
-/// - The facet index is out of bounds
-/// - Either simplex has malformed simplex arity for dimension `D`
+/// Returns [`FacetError::SimplexNotFoundInTriangulation`] for a missing simplex,
+/// [`FacetError::InvalidFacetIndex`] or [`FacetError::InvalidFacetIndexOverflow`]
+/// for an out-of-range index, and [`FacetError::FacetKeyDerivationFailed`]
+/// if either simplex lacks the data needed to derive a facet key.
 ///
 /// # Examples
 ///
-/// ```rust,no_run
-/// use delaunay::prelude::tds::{FacetError, Tds, verify_facet_index_consistency};
+/// ```rust
+/// use delaunay::prelude::tds::verify_facet_index_consistency;
+/// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
 ///
-/// fn validate_neighbor_consistency(
-///     tds: &Tds<(), (), 3>,
-/// ) -> Result<bool, FacetError> {
-///     // Get two neighboring simplex keys
-///     let simplex_keys: Vec<_> = tds.simplex_keys().take(2).collect();
-///     if simplex_keys.len() >= 2 {
-///         // Check if facet 0 of simplex1 matches a facet in simplex2
-///         let consistent = verify_facet_index_consistency(
-///             tds,
-///             simplex_keys[0],
-///             simplex_keys[1],
-///             0,
-///         )?;
+/// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?, vertex![1.0, 1.5]?];
+/// let tds = DelaunayTriangulationBuilder::new(&vertices)
+///     .build_triangulation()?
+///     .into_tds();
+/// let keys: Vec<_> = tds.simplex_keys().collect();
+/// assert_eq!(keys.len(), 2);
 ///
-///         if consistent {
-///             println!("Facet indices are consistent");
-///             Ok(true)
-///         } else {
-///             Ok(false)
-///         }
-///     } else {
-///         Ok(true)
+/// // The two triangles share exactly one edge.
+/// let mut shared = 0;
+/// for slot in 0..3 {
+///     if verify_facet_index_consistency(&tds, keys[0], keys[1], slot)? {
+///         shared += 1;
 ///     }
 /// }
+/// assert_eq!(shared, 1);
+/// # Ok::<(), DelaunayError>(())
 /// ```
 ///
 /// # Performance
@@ -365,40 +344,9 @@ fn facet_index_error(index: usize, facet_count: usize) -> FacetError {
     )
 }
 
-/// Helper function to safely convert usize to u8 for facet indices.
-///
-/// This function provides a centralized, safe conversion from `usize` to `u8`
-/// that is commonly needed throughout the triangulation codebase for facet indexing.
-/// It handles the conversion error gracefully by returning appropriate `FacetError`
-/// variants with detailed error information.
-///
-/// # Arguments
-///
-/// * `idx` - The usize index to convert
-/// * `facet_count` - The number of facets (for error reporting)
-///
-/// # Returns
-///
-/// A `Result` containing the converted u8 index or a `FacetError`.
-///
-/// # Errors
-///
-/// Returns `FacetError::InvalidFacetIndexOverflow` if the index cannot fit in a u8.
-///
-/// # Examples
-///
-/// ```
-/// use delaunay::prelude::tds::usize_to_u8;
-///
-/// // Successful conversion
-/// assert_eq!(usize_to_u8(0, 4), Ok(0));
-/// assert_eq!(usize_to_u8(255, 256), Ok(255));
-///
-/// // Failed conversion
-/// let result = usize_to_u8(256, 10);
-/// assert!(result.is_err());
-/// ```
-pub fn usize_to_u8(idx: usize, facet_count: usize) -> Result<u8, FacetError> {
+/// Narrows a facet index for storage. The caller checks bounds separately.
+/// `facet_count` supplies context for a conversion error.
+pub(crate) fn usize_to_u8(idx: usize, facet_count: usize) -> Result<u8, FacetError> {
     u8::try_from(idx).map_err(|_| FacetError::InvalidFacetIndexOverflow {
         original_index: idx,
         facet_count,
@@ -826,129 +774,59 @@ mod tests {
         // Sub-test: Edge cases around u8::MAX boundary
         assert_eq!(usize_to_u8(254, 300), Ok(254));
         assert_eq!(usize_to_u8(255, 300), Ok(255));
-        assert!(usize_to_u8(256, 300).is_err());
-        assert!(usize_to_u8(257, 300).is_err());
+        assert_narrowing_overflow(256, 300);
+        assert_narrowing_overflow(257, 300);
 
-        // Sub-test: Different facet_count values
-        let facet_counts = [1, 10, 100, 255, 256, 1000, usize::MAX];
-        for &count in &facet_counts {
-            assert_eq!(
-                usize_to_u8(0, count),
-                Ok(0),
-                "Valid conversion should succeed"
-            );
-            let result_invalid = usize_to_u8(256, count);
-            assert!(result_invalid.is_err(), "Invalid conversion should fail");
-            if let Err(FacetError::InvalidFacetIndexOverflow { facet_count, .. }) = result_invalid {
-                assert_eq!(facet_count, count);
+        for count in [1, 10, 100, 255, 256, 1000, usize::MAX] {
+            assert_eq!(usize_to_u8(0, count), Ok(0));
+            assert_narrowing_overflow(256, count);
+        }
+
+        // Repeated conversions must keep both the value and the error context.
+        for _ in 0..2 {
+            for i in 0_u8..10 {
+                assert_eq!(usize_to_u8(usize::from(i), 20), Ok(i));
+            }
+            for i in [256, 1000, usize::MAX] {
+                assert_narrowing_overflow(i, 100);
             }
         }
+    }
 
-        // Sub-test: Deterministic behavior
-        for i in 0..10 {
-            assert_eq!(
-                usize_to_u8(i, 20),
-                usize_to_u8(i, 20),
-                "Should be deterministic"
-            );
-        }
-        for i in [256, 1000, usize::MAX] {
-            assert_eq!(
-                usize_to_u8(i, 100),
-                usize_to_u8(i, 100),
-                "Error cases should be deterministic"
-            );
-        }
+    /// Preserve the original index and facet count so overflow reports identify the failing slot.
+    fn assert_narrowing_overflow(original_index: usize, facet_count: usize) {
+        assert_eq!(
+            usize_to_u8(original_index, facet_count),
+            Err(FacetError::InvalidFacetIndexOverflow {
+                original_index,
+                facet_count,
+            })
+        );
     }
 
     #[test]
     fn test_usize_to_u8_error_handling() {
-        // Sub-test: Basic error cases
-        let result = usize_to_u8(256, 10);
-        assert!(result.is_err());
-        if let Err(FacetError::InvalidFacetIndexOverflow {
-            original_index,
-            facet_count,
-        }) = result
-        {
-            assert_eq!(original_index, 256);
-            assert_eq!(facet_count, 10);
-        } else {
-            panic!("Expected InvalidFacetIndexOverflow error");
-        }
-
-        let result = usize_to_u8(usize::MAX, 5);
-        assert!(result.is_err());
-        if let Err(FacetError::InvalidFacetIndexOverflow {
-            original_index,
-            facet_count,
-        }) = result
-        {
-            assert_eq!(original_index, usize::MAX);
-            assert_eq!(facet_count, 5);
-        } else {
-            panic!("Expected InvalidFacetIndexOverflow error");
-        }
-
-        // Sub-test: Error consistency across various inputs
-        let test_cases = [
+        for (index, count) in [
+            (256, 10),
+            (usize::MAX, 5),
             (256, 100),
             (300, 500),
             (1000, 1500),
             (usize::MAX, 42),
-            (65536, 10),
-        ];
-        for &(idx, count) in &test_cases {
-            let result = usize_to_u8(idx, count);
-            assert!(result.is_err(), "Should fail for index {idx}");
-            match result {
-                Err(FacetError::InvalidFacetIndexOverflow {
-                    original_index,
-                    facet_count,
-                }) => {
-                    assert_eq!(original_index, idx, "Should preserve original index");
-                    assert_eq!(facet_count, count, "Should preserve facet_count");
-                }
-                _ => panic!("Expected InvalidFacetIndex error for index {idx}"),
-            }
+            (65_536, 10),
+            (300, 42),
+            (usize::MAX, 7),
+        ] {
+            assert_narrowing_overflow(index, count);
+        }
+        for value in [257, 1000, 10_000, 65_536, usize::MAX] {
+            assert_narrowing_overflow(value, value);
         }
 
-        // Sub-test: Large values
-        let large_values = [257, 1000, 10000, 65536, usize::MAX];
-        for &val in &large_values {
-            let result = usize_to_u8(val, val);
-            assert!(result.is_err(), "Should fail for value {val}");
-            if let Err(FacetError::InvalidFacetIndexOverflow {
-                original_index,
-                facet_count,
-            }) = result
-            {
-                assert_eq!(original_index, val);
-                assert_eq!(facet_count, val);
-            }
-        }
-
-        // Sub-test: Error message quality
-        let result = usize_to_u8(300, 42);
-        assert!(result.is_err());
-        if let Err(error) = result {
-            let error_string = format!("{error}");
-            assert!(
-                error_string.contains("InvalidFacetIndex") || error_string.contains("index"),
-                "Error message should indicate invalid index: {error_string}"
-            );
-        }
-
-        let result = usize_to_u8(usize::MAX, 7);
-        if let Err(FacetError::InvalidFacetIndexOverflow {
-            original_index,
-            facet_count,
-        }) = result
-        {
-            assert_eq!(original_index, usize::MAX);
-            assert_eq!(facet_count, 7);
-        } else {
-            panic!("Expected InvalidFacetIndexOverflow error");
-        }
+        let message = usize_to_u8(300, 42).unwrap_err().to_string();
+        assert!(
+            message.contains("index") && message.contains("300") && message.contains("42"),
+            "{message}"
+        );
     }
 }

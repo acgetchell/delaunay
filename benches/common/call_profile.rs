@@ -1,6 +1,9 @@
 //! Fixed-size construction, editing, validation and quality profile.
 
-use crate::bench_utils::{OrAbort, abort_benchmark};
+#![forbid(unsafe_code)]
+
+use crate::bench_utils::OrAbort;
+use crate::diagnostic_args::ProfileDimension;
 use crate::profiling_fixtures::{
     construct_triangulation, generated_points_in_range, seed_for_case, wide_bounds,
 };
@@ -14,22 +17,13 @@ use uuid::Uuid;
 
 /// Let the construction benchmark run one dimension per process so external
 /// coverage and thread-local counts observe the same workload.
-pub fn run_if_requested() -> bool {
-    let Some(dimension) = std::env::args_os().find_map(|arg| {
-        arg.to_str()?
-            .strip_prefix("--count-calls=")
-            .map(str::to_owned)
-    }) else {
-        return false;
-    };
-    match dimension.as_str() {
-        "2" => profile::<2>(),
-        "3" => profile::<3>(),
-        "4" => profile::<4>(),
-        "5" => profile::<5>(),
-        _ => abort_benchmark("expected --count-calls=2, 3, 4 or 5"),
+pub fn run(dimension: ProfileDimension) {
+    match dimension {
+        ProfileDimension::D2 => profile::<2>(),
+        ProfileDimension::D3 => profile::<3>(),
+        ProfileDimension::D4 => profile::<4>(),
+        ProfileDimension::D5 => profile::<5>(),
     }
-    true
 }
 
 /// Snapshot each phase separately so construction calls cannot inflate validation counts.

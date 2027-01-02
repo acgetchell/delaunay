@@ -9,13 +9,13 @@ use super::point_generation::{
     RandomPointGenerationError, generate_random_points_in_range,
     generate_random_points_in_range_seeded,
 };
+
 use crate::builder::DelaunayTriangulationBuilder;
 use crate::construction::{
     ConstructionOptions, DelaunayConstructionFailure, DelaunayTriangulationConstructionError,
     InsertionOrderStrategy, RetryPolicy,
 };
 use crate::core::simplex::SimplexValidationError;
-use crate::core::traits::data_type::DataType;
 use crate::core::vertex::Vertex;
 use crate::delaunay_model::DelaunayTriangulation;
 use crate::geometry::coordinate_range::{CoordinateRange, CoordinateRangeError};
@@ -25,9 +25,11 @@ use crate::triangulation::construction::{
     FinalTopologyValidationContext, TriangulationConstructionError,
 };
 use crate::triangulation::validation::TopologyGuarantee;
-use rand::SeedableRng;
+
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
+use rand::{SeedableRng, rng};
+
 use std::{marker::PhantomData, num::NonZeroUsize};
 
 const RANDOM_TRIANGULATION_MAX_SHUFFLE_ATTEMPTS: usize = 6;
@@ -182,12 +184,39 @@ impl<const D: usize> RandomPointCount<D> {
     }
 
     /// Returns the validated point count as a raw `usize`.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::generators::RandomPointCount;
+    /// use std::num::NonZeroUsize;
+    /// # use std::num::TryFromIntError;
+    ///
+    /// let four = NonZeroUsize::try_from(4_usize)?;
+    /// let count = RandomPointCount::<3>::try_new(four);
+    /// assert!(count.is_ok_and(|n| n.get() == 4));
+    /// assert!(RandomPointCount::<3>::try_new(NonZeroUsize::MIN).is_err());
+    /// # Ok::<(), TryFromIntError>(())
+    /// ```
     #[must_use]
     pub const fn get(self) -> usize {
         self.0.get()
     }
 
     /// Returns the validated point count as a `NonZeroUsize`.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::generators::RandomPointCount;
+    /// use std::num::NonZeroUsize;
+    /// # use std::num::TryFromIntError;
+    ///
+    /// let four = NonZeroUsize::try_from(4_usize)?;
+    /// let count = RandomPointCount::<3>::try_new(four);
+    /// assert!(count.is_ok_and(|n| n.as_nonzero() == four));
+    /// # Ok::<(), TryFromIntError>(())
+    /// ```
     #[must_use]
     pub const fn as_nonzero(self) -> NonZeroUsize {
         self.0
@@ -323,9 +352,8 @@ fn random_triangulation_try_build<K, U, V, const D: usize>(
     topology_guarantee: TopologyGuarantee,
 ) -> Result<DelaunayTriangulation<K, U, V, D>, DelaunayTriangulationConstructionError>
 where
+    U: Clone,
     K: ExactPredicates<D>,
-    U: DataType,
-    V: DataType,
 {
     // Important: use `Input` insertion order here so that the caller can apply
     // deterministic shuffles during the robust fallback loop.
@@ -359,25 +387,14 @@ where
 /// Vertex construction from generated, already-validated points is infallible,
 /// so random-triangulation errors remain attributable to point generation,
 /// construction, or validation rather than wrapper allocation.
-fn random_triangulation_build_vertices<U, const D: usize>(
+fn random_triangulation_build_vertices<U: Clone, const D: usize>(
     points: Vec<Point<D>>,
-    vertex_data: Option<U>,
-) -> Vec<Vertex<U, D>>
-where
-    U: Copy,
-{
+    vertex_data: Option<&U>,
+) -> Vec<Vertex<U, D>> {
     points
         .into_iter()
-        .map(|point| Vertex::from_validated_point(point, vertex_data))
+        .map(|point| Vertex::from_validated_point(point, vertex_data.cloned()))
         .collect()
-}
-
-/// Creates an [`AdaptiveKernel`] for triangulation construction.
-///
-/// All code paths that build a non-empty triangulation should use this factory
-/// so they share the same kernel type.
-const fn make_adaptive_kernel() -> AdaptiveKernel<f64> {
-    AdaptiveKernel::new()
 }
 
 /// Tries the original vertex order and deterministic shuffled fallbacks.
@@ -394,11 +411,10 @@ fn random_triangulation_try_with_vertices<U, V, const D: usize>(
     DelaunayTriangulationConstructionError,
 >
 where
-    U: DataType,
-    V: DataType,
+    U: Clone,
     AdaptiveKernel<f64>: ExactPredicates<D>,
 {
-    let adaptive_kernel = make_adaptive_kernel();
+    let adaptive_kernel = AdaptiveKernel::new();
     let mut last_error = match random_triangulation_try_build(
         &adaptive_kernel,
         vertices,
@@ -416,7 +432,7 @@ where
             let mut rng = StdRng::seed_from_u64(mix);
             shuffled.shuffle(&mut rng);
         } else {
-            let mut rng = rand::rng();
+            let mut rng = rng();
             shuffled.shuffle(&mut rng);
         }
 
@@ -447,8 +463,8 @@ where
 ///
 /// # Type Parameters
 ///
-/// * `U` - Vertex data type (must implement `DataType`)
-/// * `V` - Simplex data type (must implement `DataType`)
+/// * `U` - Vertex data cloned for each generated site
+/// * `V` - Simplex data type (initially absent)
 /// * `D` - Dimensionality (const generic parameter)
 ///
 /// # Arguments
@@ -535,11 +551,11 @@ where
 ///     Some(456),
 /// )?;
 ///
-/// // For string-like data, use fixed-size character arrays (Copy types).
-/// let triangulation_with_strings = try_generate_random_triangulation::<[char; 8], (), 2>(
+/// // Each generated vertex gets its own string.
+/// let triangulation_with_strings = try_generate_random_triangulation::<String, (), 2>(
 ///     three,
 ///     (0.0, 1.0),
-///     Some(['v', 'e', 'r', 't', 'e', 'x', '_', 'A']),
+///     Some(String::from("vertex_A")),
 ///     Some(789),
 /// )?;
 ///
@@ -552,14 +568,8 @@ where
 /// # }
 /// ```
 ///
-/// # Note on String Data
-///
-/// [`DataType`] requires both `Copy` and `DeserializeOwned`: `String` is not
-/// `Copy`, while borrowed `&str` is `Copy` but cannot satisfy owned
-/// deserialization, even with a `'static` lifetime. For string-like data, consider using:
-/// - Fixed-size character arrays: `[char; N]`
-/// - Small integer types that can be mapped to strings: `u32`, `u64`
-/// - Custom Copy types that wrap string-like data
+/// Both `String` and borrowed `&str` work as vertex labels. A borrowed
+/// label must remain valid for as long as the triangulation uses it.
 ///
 /// # Performance Notes
 ///
@@ -586,8 +596,7 @@ pub fn try_generate_random_triangulation<U, V, const D: usize>(
     DelaunayTriangulationConstructionError,
 >
 where
-    U: DataType,
-    V: DataType,
+    U: Clone,
     AdaptiveKernel<f64>: ExactPredicates<D>,
 {
     #[cfg(debug_assertions)]
@@ -664,8 +673,7 @@ pub fn try_generate_random_triangulation_with_topology<U, V, const D: usize>(
     DelaunayTriangulationConstructionError,
 >
 where
-    U: DataType,
-    V: DataType,
+    U: Clone,
     AdaptiveKernel<f64>: ExactPredicates<D>,
 {
     let bounds = CoordinateRange::try_from(bounds)
@@ -753,8 +761,7 @@ pub fn generate_random_triangulation_in_range<U, V, const D: usize>(
     DelaunayTriangulationConstructionError,
 >
 where
-    U: DataType,
-    V: DataType,
+    U: Clone,
     AdaptiveKernel<f64>: ExactPredicates<D>,
 {
     generate_random_triangulation_in_range_with_topology(
@@ -831,6 +838,10 @@ where
 /// # Ok(())
 /// # }
 /// ```
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "The random generation APIs accept the same owned payload, reused across point-set retries"
+)]
 pub fn generate_random_triangulation_in_range_with_topology<U, V, const D: usize>(
     n_points: NonZeroUsize,
     bounds: CoordinateRange<f64>,
@@ -842,8 +853,7 @@ pub fn generate_random_triangulation_in_range_with_topology<U, V, const D: usize
     DelaunayTriangulationConstructionError,
 >
 where
-    U: DataType,
-    V: DataType,
+    U: Clone,
     AdaptiveKernel<f64>: ExactPredicates<D>,
 {
     let n_points = RandomPointCount::<D>::try_new(n_points)?.get();
@@ -869,7 +879,7 @@ where
         let points = random_points_with_seed(n_points, bounds, point_seed)
             .map_err(random_point_generation_error)?;
 
-        let vertices = random_triangulation_build_vertices(points, vertex_data);
+        let vertices = random_triangulation_build_vertices(points, vertex_data.as_ref());
         match random_triangulation_try_with_vertices(
             &vertices,
             min_vertices,
@@ -977,8 +987,10 @@ impl<const D: usize> RandomTriangulationBuilder<D> {
     /// let Some(ten) = NonZeroUsize::new(10) else {
     ///     return Ok(());
     /// };
-    /// let builder = RandomTriangulationBuilder::<2>::try_new(ten, (-1.0, 1.0))?.seed(42);
-    /// let _ = builder;
+    /// let dt = RandomTriangulationBuilder::<2>::try_new(ten, (-1.0, 1.0))?
+    ///     .seed(42)
+    ///     .build()?;
+    /// dt.validate()?;
     /// # Ok(())
     /// # }
     /// ```
@@ -986,15 +998,10 @@ impl<const D: usize> RandomTriangulationBuilder<D> {
         n_points: NonZeroUsize,
         bounds: (f64, f64),
     ) -> Result<Self, RandomTriangulationBuilderError> {
-        Ok(Self {
-            n_points: RandomPointCount::try_new(n_points)?,
-            bounds: CoordinateRange::try_from(bounds)?,
-            seed: None,
-            topology_guarantee: TopologyGuarantee::DEFAULT,
-            construction_options: ConstructionOptions::default(),
-            vertex_data: None,
-            _simplex_data: PhantomData,
-        })
+        Ok(Self::new_in_range(
+            RandomPointCount::try_new(n_points)?,
+            CoordinateRange::try_from(bounds)?,
+        ))
     }
 
     /// Creates a new builder from already-validated coordinate bounds.
@@ -1011,6 +1018,7 @@ impl<const D: usize> RandomTriangulationBuilder<D> {
     /// # Examples
     ///
     /// ```
+    /// # use delaunay::prelude::construction::DelaunayTriangulationConstructionError;
     /// use delaunay::prelude::generators::{
     ///     CoordinateRange, CoordinateRangeError, RandomPointCount, RandomPointCountError,
     ///     RandomTriangulationBuilder,
@@ -1023,6 +1031,8 @@ impl<const D: usize> RandomTriangulationBuilder<D> {
     /// #     Count(#[from] RandomPointCountError),
     /// #     #[error(transparent)]
     /// #     Range(#[from] CoordinateRangeError),
+    /// #     #[error(transparent)]
+    /// #     Construction(#[from] DelaunayTriangulationConstructionError),
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let Some(ten) = NonZeroUsize::new(10) else {
@@ -1030,8 +1040,10 @@ impl<const D: usize> RandomTriangulationBuilder<D> {
     /// };
     /// let range = CoordinateRange::try_new(-1.0_f64, 1.0)?;
     /// let count = RandomPointCount::<2>::try_new(ten)?;
-    /// let builder = RandomTriangulationBuilder::<2>::new_in_range(count, range).seed(42);
-    /// let _ = builder;
+    /// let dt = RandomTriangulationBuilder::new_in_range(count, range)
+    ///     .seed(42)
+    ///     .build()?;
+    /// assert_eq!(dt.number_of_vertices(), count.get());
     /// # Ok(())
     /// # }
     /// ```
@@ -1062,9 +1074,10 @@ impl<const D: usize, U, V> RandomTriangulationBuilder<D, U, V> {
     /// let Some(ten) = NonZeroUsize::new(10) else {
     ///     return Ok(());
     /// };
-    /// let builder = RandomTriangulationBuilder::<2>::try_new(ten, (-1.0, 1.0))?
-    ///     .seed(42);
-    /// let _ = builder;
+    /// let dt = RandomTriangulationBuilder::<2>::try_new(ten, (-1.0, 1.0))?
+    ///     .seed(42)
+    ///     .build()?;
+    /// assert_eq!(dt.number_of_vertices(), ten.get());
     /// # Ok(())
     /// # }
     /// ```
@@ -1089,9 +1102,11 @@ impl<const D: usize, U, V> RandomTriangulationBuilder<D, U, V> {
     /// let Some(ten) = NonZeroUsize::new(10) else {
     ///     return Ok(());
     /// };
-    /// let builder = RandomTriangulationBuilder::<2>::try_new(ten, (-1.0, 1.0))?
-    ///     .topology_guarantee(TopologyGuarantee::Pseudomanifold);
-    /// let _ = builder;
+    /// let dt = RandomTriangulationBuilder::<2>::try_new(ten, (-1.0, 1.0))?
+    ///     .seed(42)
+    ///     .topology_guarantee(TopologyGuarantee::Pseudomanifold)
+    ///     .build()?;
+    /// assert_eq!(dt.topology_guarantee(), TopologyGuarantee::Pseudomanifold);
     /// # Ok(())
     /// # }
     /// ```
@@ -1145,7 +1160,9 @@ impl<const D: usize, U, V> RandomTriangulationBuilder<D, U, V> {
     /// # Examples
     ///
     /// ```
-    /// use delaunay::prelude::construction::{ConstructionOptions, DelaunayResult};
+    /// use delaunay::prelude::construction::{
+    ///     ConstructionOptions, DelaunayResult, InsertionOrderStrategy,
+    /// };
     /// use delaunay::prelude::generators::RandomTriangulationBuilder;
     /// use std::num::NonZeroUsize;
     ///
@@ -1153,9 +1170,12 @@ impl<const D: usize, U, V> RandomTriangulationBuilder<D, U, V> {
     /// let Some(ten) = NonZeroUsize::new(10) else {
     ///     return Ok(());
     /// };
-    /// let builder = RandomTriangulationBuilder::<2>::try_new(ten, (-1.0, 1.0))?
-    ///     .construction_options(ConstructionOptions::default());
-    /// let _ = builder;
+    /// let dt = RandomTriangulationBuilder::<2>::try_new(ten, (-1.0, 1.0))?
+    ///     .seed(42)
+    ///     .construction_options(ConstructionOptions::default())
+    ///     .insertion_order(InsertionOrderStrategy::Input)
+    ///     .build()?;
+    /// dt.validate()?;
     /// # Ok(())
     /// # }
     /// ```
@@ -1193,24 +1213,7 @@ impl<const D: usize, U, V> RandomTriangulationBuilder<D, U, V> {
     /// # }
     /// ```
     pub fn vertex_data<W>(self, data: W) -> RandomTriangulationBuilder<D, W, V> {
-        let Self {
-            n_points,
-            bounds,
-            seed,
-            topology_guarantee,
-            construction_options,
-            vertex_data: _,
-            _simplex_data: _,
-        } = self;
-        RandomTriangulationBuilder {
-            n_points,
-            bounds,
-            seed,
-            topology_guarantee,
-            construction_options,
-            vertex_data: Some(data),
-            _simplex_data: PhantomData,
-        }
+        self.map_payload(|_| Some(data))
     }
 
     /// Selects the generated vertex payload type without assigning payload values.
@@ -1244,24 +1247,7 @@ impl<const D: usize, U, V> RandomTriangulationBuilder<D, U, V> {
     /// # }
     /// ```
     pub fn vertex_data_type<W>(self) -> RandomTriangulationBuilder<D, W, V> {
-        let Self {
-            n_points,
-            bounds,
-            seed,
-            topology_guarantee,
-            construction_options,
-            vertex_data: _,
-            _simplex_data: _,
-        } = self;
-        RandomTriangulationBuilder {
-            n_points,
-            bounds,
-            seed,
-            topology_guarantee,
-            construction_options,
-            vertex_data: None,
-            _simplex_data: PhantomData,
-        }
+        self.map_payload(|_| None)
     }
 
     /// Selects the simplex payload type before topology storage is allocated.
@@ -1293,22 +1279,21 @@ impl<const D: usize, U, V> RandomTriangulationBuilder<D, U, V> {
     /// # }
     /// ```
     pub fn simplex_data_type<W>(self) -> RandomTriangulationBuilder<D, U, W> {
-        let Self {
-            n_points,
-            bounds,
-            seed,
-            topology_guarantee,
-            construction_options,
-            vertex_data,
-            _simplex_data: _,
-        } = self;
+        self.map_payload(std::convert::identity)
+    }
+
+    /// Payload type changes preserve the entire sampling and construction policy.
+    fn map_payload<W, S>(
+        self,
+        map_vertex: impl FnOnce(Option<U>) -> Option<W>,
+    ) -> RandomTriangulationBuilder<D, W, S> {
         RandomTriangulationBuilder {
-            n_points,
-            bounds,
-            seed,
-            topology_guarantee,
-            construction_options,
-            vertex_data,
+            n_points: self.n_points,
+            bounds: self.bounds,
+            seed: self.seed,
+            topology_guarantee: self.topology_guarantee,
+            construction_options: self.construction_options,
+            vertex_data: map_vertex(self.vertex_data),
             _simplex_data: PhantomData,
         }
     }
@@ -1320,6 +1305,10 @@ impl<const D: usize, U, V> RandomTriangulationBuilder<D, U, V> {
     /// and does not perform raw tuple range parsing.
     ///
     /// # Errors
+    ///
+    /// Disabling final certification returns
+    /// [`DelaunayTriangulationConstructionError::Level5CertificationDisabled`]
+    /// before sampling points or cloning the vertex payload.
     ///
     /// [`RandomPointCount`] checks the requested count and [`CoordinateRange`]
     /// checks finite, ordered endpoints. Sampling may still fail if the width
@@ -1359,17 +1348,17 @@ impl<const D: usize, U, V> RandomTriangulationBuilder<D, U, V> {
         DelaunayTriangulationConstructionError,
     >
     where
-        U: DataType,
-        V: DataType,
+        U: Clone,
         AdaptiveKernel<f64>: ExactPredicates<D>,
     {
+        self.construction_options.require_final_delaunay()?;
         let n_points = self.n_points.get();
 
         let points: Vec<Point<D>> = random_points_with_seed(n_points, self.bounds, self.seed)
             .map_err(random_point_generation_error)?;
 
         // Convert to vertices
-        let vertices = random_triangulation_build_vertices(points, self.vertex_data);
+        let vertices = random_triangulation_build_vertices(points, self.vertex_data.as_ref());
 
         // Build triangulation with configured options
         #[cfg(debug_assertions)]
@@ -1381,12 +1370,11 @@ impl<const D: usize, U, V> RandomTriangulationBuilder<D, U, V> {
             retry_policy = ?self.construction_options.retry_policy(),
             "random_triangulation_builder: single call through DelaunayTriangulationBuilder"
         );
-        let kernel = make_adaptive_kernel();
         let dt = DelaunayTriangulationBuilder::new(&vertices)
             .simplex_data_type::<V>()
             .topology_guarantee(self.topology_guarantee)
             .construction_options(self.construction_options)
-            .build_with_kernel(&kernel)?;
+            .build()?;
         validate_random_triangulation(dt)
     }
 }
@@ -1949,11 +1937,7 @@ mod tests {
 
     #[test]
     fn test_generate_random_triangulation_with_data() {
-        // Test with different data types for vertices
-
-        // Test with fixed-size character array (Copy type that can represent strings)
-        // NOTE: This is a workaround for the DataType trait requiring Copy, which
-        // prevents using String or &str directly due to lifetime/ownership constraints
+        // Keep coverage for fixed-size array payloads.
         let tri_with_char_array = try_generate_random_triangulation::<[char; 8], (), 2>(
             nonzero(6),
             (-2.0, 2.0),

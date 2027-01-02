@@ -8,6 +8,8 @@
 //! - Coordinate extraction consistency
 //! - Non-finite coordinate rejection and scalar special-value determinism
 
+#![forbid(unsafe_code)]
+
 #[macro_use]
 #[path = "common/proptest_config.rs"]
 mod proptest_config;
@@ -139,7 +141,9 @@ macro_rules! gen_hashmap_key_usage {
                     let mut map = HashMap::new();
                     map.insert(point1, value1);
                     map.insert(point2, value2);
-                    if point1 == point2 {
+                    let same = point1.coords().partial_cmp(point2.coords()) == Some(Ordering::Equal);
+                    prop_assert_eq!(point1 == point2, same);
+                    if same {
                         prop_assert_eq!(map.len(), 1);
                         prop_assert_eq!(map.get(&point1), Some(&value2));
                         prop_assert_eq!(map.get(&point2), Some(&value2));
@@ -162,7 +166,7 @@ macro_rules! gen_coordinate_roundtrip {
                 fn [<prop_coordinate_roundtrip_ $dim d>](coords in prop::array::[<uniform $dim>](finite_f64())) {
                     let point = Point::try_new(coords).expect("finite point coordinates");
                     for (i, &coord) in coords.iter().enumerate() {
-                        prop_assert!(approx::relative_eq!(point.coords()[i], coord, epsilon = 1e-10));
+                        prop_assert_eq!(point.coords()[i].to_bits(), (coord + 0.0).to_bits());
                     }
                 }
             }
@@ -179,8 +183,8 @@ macro_rules! gen_into_conversion_matches_coords {
                     let point = Point::try_new(coords).expect("finite point coordinates");
                     let extracted: [f64; $dim] = point.into();
                     for i in 0..$dim {
-                        prop_assert!(approx::relative_eq!(extracted[i], point.coords()[i], epsilon = 1e-10));
-                        prop_assert!(approx::relative_eq!(extracted[i], coords[i], epsilon = 1e-10));
+                        prop_assert_eq!(extracted[i].to_bits(), point.coords()[i].to_bits());
+                        prop_assert_eq!(extracted[i].to_bits(), (coords[i] + 0.0).to_bits());
                     }
                 }
             }
@@ -282,9 +286,14 @@ macro_rules! gen_ordering_equal_consistency {
                 fn [<prop_ordering_consistent_with_equality_ $dim d>](coords in prop::array::[<uniform $dim>](finite_f64())) {
                     let p1 = Point::try_new(coords).expect("finite point coordinates");
                     let p2 = Point::try_new(coords).expect("finite point coordinates");
-                    if p1 == p2 {
-                        prop_assert_eq!(p1.partial_cmp(&p2), Some(std::cmp::Ordering::Equal));
-                    }
+                    prop_assert_eq!(p1, p2);
+                    prop_assert_eq!(p1.partial_cmp(&p2), Some(Ordering::Equal));
+                    // Even a single ULP at the last coordinate must distinguish keys.
+                    let mut other = coords;
+                    other[$dim - 1] = other[$dim - 1].next_up();
+                    let later = Point::try_new(other).expect("bounded finite successor");
+                    prop_assert_ne!(p1, later);
+                    prop_assert_eq!(p1.partial_cmp(&later), Some(Ordering::Less));
                 }
             }
         }
@@ -297,6 +306,7 @@ macro_rules! gen_ordering_antisymmetric {
             repo_proptest! {
                 #[test]
                 fn [<prop_ordering_antisymmetric_ $dim d>](p1 in [<point_ $dim d>](), p2 in [<point_ $dim d>]()) {
+                    prop_assert_eq!(p1.partial_cmp(&p2), p1.coords().partial_cmp(p2.coords()));
                     match (p1.partial_cmp(&p2), p2.partial_cmp(&p1)) {
                         (Some(Ordering::Less), Some(Ordering::Greater))
                         | (Some(Ordering::Greater), Some(Ordering::Less))
@@ -332,20 +342,37 @@ macro_rules! gen_nan_handling_consistency {
                 fn [<prop_nan_handling_consistency_ $dim d>](finite_coord in finite_f64()) {
                     let mut arr = [finite_coord; $dim];
                     arr[0] = f64::NAN;
-                    prop_assert!(Point::<$dim>::try_new(arr).is_err());
+                    prop_assert_eq!(Point::<$dim>::try_new(arr), Err(CoordinateValidationError::InvalidCoordinate {
+                        coordinate_index: 0,
+                        coordinate_value: InvalidCoordinateValue::Nan,
+                        dimension: $dim,
+                    }));
                     prop_assert!(f64::NAN.ordered_eq(&f64::NAN));
 
                     let mut hasher1 = FxHasher::default();
                     let mut hasher2 = FxHasher::default();
                     f64::NAN.hash_scalar(&mut hasher1);
-                    f64::NAN.hash_scalar(&mut hasher2);
+                    let other_nan = f64::from_bits(f64::NAN.to_bits() | 1);
+                    prop_assert!(other_nan.ordered_eq(&f64::NAN));
+                    other_nan.hash_scalar(&mut hasher2);
                     prop_assert_eq!(hasher1.finish(), hasher2.finish());
                 }
                 #[test]
                 fn [<prop_multiple_nan_points_equal_ $dim d>](finite_coord in finite_f64()) {
                     let mut arr = [finite_coord; $dim];
                     arr[0] = f64::NAN;
-                    prop_assert_eq!(Point::<$dim>::try_new(arr), Point::<$dim>::try_new(arr));
+                    arr[$dim - 1] = -f64::NAN;
+                    prop_assert_eq!(Point::<$dim>::try_new(arr), Err(CoordinateValidationError::InvalidCoordinate {
+                        coordinate_index: 0,
+                        coordinate_value: InvalidCoordinateValue::Nan,
+                        dimension: $dim,
+                    }));
+                    arr[0] = finite_coord;
+                    prop_assert_eq!(Point::<$dim>::try_new(arr), Err(CoordinateValidationError::InvalidCoordinate {
+                        coordinate_index: $dim - 1,
+                        coordinate_value: InvalidCoordinateValue::Nan,
+                        dimension: $dim,
+                    }));
                 }
             }
         }
@@ -377,6 +404,9 @@ gen_equality_transitive!(4);
 gen_equality_transitive!(5);
 
 gen_hashmap_key_usage!(2);
+gen_hashmap_key_usage!(3);
+gen_hashmap_key_usage!(4);
+gen_hashmap_key_usage!(5);
 
 // =============================================================================
 // COORDINATE EXTRACTION TESTS

@@ -33,13 +33,13 @@
 //! ## Standard Euclidean construction
 //!
 //! ```rust
-//! use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+//! use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
 //!
 //! # fn main() -> DelaunayResult<()> {
 //! let vertices = vec![
-//!     delaunay::vertex![0.0, 0.0]?,
-//!     delaunay::vertex![1.0, 0.0]?,
-//!     delaunay::vertex![0.0, 1.0]?,
+//!     vertex![0.0, 0.0]?,
+//!     vertex![1.0, 0.0]?,
+//!     vertex![0.0, 1.0]?,
 //! ];
 //!
 //! let dt = DelaunayTriangulationBuilder::new(&vertices)
@@ -55,25 +55,24 @@
 //! Uses the 3^D image-point method to produce a true toroidal (χ = 0) triangulation
 //! where boundary facets are identified and neighbor pointers are rewired periodically.
 //!
-//! ```rust,no_run
+//! ```rust
 //! use delaunay::prelude::geometry::RobustKernel;
-//! use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+//! use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
 //!
 //! # fn main() -> DelaunayResult<()> {
 //! let vertices = vec![
-//!     delaunay::vertex![0.1, 0.2]?,
-//!     delaunay::vertex![0.4, 0.7]?,
-//!     delaunay::vertex![0.7, 0.3]?,
-//!     delaunay::vertex![0.2, 0.9]?,
-//!     delaunay::vertex![0.8, 0.6]?,
-//!     delaunay::vertex![0.5, 0.1]?,
-//!     delaunay::vertex![0.3, 0.5]?,
+//!     vertex![0.1, 0.2]?,
+//!     vertex![0.4, 0.7]?,
+//!     vertex![0.7, 0.3]?,
+//!     vertex![0.2, 0.9]?,
+//!     vertex![0.8, 0.6]?,
+//!     vertex![0.5, 0.1]?,
+//!     vertex![0.3, 0.5]?,
 //! ];
 //!
 //! let kernel = RobustKernel::new();
 //! let triangulation = DelaunayTriangulationBuilder::new(&vertices)
-//!     .try_toroidal([1.0, 1.0])
-//!     ?
+//!     .try_toroidal([1.0, 1.0])?
 //!     .build_triangulation_with_kernel(&kernel)?;
 //!
 //! assert_eq!(triangulation.number_of_vertices(), 7);
@@ -88,20 +87,20 @@ use crate::construction::{
     ConstructionOptions, ConstructionStatistics, DelaunayConstructionFailure,
     DelaunayConstructionRepairPhase, DelaunayTriangulationConstructionError,
     DelaunayTriangulationConstructionErrorWithStatistics, FinalDelaunayValidationContext,
-    InitialSimplexStrategy, InsertionOrderStrategy, RetryPolicy, duration_nanos_saturating,
+    InitialSimplexStrategy, InsertionOrderStrategy, RetryPolicy,
 };
 use crate::core::algorithms::flips::{DelaunayRepairError, repair_delaunay_with_flips_k2_k3};
 use crate::core::algorithms::insertion::InsertionError;
 use crate::core::collections::{
-    FastHashMap, MAX_PRACTICAL_DIMENSION_SIZE, PeriodicOffsetBuffer, SmallBuffer, Uuid,
-    VertexKeySet,
+    FastHashMap, MAX_PRACTICAL_DIMENSION_SIZE, PeriodicOffsetBuffer, SimplexVertexKeyBuffer,
+    SmallBuffer, Uuid, VertexKeySet,
 };
+use crate::core::operations::duration_nanos_saturating;
 use crate::core::simplex::{Simplex, SimplexValidationError};
 use crate::core::tds::{
     ExplicitSimplexParseError, ParsedTdsInput, SimplexKey, TdsBuilder, TdsBuilderError,
     TdsConstructionError, TdsError, TdsMutationError, VertexKey,
 };
-use crate::core::traits::data_type::DataType;
 use crate::core::util::periodic_facet_key_from_lifted_vertices;
 use crate::core::vertex::Vertex;
 use crate::delaunay_model::DelaunayTriangulation;
@@ -131,7 +130,8 @@ use num_traits::{ToPrimitive, cast};
 use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 use thiserror::Error;
 
-use std::{iter, marker::PhantomData, time::Instant};
+use std::vec::IntoIter;
+use std::{marker::PhantomData, time::Instant};
 
 const TWO_POW_52_I64: i64 = 4_503_599_627_370_496; // 2^52
 const TWO_POW_52_F64: f64 = 4_503_599_627_370_496.0; // 2^52
@@ -149,6 +149,17 @@ type PeriodicCandidate<const D: usize> = (
     Vec<OrientedPeriodicFacet>,
     bool,
 );
+
+/// Visit the central block first in 3D, preserving original grid indices for jitter.
+fn periodic_image_indices<const D: usize>(
+    image_count: usize,
+    zero_offset_idx: usize,
+) -> impl Iterator<Item = usize> {
+    let first = (D == 3).then_some(zero_offset_idx);
+    first
+        .into_iter()
+        .chain((0..image_count).filter(move |&index| Some(index) != first))
+}
 
 /// Choose the finite cover's first and recovery passes independently of quotient policy.
 fn periodic_cover_options<const D: usize>(
@@ -282,6 +293,77 @@ fn periodic_boundary_delta(
     delta
 }
 
+/// Restore the same starting permutation for each seeded fallback attempt.
+fn order_periodic_candidates<const D: usize>(
+    order: &mut Vec<usize>,
+    candidates: &[PeriodicCandidate<D>],
+    attempt_idx: usize,
+    search_seed: u64,
+) {
+    order.clear();
+    order.extend(0..candidates.len());
+    // The original sort already puts in-domain representatives first.
+    if attempt_idx == 0 {
+        return;
+    }
+
+    let attempt = u64::try_from(attempt_idx).expect("attempt index fits in u64");
+    let mut rng = StdRng::seed_from_u64(
+        search_seed.wrapping_add(attempt.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+    );
+    order.shuffle(&mut rng);
+    // Stable ordering preserves the shuffled tie-breaks within each group.
+    order.sort_by(|a, b| candidates[*b].3.cmp(&candidates[*a].3));
+}
+
+/// Select compatible oriented facets, then reduce the unmatched boundary.
+fn greedy_periodic_selection<const D: usize>(
+    candidates: &[PeriodicCandidate<D>],
+    order: &[usize],
+) -> (Vec<bool>, FastHashMap<PeriodicFacetKey, [u8; 2]>) {
+    let mut selected = vec![false; candidates.len()];
+    let mut facet_incidences: FastHashMap<PeriodicFacetKey, [u8; 2]> = FastHashMap::default();
+
+    // Pass 1: greedy maximal subset with at most one incidence on
+    // each oriented side of a canonical periodic facet.
+    for &idx in order {
+        let candidate_facets = &candidates[idx].2;
+        if !periodic_candidate_can_be_added(candidate_facets, &facet_incidences) {
+            continue;
+        }
+        selected[idx] = true;
+        update_periodic_facet_incidences(candidate_facets, &mut facet_incidences, true);
+    }
+
+    // Rejected candidates stay blocked as incidences only grow.
+    // A removal during refinement can make an addition possible.
+    // This escapes add-only local minima in D>2 where closure requires swaps.
+    loop {
+        let mut best_move = None;
+        let mut best_delta = 0;
+        for &idx in order {
+            let candidate_facets = &candidates[idx].2;
+            let is_add = !selected[idx];
+            if is_add && !periodic_candidate_can_be_added(candidate_facets, &facet_incidences) {
+                continue;
+            }
+            let delta = periodic_boundary_delta(candidate_facets, &facet_incidences, is_add);
+            // A strict improvement preserves the first candidate on a tie.
+            if delta < best_delta {
+                best_delta = delta;
+                best_move = Some((idx, is_add));
+            }
+        }
+
+        let Some((idx, is_add)) = best_move else {
+            break;
+        };
+        selected[idx] = is_add;
+        update_periodic_facet_incidences(&candidates[idx].2, &mut facet_incidences, is_add);
+    }
+    (selected, facet_incidences)
+}
+
 /// Keeps the strongest connected component from a periodic candidate selection.
 ///
 /// Finite image triangulations can contribute closed boundary-artifact components
@@ -388,7 +470,7 @@ impl<const D: usize> ClosedPeriodicSelectionDfs<'_, D> {
     ) -> bool {
         // Each heap frame owns the untried siblings of one chosen candidate.
         // A node budget bounds work, but cannot safely bound call-stack use.
-        let mut path = Vec::<(usize, std::vec::IntoIter<usize>)>::new();
+        let mut path = Vec::<(usize, IntoIter<usize>)>::new();
         loop {
             let mut siblings =
                 match self.branches(selected, facet_incidences, covered_vertex_counts.len()) {
@@ -771,14 +853,14 @@ fn periodic_quotient_tds_mutation_error(
 /// ```rust
 /// use delaunay::prelude::construction::{
 ///     DelaunayTriangulationBuilder, DelaunayTriangulationConstructionError,
-///     ExplicitConstructionError,
+///     ExplicitConstructionError, vertex,
 /// };
 ///
 /// # fn main() -> Result<(), delaunay::prelude::geometry::CoordinateConversionError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0]?,
+///     vertex![0.0, 0.0]?,
+///     vertex![1.0, 0.0]?,
+///     vertex![0.0, 1.0]?,
 /// ];
 /// let simplices = vec![vec![0, 1]]; // Wrong arity for 2D (needs 3 vertices)
 ///
@@ -981,7 +1063,7 @@ impl From<ExplicitSimplexParseError> for ExplicitConstructionError {
 /// # Type Parameters
 ///
 /// - `'v` — Lifetime of the borrowed vertex slice.
-/// - `U` — Vertex data type (inferred from the vertex slice).
+/// - `U` — Vertex data type. Building clones the input vertices and requires `U: Clone`.
 /// - `D` — Spatial dimension (inferred from the vertex slice).
 /// - `V` — Simplex data type selected before construction; defaults to `()`.
 ///
@@ -995,14 +1077,15 @@ impl From<ExplicitSimplexParseError> for ExplicitConstructionError {
 /// ```rust
 /// use delaunay::prelude::construction::{
 ///     ConstructionOptions, DelaunayResult, DelaunayTriangulationBuilder, TopologyGuarantee,
+///     vertex,
 /// };
 ///
 /// # fn main() -> DelaunayResult<()> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
 ///
 /// let dt = DelaunayTriangulationBuilder::new(&vertices)
@@ -1091,20 +1174,20 @@ impl<'v, U, const D: usize> DelaunayTriangulationBuilder<'v, U, D> {
     ///
     /// ```rust
     /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder, Vertex,
+    ///     DelaunayResult, DelaunayTriangulationBuilder, Vertex, vertex,
     /// };
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// // No vertex data (U = () inferred)
-    /// let vertices = vec![delaunay::vertex![0.0, 0.0]?, delaunay::vertex![1.0, 0.0]?, delaunay::vertex![0.0, 1.0]?];
+    /// let vertices = vec![vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// dt.validate()?;
     ///
     /// // Typed vertex data (U = i32 inferred)
     /// let typed: [Vertex<i32, 2>; 3] = [
-    ///     delaunay::vertex![0.0, 0.0; data = 1i32]?,
-    ///     delaunay::vertex![1.0, 0.0; data = 2]?,
-    ///     delaunay::vertex![0.0, 1.0; data = 3]?,
+    ///     vertex![0.0, 0.0; data = 1i32]?,
+    ///     vertex![1.0, 0.0; data = 2]?,
+    ///     vertex![0.0, 1.0; data = 3]?,
     /// ];
     /// let typed_dt = DelaunayTriangulationBuilder::new(&typed).build()?;
     /// typed_dt.validate()?;
@@ -1153,16 +1236,16 @@ impl<'v, U, const D: usize> DelaunayTriangulationBuilder<'v, U, D> {
     ///
     /// ```rust
     /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder,
-    ///     DelaunayTriangulationConstructionError, ExplicitConstructionError,
+    ///     DelaunayResult, DelaunayTriangulationBuilder, DelaunayTriangulationConstructionError,
+    ///     ExplicitConstructionError, vertex,
     /// };
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 1.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![1.0, 1.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let simplices = vec![vec![0, 1, 2], vec![0, 2, 3]];
     ///
@@ -1209,15 +1292,13 @@ impl<'v, U, V, const D: usize> DelaunayTriangulationBuilder<'v, U, D, V> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder,
-    /// };
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     ///
     /// let mut dt = DelaunayTriangulationBuilder::new(&vertices)
@@ -1259,9 +1340,9 @@ impl<'v, U, V, const D: usize> DelaunayTriangulationBuilder<'v, U, D, V> {
     /// This is the correctness-first toroidal constructor: it builds a periodic
     /// quotient with rewired neighbor pointers and Euler characteristic χ = 0 for
     /// the validated `T^2` and compact `T^3` cases.
-    /// Input vertices are canonicalized into the fundamental domain before
-    /// periodic image-point expansion, so callers do not need to pre-canonicalize
-    /// their coordinates.
+    /// The build checks the supported dimension and minimum input count
+    /// before cloning vertex payloads. It wraps coordinates into the
+    /// fundamental domain before expanding periodic images.
     /// Periodic construction applies a deterministic perturbation of at most
     /// approximately `2^-32` of each domain period to canonical coordinates to
     /// resolve covering-space degeneracies; stable vertex UUIDs and payloads are
@@ -1278,27 +1359,24 @@ impl<'v, U, V, const D: usize> DelaunayTriangulationBuilder<'v, U, D, V> {
     ///
     /// # Examples
     ///
-    /// ```rust,no_run
+    /// ```rust
     /// use delaunay::prelude::geometry::RobustKernel;
-    /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder,
-    /// };
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.1, 0.2]?,
-    ///     delaunay::vertex![0.4, 0.7]?,
-    ///     delaunay::vertex![0.7, 0.3]?,
-    ///     delaunay::vertex![0.2, 0.9]?,
-    ///     delaunay::vertex![0.8, 0.6]?,
-    ///     delaunay::vertex![0.5, 0.1]?,
-    ///     delaunay::vertex![0.3, 0.5]?,
+    ///     vertex![0.1, 0.2]?,
+    ///     vertex![0.4, 0.7]?,
+    ///     vertex![0.7, 0.3]?,
+    ///     vertex![0.2, 0.9]?,
+    ///     vertex![0.8, 0.6]?,
+    ///     vertex![0.5, 0.1]?,
+    ///     vertex![0.3, 0.5]?,
     /// ];
     ///
     /// let kernel = RobustKernel::new();
     /// let triangulation = DelaunayTriangulationBuilder::new(&vertices)
-    ///     .try_toroidal([1.0, 1.0])
-    ///     ?
+    ///     .try_toroidal([1.0, 1.0])?
     ///     .build_triangulation_with_kernel(&kernel)?;
     ///
     /// assert_eq!(triangulation.number_of_vertices(), 7);
@@ -1311,12 +1389,8 @@ impl<'v, U, V, const D: usize> DelaunayTriangulationBuilder<'v, U, D, V> {
     ///
     /// Returns [`ToroidalDomainError`] when any period is non-finite, zero, or
     /// negative.
-    pub fn try_toroidal(mut self, domain: [f64; D]) -> Result<Self, ToroidalDomainError> {
-        self.topology = BuilderTopology::PeriodicImagePoint(
-            ToroidalDomain::try_new(domain)?,
-            PeriodicInput::Original,
-        );
-        Ok(self)
+    pub fn try_toroidal(self, domain: [f64; D]) -> Result<Self, ToroidalDomainError> {
+        Ok(self.toroidal(ToroidalDomain::try_new(domain)?))
     }
 
     /// Enables periodic toroidal topology from an already-validated domain.
@@ -1328,19 +1402,19 @@ impl<'v, U, V, const D: usize> DelaunayTriangulationBuilder<'v, U, D, V> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     /// use delaunay::prelude::geometry::RobustKernel;
     /// use delaunay::prelude::topology::spaces::ToroidalDomain;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.1, 0.2]?,
-    ///     delaunay::vertex![0.4, 0.7]?,
-    ///     delaunay::vertex![0.7, 0.3]?,
-    ///     delaunay::vertex![0.2, 0.9]?,
-    ///     delaunay::vertex![0.8, 0.6]?,
-    ///     delaunay::vertex![0.5, 0.1]?,
-    ///     delaunay::vertex![0.3, 0.5]?,
+    ///     vertex![0.1, 0.2]?,
+    ///     vertex![0.4, 0.7]?,
+    ///     vertex![0.7, 0.3]?,
+    ///     vertex![0.2, 0.9]?,
+    ///     vertex![0.8, 0.6]?,
+    ///     vertex![0.5, 0.1]?,
+    ///     vertex![0.3, 0.5]?,
     /// ];
     ///
     /// let domain = ToroidalDomain::<2>::unit();
@@ -1375,14 +1449,14 @@ impl<'v, U, V, const D: usize> DelaunayTriangulationBuilder<'v, U, D, V> {
     ///
     /// ```rust
     /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder, TopologyGuarantee,
+    ///     DelaunayResult, DelaunayTriangulationBuilder, TopologyGuarantee, vertex,
     /// };
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     ///
     /// let dt = DelaunayTriangulationBuilder::new(&vertices)
@@ -1450,15 +1524,15 @@ impl<'v, U, V, const D: usize> DelaunayTriangulationBuilder<'v, U, D, V> {
     ///
     /// ```rust
     /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder,
-    ///     DelaunayTriangulationConstructionError, GlobalTopology, ToroidalConstructionMode,
+    ///     DelaunayResult, DelaunayTriangulationBuilder, DelaunayTriangulationConstructionError,
+    ///     GlobalTopology, ToroidalConstructionMode, vertex,
     /// };
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let simplices = vec![vec![0, 1, 2]];
     ///
@@ -1500,14 +1574,14 @@ impl<'v, U, V, const D: usize> DelaunayTriangulationBuilder<'v, U, D, V> {
     /// ```rust
     /// use delaunay::prelude::construction::{
     ///     ConstructionOptions, DelaunayResult, DelaunayTriangulationBuilder,
-    ///     InsertionOrderStrategy,
+    ///     InsertionOrderStrategy, vertex,
     /// };
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     ///
     /// let opts = ConstructionOptions::default()
@@ -1527,11 +1601,7 @@ impl<'v, U, V, const D: usize> DelaunayTriangulationBuilder<'v, U, D, V> {
     }
 }
 
-impl<U, V, const D: usize> DelaunayTriangulationBuilder<'_, U, D, V>
-where
-    U: DataType,
-    V: DataType,
-{
+impl<U, V, const D: usize> DelaunayTriangulationBuilder<'_, U, D, V> {
     // -------------------------------------------------------------------------
     // Internal helpers
     // -------------------------------------------------------------------------
@@ -1635,7 +1705,9 @@ where
             .into()
         })
     }
+}
 
+impl<U: Clone, V, const D: usize> DelaunayTriangulationBuilder<'_, U, D, V> {
     /// Canonicalizes vertices using a topology behavior model.
     ///
     /// For each input calls [`GlobalTopologyModel::canonicalize_point_in_place`] to wrap
@@ -1696,9 +1768,7 @@ where
                     },
                 }
             })?;
-            let new_vertex = Vertex::from_validated_point_with_uuid(new_point, v.uuid(), v.data);
-
-            out.push(new_vertex);
+            out.push(v.clone().into_detached_at(new_point));
         }
 
         Ok(out)
@@ -1738,16 +1808,14 @@ where
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder,
-    /// };
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     ///
     /// let dt = DelaunayTriangulationBuilder::new(&vertices)
@@ -1791,16 +1859,16 @@ where
     /// ```rust
     /// use delaunay::prelude::construction::{
     ///     DelaunayResult, DelaunayTriangulation, DelaunayTriangulationBuilder,
-    ///     DelaunayTriangulationConstructionError,
+    ///     DelaunayTriangulationConstructionError, vertex,
     /// };
     /// use delaunay::DelaunayRefinementBuilder;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![4.0, 0.0]?,
-    ///     delaunay::vertex![4.0, 2.0]?,
-    ///     delaunay::vertex![1.0, 2.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![4.0, 0.0]?,
+    ///     vertex![4.0, 2.0]?,
+    ///     vertex![1.0, 2.0]?,
     /// ];
     /// let simplices = vec![vec![0, 1, 2], vec![0, 2, 3]];
     /// let triangulation =
@@ -1843,6 +1911,7 @@ where
     /// ```rust
     /// use delaunay::prelude::construction::{
     ///     DelaunayTriangulationBuilder, DelaunayTriangulationConstructionErrorWithStatistics,
+    ///     vertex,
     /// };
     /// use delaunay::prelude::geometry::CoordinateConversionError;
     ///
@@ -1855,9 +1924,9 @@ where
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let (triangulation, statistics) = DelaunayTriangulationBuilder::new(&vertices)
     ///     .build_triangulation_with_statistics()?;
@@ -1902,14 +1971,14 @@ where
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     /// use delaunay::prelude::geometry::FastKernel;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let kernel = FastKernel::new();
     /// let triangulation = DelaunayTriangulationBuilder::new(&vertices)
@@ -1960,7 +2029,7 @@ where
         Self::require_euclidean_topology(self.global_topology_or_default())?;
         let execution_options =
             construction_options.with_insertion_validation_policy(validation_policy);
-        DelaunayTriangulation::build_triangulation_with_kernel_options(
+        DelaunayTriangulation::build_configured_triangulation(
             kernel,
             self.vertices,
             self.topology_guarantee,
@@ -1996,6 +2065,7 @@ where
     /// ```rust
     /// use delaunay::prelude::construction::{
     ///     DelaunayTriangulationBuilder, DelaunayTriangulationConstructionErrorWithStatistics,
+    ///     vertex,
     /// };
     ///
     /// # #[derive(Debug, thiserror::Error)]
@@ -2007,10 +2077,10 @@ where
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     ///
     /// let (dt, stats) = DelaunayTriangulationBuilder::new(&vertices)
@@ -2075,16 +2145,14 @@ where
     ///
     /// ```rust
     /// use delaunay::prelude::geometry::RobustKernel;
-    /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder,
-    /// };
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     ///
     /// let kernel = RobustKernel::new();
@@ -2103,9 +2171,7 @@ where
         K: ExactPredicates<D>,
     {
         let validation_policy = self.resolved_validation_policy()?;
-        if !self.construction_options.enforces_final_delaunay() {
-            return Err(DelaunayTriangulationConstructionError::Level5CertificationDisabled);
-        }
+        self.construction_options.require_final_delaunay()?;
 
         // Explicit-simplices path: bypass Delaunay insertion entirely.
         if let Some(simplices) = self.explicit_simplices {
@@ -2137,7 +2203,7 @@ where
                     source: Box::new(source),
                 })?;
                 triangulation
-                    .normalize_and_promote_positive_orientation()
+                    .normalize_and_promote_orientation()
                     .map_err(
                         |source| ExplicitConstructionError::OrientationNormalization {
                             source: Box::new(source),
@@ -2178,7 +2244,7 @@ where
         }
 
         let execution_options = self.execution_options(validation_policy);
-        let dt = DelaunayTriangulation::build_with_kernel_options(
+        let dt = DelaunayTriangulation::build_configured(
             kernel,
             self.vertices,
             self.topology_guarantee,
@@ -2214,6 +2280,7 @@ where
     /// ```rust
     /// use delaunay::prelude::construction::{
     ///     DelaunayTriangulationBuilder, DelaunayTriangulationConstructionErrorWithStatistics,
+    ///     vertex,
     /// };
     /// use delaunay::prelude::geometry::RobustKernel;
     ///
@@ -2226,10 +2293,10 @@ where
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let kernel = RobustKernel::new();
     ///
@@ -2254,51 +2321,28 @@ where
     where
         K: ExactPredicates<D>,
     {
-        let construction_started = Instant::now();
-        let validation_policy = match self.resolved_validation_policy() {
-            Ok(validation_policy) => validation_policy,
-            Err(error) => {
-                return Self::record_construction_total_timing(
-                    Err(Self::with_default_error_statistics(error)),
-                    construction_started,
-                );
+        Self::timed_build(|| {
+            if self.uses_explicit_or_periodic_construction() {
+                return self
+                    .build_with_kernel(kernel)
+                    .map(Self::with_minimal_success_statistics)
+                    .map_err(Self::with_default_error_statistics);
             }
-        };
-
-        if !self.construction_options.enforces_final_delaunay() {
-            return Self::record_construction_total_timing(
-                Err(Self::with_default_error_statistics(
-                    DelaunayTriangulationConstructionError::Level5CertificationDisabled,
-                )),
-                construction_started,
-            );
-        }
-
-        let result = if self.explicit_simplices.is_some()
-            || matches!(&self.topology, BuilderTopology::PeriodicImagePoint(..))
-        {
-            self.build_with_kernel(kernel)
-                .map(Self::with_minimal_success_statistics)
-                .map_err(Self::with_default_error_statistics)
-        } else {
-            let global_topology = self.global_topology_or_default();
-            let vertices = self.vertices;
-            let topology_guarantee = self.topology_guarantee;
-            let construction_options = self.execution_options(validation_policy);
-
-            Self::require_euclidean_topology(global_topology)
-                .map_err(Self::with_default_error_statistics)
-                .and_then(|()| {
-                    DelaunayTriangulation::build_with_kernel_options_and_statistics(
-                        kernel,
-                        vertices,
-                        topology_guarantee,
-                        construction_options,
-                    )
-                })
-        };
-
-        Self::record_construction_total_timing(result, construction_started)
+            let validation_policy = self
+                .resolved_validation_policy()
+                .map_err(Self::with_default_error_statistics)?;
+            self.construction_options
+                .require_final_delaunay()
+                .map_err(Self::with_default_error_statistics)?;
+            Self::require_euclidean_topology(self.global_topology_or_default())
+                .map_err(Self::with_default_error_statistics)?;
+            DelaunayTriangulation::build_configured_with_stats(
+                kernel,
+                self.vertices,
+                self.topology_guarantee,
+                self.execution_options(validation_policy),
+            )
+        })
     }
 
     /// Builds a Levels 1–4 [`Triangulation`] with a caller-supplied kernel and
@@ -2320,6 +2364,7 @@ where
     /// ```rust
     /// use delaunay::prelude::construction::{
     ///     DelaunayTriangulationBuilder, DelaunayTriangulationConstructionErrorWithStatistics,
+    ///     vertex,
     /// };
     /// use delaunay::prelude::geometry::{CoordinateConversionError, FastKernel};
     ///
@@ -2332,9 +2377,9 @@ where
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let kernel = FastKernel::new();
     /// let (triangulation, statistics) = DelaunayTriangulationBuilder::new(&vertices)
@@ -2359,74 +2404,58 @@ where
     where
         K: ExactPredicates<D>,
     {
-        let construction_started = Instant::now();
-        let validation_policy = match self.resolved_validation_policy() {
-            Ok(validation_policy) => validation_policy,
-            Err(error) => {
-                return Self::record_construction_total_timing(
-                    Err(Self::with_default_error_statistics(error)),
-                    construction_started,
-                );
+        Self::timed_build(|| {
+            if self.uses_explicit_or_periodic_construction() {
+                return self
+                    .build_triangulation_with_kernel(kernel)
+                    .map(Self::with_triangulation_statistics)
+                    .map_err(Self::with_default_error_statistics);
             }
-        };
-        let result = if self.explicit_simplices.is_some()
+            let validation_policy = self
+                .resolved_validation_policy()
+                .map_err(Self::with_default_error_statistics)?;
+            Self::require_euclidean_topology(self.global_topology_or_default())
+                .map_err(Self::with_default_error_statistics)?;
+            DelaunayTriangulation::build_configured_triangulation_with_stats(
+                kernel,
+                self.vertices,
+                self.topology_guarantee,
+                self.execution_options(validation_policy)
+                    .without_final_delaunay_enforcement(),
+            )
+        })
+    }
+}
+
+impl<U, V, const D: usize> DelaunayTriangulationBuilder<'_, U, D, V> {
+    /// These paths bypass the batch insertion statistics collector.
+    const fn uses_explicit_or_periodic_construction(&self) -> bool {
+        self.explicit_simplices.is_some()
             || matches!(&self.topology, BuilderTopology::PeriodicImagePoint(..))
-        {
-            self.build_triangulation_with_kernel(kernel)
-                .map(Self::with_minimal_triangulation_success_statistics)
-                .map_err(Self::with_default_error_statistics)
-        } else {
-            let global_topology = self.global_topology_or_default();
-            let vertices = self.vertices;
-            let topology_guarantee = self.topology_guarantee;
-            let construction_options = self
-                .construction_options
-                .without_final_delaunay_enforcement()
-                .with_insertion_validation_policy(validation_policy);
-
-            Self::require_euclidean_topology(global_topology)
-                .map_err(Self::with_default_error_statistics)
-                .and_then(|()| {
-                    DelaunayTriangulation::build_triangulation_with_kernel_options_and_statistics(
-                        kernel,
-                        vertices,
-                        topology_guarantee,
-                        construction_options,
-                    )
-                })
-        };
-
-        Self::record_construction_total_timing(result, construction_started)
     }
 
+    /// Includes policy checks and failed attempts in the total elapsed time.
     #[expect(
         clippy::result_large_err,
         reason = "Internal helper preserves the public by-value construction-statistics error"
     )]
-    fn record_construction_total_timing<T>(
-        result: Result<
+    fn timed_build<T>(
+        build: impl FnOnce() -> Result<
             (T, ConstructionStatistics),
             DelaunayTriangulationConstructionErrorWithStatistics,
         >,
-        construction_started: Instant,
     ) -> Result<(T, ConstructionStatistics), DelaunayTriangulationConstructionErrorWithStatistics>
     {
-        let elapsed_nanos = duration_nanos_saturating(construction_started.elapsed());
-        match result {
-            Ok((dt, mut statistics)) => {
-                statistics
-                    .telemetry
-                    .record_construction_total_timing(elapsed_nanos);
-                Ok((dt, statistics))
-            }
-            Err(mut error) => {
-                error
-                    .statistics
-                    .telemetry
-                    .record_construction_total_timing(elapsed_nanos);
-                Err(error)
-            }
-        }
+        let started = Instant::now();
+        let mut result = build();
+        let statistics = match &mut result {
+            Ok((_, statistics)) => statistics,
+            Err(error) => &mut error.statistics,
+        };
+        statistics
+            .telemetry
+            .record_total_timing(duration_nanos_saturating(started.elapsed()));
+        result
     }
 
     fn with_minimal_success_statistics<K>(
@@ -2439,7 +2468,8 @@ where
         (dt, statistics)
     }
 
-    fn with_minimal_triangulation_success_statistics<K>(
+    /// Report the finished vertex count for builds that have no per-insertion telemetry.
+    fn with_triangulation_statistics<K>(
         triangulation: Triangulation<K, U, V, D>,
     ) -> (Triangulation<K, U, V, D>, ConstructionStatistics) {
         let statistics = ConstructionStatistics {
@@ -2474,14 +2504,13 @@ where
     fn apply_validation_policy<K>(
         mut triangulation: Triangulation<K, U, V, D>,
         validation_policy: ValidationPolicy,
-    ) -> Result<Triangulation<K, U, V, D>, DelaunayTriangulationConstructionError>
-    where
-        K: ExactPredicates<D>,
-    {
+    ) -> Result<Triangulation<K, U, V, D>, DelaunayTriangulationConstructionError> {
         triangulation.try_set_validation_policy(validation_policy)?;
         Ok(triangulation)
     }
+}
 
+impl<U: Clone, V, const D: usize> DelaunayTriangulationBuilder<'_, U, D, V> {
     /// Builds and proves a periodic quotient through Level 4 without ever
     /// wrapping the quotient in the stronger Delaunay owner.
     fn build_periodic_triangulation_with_kernel<K>(
@@ -2500,27 +2529,16 @@ where
             topology,
         )?;
         let topology_model = topology.model();
-        Self::validate_topology_model(&topology_model)?;
-        if !topology_model.supports_periodic_facet_signatures() {
-            return Err(
-                TriangulationConstructionError::PeriodicImageUnsupportedTopology {
-                    topology: topology_model.kind(),
-                }
-                .into(),
-            );
-        }
-
-        let canonical = Self::canonicalize_vertices(self.vertices, &topology_model)?;
         let mut triangulation = Self::build_periodic(
             kernel,
-            &canonical,
+            self.vertices,
             input,
             &topology_model,
             self.topology_guarantee,
             self.construction_options,
         )?;
         triangulation
-            .normalize_and_promote_positive_orientation()
+            .normalize_and_promote_orientation()
             .map_err(|source| {
                 TriangulationConstructionError::PeriodicImageOrientationCanonicalization {
                     source: Box::new(source),
@@ -2583,7 +2601,9 @@ where
                 Self::explicit_error_from_triangulation_builder(failure.into_reason())
             })
     }
+}
 
+impl<U, V, const D: usize> DelaunayTriangulationBuilder<'_, U, D, V> {
     /// Preserves the established explicit-construction error surface while TDS
     /// assembly is delegated to its owning builder.
     fn explicit_error_from_tds_builder(
@@ -2771,13 +2791,16 @@ where
             }
         }
     }
+}
 
+impl<U: Clone, V, const D: usize> DelaunayTriangulationBuilder<'_, U, D, V> {
     /// Builds a true periodic (toroidal) Delaunay triangulation using the 3^D image-point method.
     ///
     /// **Algorithm** (see module-level doc for periodic image-point details):
-    /// 1. Validate: at least `2*D + 1` canonical vertices required.
-    /// 2. Apply one tiny deterministic perturbation `δ_i` to each canonical
-    ///    vertex, then build 3^D-1 image copies shifted by
+    /// 1. Check the model, dimension and minimum of `2*D + 1` vertices.
+    /// 2. For original inputs, wrap into the fundamental domain and apply a tiny
+    ///    deterministic perturbation `δ_i`. Reuse published representatives exactly.
+    ///    In either case, build 3^D-1 image copies shifted by
     ///    `{-L_i, 0, +L_i}` per axis. Noncentral scaffolding images receive a
     ///    smaller construction-only joggle to escape finite-cover insertion degeneracy.
     /// 3. Build a full Euclidean DT on the expanded set (n * 3^D points).
@@ -2802,7 +2825,7 @@ where
     )]
     fn build_periodic<K, M>(
         kernel: &K,
-        canonical_vertices: &[Vertex<U, D>],
+        vertices: &[Vertex<U, D>],
         input: PeriodicInput,
         topology_model: &M,
         topology_guarantee: TopologyGuarantee,
@@ -2812,7 +2835,6 @@ where
         K: ExactPredicates<D>,
         M: GlobalTopologyModel<D>,
     {
-        // Keep `build_periodic` self-protecting even if future call paths bypass outer validation.
         Self::validate_topology_model(topology_model)?;
         if D > 3 {
             return Err(
@@ -2843,7 +2865,7 @@ where
             domain,
             mode: ToroidalConstructionMode::PeriodicImagePoint,
         };
-        let n = canonical_vertices.len();
+        let n = vertices.len();
         let min_points = 2 * D + 1;
         if n < min_points {
             return Err(
@@ -2856,14 +2878,19 @@ where
             );
         }
 
+        let canonical_vertices = match input {
+            PeriodicInput::Original => &Self::canonicalize_vertices(vertices, topology_model)?,
+            // Insertion can retain a negative remainder when adding the period
+            // would round away part of the site. Wrapping it loses that identity.
+            PeriodicInput::Published => vertices,
+        };
+
         // 3^D offset grid; zero-offset index = (3^D - 1) / 2.
         let image_width = 3_usize;
         let image_radius = 1_usize;
         let image_count = image_width.pow(u32::try_from(D).expect("dimension D fits in u32"));
         let zero_offset_idx = (image_count - 1) / 2;
 
-        // Collect canonical UUIDs for key lookup after full DT is built.
-        let canonical_uuids: Vec<Uuid> = canonical_vertices.iter().map(Vertex::uuid).collect();
         let perturb_units = |canon_idx: usize, axis: usize| -> i64 {
             let mut h = FNV_OFFSET_BASIS;
             h ^= u64::try_from(canon_idx).expect("canonical index fits in u64");
@@ -2926,14 +2953,7 @@ where
         // architecture-sensitive finite-cover insertion sequence. Preserve the
         // established Hilbert scaffold path in 2D, where its quotient
         // connectivity is covered by the periodic flip regressions.
-        let image_indices: Vec<usize> = if D == 3 {
-            iter::once(zero_offset_idx)
-                .chain((0..image_count).filter(|&k| k != zero_offset_idx))
-                .collect()
-        } else {
-            (0..image_count).collect()
-        };
-        for k in image_indices {
+        for k in periodic_image_indices::<D>(image_count, zero_offset_idx) {
             let mut offset = [0i8; D];
             for (i, offset_val) in offset.iter_mut().enumerate() {
                 let digit = (k / image_width
@@ -2966,9 +2986,7 @@ where
                 })?;
                 if is_canonical {
                     image_uuid_to_canonical_with_offset.insert(v.uuid(), (v.uuid(), [0_i8; D]));
-                    let canonical_v =
-                        Vertex::from_validated_point_with_uuid(new_point, v.uuid(), v.data);
-                    expanded.push(canonical_v);
+                    expanded.push(v.clone().into_detached_at(new_point));
                 } else {
                     let image_v: Vertex<U, D> = Vertex::from_validated_point(new_point, None);
                     image_uuid_to_canonical_with_offset.insert(image_v.uuid(), (v.uuid(), offset));
@@ -3004,7 +3022,7 @@ where
                 }
             })?;
             full_triangulation
-                .normalize_and_promote_positive_orientation()
+                .normalize_and_promote_orientation()
                 .map_err(|source| {
                     TriangulationConstructionError::PeriodicImageOrientationCanonicalization {
                         source: Box::new(source),
@@ -3026,7 +3044,7 @@ where
                 // violations in the finite 3D cover. Retry with spatial
                 // ordering, still enforcing Delaunay repair and certification.
                 // Canonical-vertex coverage is checked below on either path.
-                DelaunayTriangulation::build_triangulation_with_kernel_options(
+                DelaunayTriangulation::build_configured_triangulation(
                     &image_kernel,
                     &expanded,
                     TopologyGuarantee::PLManifold,
@@ -3042,19 +3060,18 @@ where
             .collect();
 
         // Map canonical UUIDs → VertexKeys in the full DT.
-        let Some(central_keys) = canonical_uuids
+        let Some(central_key_set) = canonical_vertices
             .iter()
-            .map(|uuid| uuid_to_key.get(uuid).copied())
-            .collect::<Option<Vec<_>>>()
+            .map(|vertex| uuid_to_key.get(&vertex.uuid()).copied())
+            .collect::<Option<VertexKeySet>>()
         else {
             return Err(
                 TriangulationConstructionError::PeriodicImageMissingCanonicalVertices {
-                    canonical_vertex_count: canonical_uuids.len(),
+                    canonical_vertex_count: canonical_vertices.len(),
                 }
                 .into(),
             );
         };
-        let central_key_set: VertexKeySet = central_keys.into_iter().collect();
 
         // Map every full-DT vertex key to its canonical key and lattice offset.
         let mut vertex_key_to_lifted: FastHashMap<VertexKey, (VertexKey, [i8; D])> =
@@ -3277,88 +3294,11 @@ where
         }
 
         if best_selected.is_empty() {
-            let base_order: Vec<usize> = (0..candidates.len()).collect();
+            let mut order = Vec::with_capacity(candidates.len());
             for attempt_idx in 0..search_attempts {
-                let mut order = base_order.clone();
-                if attempt_idx > 0 {
-                    let attempt_u64 =
-                        u64::try_from(attempt_idx).expect("attempt index fits in u64");
-                    let mut rng = StdRng::seed_from_u64(
-                        search_seed.wrapping_add(attempt_u64.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
-                    );
-                    order.shuffle(&mut rng);
-                }
-                // Keep in-domain representatives first while preserving randomized tie-breaks.
-                order.sort_by(|a, b| candidates[*b].3.cmp(&candidates[*a].3));
-
-                let mut selected = vec![false; candidates.len()];
-                let mut facet_incidences: FastHashMap<PeriodicFacetKey, [u8; 2]> =
-                    FastHashMap::default();
-
-                // Pass 1: greedy maximal subset with at most one incidence on
-                // each oriented side of a canonical periodic facet.
-                for idx in order.iter().copied() {
-                    let candidate_facets = &candidates[idx].2;
-                    if !periodic_candidate_can_be_added(candidate_facets, &facet_incidences) {
-                        continue;
-                    }
-                    selected[idx] = true;
-                    update_periodic_facet_incidences(candidate_facets, &mut facet_incidences, true);
-                }
-
-                // Rejected candidates stay blocked as incidences only grow.
-                // A removal during refinement can make an addition possible.
-                // This escapes add-only local minima in D>2 where closure requires swaps.
-                loop {
-                    let mut best_move: Option<(bool, usize, i32)> = None;
-                    for idx in order.iter().copied() {
-                        let candidate_facets = &candidates[idx].2;
-                        if selected[idx] {
-                            let boundary_delta =
-                                periodic_boundary_delta(candidate_facets, &facet_incidences, false);
-                            if boundary_delta < 0
-                                && best_move
-                                    .is_none_or(|(_, _, best_delta)| boundary_delta < best_delta)
-                            {
-                                best_move = Some((false, idx, boundary_delta));
-                            }
-                        } else {
-                            if !periodic_candidate_can_be_added(candidate_facets, &facet_incidences)
-                            {
-                                continue;
-                            }
-
-                            let boundary_delta =
-                                periodic_boundary_delta(candidate_facets, &facet_incidences, true);
-                            if boundary_delta < 0
-                                && best_move
-                                    .is_none_or(|(_, _, best_delta)| boundary_delta < best_delta)
-                            {
-                                best_move = Some((true, idx, boundary_delta));
-                            }
-                        }
-                    }
-
-                    let Some((is_add, idx, _)) = best_move else {
-                        break;
-                    };
-                    let candidate_facets = &candidates[idx].2;
-                    if is_add {
-                        selected[idx] = true;
-                        update_periodic_facet_incidences(
-                            candidate_facets,
-                            &mut facet_incidences,
-                            true,
-                        );
-                    } else {
-                        selected[idx] = false;
-                        update_periodic_facet_incidences(
-                            candidate_facets,
-                            &mut facet_incidences,
-                            false,
-                        );
-                    }
-                }
+                order_periodic_candidates(&mut order, &candidates, attempt_idx, search_seed);
+                let (mut selected, mut facet_incidences) =
+                    greedy_periodic_selection(&candidates, &order);
 
                 if D > 2 {
                     selected = best_connected_periodic_component(&selected, &candidates);
@@ -3499,10 +3439,10 @@ where
         let mut facet_occurrences: FastHashMap<PeriodicFacetKey, Vec<(SimplexKey, usize)>> =
             FastHashMap::default();
         for (_, lifted_vertices, facets, _) in selected {
-            let canonical_vertex_keys: Vec<VertexKey> =
-                lifted_vertices.iter().map(|(ck, _)| *ck).collect();
-            let offsets: PeriodicOffsetBuffer<D> =
-                lifted_vertices.iter().map(|(_, offset)| *offset).collect();
+            let (canonical_vertex_keys, offsets): (
+                SimplexVertexKeyBuffer,
+                PeriodicOffsetBuffer<D>,
+            ) = lifted_vertices.iter().copied().unzip();
             let simplex =
                 Simplex::try_new_periodic(canonical_vertex_keys, offsets).map_err(|e| {
                     TriangulationConstructionError::PeriodicQuotientSimplexCreation { source: e }
@@ -3683,17 +3623,22 @@ fn quotient_search_budget(policy: RetryPolicy, debug: bool) -> (usize, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::core::algorithms::insertion::{TdsConstructionFailure, TdsValidationFailure};
     use crate::geometry::kernel::RobustKernel;
+    use crate::geometry::point::test_support::assert_nonfinite_point;
     use crate::repair::DelaunayRepairPolicy;
     use crate::topology::traits::GlobalTopologyModelError;
     use crate::topology::traits::global_topology_model::{EuclideanModel, ToroidalModel};
     use crate::triangulation::construction::PeriodicQuotientFacetKeyDerivationFailure;
     use crate::vertex;
+
     use approx::assert_relative_eq;
-    use slotmap::Key;
-    use std::assert_matches;
+    use slotmap::{Key, KeyData};
+
     use std::num::NonZeroUsize;
+    use std::process::Command;
+    use std::{assert_matches, env, thread};
 
     fn toroidal_model<const D: usize>(
         domain: [f64; D],
@@ -3774,6 +3719,40 @@ mod tests {
             facets.to_vec(),
             in_domain,
         )
+    }
+
+    #[test]
+    fn periodic_fallback_restarts_each_shuffle_and_breaks_move_ties_in_order() {
+        // The in-domain candidate blocks two alternatives on facet 1. Removing it
+        // lets either alternative pair with both anchors on facets 4 and 5.
+        let candidate =
+            |facets: &[_], in_domain| periodic_selection_candidate::<2>(&[], facets, in_domain);
+        let candidates = [
+            candidate(&[(1, false), (2, false), (3, false)], true),
+            candidate(&[(1, false), (4, false), (5, false)], false),
+            candidate(&[(1, false), (4, false), (5, false)], false),
+            candidate(&[(4, true), (6, false), (7, false)], false),
+            candidate(&[(5, true), (6, true), (7, true)], false),
+        ];
+        let mut order = Vec::new();
+        for (attempt, (expected_order, winner)) in [
+            ([0, 1, 2, 3, 4], 1),
+            ([0, 3, 2, 4, 1], 2),
+            ([0, 2, 4, 1, 3], 2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            order_periodic_candidates(&mut order, &candidates, attempt, 7);
+            assert_eq!(order, expected_order);
+            let (selected, incidences) = greedy_periodic_selection(&candidates, &order);
+            assert_eq!(selected, [false, winner == 1, winner == 2, true, true]);
+            assert_eq!(incidences.len(), 5);
+            assert_eq!(incidences[&1], [1, 0]);
+            for facet in 4..=7 {
+                assert_eq!(incidences[&facet], [1, 1]);
+            }
+        }
     }
 
     fn incomplete_tds_error() -> TdsError {
@@ -4210,6 +4189,15 @@ mod tests {
     }
 
     #[test]
+    fn periodic_image_order_preserves_scaffold_indices() {
+        assert!(periodic_image_indices::<2>(9, 4).eq(0..9));
+
+        let mut images = periodic_image_indices::<3>(27, 13);
+        assert_eq!(images.next(), Some(13));
+        assert!(images.eq((0..13).chain(14..27)));
+    }
+
+    #[test]
     fn periodic_cover_owns_the_initial_simplex_and_t3_order() {
         let requested = ConstructionOptions::default()
             .with_initial_simplex_strategy(InitialSimplexStrategy::First)
@@ -4601,7 +4589,7 @@ mod tests {
 
     #[test]
     fn test_best_connected_periodic_component_ranks_quotient_invariants() {
-        let vertex_key = |value| VertexKey::from(slotmap::KeyData::from_ffi(value));
+        let vertex_key = |value| VertexKey::from(KeyData::from_ffi(value));
         let [a, b, c] = [1_u64, 2, 3].map(vertex_key);
         let two_vertex_coverage = [(a, [0, 0]), (a, [1, 0]), (b, [0, 0])];
         let full_coverage = [(a, [0, 0]), (b, [0, 0]), (c, [0, 0])];
@@ -4656,10 +4644,10 @@ mod tests {
 
     fn check_deep_periodic_search(check: fn()) {
         // A stack overflow aborts the process. Isolate it from other lib tests.
-        let thread = std::thread::current();
+        let thread = thread::current();
         let name = thread.name().unwrap();
-        if std::env::var("DELAUNAY_TEST_STACK_CHILD").as_deref() == Ok(name) {
-            std::thread::Builder::new()
+        if env::var("DELAUNAY_TEST_STACK_CHILD").as_deref() == Ok(name) {
+            thread::Builder::new()
                 .stack_size(256 * 1024)
                 .spawn(check)
                 .unwrap()
@@ -4667,7 +4655,7 @@ mod tests {
                 .unwrap();
             return;
         }
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = Command::new(env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture"])
             .env("DELAUNAY_TEST_STACK_CHILD", name)
             .output()
@@ -4683,7 +4671,7 @@ mod tests {
     fn deep_periodic_selection_2d() {
         check_deep_periodic_search(|| {
             const N: usize = 2048;
-            let a = VertexKey::from(slotmap::KeyData::from_ffi(1));
+            let a = VertexKey::from(KeyData::from_ffi(1));
             let edges: Vec<_> = (0..N)
                 .map(|i| [(i, false), ((i + N - 1) % N, true), (N + i / 2, i % 2 == 1)])
                 .collect();
@@ -4701,7 +4689,7 @@ mod tests {
     fn deep_periodic_selection_3d() {
         check_deep_periodic_search(|| {
             const N: usize = 2048;
-            let a = VertexKey::from(slotmap::KeyData::from_ffi(1));
+            let a = VertexKey::from(KeyData::from_ffi(1));
             let candidates: Vec<_> = (0..u64::try_from(N).unwrap())
                 .map(|i| {
                     let n = u64::try_from(N).unwrap();
@@ -4722,7 +4710,7 @@ mod tests {
 
     #[test]
     fn test_closed_periodic_selection_backtracks_and_obeys_budget() {
-        let vertex_key = |value| VertexKey::from(slotmap::KeyData::from_ffi(value));
+        let vertex_key = |value| VertexKey::from(KeyData::from_ffi(value));
         let [a, b] = [1_u64, 2].map(vertex_key);
         let seed_vertices = [(a, [0, 0]), (a, [1, 0]), (a, [2, 0])];
         let covering_vertices = [(b, [0, 0]), (b, [1, 0]), (b, [2, 0])];
@@ -4750,7 +4738,7 @@ mod tests {
 
     #[test]
     fn test_closed_2d_selection_requires_opposite_oriented_edge_incidences() {
-        let vertex_key = |value| VertexKey::from(slotmap::KeyData::from_ffi(value));
+        let vertex_key = |value| VertexKey::from(KeyData::from_ffi(value));
         let [a, b, c, d] = [1_u64, 2, 3, 4].map(vertex_key);
         let first_face = [(0, false), (1, false), (2, false)];
         let closed_faces = [first_face, [(0, true), (1, true), (2, true)]];
@@ -5020,16 +5008,16 @@ mod tests {
 
     #[test]
     fn test_canonicalize_vertices_propagates_nan_error() {
-        assert!(Point::<2>::try_new([f64::NAN, 0.5]).is_err());
+        assert_nonfinite_point::<2>([f64::NAN, 0.5], 0);
     }
 
     #[test]
     fn test_canonicalize_vertices_propagates_infinity_error() {
-        assert!(Point::<2>::try_new([f64::INFINITY, 0.5]).is_err());
+        assert_nonfinite_point::<2>([f64::INFINITY, 0.5], 0);
     }
 
     #[test]
     fn test_canonicalize_vertices_includes_original_coords_in_error() {
-        assert!(Point::<2>::try_new([f64::NAN, 1.5]).is_err());
+        assert_nonfinite_point::<2>([f64::NAN, 1.5], 0);
     }
 }

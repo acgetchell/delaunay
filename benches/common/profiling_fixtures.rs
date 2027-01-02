@@ -1,10 +1,8 @@
 //! Deterministic fixtures and configuration shared by manual diagnostic targets.
-#![allow(
-    dead_code,
-    reason = "Each focused target uses only its diagnostic family's helpers"
-)]
 
-use crate::bench_utils::OrAbort;
+#![forbid(unsafe_code)]
+
+use crate::bench_utils::{OrAbort, OrAbortWithContext, parse_setting, setting};
 use criterion::Criterion;
 use delaunay::prelude::construction::{
     ConstructionOptions, DelaunayTriangulation, RetryPolicy, Vertex,
@@ -12,14 +10,23 @@ use delaunay::prelude::construction::{
 use delaunay::prelude::generators::generate_random_points_in_range_seeded;
 use delaunay::prelude::geometry::{AdaptiveKernel, CoordinateRange, ExactPredicates, Point};
 pub use delaunay::vertices_from_points;
-use std::{env, hint::black_box, num::NonZeroUsize, sync::OnceLock, time::Duration};
+use std::{
+    hint::black_box,
+    num::{NonZeroU64, NonZeroUsize},
+    sync::OnceLock,
+    time::Duration,
+};
 #[cfg(feature = "bench-logging")]
 pub mod benchmark_logging;
 #[cfg(feature = "bench-logging")]
 use benchmark_logging::{setup_filter, with_setup_logging};
 
-pub const DEFAULT_SEED: u64 = 42;
+#[path = "workload_settings.rs"]
+mod workload_settings;
+use workload_settings::{parse_flag, parse_seed};
+
 /// Builds a benchmark point from hard-coded finite coordinates.
+#[must_use]
 pub fn finite_point<const D: usize>(coords: [f64; D]) -> Point<D> {
     Point::try_new(coords).or_abort()
 }
@@ -39,62 +46,41 @@ pub fn adversarial_bounds() -> CoordinateRange<f64> {
     coordinate_range(-1.0, 1.0)
 }
 
-/// Parse `PROFILING_DEV_MODE` environment variable as boolean-like value
-/// Returns true for: "1", "true", "TRUE", "yes", "on" (case-insensitive)
-/// Returns false for anything else (including "0", "false", empty, or unset)
-pub fn is_dev_mode() -> bool {
-    let dev = env::var("PROFILING_DEV_MODE").ok();
-    dev.as_deref().is_some_and(|s| {
-        s == "1"
-            || s.eq_ignore_ascii_case("true")
-            || s.eq_ignore_ascii_case("yes")
-            || s.eq_ignore_ascii_case("on")
-    })
+/// Keep profiling modes opt-in and give every mode flag the same boolean syntax.
+fn mode_enabled(name: &str) -> bool {
+    parse_setting(name, false, parse_flag)
 }
 
-/// Parse `BENCH_LARGE_SCALE` as a boolean-like value.
+/// Returns whether the diagnostic target should use its development workload.
+#[must_use]
+pub fn is_dev_mode() -> bool {
+    mode_enabled("PROFILING_DEV_MODE")
+}
+
+/// Returns whether to include the larger 4D workloads.
+#[must_use]
 pub fn is_large_scale_mode() -> bool {
-    let large = env::var("BENCH_LARGE_SCALE").ok();
-    large.as_deref().is_some_and(|s| {
-        s == "1"
-            || s.eq_ignore_ascii_case("true")
-            || s.eq_ignore_ascii_case("yes")
-            || s.eq_ignore_ascii_case("on")
-    })
+    mode_enabled("BENCH_LARGE_SCALE")
 }
 
 /// Return the deterministic base seed for random point generation.
 pub fn benchmark_seed() -> u64 {
+    const DEFAULT_SEED: u64 = 42;
     static SEED: OnceLock<u64> = OnceLock::new();
-    *SEED.get_or_init(|| {
-        env::var("DELAUNAY_BENCH_SEED")
-            .ok()
-            .and_then(|s| {
-                let s = s.trim();
-                s.strip_prefix("0x")
-                    .or_else(|| s.strip_prefix("0X"))
-                    .map_or_else(|| s.parse().ok(), |hex| u64::from_str_radix(hex, 16).ok())
-            })
-            .unwrap_or(DEFAULT_SEED)
-    })
+    *SEED.get_or_init(|| parse_setting("DELAUNAY_BENCH_SEED", DEFAULT_SEED, parse_seed))
 }
 
+/// Returns the configured retry count, with zero selecting a single attempt.
 pub fn benchmark_retry_attempts() -> NonZeroUsize {
     static ATTEMPTS: OnceLock<NonZeroUsize> = OnceLock::new();
     *ATTEMPTS.get_or_init(|| {
-        let attempts = env::var("DELAUNAY_BENCH_RETRY_ATTEMPTS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(6)
-            .max(1);
-
-        let Some(attempts) = NonZeroUsize::new(attempts) else {
-            unreachable!("attempts clamped to >= 1");
-        };
-        attempts
+        // The documented zero override selects one attempt.
+        NonZeroUsize::new(setting("DELAUNAY_BENCH_RETRY_ATTEMPTS", 6)).unwrap_or(NonZeroUsize::MIN)
     })
 }
 
+/// Derives a repeatable seed from the base seed, dimension and point count.
+#[must_use]
 pub fn seed_for_case<const D: usize>(n_points: usize) -> u64 {
     const SEED_SALT: u64 = 0x9E37_79B9_7F4A_7C15;
 
@@ -104,6 +90,8 @@ pub fn seed_for_case<const D: usize>(n_points: usize) -> u64 {
         .wrapping_add((D as u64).wrapping_mul(SEED_SALT.rotate_left(17)))
 }
 
+/// Configures shuffled retries for the given case seed.
+#[must_use]
 pub fn construction_options(seed: u64) -> ConstructionOptions {
     ConstructionOptions::default().with_retry_policy(RetryPolicy::Shuffled {
         attempts: benchmark_retry_attempts(),
@@ -111,6 +99,8 @@ pub fn construction_options(seed: u64) -> ConstructionOptions {
     })
 }
 
+/// Builds a diagnostic triangulation and aborts the benchmark if construction fails.
+#[must_use]
 pub fn construct_triangulation<const D: usize>(
     vertices: &[Vertex<(), D>],
     seed: u64,
@@ -125,6 +115,11 @@ where
 }
 
 /// Certifies immutable diagnostic fixtures before read-only timing begins.
+///
+/// # Panics
+///
+/// Panics if the triangulation does not contain the requested number of vertices.
+#[must_use]
 pub fn validated_fixture<const D: usize>(
     count: usize,
     seed: u64,
@@ -141,6 +136,7 @@ where
 }
 
 /// Generates deterministic benchmark points inside validated bounds.
+#[must_use]
 pub fn generated_points_in_range<const D: usize>(
     count: usize,
     bounds: CoordinateRange<f64>,
@@ -149,24 +145,23 @@ pub fn generated_points_in_range<const D: usize>(
     generate_random_points_in_range_seeded::<D>(count, bounds, seed).or_abort()
 }
 
-/// Helper function to parse benchmark measurement time from environment
-/// Guards against zero/invalid values by ensuring minimum of 1 second
+/// Criterion requires a positive measurement duration.
+#[must_use]
 pub fn bench_time(default_secs: u64) -> Duration {
-    let secs = env::var("BENCH_MEASUREMENT_TIME")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .map_or_else(|| default_secs.max(1), |parsed| parsed.max(1));
-    Duration::from_secs(secs)
+    Duration::from_secs(setting("BENCH_MEASUREMENT_TIME", default_secs).max(1))
 }
 
-/// Point distribution types for comprehensive testing
+/// Input distributions for diagnostic workloads.
 #[derive(Debug, Clone, Copy)]
 pub enum PointDistribution {
+    /// Sample points across the full benchmark coordinate range.
     Random,
+    /// Cluster points around a large common offset with small perturbations.
     Adversarial,
 }
 
-/// Generate points according to the specified distribution
+/// Generates points according to the specified distribution.
+#[must_use]
 pub fn gen_points<const D: usize>(
     count: usize,
     distribution: PointDistribution,
@@ -201,13 +196,22 @@ pub fn gen_points<const D: usize>(
 /// Process RSS and construction deltas in KiB.
 #[derive(Debug, Clone)]
 pub struct MemoryInfo {
+    /// Resident memory before point generation.
     pub before: u64,
+    /// Resident memory after triangulation construction.
     pub after: u64,
+    /// Signed change from point generation through construction.
     pub delta: i64,
+    /// Signed change during construction alone, after generating the vertices.
     pub tds_delta: i64,
 }
 
 /// Measure memory delta during triangulation construction.
+///
+/// # Panics
+///
+/// Panics if `CERTIFY` is enabled and the vertex count differs from `n_points`,
+/// or if the supplied memory sampler panics.
 pub fn measure_construction_with_memory<const D: usize, const CERTIFY: bool>(
     n_points: usize,
     seed: u64,
@@ -265,26 +269,23 @@ pub fn log_memory_sample(mem_info: &MemoryInfo) {
 }
 
 /// Keep Criterion configuration independent of logging.
+#[must_use]
 pub fn criterion_config() -> Criterion {
-    // The untimed call profiler shares the seed calculation but writes only CSV.
+    // Logging must never decide whether we parse a workload setting.
+    let seed = benchmark_seed();
+    #[cfg(not(feature = "bench-logging"))]
+    let _ = seed;
     #[cfg(feature = "bench-logging")]
     with_setup_logging(setup_filter(), || {
-        let seed = benchmark_seed();
         tracing::debug!(target: "delaunay::bench::seed", seed, hex = %format_args!("0x{seed:X}"), "benchmark seed");
     });
 
-    let sample_size = env::var("BENCH_SAMPLE_SIZE")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(10_usize)
-        .max(10);
-    let warm_up_secs = env::var("BENCH_WARMUP_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(10);
+    let sample_size = setting("BENCH_SAMPLE_SIZE", 10_usize).max(10);
+    let warm_up_secs = NonZeroU64::new(setting("BENCH_WARMUP_SECS", 10))
+        .or_abort("BENCH_WARMUP_SECS must be positive");
     Criterion::default()
         .sample_size(sample_size)
-        .warm_up_time(Duration::from_secs(warm_up_secs))
+        .warm_up_time(Duration::from_secs(warm_up_secs.get()))
         .measurement_time(bench_time(60))
 }
 
@@ -295,8 +296,8 @@ pub fn criterion_config() -> Criterion {
 )]
 macro_rules! scale_cases {
     ($c:ident, $($bench:ident),+) => {{
-        for &n in &[1000, 5000, 10_000] { $( $bench::<2>($c, "2D", n); $bench::<3>($c, "3D", n); )+ }
         let counts: &[usize] = if $crate::profiling_fixtures::is_large_scale_mode() { &[1000, 5000, 10_000] } else { &[1000, 3000] };
+        for &n in &[1000, 5000, 10_000] { $( $bench::<2>($c, "2D", n); $bench::<3>($c, "3D", n); )+ }
         for &n in counts { $( $bench::<4>($c, "4D", n); )+ }
         for &n in &[500, 1000] { $( $bench::<5>($c, "5D", n); )+ }
     }};

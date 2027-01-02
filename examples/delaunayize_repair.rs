@@ -24,7 +24,9 @@
 use delaunay::prelude::construction::vertex;
 use delaunay::prelude::delaunayize::*;
 use delaunay::prelude::geometry::CoordinateConversionError;
-use delaunay::prelude::pachner::{FacetError, FlipError, PachnerMove, PachnerMoves};
+use delaunay::prelude::pachner::{FlipError, PachnerMove, PachnerMoves};
+use delaunay::prelude::tds::TdsError;
+use delaunay::prelude::triangulation::FacetIncidenceView;
 use delaunay::prelude::validation::{
     DelaunayTriangulationValidationError, DelaunayValidationError, DelaunayVerificationError,
 };
@@ -38,7 +40,7 @@ enum DelaunayizeRepairExampleError {
     #[error(transparent)]
     Validation(#[from] DelaunayTriangulationValidationError),
     #[error(transparent)]
-    Facet(#[from] FacetError),
+    Tds(#[from] TdsError),
     #[error(transparent)]
     Flip(#[from] FlipError),
     #[error(transparent)]
@@ -177,16 +179,11 @@ fn flip_then_repair_2d() -> Result<(), DelaunayizeRepairExampleError> {
     // Topology-changing primitives require an explicit demotion to the
     // Levels 1–4 owner.
     let mut tri = dt.into_triangulation();
-    let (key, slot) = tri
-        .simplices()
-        .find_map(|(key, simplex)| {
-            let slot = simplex
-                .neighbors()?
-                .position(|neighbor| neighbor.is_some())?;
-            Some((key, u8::try_from(slot).ok()?))
-        })
+    let [facet, _] = tri
+        .facet_incidence_index()?
+        .iter()
+        .find_map(FacetIncidenceView::two_sided_handles)
         .ok_or(DelaunayizeRepairExampleError::MissingInteriorEdge)?;
-    let facet = tri.facet_handle(key, slot)?;
     let applied = tri
         .propose_pachner(PachnerMove::K2 { facet })?
         .attempt_on(&mut tri)?;
@@ -236,12 +233,11 @@ fn custom_config_2d() -> Result<(), DelaunayizeRepairExampleError> {
         vertex![1.0, 1.0]?,
         vertex![0.5, 0.5]?,
     ];
-    let dt: DelaunayTriangulation<_, (), (), 2> =
-        DelaunayTriangulationBuilder::new(&vertices).build()?;
+    let tri = DelaunayTriangulationBuilder::new(&vertices).build_triangulation()?;
 
     println!("  Config: max_flips=100, fallback=true");
 
-    let result = DelaunayRefinementBuilder::new(dt.into_triangulation())
+    let result = DelaunayRefinementBuilder::new(tri)
         .repair_by_flips()
         .max_flips(100)
         .fallback_rebuild(true)

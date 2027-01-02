@@ -40,17 +40,17 @@ use crate::core::facet::{FacetError, FacetHandle};
 use crate::core::simplex::{Simplex, SimplexValidationError};
 use crate::core::tds::{
     EntityKind, GeometricError, NeighborValidationError, PeriodicQuotientFacetKeyDerivationFailure,
-    SimplexKey, Tds, TdsConstructionError, TdsError, TdsErrorKind, VertexKey,
+    ReplacementConnectivity, ReplacementOperation, SimplexKey, Tds, TdsConstructionError, TdsError,
+    TdsErrorKind, UuidMappingError, VertexIncidenceIndexError, VertexKey,
 };
 use crate::core::util::facet_keys::simplex_face_key;
 use crate::core::vertex::VertexValidationError;
 #[cfg(debug_assertions)]
-use crate::diagnostics::RIDGE_SAMPLE_LIMIT;
+use crate::diagnostics::{RIDGE_SAMPLE_LIMIT, deferred_debug};
 use crate::geometry::kernel::RobustKernel;
 use crate::geometry::point::Point;
-use crate::geometry::predicates::Orientation;
+use crate::geometry::predicates::{Orientation, simplex_orientation};
 use crate::geometry::quality::QualityError;
-use crate::geometry::robust_predicates::robust_orientation;
 use crate::geometry::traits::coordinate::{
     CoordinateConversionError, CoordinateConversionValue, CoordinateValidationError,
     CoordinateValues, InvalidCoordinateValue,
@@ -64,10 +64,14 @@ use crate::triangulation::validation::{
 };
 use crate::validation::{DelaunayTriangulationValidationError, DelaunayValidationErrorKind};
 use crate::validation_report::InvariantError;
+
+#[cfg(debug_assertions)]
+use tracing::Level;
+use uuid::Uuid;
+
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::iter::repeat_n;
-use uuid::Uuid;
 
 /// Reason for hull extension failure.
 ///
@@ -141,6 +145,19 @@ pub enum HullExtensionReason {
     },
 }
 
+impl HullExtensionReason {
+    /// Perturbation can resolve a geometric obstruction to extending the hull.
+    const fn is_retryable(&self) -> bool {
+        match self {
+            Self::NoVisibleFacets
+            | Self::BoundaryEdgeSplitFacetCount { .. }
+            | Self::MultipleBoundaryEdgeSplitFacets { .. }
+            | Self::DisconnectedVisiblePatch { .. } => true,
+            Self::PredicateFailed { .. } | Self::Tds { .. } => false,
+        }
+    }
+}
+
 /// Fixed context for a Level 3 topology validation failure during insertion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -183,6 +200,20 @@ impl fmt::Display for InsertionTopologyValidationContext {
 #[derive(Debug, Clone, thiserror::Error, PartialEq)]
 #[non_exhaustive]
 pub enum TdsValidationFailure {
+    /// The flip trial retained a simplex marked for removal.
+    #[error("Flip trial still contains removed simplex {simplex_key:?}")]
+    RemovedSimplexStillPresent {
+        /// Key that should have been removed.
+        simplex_key: SimplexKey,
+    },
+    /// A local flip trial encounters a repeated canonical vertex key.
+    #[error("Flip trial simplex {simplex_key:?} repeats vertex {vertex_key:?}")]
+    RepeatedSimplexVertex {
+        /// Affected simplex.
+        simplex_key: SimplexKey,
+        /// Repeated vertex.
+        vertex_key: VertexKey,
+    },
     /// A lifted facet identity cannot fit the periodic signature encoding.
     #[error("periodic facet key failed for simplex {simplex_uuid}, facet {facet_index}: {source}")]
     PeriodicFacetKey {
@@ -338,12 +369,11 @@ pub enum TdsValidationFailure {
     },
 
     /// Entity mapping became inconsistent.
-    #[error("{entity:?} mapping inconsistency: {message}")]
+    #[error("UUID mapping inconsistency: {source}")]
     MappingInconsistency {
-        /// Entity with an inconsistent mapping.
-        entity: EntityKind,
-        /// Mapping inconsistency detail.
-        message: String,
+        /// Index count or UUID lookup that disagrees with storage.
+        #[source]
+        source: UuidMappingError,
     },
 
     /// Vertex-key retrieval failed for a simplex.
@@ -419,6 +449,35 @@ pub enum TdsValidationFailure {
         context: String,
     },
 
+    /// The maintained vertex-to-simplices index is inconsistent.
+    #[error("Invalid vertex-to-simplices index: {source}")]
+    InvalidIncidenceIndex {
+        /// The exact index invariant and affected keys or counts.
+        #[source]
+        source: VertexIncidenceIndexError,
+    },
+    /// A vertex points to an existing simplex that omits it.
+    #[error(
+        "Vertex {vertex_key:?} points to incident simplex {simplex_key:?}, which does not contain that vertex"
+    )]
+    IncidentSimplexMismatch {
+        /// Vertex holding the invalid hint.
+        vertex_key: VertexKey,
+        /// Stored incident simplex.
+        simplex_key: SimplexKey,
+    },
+    /// Vertex removal finished with the removed vertex still in storage.
+    #[error("Removed vertex {vertex_key:?} still exists after vertex-removal finalization")]
+    RemovedVertexStillPresent {
+        /// Vertex that should have been removed.
+        vertex_key: VertexKey,
+    },
+    /// A simplex visited during orientation propagation lacks a flip assignment.
+    #[error("Missing orientation assignment for simplex {simplex_key:?}")]
+    MissingOrientationAssignment {
+        /// Simplex reached without an assignment.
+        simplex_key: SimplexKey,
+    },
     /// Canonical vertex incidence still references a simplex removed by a mutation.
     #[error(
         "vertex-to-simplices index still lists removed simplex {simplex_key:?} for vertex {vertex_key:?}"
@@ -467,9 +526,9 @@ pub enum TdsValidationFailure {
     )]
     DisconnectedReplacement {
         /// Operation that generated this patch.
-        operation: crate::core::tds::ReplacementOperation,
+        operation: ReplacementOperation,
         /// Failed connectivity condition.
-        reason: crate::core::tds::ReplacementConnectivity,
+        reason: ReplacementConnectivity,
         /// Number reached from one surviving simplex.
         visited: usize,
         /// Number of live replacement simplices.
@@ -614,9 +673,7 @@ impl From<TdsError> for TdsValidationFailure {
             TdsError::NotNeighbors { simplex1, simplex2 } => {
                 Self::NotNeighbors { simplex1, simplex2 }
             }
-            TdsError::MappingInconsistency { entity, message } => {
-                Self::MappingInconsistency { entity, message }
-            }
+            TdsError::MappingInconsistency { source } => Self::MappingInconsistency { source },
             TdsError::VertexKeyRetrievalFailed {
                 simplex_id,
                 message,
@@ -674,6 +731,20 @@ impl From<TdsError> for TdsValidationFailure {
                 bound,
                 context,
             },
+            TdsError::InvalidIncidenceIndex { source } => Self::InvalidIncidenceIndex { source },
+            TdsError::IncidentSimplexMismatch {
+                vertex_key,
+                simplex_key,
+            } => Self::IncidentSimplexMismatch {
+                vertex_key,
+                simplex_key,
+            },
+            TdsError::RemovedVertexStillPresent { vertex_key } => {
+                Self::RemovedVertexStillPresent { vertex_key }
+            }
+            TdsError::MissingOrientationAssignment { simplex_key } => {
+                Self::MissingOrientationAssignment { simplex_key }
+            }
             TdsError::RemovedSimplexStillIncident {
                 vertex_key,
                 simplex_key,
@@ -1260,6 +1331,45 @@ impl From<&DelaunayRepairError> for DelaunayRepairErrorKind {
     }
 }
 
+pub(crate) const fn insertion_error_kind(source: &InsertionError) -> InsertionErrorKind {
+    match source {
+        InsertionError::PublishedOwnerBootstrapRequiresBuilder { .. } => {
+            InsertionErrorKind::PublishedOwnerBootstrapRequiresBuilder
+        }
+        InsertionError::ConflictRegion { source: _ } => InsertionErrorKind::ConflictRegion,
+        InsertionError::Location { source: _ } => InsertionErrorKind::Location,
+        InsertionError::CavityFilling { .. } => InsertionErrorKind::CavityFilling,
+        InsertionError::NeighborWiring { .. } => InsertionErrorKind::NeighborWiring,
+        InsertionError::NonManifoldTopology { .. } => InsertionErrorKind::NonManifoldTopology,
+        InsertionError::HullExtension { .. } => InsertionErrorKind::HullExtension,
+        InsertionError::DelaunayValidationFailed { .. } => {
+            InsertionErrorKind::DelaunayValidationFailed
+        }
+        InsertionError::RealizationValidationFailed { .. } => {
+            InsertionErrorKind::RealizationValidationFailed
+        }
+        InsertionError::OrientationValidationFailed { .. } => {
+            InsertionErrorKind::OrientationValidationFailed
+        }
+        InsertionError::DelaunayRepairFailed { .. } => InsertionErrorKind::DelaunayRepairFailed,
+        InsertionError::DuplicateCoordinates { .. } => InsertionErrorKind::DuplicateCoordinates,
+        InsertionError::DuplicateUuid { .. } => InsertionErrorKind::DuplicateUuid,
+        InsertionError::TopologyValidation { source: _ } => InsertionErrorKind::TopologyValidation,
+        InsertionError::TopologyValidationFailed { .. } => {
+            InsertionErrorKind::TopologyValidationFailed
+        }
+        InsertionError::MaxSimplicesRemovedExceeded { .. } => {
+            InsertionErrorKind::MaxSimplicesRemovedExceeded
+        }
+        InsertionError::SpatialIndexConstruction { .. } => {
+            InsertionErrorKind::SpatialIndexConstruction
+        }
+        InsertionError::PerturbedCoordinateInvalid { .. } => {
+            InsertionErrorKind::PerturbedCoordinateInvalid
+        }
+    }
+}
+
 /// Insertion failure category used by typed diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1518,6 +1628,19 @@ pub enum CavityFillingError {
     EmptyBoundary {
         /// Optional fallback simplex that was available to split.
         fallback_simplex: Option<SimplexKey>,
+    },
+
+    /// Repair could not remove a simplex despite remaining over-shared facets.
+    #[error(
+        "facet repair stalled during {stage} at iteration {iteration}: no simplex removed with {remaining_facets} over-shared facets"
+    )]
+    FacetRepairStalled {
+        /// Cavity that triggered repair.
+        stage: CavityRepairStage,
+        /// One-based repair iteration.
+        iteration: usize,
+        /// Number of over-shared facets still requiring repair.
+        remaining_facets: usize,
     },
 
     /// Facet sharing remained invalid after local insertion repair.
@@ -1781,11 +1904,12 @@ fn ensure_neighbor_wiring_simplex_arity<const D: usize>(
 ///     CoordinateConversionValue, FiniteCoordinateValue, InvalidCoordinateValue,
 /// };
 /// use delaunay::prelude::insertion::SpatialIndexConstructionFailure;
+/// use std::assert_matches;
 ///
 /// let non_finite = SpatialIndexConstructionFailure::NonFiniteCellSize {
 ///     value: InvalidCoordinateValue::Nan,
 /// };
-/// std::assert_matches!(
+/// assert_matches!(
 ///     non_finite,
 ///     SpatialIndexConstructionFailure::NonFiniteCellSize { .. }
 /// );
@@ -1794,7 +1918,7 @@ fn ensure_neighbor_wiring_simplex_arity<const D: usize>(
 /// let non_positive = SpatialIndexConstructionFailure::NonPositiveCellSize {
 ///     value: CoordinateConversionValue::Scalar(finite),
 /// };
-/// std::assert_matches!(
+/// assert_matches!(
 ///     non_positive,
 ///     SpatialIndexConstructionFailure::NonPositiveCellSize { .. }
 /// );
@@ -2112,14 +2236,13 @@ impl InsertionError {
     ///
     /// ```rust
     /// use delaunay::prelude::insertion::{HullExtensionReason, InsertionError};
+    /// use delaunay::prelude::geometry::CoordinateValues;
     ///
     /// let retryable = InsertionError::NonManifoldTopology {
     ///     facet_hash: 1,
     ///     simplex_count: 3,
     /// };
     /// assert!(retryable.is_retryable());
-    ///
-    /// use delaunay::prelude::geometry::CoordinateValues;
     ///
     /// let not_retryable = InsertionError::DuplicateCoordinates {
     ///     coordinates: CoordinateValues::from([0.0, 0.0, 0.0]),
@@ -2152,39 +2275,8 @@ impl InsertionError {
                 TriangulationRealizationValidationError::NegativeSimplexOrientation { .. }
                     | TriangulationRealizationValidationError::DegenerateSimplex { .. }
             ),
-            // Conflict region errors: only geometry-degeneracy variants are retryable.
-            // Structural variants (invalid/missing simplex identity, predicate errors,
-            // invalid facet bookkeeping, invalid simplex arity, missing simplex vertices,
-            // and InternalInconsistency regardless of which typed site carries the failure)
-            // represent caller
-            // or implementation errors that perturbation cannot fix, and so fall
-            // through to non-retryable by omission.
-            Self::ConflictRegion { source } => {
-                matches!(
-                    source,
-                    ConflictError::NonManifoldFacet { .. }
-                        | ConflictError::RidgeFan { .. }
-                        | ConflictError::DisconnectedBoundary { .. }
-                        | ConflictError::OpenBoundary { .. }
-                )
-            }
-            // All other errors are not retryable, except for the specific hull-extension
-            // degeneracy handled below.
-            //
-            // Location errors are treated as non-retryable: `locate()` falls back to a scan when
-            // facet-walking fails to make progress (cycle / step limit). Remaining location errors
-            // are structural (invalid simplex references) or predicate failures.
-            Self::HullExtension { reason } => {
-                // A symbolic exterior classification can leave no physical cone
-                // on the boundary. Callers that allow perturbation may retry.
-                matches!(
-                    reason,
-                    HullExtensionReason::NoVisibleFacets
-                        | HullExtensionReason::BoundaryEdgeSplitFacetCount { .. }
-                        | HullExtensionReason::MultipleBoundaryEdgeSplitFacets { .. }
-                        | HullExtensionReason::DisconnectedVisiblePatch { .. }
-                )
-            }
+            Self::ConflictRegion { source } => source.is_boundary_degeneracy(),
+            Self::HullExtension { reason } => reason.is_retryable(),
             Self::CavityFilling { reason } => Self::is_cavity_filling_error_retryable(reason),
             // Neighbor wiring errors are structural failures (missing simplices, index
             // overflow, etc.). Non-manifold topology detection uses the dedicated
@@ -2256,7 +2348,7 @@ impl InsertionError {
                 | InitialSimplexConstructionError::UnexpectedPeriodicImage { .. }
                 | InitialSimplexConstructionError::UnexpectedPeriodicQuotient { .. } => false,
                 InitialSimplexConstructionError::UnexpectedInsertionStage { reason } => {
-                    Self::is_unexpected_initial_simplex_stage_retryable(reason)
+                    Self::can_retry_initial_simplex_stage(reason)
                 }
             },
             CavityFillingError::NeighborRebuild { reason } => match reason {
@@ -2268,6 +2360,7 @@ impl InsertionError {
                 NeighborRebuildError::Wiring { .. } => false,
             },
             CavityFillingError::MissingBoundarySimplex { .. }
+            | CavityFillingError::FacetRepairStalled { .. }
             | CavityFillingError::MissingInsertedVertex { .. }
             | CavityFillingError::WrongSimplexArity { .. }
             | CavityFillingError::InvalidFacetIndex { .. }
@@ -2286,30 +2379,18 @@ impl InsertionError {
     }
 
     /// Check whether an insertion-stage error that escaped bootstrap construction is retryable.
-    fn is_unexpected_initial_simplex_stage_retryable(
-        err: &InitialSimplexUnexpectedInsertionStage,
-    ) -> bool {
+    fn can_retry_initial_simplex_stage(err: &InitialSimplexUnexpectedInsertionStage) -> bool {
         match err {
             InitialSimplexUnexpectedInsertionStage::CavityFilling { source } => {
                 Self::is_cavity_filling_error_retryable(source)
             }
             InitialSimplexUnexpectedInsertionStage::ConflictRegion { source } => {
-                matches!(
-                    source,
-                    ConflictError::NonManifoldFacet { .. }
-                        | ConflictError::RidgeFan { .. }
-                        | ConflictError::DisconnectedBoundary { .. }
-                        | ConflictError::OpenBoundary { .. }
-                )
+                source.is_boundary_degeneracy()
             }
             InitialSimplexUnexpectedInsertionStage::NonManifoldTopology { .. } => true,
-            InitialSimplexUnexpectedInsertionStage::HullExtension { reason } => matches!(
-                reason,
-                HullExtensionReason::NoVisibleFacets
-                    | HullExtensionReason::BoundaryEdgeSplitFacetCount { .. }
-                    | HullExtensionReason::MultipleBoundaryEdgeSplitFacets { .. }
-                    | HullExtensionReason::DisconnectedVisiblePatch { .. }
-            ),
+            InitialSimplexUnexpectedInsertionStage::HullExtension { reason } => {
+                reason.is_retryable()
+            }
             InitialSimplexUnexpectedInsertionStage::TopologyValidation { source, .. } => {
                 Self::is_level3_error_retryable(source)
             }
@@ -2372,6 +2453,7 @@ impl InsertionError {
                 ..
             }
             | TriangulationValidationError::RidgeNotFound { .. }
+            | TriangulationValidationError::InvalidRidgeStar { .. }
             | TriangulationValidationError::HighDimensionalVertexLinkUnproven { .. }
             | TriangulationValidationError::NonOrientable { .. }
             | TriangulationValidationError::EulerCharacteristicMismatch { .. }
@@ -2430,11 +2512,7 @@ pub(crate) fn fill_cavity_replacing_simplices<U, V, const D: usize>(
     tds: &mut Tds<U, V, D>,
     new_vertex_key: VertexKey,
     boundary_facets: &[FacetHandle],
-) -> Result<SimplexKeyBuffer, InsertionError>
-where
-    U: Copy,
-    V: Copy,
-{
+) -> Result<SimplexKeyBuffer, InsertionError> {
     fill_cavity_impl(tds, new_vertex_key, boundary_facets)
 }
 
@@ -2443,11 +2521,7 @@ fn fill_cavity_with_prechecked_topology<U, V, const D: usize>(
     tds: &mut Tds<U, V, D>,
     new_vertex_key: VertexKey,
     boundary_facets: &[FacetHandle],
-) -> Result<SimplexKeyBuffer, InsertionError>
-where
-    U: Copy,
-    V: Copy,
-{
+) -> Result<SimplexKeyBuffer, InsertionError> {
     fill_cavity_impl(tds, new_vertex_key, boundary_facets)
 }
 
@@ -2463,18 +2537,18 @@ impl CavityTrace {
     fn current() -> Self {
         let duplicate_facets = diagnostic_events_enabled!(
             "delaunay::cavity",
-            tracing::Level::TRACE,
+            Level::TRACE,
             [boundary_facets],
             [duplicate_facets],
             [facet_hash, instances, handles],
         );
         let ridge_vertices = tracing::event_enabled!(
-            target: "delaunay::cavity", tracing::Level::TRACE,
+            target: "delaunay::cavity", Level::TRACE,
             message, ridge_hash, ridge_count, ridge_vertices,
         );
         let ridge_counts = ridge_vertices
             || tracing::event_enabled!(
-                target: "delaunay::cavity", tracing::Level::TRACE,
+                target: "delaunay::cavity", Level::TRACE,
                 message, boundary_facets, ridge_boundary, ridge_internal, ridge_over_shared,
             );
         Self {
@@ -2494,11 +2568,7 @@ fn fill_cavity_impl<U, V, const D: usize>(
     tds: &mut Tds<U, V, D>,
     new_vertex_key: VertexKey,
     boundary_facets: &[FacetHandle],
-) -> Result<SimplexKeyBuffer, InsertionError>
-where
-    U: Copy,
-    V: Copy,
-{
+) -> Result<SimplexKeyBuffer, InsertionError> {
     if !tds.contains_vertex_key(new_vertex_key) {
         return Err(CavityFillingError::MissingInsertedVertex {
             vertex_key: new_vertex_key,
@@ -2694,7 +2764,7 @@ where
         let new_simplex =
             Simplex::try_new(new_simplex_vertices).map_err(CavityFillingError::from)?;
         let simplex_key = tds
-            .insert_simplex_with_mapping_prechecked_topology(new_simplex)
+            .insert_simplex_with_prechecked_topology(new_simplex)
             .map_err(CavityFillingError::from)?;
 
         // Preserve the actual wiring decision without replaying an orientation predicate.
@@ -2729,7 +2799,7 @@ fn trace_cavity_neighbor_symmetry<U, V, const D: usize>(
 ) {
     if diagnostic_events_enabled!(
         "delaunay::neighbors",
-        tracing::Level::TRACE,
+        Level::TRACE,
         [simplex, facet_idx, neighbor],
         [simplex, facet_idx, neighbor, mirror_idx, neighbor_back],
         [mismatches],
@@ -2933,16 +3003,15 @@ where
                         })
                         .collect::<Vec<_>>()
                 };
-                tracing::warn!(
-                    facet_hash = *facet_key,
+                tracing::warn!(target: "delaunay::cavity", facet_hash = *facet_key,
                     simplex_count = simplices.len(),
-                    "wire_cavity_neighbors: non-manifold facet shared by >2 simplices"
-                );
+                    "wire_cavity_neighbors: non-manifold facet shared by >2 simplices");
                 tracing::trace!(target: "delaunay::cavity",
                     facet_hash = *facet_key,
                     simplex_count = simplices.len(),
                     simplices = ?sample,
-                    simplex_types = ?simplex_types(),
+                    simplex_types = ?deferred_debug(simplex_types),
+                    omitted = simplices.len() - sample.len(),
                     "wire_cavity_neighbors: facet shared by >2 simplices in map"
                 );
             }
@@ -2956,7 +3025,7 @@ where
 
     #[cfg(debug_assertions)]
     if tracing::event_enabled!(
-        target: "delaunay::cavity", tracing::Level::TRACE,
+        target: "delaunay::cavity", Level::TRACE,
         message, new_simplices, conflict_simplices, internal_facets, boundary_facets, over_shared_facets,
     ) {
         let mut boundary_facets = 0usize;
@@ -2984,13 +3053,13 @@ where
 
     #[cfg(debug_assertions)]
     let trace_anomalies = tracing::event_enabled!(
-        target: "delaunay::ridge_link", tracing::Level::TRACE,
+        target: "delaunay::ridge_link", Level::TRACE,
         message, neighbor_conflict, neighbor_missing, anomaly_samples,
     );
     #[cfg(debug_assertions)]
     if trace_anomalies
         || tracing::event_enabled!(
-            target: "delaunay::ridge_link", tracing::Level::TRACE,
+            target: "delaunay::ridge_link", Level::TRACE,
             message, new_simplices, total_slots, neighbor_new, neighbor_existing,
             neighbor_conflict, neighbor_missing, neighbor_none,
         )
@@ -3299,11 +3368,7 @@ pub(crate) fn repair_neighbor_pointers_local<U, V, const D: usize>(
     tds: &mut Tds<U, V, D>,
     seeds: &[SimplexKey],
     optional_external_simplices: Option<&[SimplexKey]>,
-) -> Result<usize, InsertionError>
-where
-    U: Copy,
-    V: Copy,
-{
+) -> Result<usize, InsertionError> {
     type FacetIncidents = SmallBuffer<(SimplexKey, u8), 2>;
 
     let mut affected_simplices: FastHashSet<SimplexKey> = FastHashSet::default();
@@ -3320,6 +3385,15 @@ where
         }
     }
 
+    #[cfg(debug_assertions)]
+    tracing::debug!(
+        target: "delaunay::neighbors",
+        simplices = tds.number_of_simplices(),
+        seeds = seeds.len(),
+        frontier = optional_external_simplices.map_or(0, <[SimplexKey]>::len),
+        distinct_live_seeds = affected_simplices.len(),
+        "local neighbor-pointer repair"
+    );
     if affected_simplices.is_empty() {
         return Ok(0);
     }
@@ -3453,7 +3527,7 @@ where
             continue;
         }
 
-        tds.repair_neighbors_by_key_from_facet_incidence(simplex_key, &rebuilt_neighbors)
+        tds.repair_neighbors_from_incidence(simplex_key, &rebuilt_neighbors)
             .map_err(TdsError::from)?;
     }
 
@@ -3468,11 +3542,7 @@ where
 fn validate_neighbor_symmetry_for_simplices<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     affected_simplices: &FastHashSet<SimplexKey>,
-) -> Result<(), InsertionError>
-where
-    U: Copy,
-    V: Copy,
-{
+) -> Result<(), InsertionError> {
     for &simplex_key in affected_simplices {
         let simplex = tds
             .simplex(simplex_key)
@@ -3541,11 +3611,7 @@ where
 pub(crate) fn find_exterior_conflict_region<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     point: &Point<D>,
-) -> Result<SimplexKeyBuffer, InsertionError>
-where
-    U: Copy,
-    V: Copy,
-{
+) -> Result<SimplexKeyBuffer, InsertionError> {
     let kernel = RobustKernel::<f64>::new();
     let visible_facets = find_visible_boundary_facets(tds, point)?;
     let mut conflicts = SimplexKeyBuffer::new();
@@ -3577,11 +3643,7 @@ pub(crate) fn exterior_cavity_boundary<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     point: &Point<D>,
     conflict_simplices: &SimplexKeyBuffer,
-) -> Result<CavityBoundaryBuffer, InsertionError>
-where
-    U: Copy,
-    V: Copy,
-{
+) -> Result<CavityBoundaryBuffer, InsertionError> {
     let conflict_set: FastHashSet<_> = conflict_simplices.iter().copied().collect();
     let mut boundary = CavityBoundaryBuffer::new();
     for &simplex_key in conflict_simplices {
@@ -3661,11 +3723,7 @@ pub(crate) fn extend_hull<U, V, const D: usize>(
     tds: &mut Tds<U, V, D>,
     new_vertex_key: VertexKey,
     point: &Point<D>,
-) -> Result<SimplexKeyBuffer, InsertionError>
-where
-    U: Copy,
-    V: Copy,
-{
+) -> Result<SimplexKeyBuffer, InsertionError> {
     if let Some(new_simplices) = split_2d_boundary_edge_if_needed(tds, new_vertex_key, point)? {
         return Ok(new_simplices);
     }
@@ -3675,7 +3733,10 @@ where
         Ok(facets) => facets,
         Err(err) => {
             #[cfg(debug_assertions)]
-            tracing::debug!(target: "delaunay::hull", error = ?err, "extend_hull: visibility computation failed");
+            {
+                tracing::debug!(target: "delaunay::hull", ?new_vertex_key, error = ?insertion_error_kind(&err), "hull visibility computation failed");
+                tracing::trace!(target: "delaunay::hull", ?new_vertex_key, error = %err, "hull visibility failure detail");
+            }
             return Err(err);
         }
     };
@@ -3709,11 +3770,7 @@ pub(crate) fn split_2d_boundary_edge_if_needed<U, V, const D: usize>(
     tds: &mut Tds<U, V, D>,
     new_vertex_key: VertexKey,
     point: &Point<D>,
-) -> Result<Option<SimplexKeyBuffer>, InsertionError>
-where
-    U: Copy,
-    V: Copy,
-{
+) -> Result<Option<SimplexKeyBuffer>, InsertionError> {
     let Some(edge_facet) = find_boundary_edge_split_facet(tds, point)? else {
         return Ok(None);
     };
@@ -3730,11 +3787,7 @@ pub(crate) fn split_2d_boundary_edge_in_simplex_if_needed<U, V, const D: usize>(
     new_vertex_key: VertexKey,
     point: &Point<D>,
     start_simplex: SimplexKey,
-) -> Result<Option<SimplexKeyBuffer>, InsertionError>
-where
-    U: Copy,
-    V: Copy,
-{
+) -> Result<Option<SimplexKeyBuffer>, InsertionError> {
     let Some(edge_facet) = find_boundary_edge_split_facet_in_simplex(tds, point, start_simplex)?
     else {
         return Ok(None);
@@ -3754,11 +3807,7 @@ fn split_2d_boundary_edge_at_facet<U, V, const D: usize>(
     new_vertex_key: VertexKey,
     point: &Point<D>,
     edge_facet: FacetHandle,
-) -> Result<SimplexKeyBuffer, InsertionError>
-where
-    U: Copy,
-    V: Copy,
-{
+) -> Result<SimplexKeyBuffer, InsertionError> {
     #[cfg(not(debug_assertions))]
     let _ = point;
 
@@ -4040,7 +4089,7 @@ fn within_segment_bounds<const D: usize>(
 /// Hull extension needs the physical sign, including exact zero, even when
 /// point location used a kernel with symbolic tie-breaking.
 fn hull_orientation<const D: usize>(points: &[Point<D>]) -> Result<Orientation, InsertionError> {
-    robust_orientation(points).map_err(|source| InsertionError::HullExtension {
+    simplex_orientation(points).map_err(|source| InsertionError::HullExtension {
         reason: HullExtensionReason::PredicateFailed { source },
     })
 }
@@ -4055,16 +4104,12 @@ fn hull_orientation<const D: usize>(points: &[Point<D>]) -> Result<Orientation, 
 fn find_visible_boundary_facets<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     point: &Point<D>,
-) -> Result<Vec<FacetHandle>, InsertionError>
-where
-    U: Copy,
-    V: Copy,
-{
+) -> Result<Vec<FacetHandle>, InsertionError> {
     let mut visible_facets = Vec::new();
 
     #[cfg(debug_assertions)]
     let log_empty = tracing::event_enabled!(
-            target: "delaunay::hull", tracing::Level::DEBUG,
+            target: "delaunay::hull", Level::DEBUG,
         message, boundary_facets, visible_facets, orientation_opposite_positive,
         orientation_opposite_negative, orientation_opposite_zero,
         orientation_point_positive, orientation_point_negative,
@@ -4072,7 +4117,7 @@ where
     );
     #[cfg(debug_assertions)]
     let log_invalid = tracing::event_enabled!(
-            target: "delaunay::hull", tracing::Level::DEBUG,
+            target: "delaunay::hull", Level::DEBUG,
         message, visible_facets, visible_facets_sample, ridge_boundary,
         ridge_internal, ridge_over_shared, components, component_sizes,
         boundary_components, boundary_component_sizes, boundary_subface_nonmanifold,
@@ -4083,7 +4128,7 @@ where
     );
     #[cfg(debug_assertions)]
     let trace_patch = tracing::event_enabled!(
-            target: "delaunay::hull", tracing::Level::TRACE,
+            target: "delaunay::hull", Level::TRACE,
         message, visible_facets, ridge_boundary, ridge_internal, ridge_over_shared,
         components, component_sizes, boundary_components, boundary_component_sizes,
         boundary_subface_nonmanifold, boundary_degree_min, boundary_degree_max,
@@ -4092,7 +4137,7 @@ where
     );
     #[cfg(debug_assertions)]
     let trace_summary = tracing::event_enabled!(
-            target: "delaunay::hull", tracing::Level::TRACE,
+            target: "delaunay::hull", Level::TRACE,
         message, boundary_facets, visible_facets, orientation_opposite_positive,
         orientation_opposite_negative, orientation_opposite_zero,
         orientation_point_positive, orientation_point_negative,
@@ -4102,7 +4147,7 @@ where
     let collect_patch_stats = log_invalid || trace_patch;
     #[cfg(debug_assertions)]
     let log_summary = tracing::event_enabled!(
-        target: "delaunay::hull", tracing::Level::DEBUG,
+        target: "delaunay::hull", Level::DEBUG,
         message, visible_facets, total_boundary,
     );
     #[cfg(debug_assertions)]
@@ -4233,10 +4278,8 @@ where
         for (facet_idx, facet_handle) in visible_facets.iter().enumerate() {
             let Some(simplex) = tds.simplex(facet_handle.simplex_key()) else {
                 #[cfg(debug_assertions)]
-                tracing::warn!(
-                    simplex_key = ?facet_handle.simplex_key(),
-                    "find_visible_boundary_facets: missing simplex while summarizing ridges"
-                );
+                tracing::warn!(target: "delaunay::hull", simplex_key = ?facet_handle.simplex_key(),
+                    "find_visible_boundary_facets: missing simplex while summarizing ridges");
                 continue;
             };
             let facet_index = usize::from(facet_handle.facet_index());
@@ -4558,7 +4601,6 @@ where
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use crate::core::traits::data_type::DataType;
 
     /// Repair neighbor pointers using a global facet-incidence rebuild.
     ///
@@ -4578,20 +4620,14 @@ pub(crate) mod test_support {
     /// 2 simplices, since neighbor pointers are not well-defined in that case.
     pub(crate) fn repair_neighbor_pointers<U, V, const D: usize>(
         tds: &mut Tds<U, V, D>,
-    ) -> Result<usize, InsertionError>
-    where
-        U: DataType,
-        V: DataType,
-    {
+    ) -> Result<usize, InsertionError> {
         type FacetIncidents = SmallBuffer<(SimplexKey, u8), 2>;
 
         let simplex_keys: SimplexKeyBuffer = tds.simplices().map(|(key, _)| key).collect();
 
         #[cfg(debug_assertions)]
-        tracing::trace!(
-            simplices = simplex_keys.len(),
-            "repair_neighbor_pointers: rebuilding neighbor pointers"
-        );
+        tracing::trace!(target: "delaunay::neighbors", simplices = simplex_keys.len(),
+            "repair_neighbor_pointers: rebuilding neighbor pointers");
 
         if simplex_keys.is_empty() {
             return Ok(0);
@@ -4672,34 +4708,23 @@ pub(crate) mod test_support {
         // Apply rebuilt neighbors and count changed slots.
         let mut total_neighbor_slots_fixed: usize = 0;
         for (simplex_key, rebuilt) in neighbors_by_simplex {
-            let old_neighbors: SmallBuffer<Option<SimplexKey>, MAX_PRACTICAL_DIMENSION_SIZE> = {
-                let simplex = tds
-                    .simplex(simplex_key)
-                    .ok_or(NeighborWiringError::MissingSimplex { simplex_key })?;
+            let simplex = tds
+                .simplex(simplex_key)
+                .ok_or(NeighborWiringError::MissingSimplex { simplex_key })?;
+            let changed = rebuilt
+                .iter()
+                .enumerate()
+                .filter(|&(slot, &neighbor)| simplex.neighbor_key(slot).flatten() != neighbor)
+                .count();
+            total_neighbor_slots_fixed = total_neighbor_slots_fixed.saturating_add(changed);
 
-                simplex.neighbor_keys().map_or_else(
-                    || repeat_n(None, rebuilt.len()).collect(),
-                    Iterator::collect,
-                )
-            };
-
-            total_neighbor_slots_fixed = total_neighbor_slots_fixed.saturating_add(
-                old_neighbors
-                    .iter()
-                    .zip(rebuilt.iter())
-                    .filter(|(a, b)| a != b)
-                    .count(),
-            );
-
-            tds.repair_neighbors_by_key_from_facet_incidence(simplex_key, &rebuilt)
+            tds.repair_neighbors_from_incidence(simplex_key, &rebuilt)
                 .map_err(TdsError::from)?;
         }
 
         #[cfg(debug_assertions)]
-        tracing::trace!(
-            neighbor_pointers_updated = total_neighbor_slots_fixed,
-            "repair_neighbor_pointers: neighbor rebuild complete"
-        );
+        tracing::trace!(target: "delaunay::neighbors", neighbor_pointers_updated = total_neighbor_slots_fixed,
+            "repair_neighbor_pointers: neighbor rebuild complete");
         // Ensure rebuilt topology is also coherently oriented (used by fixtures/tests that
         // construct simplices manually and rely on this utility to produce a fully valid TDS).
         tds.normalize_coherent_orientation()?;
@@ -4728,7 +4753,7 @@ pub(crate) mod test_support {
         tds: &Tds<U, V, D>,
     ) -> Result<(), InsertionError> {
         validate_neighbor_walks(tds, tds.simplex_keys())?;
-        tracing::trace!("validate_no_neighbor_cycles: neighbor walk terminated");
+        tracing::trace!(target: "delaunay::neighbors", "validate_no_neighbor_cycles: neighbor walk terminated");
         Ok(())
     }
 
@@ -4799,25 +4824,44 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::repair_neighbor_pointers;
     use super::*;
+    use crate::tests::repair_fixtures::sample_repair_diagnostics;
+
     #[cfg(feature = "count-calls")]
     use crate::call_counts::{self, Dimension, Operation};
     use crate::core::algorithms::flips::{
-        DelaunayRepairDiagnostics, DelaunayRepairHeuristicRebuildFailure,
-        DelaunayRepairOrientationCanonicalizationFailure, DelaunayRepairPostconditionFailure,
-        DelaunayRepairVerificationContext, FlipError, RepairQueueOrder,
+        DelaunayRepairHeuristicRebuildFailure, DelaunayRepairOrientationCanonicalizationFailure,
+        DelaunayRepairPostconditionFailure, DelaunayRepairVerificationContext, FlipError,
     };
     use crate::core::algorithms::locate::InternalInconsistencySite;
-    use crate::core::test_support::{single_simplex_tds, tds_from_specs};
-    use crate::core::traits::data_type::DataType;
+    use crate::core::test_support::{
+        single_simplex_tds, tds_from_specs, tds_with_square_vertices, tds_with_triangle_vertices,
+        triangle_tds,
+    };
     use crate::core::vertex::Vertex;
+    #[cfg(debug_assertions)]
+    use crate::tests::capture_filtered_trace;
+    #[cfg(any(debug_assertions, feature = "count-calls"))]
+    use crate::tests::capture_trace;
     use crate::topology::characteristics::euler::TopologyClassification;
     use crate::topology::traits::topological_space::TopologyKind;
     use crate::triangulation::validation::TopologyGuarantee;
     use crate::vertex;
+
     use slotmap::KeyData;
-    use std::assert_matches;
+    #[cfg(all(not(debug_assertions), feature = "count-calls"))]
+    use tracing::Level;
+    #[cfg(all(debug_assertions, feature = "count-allocations"))]
+    use tracing::subscriber::with_default;
+    #[cfg(debug_assertions)]
+    use tracing_subscriber::filter::filter_fn;
     #[cfg(all(debug_assertions, feature = "count-allocations"))]
     use tracing_subscriber::prelude::*;
+    #[cfg(all(debug_assertions, feature = "count-allocations"))]
+    use tracing_subscriber::registry;
+
+    use std::assert_matches;
+    use std::error::Error as StdError;
+    use std::iter::once;
 
     fn subdivided_simplex_tds<const D: usize>(vertices: &[Vertex<(), D>]) -> Tds<(), (), D> {
         assert_eq!(vertices.len(), D + 2);
@@ -4826,7 +4870,7 @@ mod tests {
             .map(|omitted| {
                 (0..=D)
                     .filter(|&index| index != omitted)
-                    .chain(std::iter::once(interior))
+                    .chain(once(interior))
                     .collect()
             })
             .collect::<Vec<Vec<usize>>>();
@@ -4836,11 +4880,7 @@ mod tests {
     /// Return one mutual neighbor pair from a test TDS.
     fn first_neighbor_pair<U, V, const D: usize>(
         tds: &Tds<U, V, D>,
-    ) -> Option<(SimplexKey, u8, SimplexKey, u8)>
-    where
-        U: DataType,
-        V: DataType,
-    {
+    ) -> Option<(SimplexKey, u8, SimplexKey, u8)> {
         for (simplex_key, simplex) in tds.simplices() {
             let Some(neighbors) = simplex.neighbor_keys() else {
                 continue;
@@ -4867,10 +4907,7 @@ mod tests {
         simplex_key: SimplexKey,
         facet_idx: u8,
         neighbor: Option<SimplexKey>,
-    ) where
-        U: DataType,
-        V: DataType,
-    {
+    ) {
         let simplex = tds
             .simplex_mut(simplex_key)
             .expect("test fixture simplex should exist");
@@ -5012,7 +5049,7 @@ mod tests {
         let predicate_reason = HullExtensionReason::PredicateFailed {
             source: predicate_source.clone(),
         };
-        let predicate_error = std::error::Error::source(&predicate_reason)
+        let predicate_error = StdError::source(&predicate_reason)
             .and_then(|source| source.downcast_ref::<CoordinateConversionError>());
         assert_eq!(predicate_error, Some(&predicate_source));
 
@@ -5022,17 +5059,37 @@ mod tests {
         let tds_reason = HullExtensionReason::Tds {
             source: tds_source.clone(),
         };
-        let tds_error = std::error::Error::source(&tds_reason)
-            .and_then(|source| source.downcast_ref::<TdsError>());
+        let tds_error =
+            StdError::source(&tds_reason).and_then(|source| source.downcast_ref::<TdsError>());
         assert_eq!(tds_error, Some(&tds_source));
 
-        let insertion_error = InsertionError::HullExtension { reason: tds_reason };
-        let insertion_source = std::error::Error::source(&insertion_error)
+        let insertion_error = InsertionError::HullExtension {
+            reason: tds_reason.clone(),
+        };
+        assert_eq!(
+            insertion_error_kind(&insertion_error),
+            InsertionErrorKind::HullExtension
+        );
+        let insertion_source = StdError::source(&insertion_error)
             .and_then(|source| source.downcast_ref::<HullExtensionReason>());
         assert_matches!(
             insertion_source,
             Some(HullExtensionReason::Tds { source: _ })
         );
+
+        // Bootstrap can retry a geometric obstruction, but perturbing the
+        // point cannot fix a predicate failure or a broken TDS.
+        for (reason, retryable) in [
+            (HullExtensionReason::NoVisibleFacets, true),
+            (tds_reason, false),
+            (predicate_reason, false),
+        ] {
+            let stage = InitialSimplexUnexpectedInsertionStage::HullExtension { reason };
+            assert_eq!(
+                InsertionError::can_retry_initial_simplex_stage(&stage),
+                retryable
+            );
+        }
     }
 
     /// Macro to generate cavity replacement filling tests for different dimensions.
@@ -5163,7 +5220,7 @@ mod tests {
         let fill = |level| {
             let mut tds = original.clone();
             call_counts::reset();
-            let (created, output) = crate::tests::capture_trace("delaunay::cavity", level, || {
+            let (created, output) = capture_trace("delaunay::cavity", level, || {
                 fill_cavity_replacing_simplices(&mut tds, apex, &facets).unwrap()
             });
             let calls = call_counts::take().get(Operation::Orientation, Dimension::Exact(2));
@@ -5173,9 +5230,9 @@ mod tests {
                 .collect::<Vec<_>>();
             (calls, vertices, output)
         };
-        let (expected, baseline, _) = fill(tracing::Level::INFO);
+        let (expected, baseline, _) = fill(Level::INFO);
         assert_eq!(baseline.len(), 3);
-        let (actual, traced, output) = fill(tracing::Level::TRACE);
+        let (actual, traced, output) = fill(Level::TRACE);
         assert_eq!(traced, baseline);
         assert_eq!(actual, expected);
         if cfg!(debug_assertions) {
@@ -5207,7 +5264,7 @@ mod tests {
         set_neighbor(&mut tds, right, 1, Some(left)).unwrap();
 
         let trace = |tds: &Tds<(), (), 2>| {
-            crate::tests::capture_trace("delaunay::neighbors", tracing::Level::TRACE, || {
+            capture_trace("delaunay::neighbors", Level::TRACE, || {
                 trace_cavity_neighbor_symmetry(tds, &[left, right]);
             })
             .1
@@ -5235,10 +5292,10 @@ mod tests {
             .insert_vertex_with_mapping(vertex![0.25, 0.25].unwrap())
             .unwrap();
         let face = FacetHandle::from_validated(tds.simplex_keys().next().unwrap(), 0);
-        let handles = tracing_subscriber::filter::filter_fn(|meta| {
+        let handles = filter_fn(|meta| {
             meta.target() == "delaunay::cavity" && meta.fields().field("handles").is_some()
         });
-        let (_, trace) = crate::tests::capture_filtered_trace(handles, || {
+        let (_, trace) = capture_filtered_trace(handles, || {
             fill_cavity_replacing_simplices(&mut tds, apex, &[face; 20])
         });
         assert!(trace.contains("instances=20"), "{trace}");
@@ -5254,10 +5311,10 @@ mod tests {
             ("ridge_vertices", (false, true, true)),
             ("simplex_key", (false, false, false)),
         ] {
-            let filter = tracing_subscriber::filter::filter_fn(move |meta| {
+            let filter = filter_fn(move |meta| {
                 meta.target() == "delaunay::cavity" && meta.fields().field(field).is_some()
             });
-            let (trace, _) = crate::tests::capture_filtered_trace(filter, CavityTrace::current);
+            let (trace, _) = capture_filtered_trace(filter, CavityTrace::current);
             assert_eq!(
                 (
                     trace.duplicate_facets,
@@ -5384,17 +5441,7 @@ mod tests {
 
     #[test]
     fn test_wire_cavity_neighbors_errors_on_unmatched_external_facet() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [v0, v1, v2]) = tds_with_triangle_vertices();
         let v3 = tds
             .insert_vertex_with_mapping(vertex!([2.0, 2.0]).unwrap())
             .unwrap();
@@ -5441,17 +5488,7 @@ mod tests {
 
     #[test]
     fn test_wire_cavity_neighbors_errors_on_already_shared_external_facet() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [v0, v1, v2]) = tds_with_triangle_vertices();
         let v3 = tds
             .insert_vertex_with_mapping(vertex!([0.0, -1.0]).unwrap())
             .unwrap();
@@ -5521,22 +5558,7 @@ mod tests {
 
     #[test]
     fn test_external_facets_for_boundary_errors_on_missing_neighbor_simplex() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-        let simplex_key = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v1, v2], None).unwrap(),
-            )
-            .unwrap();
+        let (mut tds, _, simplex_key) = triangle_tds();
         let missing_neighbor = SimplexKey::from(KeyData::from_ffi(u64::MAX - 1));
         tds.simplex_mut(simplex_key)
             .unwrap()
@@ -5561,20 +5583,7 @@ mod tests {
     #[test]
     fn test_external_facets_for_boundary_finds_shared_edge_only() {
         // Two triangles share one edge; only that edge should be returned as an external facet.
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-        let v3 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [v0, v1, v2, v3]) = tds_with_square_vertices();
 
         let c1 = tds
             .insert_simplex_with_mapping(
@@ -5674,17 +5683,7 @@ mod tests {
     #[test]
     fn test_wire_cavity_neighbors_reports_non_manifold_topology() {
         // Three triangles sharing the same edge (v_a,v_b) is non-manifold in 2D.
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-
-        let v_a = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v_b = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v_c = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [v_a, v_b, v_c]) = tds_with_triangle_vertices();
         let v_d = tds
             .insert_vertex_with_mapping(vertex!([0.0, -1.0]).unwrap())
             .unwrap();
@@ -5865,28 +5864,13 @@ mod tests {
         assert!(!InsertionError::CavityFilling { reason }.is_retryable());
     }
 
-    fn sample_delaunay_repair_diagnostics_for_summary() -> DelaunayRepairDiagnostics {
-        DelaunayRepairDiagnostics {
-            facets_checked: 7,
-            flips_performed: 3,
-            max_queue_len: 5,
-            ambiguous_predicates: 2,
-            ambiguous_predicate_samples: vec![11, 13],
-            predicate_failures: 1,
-            cycle_detections: 4,
-            cycle_signature_samples: vec![17, 19],
-            attempt: 2,
-            queue_order: RepairQueueOrder::Lifo,
-        }
-    }
-
     #[test]
     fn test_delaunay_repair_error_kind_covers_all_variants() {
         let cases = [
             (
                 DelaunayRepairError::NonConvergent {
                     max_flips: 42,
-                    diagnostics: Box::new(sample_delaunay_repair_diagnostics_for_summary()),
+                    diagnostics: Box::new(sample_repair_diagnostics()),
                 },
                 DelaunayRepairErrorKind::NonConvergent,
             ),
@@ -5943,6 +5927,50 @@ mod tests {
 
         for (source, expected_kind) in cases {
             assert_eq!(DelaunayRepairErrorKind::from(&source), expected_kind);
+        }
+    }
+
+    /// Preserve the typed incidence failure so callers can diagnose the broken index.
+    #[test]
+    fn incidence_index_failure_survives_validation_conversion() {
+        let cause = VertexIncidenceIndexError::VertexCountMismatch {
+            expected: 3,
+            actual: 2,
+        };
+        let error = TdsError::InvalidIncidenceIndex {
+            source: cause.clone(),
+        };
+        assert_eq!(
+            TdsErrorKind::from(&error),
+            TdsErrorKind::InvalidIncidenceIndex
+        );
+        let failure = TdsValidationFailure::from(error);
+        assert_eq!(
+            StdError::source(&failure)
+                .and_then(|source| source.downcast_ref::<VertexIncidenceIndexError>()),
+            Some(&cause),
+        );
+    }
+
+    /// Keep the failed repair stage visible and prevent a retry after repair stalls.
+    #[test]
+    fn stalled_facet_repair_retains_stage_and_is_not_retryable() {
+        for stage in [
+            CavityRepairStage::PrimaryInsertion,
+            CavityRepairStage::FanTriangulation,
+        ] {
+            let cause = CavityFillingError::FacetRepairStalled {
+                stage,
+                iteration: 2,
+                remaining_facets: 3,
+            };
+            let error = InsertionError::from(cause.clone());
+            assert!(!error.is_retryable());
+            assert_eq!(
+                insertion_error_kind(&error),
+                InsertionErrorKind::CavityFilling
+            );
+            assert_eq!(error, InsertionError::CavityFilling { reason: cause });
         }
     }
 
@@ -7158,17 +7186,7 @@ mod tests {
 
     #[test]
     fn test_repair_neighbor_pointers_local_replaces_wrong_live_neighbor_slot() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-
-        let v_a = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v_b = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v_c = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [v_a, v_b, v_c]) = tds_with_triangle_vertices();
         let v_d = tds
             .insert_vertex_with_mapping(vertex!([0.0, -1.0]).unwrap())
             .unwrap();
@@ -7263,33 +7281,30 @@ mod tests {
         let point = Point::try_new([0.0, 0.0, -1.0]).unwrap();
         let visible = || find_visible_boundary_facets(&tds, &point).unwrap();
         let filter = |field: &'static str| {
-            tracing_subscriber::filter::filter_fn(move |meta| {
+            filter_fn(move |meta| {
                 meta.target() == "delaunay::hull"
-                    && *meta.level() == tracing::Level::TRACE
+                    && *meta.level() == Level::TRACE
                     && meta.fields().field(field).is_some()
             })
         };
-        let (baseline, silent) =
-            crate::tests::capture_trace("delaunay::hull", tracing::Level::INFO, visible);
+        let (baseline, silent) = capture_trace("delaunay::hull", Level::INFO, visible);
         assert_eq!(baseline.len(), 1);
         assert_eq!(silent, "");
 
-        let summary_only = tracing_subscriber::filter::filter_fn(|meta| {
+        let summary_only = filter_fn(|meta| {
             meta.target() == "delaunay::hull" && meta.fields().field("total_boundary").is_some()
         });
-        let (counted, counts) = crate::tests::capture_filtered_trace(summary_only, visible);
+        let (counted, counts) = capture_filtered_trace(summary_only, visible);
         assert_eq!(counted, baseline);
         assert!(counts.contains("total_boundary=4"), "{counts}");
         assert!(counts.contains("visible_facets=1"), "{counts}");
 
-        let (oriented, summary) =
-            crate::tests::capture_filtered_trace(filter("mixed_orientation"), visible);
+        let (oriented, summary) = capture_filtered_trace(filter("mixed_orientation"), visible);
         assert_eq!(oriented, baseline);
         assert!(summary.contains("mixed_orientation="), "{summary}");
         assert!(!summary.contains("component_sizes="), "{summary}");
 
-        let (connected, patch) =
-            crate::tests::capture_filtered_trace(filter("boundary_degree_two"), visible);
+        let (connected, patch) = capture_filtered_trace(filter("boundary_degree_two"), visible);
         assert_eq!(connected, baseline);
         assert!(patch.contains("component_sizes=[1]"), "{patch}");
         assert!(patch.contains("boundary_component_sizes=[3]"), "{patch}");
@@ -7300,8 +7315,8 @@ mod tests {
         {
             // A registry without an output layer excludes formatting costs.
             let allocations = |field| {
-                let subscriber = tracing_subscriber::registry().with(filter(field));
-                tracing::subscriber::with_default(subscriber, || {
+                let subscriber = registry().with(filter(field));
+                with_default(subscriber, || {
                     assert_eq!(visible(), baseline);
                     allocation_counter::measure(|| assert_eq!(visible(), baseline)).count_total
                 })
@@ -7569,21 +7584,7 @@ mod tests {
 
     #[test]
     fn test_set_neighbor_errors_on_invalid_facet_index() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-        let simplex_key = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v1, v2], None).unwrap(),
-            )
-            .unwrap();
+        let (mut tds, _, simplex_key) = triangle_tds();
 
         let err = set_neighbor(&mut tds, simplex_key, 3, None).unwrap_err();
         assert_matches!(

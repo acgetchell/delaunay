@@ -7,24 +7,29 @@
 
 #![forbid(unsafe_code)]
 
+use super::realization::periodic_orientation;
+
 use crate::core::algorithms::insertion::{InsertionError, InsertionTopologyValidationContext};
 use crate::core::collections::{
     MAX_PRACTICAL_DIMENSION_SIZE, SimplexKeyBuffer, SimplexKeySet, SmallBuffer,
     fast_hash_set_with_capacity,
 };
 use crate::core::simplex::Simplex;
-use crate::core::tds::{SimplexKey, TdsError, VertexKey};
+use crate::core::tds::{SimplexKey, TdsError};
 use crate::core::vertex::Vertex;
+use crate::diagnostics::deferred_debug;
 use crate::geometry::kernel::Kernel;
 use crate::geometry::point::Point;
-use crate::geometry::predicates::Orientation;
-use crate::geometry::robust_predicates::robust_orientation;
+use crate::geometry::predicates::{Orientation, simplex_orientation};
 use crate::topology::traits::global_topology_model::GlobalTopologyModel;
 use crate::triangulation::Triangulation;
 use crate::triangulation::realization::{
-    TriangulationRealizationSimplexDetail, TriangulationRealizationValidationError,
+    OrientationStage, TriangulationRealizationSimplexDetail,
+    TriangulationRealizationValidationError,
 };
 use crate::triangulation::validation::TriangulationValidationError;
+
+use std::slice::from_ref;
 
 const POSITIVE_ORIENTATION_PROMOTION_MAX_PASSES: usize = 3;
 
@@ -67,7 +72,7 @@ where
         &self,
         simplex_key: SimplexKey,
         simplex: &Simplex<V, D>,
-        purpose: &str,
+        purpose: OrientationStage,
     ) -> Result<
         SmallBuffer<Point<D>, MAX_PRACTICAL_DIMENSION_SIZE>,
         TriangulationRealizationValidationError,
@@ -86,17 +91,16 @@ where
                 }.into());
             }
             if !topology_model.supports_periodic_orientation_offsets() {
-                return Err(TdsError::InconsistentDataStructure {
-                    message: format!(
-                        "Simplex {:?} (key {simplex_key:?}) has periodic offsets (count {}) during {purpose}, but triangulation global topology is {:?} (kind {:?}, allows_boundary: {}, periodic_domain: {:?}); expected periodic-orientation-offset-capable topology",
-                        simplex.uuid(),
-                        offsets.len(),
-                        self.global_topology,
-                        topology_model.kind(),
-                        topology_model.allows_boundary(),
-                        topology_model.periodic_domain(),
-                    ),
-                }.into());
+                return Err(
+                    TriangulationRealizationValidationError::UnsupportedPeriodicOffsets {
+                        simplex_key,
+                        simplex_uuid: simplex.uuid(),
+                        offset_count: offsets.len(),
+                        topology: topology_model.kind(),
+                        allows_boundary: topology_model.allows_boundary(),
+                        stage: purpose,
+                    },
+                );
             }
         }
 
@@ -143,38 +147,25 @@ where
 
     /// Evaluate a simplex's geometric orientation for a validation/canonicalization context.
     ///
-    /// Use exact image coordinates on the torus and [`robust_orientation`]
+    /// Use exact image coordinates on the torus and [`simplex_orientation`]
     /// elsewhere. Exact zero stays distinct from either sign.
-    pub(crate) fn evaluate_simplex_orientation_for_context(
+    fn evaluate_simplex_orientation_for_context(
         &self,
         simplex_key: SimplexKey,
         simplex: &Simplex<V, D>,
-        purpose: &str,
-    ) -> Result<i32, TriangulationRealizationValidationError> {
+        purpose: OrientationStage,
+    ) -> Result<Orientation, TriangulationRealizationValidationError> {
         let model = self.global_topology.model();
         if simplex.periodic_vertex_offsets().is_some()
             && model.supports_periodic_orientation_offsets()
             && let Some(domain) = model.periodic_domain()
         {
-            let sign = super::realization::periodic_orientation(
-                &self.tds,
-                &model,
-                &domain,
-                simplex_key,
-                simplex,
-            )?;
-            return Ok(match sign {
-                Orientation::POSITIVE => 1,
-                Orientation::NEGATIVE => -1,
-                Orientation::DEGENERATE => 0,
-            });
+            return periodic_orientation(&self.tds, &model, &domain, simplex_key, simplex);
         }
         let points = self.collect_simplex_points_for_orientation(simplex_key, simplex, purpose)?;
 
-        match robust_orientation(&points) {
-            Ok(Orientation::POSITIVE) => Ok(1),
-            Ok(Orientation::NEGATIVE) => Ok(-1),
-            Ok(Orientation::DEGENERATE) => Ok(0),
+        match simplex_orientation(&points) {
+            Ok(orientation) => Ok(orientation),
             Err(source) => Err(TriangulationRealizationValidationError::PredicateFailed {
                 simplex_key,
                 simplex_uuid: simplex.uuid(),
@@ -195,21 +186,20 @@ where
             let orientation = self.evaluate_simplex_orientation_for_context(
                 simplex_key,
                 simplex,
-                "geometric orientation validation",
+                OrientationStage::Validation,
             )?;
-            if orientation < 0 {
-                let vertex_keys: SmallBuffer<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE> =
-                    simplex.vertices().iter().copied().collect();
-                let neighbor_keys: SmallBuffer<Option<SimplexKey>, MAX_PRACTICAL_DIMENSION_SIZE> =
-                    simplex.neighbor_keys().map_or_default(Iterator::collect);
-                tracing::debug!(
-                    simplex_uuid = %simplex.uuid(),
+            if orientation == Orientation::NEGATIVE {
+                let neighbor_keys = deferred_debug(|| {
+                    simplex
+                        .neighbor_keys()
+                        .map(Iterator::collect::<SmallBuffer<_, MAX_PRACTICAL_DIMENSION_SIZE>>)
+                });
+                tracing::debug!(target: "delaunay::orientation", simplex_uuid = %simplex.uuid(),
                     ?simplex_key,
-                    ?vertex_keys,
+                    vertex_keys = ?simplex.vertices(),
                     ?neighbor_keys,
-                    orientation,
-                    "negative geometric orientation detected during validation",
-                );
+                    orientation = orientation.sign(),
+                    "negative geometric orientation detected during validation",);
 
                 return Err(
                     TriangulationRealizationValidationError::NegativeSimplexOrientation {
@@ -226,7 +216,7 @@ where
     }
 
     /// Validates geometric orientation for a local set of simplices.
-    pub(crate) fn validate_geometric_simplex_orientation_for_simplices(
+    pub(crate) fn validate_geometric_orientation_in_scope(
         &self,
         simplices: &[SimplexKey],
     ) -> Result<(), TriangulationRealizationValidationError> {
@@ -241,18 +231,14 @@ where
             let orientation = self.evaluate_simplex_orientation_for_context(
                 simplex_key,
                 simplex,
-                "local geometric orientation validation",
+                OrientationStage::LocalValidation,
             )?;
-            if orientation < 0 {
-                let vertex_keys: SmallBuffer<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE> =
-                    simplex.vertices().iter().copied().collect();
-                tracing::debug!(
-                    simplex_uuid = %simplex.uuid(),
+            if orientation == Orientation::NEGATIVE {
+                tracing::debug!(target: "delaunay::orientation", simplex_uuid = %simplex.uuid(),
                     ?simplex_key,
-                    ?vertex_keys,
-                    orientation,
-                    "negative geometric orientation detected during local validation",
-                );
+                    vertex_keys = ?simplex.vertices(),
+                    orientation = orientation.sign(),
+                    "negative geometric orientation detected during local validation",);
 
                 return Err(
                     TriangulationRealizationValidationError::NegativeSimplexOrientation {
@@ -275,7 +261,7 @@ where
     ) -> Result<(), InsertionError> {
         self.tds
             .validate_coherent_orientation_for_simplices(simplices)?;
-        self.validate_geometric_simplex_orientation_for_simplices(simplices)
+        self.validate_geometric_orientation_in_scope(simplices)
             .map_err(|source| InsertionError::OrientationValidationFailed { source })?;
         Ok(())
     }
@@ -289,13 +275,10 @@ where
                 .evaluate_simplex_orientation_for_context(
                     simplex_key,
                     simplex,
-                    "positive-orientation promotion",
+                    OrientationStage::Promotion,
                 )
                 .map_err(|source| InsertionError::OrientationValidationFailed { source })?;
-            if orientation == 0 {
-                continue;
-            }
-            if orientation < 0 {
+            if orientation == Orientation::NEGATIVE {
                 negative_simplices.push(simplex_key);
             }
         }
@@ -313,19 +296,16 @@ where
     /// This read-only convergence guard lets construction, repair, and deletion
     /// distinguish a completed orientation pass from a residual negative simplex
     /// that must surface as a typed invariant failure.
-    fn simplices_require_positive_orientation_promotion(&self) -> Result<bool, InsertionError> {
+    fn needs_orientation_promotion(&self) -> Result<bool, InsertionError> {
         for (simplex_key, simplex) in self.tds.simplices() {
             let orientation = self
                 .evaluate_simplex_orientation_for_context(
                     simplex_key,
                     simplex,
-                    "positive-orientation convergence check",
+                    OrientationStage::Convergence,
                 )
                 .map_err(|source| InsertionError::OrientationValidationFailed { source })?;
-            if orientation == 0 {
-                continue;
-            }
-            if orientation < 0 {
+            if orientation == Orientation::NEGATIVE {
                 return Ok(true);
             }
         }
@@ -361,17 +341,17 @@ where
                         .simplex(simplex_key)
                         .ok_or_else(|| TdsError::SimplexNotFound {
                             simplex_key,
-                            context: "component orientation-sign canonicalization".to_string(),
+                            context: OrientationStage::ComponentCanonicalization.to_string(),
                         })?;
 
                 let orientation = self
                     .evaluate_simplex_orientation_for_context(
                         simplex_key,
                         simplex,
-                        "component orientation-sign canonicalization",
+                        OrientationStage::ComponentCanonicalization,
                     )
                     .map_err(|source| InsertionError::OrientationValidationFailed { source })?;
-                if representative_sign.is_none() && orientation != 0 {
+                if representative_sign.is_none() && orientation != Orientation::DEGENERATE {
                     representative_sign = Some(orientation);
                 }
 
@@ -388,7 +368,7 @@ where
                 }
             }
 
-            if representative_sign == Some(-1) {
+            if representative_sign == Some(Orientation::NEGATIVE) {
                 simplices_to_flip.extend(component);
             }
         }
@@ -406,9 +386,7 @@ where
     /// alternates local promotion with coherent-orientation normalization so the
     /// returned triangulation satisfies both orientation layers or reports a
     /// typed non-convergence diagnostic.
-    pub(crate) fn normalize_and_promote_positive_orientation(
-        &mut self,
-    ) -> Result<(), InsertionError> {
+    pub(crate) fn normalize_and_promote_orientation(&mut self) -> Result<(), InsertionError> {
         self.tds.normalize_coherent_orientation()?;
         self.canonicalize_component_orientation_signs()?;
 
@@ -420,25 +398,25 @@ where
             self.canonicalize_component_orientation_signs()?;
         }
 
-        if self.simplices_require_positive_orientation_promotion()? {
+        if self.needs_orientation_promotion()? {
+            const SAMPLE_LIMIT: usize = 5;
             let mut residual_count = 0_usize;
-            let mut sample_keys: [Option<SimplexKey>; 5] = [None; 5];
+            let mut sampled = Vec::with_capacity(SAMPLE_LIMIT);
             for (simplex_key, simplex) in self.tds.simplices() {
                 let orientation = self
                     .evaluate_simplex_orientation_for_context(
                         simplex_key,
                         simplex,
-                        "residual negative-orientation sampling",
+                        OrientationStage::ResidualSampling,
                     )
                     .map_err(|source| InsertionError::OrientationValidationFailed { source })?;
-                if orientation < 0 {
-                    if residual_count < sample_keys.len() {
-                        sample_keys[residual_count] = Some(simplex_key);
+                if orientation == Orientation::NEGATIVE {
+                    if sampled.len() < SAMPLE_LIMIT {
+                        sampled.push(simplex_key);
                     }
                     residual_count += 1;
                 }
             }
-            let sampled: Vec<SimplexKey> = sample_keys.into_iter().flatten().collect();
             return Err(InsertionError::TopologyValidationFailed {
                 context: InsertionTopologyValidationContext::PositiveOrientationPromotion,
                 source: TriangulationValidationError::OrientationPromotionNonConvergence {
@@ -451,7 +429,7 @@ where
     }
 
     /// Canonicalize a set of newly created simplices to positive geometric orientation.
-    pub(crate) fn canonicalize_positive_orientation_for_simplices(
+    pub(crate) fn canonicalize_local_positive_orientation(
         &mut self,
         simplices: &SimplexKeyBuffer,
     ) -> Result<(), InsertionError> {
@@ -472,12 +450,12 @@ where
                 self.evaluate_simplex_orientation_for_context(
                     simplex_key,
                     simplex,
-                    "insertion orientation canonicalization",
+                    OrientationStage::Insertion,
                 )
                 .map_err(|source| InsertionError::OrientationValidationFailed { source })?
             };
 
-            if orientation == 0 {
+            if orientation == Orientation::DEGENERATE {
                 #[cfg(debug_assertions)]
                 {
                     degenerate += 1;
@@ -485,18 +463,18 @@ where
                 continue;
             }
 
-            if orientation < 0 {
+            if orientation == Orientation::NEGATIVE {
                 #[cfg(debug_assertions)]
                 if swaps < 3 {
                     tracing::trace!(target: "delaunay::orientation",
                         ?simplex_key,
                         pre_swap_vertices = ?self.tds.simplex(simplex_key).map(Simplex::vertices),
-                        pre_swap_orientation = orientation,
+                        pre_swap_orientation = orientation.sign(),
                         "reversing negative simplex orientation"
                     );
                 }
                 self.tds
-                    .reverse_simplex_orientations(std::slice::from_ref(&simplex_key))?;
+                    .reverse_simplex_orientations(from_ref(&simplex_key))?;
                 #[cfg(debug_assertions)]
                 {
                     swaps += 1;
@@ -526,9 +504,9 @@ where
             let orientation = self.evaluate_simplex_orientation_for_context(
                 simplex_key,
                 simplex,
-                "geometric nondegeneracy check",
+                OrientationStage::Nondegeneracy,
             )?;
-            if orientation == 0 {
+            if orientation == Orientation::DEGENERATE {
                 return Err(TriangulationRealizationValidationError::DegenerateSimplex {
                     simplex_key,
                     simplex_uuid: simplex.uuid(),
@@ -544,14 +522,25 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::core::tds::Tds;
+    #[cfg(debug_assertions)]
+    use crate::core::tds::TdsBuilder;
     use crate::geometry::kernel::FastKernel;
+    #[cfg(debug_assertions)]
+    use crate::tests::capture_trace;
     use crate::topology::traits::global_topology_model::GlobalTopologyModelError;
     use crate::topology::traits::topological_space::{
-        GlobalTopology, ToroidalConstructionMode, ToroidalDomainError,
+        GlobalTopology, TopologyKind, ToroidalConstructionMode, ToroidalDomainError,
     };
+    use crate::triangulation::construction::build_initial_simplex;
     use crate::vertex;
+
+    #[cfg(debug_assertions)]
+    use tracing::Level;
+
     use std::assert_matches;
+    use std::error::Error as StdError;
 
     #[cfg(debug_assertions)]
     #[test]
@@ -561,17 +550,15 @@ mod tests {
             vertex![1.0, 0.0].unwrap(),
             vertex![2.0, 0.0].unwrap(),
         ];
-        let tds = crate::core::tds::TdsBuilder::new(&vertices, &[vec![0, 1, 2]])
+        let tds = TdsBuilder::new(&vertices, &[vec![0, 1, 2]])
             .build()
             .unwrap();
         let mut tri =
             Triangulation::<FastKernel<f64>, (), (), 2>::new_with_tds(FastKernel::new(), tds);
         let keys = tri.tds.simplex_keys().collect();
-        let ((), output) =
-            crate::tests::capture_trace("delaunay::orientation", tracing::Level::TRACE, || {
-                tri.canonicalize_positive_orientation_for_simplices(&keys)
-                    .unwrap();
-            });
+        let ((), output) = capture_trace("delaunay::orientation", Level::TRACE, || {
+            tri.canonicalize_local_positive_orientation(&keys).unwrap();
+        });
         assert!(output.contains("degenerate=1"), "{output}");
         assert!(!output.contains("all simplices positive"), "{output}");
     }
@@ -584,8 +571,7 @@ mod tests {
             vertex!([1.0, 0.0]).unwrap(),
             vertex!([0.0, 1.0]).unwrap(),
         ];
-        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
-            .unwrap();
+        let tds = build_initial_simplex::<(), (), 2>(&vertices).unwrap();
         let mut tri =
             Triangulation::<FastKernel<f64>, (), (), 2>::new_with_tds(FastKernel::new(), tds);
 
@@ -609,7 +595,7 @@ mod tests {
                 && detail.vertex_uuids.len() == 3
         );
         assert_eq!(
-            tri.validate_geometric_simplex_orientation_for_simplices(&[simplex_key]),
+            tri.validate_geometric_orientation_in_scope(&[simplex_key]),
             Err(err.clone())
         );
         assert_eq!(
@@ -629,14 +615,13 @@ mod tests {
             vertex!([0.0, 1.0, 0.0]).unwrap(),
             vertex!([0.0, 0.0, 1.0]).unwrap(),
         ];
-        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices)
-            .unwrap();
+        let tds = build_initial_simplex::<(), (), 3>(&vertices).unwrap();
         let mut tri =
             Triangulation::<FastKernel<f64>, (), (), 3>::new_with_tds(FastKernel::new(), tds);
         let simplex_key = tri.tds.simplex_keys().next().unwrap();
         assert_eq!(tri.tds.remove_simplices_by_keys(&[simplex_key]).unwrap(), 1);
 
-        match tri.validate_geometric_simplex_orientation_for_simplices(&[simplex_key]) {
+        match tri.validate_geometric_orientation_in_scope(&[simplex_key]) {
             Err(TriangulationRealizationValidationError::Tds { source }) => {
                 assert_matches!(*source, TdsError::SimplexNotFound {
                     simplex_key: missing_key, ..
@@ -653,9 +638,7 @@ mod tests {
             vertex!([1.0, 0.0]).unwrap(),
             vertex!([0.0, 1.0]).unwrap(),
         ];
-        let mut tds =
-            crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
-                .unwrap();
+        let mut tds = build_initial_simplex::<(), (), 2>(&vertices).unwrap();
         let simplex_key = tds.simplex_keys().next().unwrap();
         tds.simplex_mut(simplex_key)
             .unwrap()
@@ -664,10 +647,7 @@ mod tests {
         let tri = Triangulation::<FastKernel<f64>, (), (), 2>::new_with_tds(FastKernel::new(), tds);
         let before: Vec<_> = tri.tds.simplex(simplex_key).unwrap().vertices().to_vec();
 
-        assert!(
-            tri.simplices_require_positive_orientation_promotion()
-                .unwrap()
-        );
+        assert!(tri.needs_orientation_promotion().unwrap());
 
         let after: Vec<_> = tri.tds.simplex(simplex_key).unwrap().vertices().to_vec();
         assert_eq!(before, after);
@@ -680,17 +660,13 @@ mod tests {
             vertex!([1.0, 0.0]).unwrap(),
             vertex!([0.0, 1.0]).unwrap(),
         ];
-        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
-            .unwrap();
+        let tds = build_initial_simplex::<(), (), 2>(&vertices).unwrap();
         let simplex_key = tds.simplex_keys().next().unwrap();
 
         let tri = Triangulation::<FastKernel<f64>, (), (), 2>::new_with_tds(FastKernel::new(), tds);
         let before: Vec<_> = tri.tds.simplex(simplex_key).unwrap().vertices().to_vec();
 
-        assert!(
-            !tri.simplices_require_positive_orientation_promotion()
-                .unwrap()
-        );
+        assert!(!tri.needs_orientation_promotion().unwrap());
 
         let after: Vec<_> = tri.tds.simplex(simplex_key).unwrap().vertices().to_vec();
         assert_eq!(before, after);
@@ -728,38 +704,37 @@ mod tests {
 
         let mut tri =
             Triangulation::<FastKernel<f64>, (), (), 2>::new_with_tds(FastKernel::new(), tds);
-        assert!(
-            tri.simplices_require_positive_orientation_promotion()
-                .unwrap()
-        );
+        assert!(tri.needs_orientation_promotion().unwrap());
 
         tri.canonicalize_component_orientation_signs().unwrap();
 
-        assert!(
-            !tri.simplices_require_positive_orientation_promotion()
-                .unwrap()
-        );
+        assert!(!tri.needs_orientation_promotion().unwrap());
         assert!(tri.validate_geometric_simplex_orientation().is_ok());
     }
 
-    #[test]
-    fn periodic_geometric_orientation_validation_uses_lifted_coordinates() {
-        let vertices = vec![
+    /// Leaves topology unset so tests can exercise missing or toroidal metadata.
+    fn triangle_with_periodic_offsets() -> (Triangulation<FastKernel<f64>, (), (), 2>, SimplexKey) {
+        let vertices = [
             vertex!([0.0, 0.0]).unwrap(),
             vertex!([0.8, 0.0]).unwrap(),
             vertex!([0.0, 0.8]).unwrap(),
         ];
-        let mut tds =
-            crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
-                .unwrap();
+        let mut tds = build_initial_simplex::<(), (), 2>(&vertices).unwrap();
         let simplex_key = tds.simplex_keys().next().unwrap();
         tds.simplex_mut(simplex_key)
             .unwrap()
             .set_periodic_vertex_offsets(vec![[0, 0], [0, 0], [1, 0]])
             .unwrap();
 
-        let mut tri =
-            Triangulation::<FastKernel<f64>, (), (), 2>::new_with_tds(FastKernel::new(), tds);
+        (
+            Triangulation::new_with_tds(FastKernel::new(), tds),
+            simplex_key,
+        )
+    }
+
+    #[test]
+    fn periodic_geometric_orientation_validation_uses_lifted_coordinates() {
+        let (mut tri, simplex_key) = triangle_with_periodic_offsets();
         // This fixture is intentionally orientation-focused: the single simplex
         // has Euclidean boundary facets, so the validated topology setter would
         // reject closed toroidal metadata before lifted-coordinate handling runs.
@@ -784,48 +759,29 @@ mod tests {
 
     #[test]
     fn periodic_geometric_orientation_validation_requires_toroidal_metadata() {
-        let vertices = vec![
-            vertex!([0.0, 0.0]).unwrap(),
-            vertex!([0.8, 0.0]).unwrap(),
-            vertex!([0.0, 0.8]).unwrap(),
-        ];
-        let mut tds =
-            crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
-                .unwrap();
-        let simplex_key = tds.simplex_keys().next().unwrap();
-        tds.simplex_mut(simplex_key)
-            .unwrap()
-            .set_periodic_vertex_offsets(vec![[0, 0], [0, 0], [1, 0]])
-            .unwrap();
-
-        let tri = Triangulation::<FastKernel<f64>, (), (), 2>::new_with_tds(FastKernel::new(), tds);
-        let err = tri.validate_geometric_simplex_orientation().unwrap_err();
-        assert_matches!(
-            err,
-            TriangulationRealizationValidationError::Tds { source }
-                if matches!(source.as_ref(), TdsError::InconsistentDataStructure { message }
-                    if message.contains("has periodic offsets")
-                    && message.contains("expected periodic-orientation-offset-capable topology")
-                )
+        let (tri, simplex_key) = triangle_with_periodic_offsets();
+        let simplex_uuid = tri.tds.simplex(simplex_key).unwrap().uuid();
+        assert_eq!(
+            tri.validate_geometric_simplex_orientation().unwrap_err(),
+            TriangulationRealizationValidationError::UnsupportedPeriodicOffsets {
+                simplex_key,
+                simplex_uuid,
+                offset_count: 3,
+                topology: TopologyKind::Euclidean,
+                allows_boundary: true,
+                stage: OrientationStage::Validation,
+            }
         );
     }
 
     #[test]
     fn periodic_geometric_orientation_validation_rejects_offset_count_mismatch() {
-        let vertices = vec![
-            vertex!([0.0, 0.0]).unwrap(),
-            vertex!([0.8, 0.0]).unwrap(),
-            vertex!([0.0, 0.8]).unwrap(),
-        ];
-        let mut tds =
-            crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
-                .unwrap();
-        let simplex_key = tds.simplex_keys().next().unwrap();
-        tds.simplex_mut(simplex_key)
+        let (mut tri, simplex_key) = triangle_with_periodic_offsets();
+        tri.tds
+            .simplex_mut(simplex_key)
             .unwrap()
             .periodic_vertex_offsets = Some(vec![[0, 0], [1, 0]].into());
 
-        let tri = Triangulation::<FastKernel<f64>, (), (), 2>::new_with_tds(FastKernel::new(), tds);
         let err = tri.validate_geometric_simplex_orientation().unwrap_err();
         assert_matches!(
             err,
@@ -859,9 +815,7 @@ mod tests {
             vertex!([1.0, 0.0]).unwrap(),
             vertex!([0.0, 1.0]).unwrap(),
         ];
-        let mut tds =
-            crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
-                .unwrap();
+        let mut tds = build_initial_simplex::<(), (), 2>(&vertices).unwrap();
         let simplex_key = tds.simplex_keys().next().unwrap();
         tds.simplex_mut(simplex_key)
             .unwrap()
@@ -880,7 +834,7 @@ mod tests {
         let vertex_key = simplex.vertices()[0];
         let vertex_uuid = tri.tds.vertex(vertex_key).unwrap().uuid();
         let error = tri
-            .canonicalize_positive_orientation_for_simplices(&vec![simplex_key].into())
+            .canonicalize_local_positive_orientation(&vec![simplex_key].into())
             .unwrap_err();
         assert!(!error.is_retryable());
         assert_matches!(&error, InsertionError::OrientationValidationFailed {
@@ -888,7 +842,7 @@ mod tests {
                 simplex_key: key, simplex_uuid: uuid, vertex_key: vertex, vertex_uuid: id, ..
             },
         } if *key == simplex_key && *uuid == simplex_uuid && *vertex == vertex_key && *id == vertex_uuid);
-        let mut cause: &dyn std::error::Error = &error;
+        let mut cause: &dyn StdError = &error;
         let lift = loop {
             if let Some(source) = cause.downcast_ref::<GlobalTopologyModelError>() {
                 break source;

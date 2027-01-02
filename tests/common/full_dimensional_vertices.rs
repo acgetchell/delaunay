@@ -1,8 +1,11 @@
 //! Coordinate-admitted inputs for Euclidean hull and Euler properties.
 
+#![forbid(unsafe_code)]
+
 use delaunay::prelude::construction::Vertex;
 use delaunay::vertex;
 use proptest::prelude::*;
+use std::array::from_fn;
 
 /// Keeps an exact full-dimensional basis while varying the surrounding cloud.
 ///
@@ -30,7 +33,7 @@ pub fn full_dimensional_vertices<const D: usize>(
         points.extend(
             extra_points
                 .into_iter()
-                .map(|coords| std::array::from_fn(|axis| coords[axis])),
+                .map(|coords| from_fn(|axis| coords[axis])),
         );
         points
     })

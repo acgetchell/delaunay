@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::{FastBuildHasher, FastHashMap, FastHashSet};
+use super::{FastBuildHasher, FastHashMap, FastHashSet, SmallBuffer};
 
 // =============================================================================
 // UTILITY FUNCTIONS
@@ -16,9 +16,9 @@ use super::{FastBuildHasher, FastHashMap, FastHashSet};
 pub(crate) fn collect_bounded<T, const N: usize>(
     items: impl IntoIterator<Item = T>,
     expected: usize,
-) -> (super::SmallBuffer<T, N>, usize) {
+) -> (SmallBuffer<T, N>, usize) {
     let mut iter = items.into_iter();
-    let mut values = super::SmallBuffer::new();
+    let mut values = SmallBuffer::new();
     for item in iter.by_ref().take(expected) {
         values.push(item);
     }

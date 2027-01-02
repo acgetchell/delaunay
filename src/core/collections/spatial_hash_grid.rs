@@ -21,6 +21,7 @@
 
 use super::{SecureHashMap, SmallBuffer};
 use crate::core::tds::VertexKey;
+use crate::core::util::DedupTolerance;
 use crate::geometry::traits::coordinate::{HashCoordinate, InvalidCoordinateValue, OrderedEq};
 use std::hash::{Hash, Hasher};
 
@@ -39,7 +40,7 @@ const BUCKET_INLINE_CAPACITY: usize = 8;
 /// with [`HashGridIndex::is_usable`] and treat as a linear-scan fallback.
 #[derive(Clone, Debug, thiserror::Error, PartialEq)]
 #[non_exhaustive]
-pub enum HashGridIndexError {
+pub(crate) enum HashGridIndexError {
     /// The cell size is non-finite.
     #[error("invalid hash-grid cell size: {value}; cell size must be finite and positive")]
     NonFiniteCellSize {
@@ -87,13 +88,34 @@ impl<const D: usize> Hash for GridKey<D> {
 /// that the stored cell size is finite and strictly positive, so lookup methods
 /// only need to handle dimensional support and coordinate keyability.
 #[derive(Clone, Debug)]
-pub struct HashGridIndex<const D: usize, K = VertexKey> {
-    cell_size: f64,
+pub(crate) struct HashGridIndex<const D: usize, K = VertexKey> {
+    cell_size: GridCellSize,
     usable: bool,
     // Grid keys are derived directly from public coordinate input, so this map
     // uses randomized hashing instead of the crate's fast non-cryptographic
     // hasher.
     cells: SecureHashMap<GridKey<D>, SmallBuffer<K, BUCKET_INLINE_CAPACITY>>,
+}
+
+/// A finite, strictly positive width. A zero deduplication tolerance is
+/// valid for comparisons but cannot be used as a divisor.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GridCellSize(f64);
+
+impl GridCellSize {
+    pub(crate) const DEFAULT_DUPLICATE: Self = Self(1.0e-10);
+
+    pub(crate) fn try_new(cell_size: f64) -> Result<Self, HashGridIndexError> {
+        if !cell_size.is_finite() {
+            return Err(HashGridIndexError::NonFiniteCellSize {
+                value: InvalidCoordinateValue::from_debug(&cell_size),
+            });
+        }
+        if cell_size <= 0.0 {
+            return Err(HashGridIndexError::NonPositiveCellSize { value: cell_size });
+        }
+        Ok(Self(cell_size))
+    }
 }
 
 impl<const D: usize, K> HashGridIndex<D, K> {
@@ -103,12 +125,12 @@ impl<const D: usize, K> HashGridIndex<D, K> {
     /// by the grid, or after a coordinate could not be converted into a stable
     /// grid key. A `false` result tells callers to use the conservative
     /// linear-scan path.
-    pub const fn is_usable(&self) -> bool {
+    pub(crate) const fn is_usable(&self) -> bool {
         self.usable
     }
 
     /// Returns whether this const-generic dimension can use hash-grid indexing.
-    pub const fn supports_dimension() -> bool {
+    pub(crate) const fn supports_dimension() -> bool {
         D <= MAX_HASH_GRID_DIMENSION
     }
 
@@ -117,14 +139,14 @@ impl<const D: usize, K> HashGridIndex<D, K> {
     /// The returned value was parsed by [`HashGridIndex::try_new`] and is
     /// guaranteed to be finite and strictly positive for supported
     /// f64 coordinate model.
-    pub const fn cell_size(&self) -> f64 {
-        self.cell_size
+    pub(crate) const fn cell_size(&self) -> f64 {
+        self.cell_size.0
     }
 
     /// Remove every indexed bucket without changing the configured cell size.
     ///
     /// A disabled index stays disabled; construct a new index to enable it again.
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.cells.clear();
     }
 }
@@ -141,22 +163,16 @@ impl<const D: usize, K> HashGridIndex<D, K> {
     /// Returns [`HashGridIndexError::NonFiniteCellSize`] if `cell_size` is
     /// `NaN` or infinite, or [`HashGridIndexError::NonPositiveCellSize`] if it
     /// is finite and not strictly positive.
-    pub fn try_new(cell_size: f64) -> Result<Self, HashGridIndexError> {
-        if !cell_size.is_finite() {
-            return Err(HashGridIndexError::NonFiniteCellSize {
-                value: InvalidCoordinateValue::from_debug(&cell_size),
-            });
-        }
+    pub(crate) fn try_new(cell_size: f64) -> Result<Self, HashGridIndexError> {
+        Ok(Self::from_cell_size(GridCellSize::try_new(cell_size)?))
+    }
 
-        if cell_size <= 0.0 {
-            return Err(HashGridIndexError::NonPositiveCellSize { value: cell_size });
-        }
-
-        Ok(Self {
+    pub(crate) fn from_cell_size(cell_size: GridCellSize) -> Self {
+        Self {
             cell_size,
-            usable: D <= MAX_HASH_GRID_DIMENSION,
+            usable: Self::supports_dimension(),
             cells: SecureHashMap::default(),
-        })
+        }
     }
 
     /// Marks the index unusable so callers fall back to a conservative scan.
@@ -165,30 +181,19 @@ impl<const D: usize, K> HashGridIndex<D, K> {
     }
 
     /// Returns whether `coords` can be mapped to a stable grid key.
-    pub fn can_key_coords(&self, coords: &[f64; D]) -> bool {
+    pub(crate) fn can_key_coords(&self, coords: &[f64; D]) -> bool {
         self.key_for_coords(coords).is_some()
     }
 
-    /// Proves that the Moore neighborhood covers the rounded inclusive distance
-    /// comparison used by insertion, otherwise requiring the caller's scan.
-    ///
-    /// A nonnegative FMA sum of squares is at least each rounded component
-    /// square. Thus an accepted component's exact square is below the successor
-    /// of the rounded threshold square. Round its square root upward, then allow
-    /// one more successor for the rounding of the coordinate subtraction.
-    /// Outward-rounded endpoints enclose every possible stored coordinate;
-    /// division by the positive cell size and floor are monotone, so their keys
-    /// enclose every possible candidate key as well. Exceptional square scales
-    /// use the scan rather than assuming the stable-norm path has this bound.
-    pub(crate) fn covers_rounded_distance(&self, coords: &[f64; D], tolerance: f64) -> bool {
-        if !tolerance.is_finite() || tolerance <= 0.0 {
+    /// Every coordinate of a point within the exact distance threshold lies
+    /// between x - r and x + r. Round these endpoints outward once. Division
+    /// by the positive cell size and floor are monotone, so the endpoint keys
+    /// enclose every candidate key, even for subnormal or enormous radii.
+    pub(crate) fn covers_distance(&self, coords: &[f64; D], tolerance: DedupTolerance) -> bool {
+        let radius = tolerance.get();
+        if radius == 0.0 || self.cell_size() < radius {
             return false;
         }
-        let squared = tolerance * tolerance;
-        if !squared.is_normal() || !squared.next_up().is_finite() {
-            return false;
-        }
-        let radius = squared.next_up().sqrt().next_up().next_up();
         let Some(base) = self.key_for_coords(coords) else {
             return false;
         };
@@ -206,7 +211,7 @@ impl<const D: usize, K> HashGridIndex<D, K> {
     ///
     /// If the index is not usable, or the point cannot be keyed robustly, the
     /// index is disabled (so callers can fall back to linear scans).
-    pub fn insert_vertex(&mut self, vertex_key: K, coords: &[f64; D]) {
+    pub(crate) fn insert_vertex(&mut self, vertex_key: K, coords: &[f64; D]) {
         if !self.usable {
             return;
         }
@@ -224,7 +229,7 @@ impl<const D: usize, K> HashGridIndex<D, K> {
     /// If the coordinates cannot be keyed, the index is disabled so callers fall
     /// back to a full scan instead of querying a cache that may contain a stale
     /// entry we could not remove.
-    pub fn remove_vertex(&mut self, vertex_key: &K, coords: &[f64; D])
+    pub(crate) fn remove_vertex(&mut self, vertex_key: &K, coords: &[f64; D])
     where
         K: PartialEq,
     {
@@ -254,7 +259,7 @@ impl<const D: usize, K> HashGridIndex<D, K> {
     /// The callback returns `true` to continue visiting or `false` to stop early.
     /// Stopping early still returns `true` from this method: the return value
     /// reports whether the index was usable, not whether traversal completed.
-    pub fn for_each_candidate_vertex_key<F>(&self, coords: &[f64; D], mut f: F) -> bool
+    pub(crate) fn for_each_candidate_vertex_key<F>(&self, coords: &[f64; D], mut f: F) -> bool
     where
         K: Copy,
         F: FnMut(K) -> bool,
@@ -297,7 +302,7 @@ impl<const D: usize, K> HashGridIndex<D, K> {
                 return None;
             }
 
-            let cell_coord = (*coord / self.cell_size).floor();
+            let cell_coord = (*coord / self.cell_size()).floor();
             if !cell_coord.is_finite() {
                 return None;
             }
@@ -346,6 +351,7 @@ impl<const D: usize, K> HashGridIndex<D, K> {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::HashGridIndex;
+    use std::fmt::Debug;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub(crate) struct HashGridIndexSnapshot {
@@ -357,7 +363,7 @@ pub(crate) mod test_support {
     impl<const D: usize, K> HashGridIndex<D, K> {
         pub(crate) fn debug_snapshot(&self) -> HashGridIndexSnapshot
         where
-            K: std::fmt::Debug,
+            K: Debug,
         {
             let mut cells = self
                 .cells
@@ -366,7 +372,7 @@ pub(crate) mod test_support {
                 .collect::<Vec<_>>();
             cells.sort();
             HashGridIndexSnapshot {
-                cell_size: format!("{:?}", self.cell_size),
+                cell_size: format!("{:?}", self.cell_size()),
                 usable: self.usable,
                 cells,
             }
@@ -419,12 +425,22 @@ mod tests {
     #[test]
     fn test_rounded_distance_coverage_requires_a_conservative_key_range() {
         let grid: HashGridIndex<2> = HashGridIndex::try_new(1.0).unwrap();
-        assert!(grid.covers_rounded_distance(&[0.25, 0.25], 1.0));
-        assert!(!grid.covers_rounded_distance(&[-f64::from_bits(1), 0.25], 1.0));
-        assert!(!grid.covers_rounded_distance(&[0.25, 0.25], 0.0));
-        assert!(!grid.covers_rounded_distance(&[0.25, 0.25], 1.0e-200));
-        assert!(!grid.covers_rounded_distance(&[0.25, 0.25], 1.0e200));
-        assert!(!grid.covers_rounded_distance(&[f64::MAX, 0.25], 1.0));
+        let unit = DedupTolerance::try_new(1.0).unwrap();
+        assert!(grid.covers_distance(&[0.25, 0.25], unit));
+        assert!(!grid.covers_distance(&[-f64::from_bits(1), 0.25], unit));
+        assert!(!grid.covers_distance(&[f64::MAX, 0.25], unit));
+        for raw in [0.0, 1.0_f64.next_up(), 1.0e200] {
+            let tolerance = DedupTolerance::try_new(raw).unwrap();
+            assert!(!grid.covers_distance(&[0.25, 0.25], tolerance));
+        }
+        // A square below the representable range no longer forces a scan
+        // when the complete distance interval lies inside one cell.
+        let tiny = DedupTolerance::try_new(1.0e-200).unwrap();
+        assert!(grid.covers_distance(&[0.25, 0.25], tiny));
+        let tiny_grid: HashGridIndex<2> = HashGridIndex::try_new(tiny.get()).unwrap();
+        assert!(!tiny_grid.covers_distance(&[0.0, 0.0], tiny));
+        let wide: HashGridIndex<2> = HashGridIndex::try_new(1.0e200).unwrap();
+        assert!(!wide.covers_distance(&[0.25, 0.25], DedupTolerance::try_new(1.0e200).unwrap()));
     }
 
     #[test]

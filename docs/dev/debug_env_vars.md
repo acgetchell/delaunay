@@ -6,6 +6,23 @@ can choose targets directly as in [Flip Repair](#flip-repair). For example,
 `RUST_LOG=warn,delaunay::repair::summary=debug` keeps ordinary warnings and
 adds one summary per repair attempt in a harness that reads `RUST_LOG`.
 
+Use a scoped subscriber to isolate a synchronous call, or filter by operation
+span when sharing a subscriber. A target alone selects every matching call.
+DEBUG reports decisions, error categories and object keys. TRACE may include
+coordinates and nested errors. Choose a suitable destination before enabling it.
+The typed error retains its witness even with tracing disabled.
+
+This crate uses structured `tracing` events. Subscriber checks for timed phases
+and multi-event snapshots cannot detect a downstream `log`-only consumer.
+If an application enables the optional `tracing` to `log` fallback, installing
+even a temporary subscriber can disable that fallback process-wide. Run such
+probes in a separate process.
+
+Unit, integration and property tests use
+[`test_tracing`](../../src/tests/tracing_support.rs). Keep its guard
+alive for the operation. Dropping it restores the caller's subscriber,
+including on unwind. Worker threads need their own scope.
+
 Tracing does not change algorithm selection or error propagation. For a
 separate point-location walk, call `locate_with_stats` without a hint. To
 compare local and global neighbor repair in a regression, invoke each helper
@@ -32,7 +49,9 @@ on a separate copy of the fixture. See the
 
 | Target | Level | Evidence |
 |---|---|---|
-| `delaunay::insertion` | TRACE | Bulk insertion spans, vertex index, UUID, coordinates, timing and outcome |
+| `delaunay::construction` | DEBUG | Seeded completion repair and final topology validation timings |
+| `delaunay::dedup` | DEBUG | Strict distance threshold decisions |
+| `delaunay::insertion` | DEBUG / TRACE | Retry decisions in debug builds. TRACE adds insertion spans, index, UUID, coordinates, timing and outcome. |
 | `delaunay::bulk_progress` | DEBUG | Periodic progress after the initial simplex and a final sample |
 | `delaunay::bulk_retry` | DEBUG / TRACE | DEBUG reports seeds, outcomes and failure categories. TRACE adds errors that may contain coordinates. |
 | `delaunay::retryable_skip` | DEBUG | Retryable conflict skips with attempt and rollback counts |
@@ -57,6 +76,7 @@ the comparison. Enabling it during insertion performs no additional scan.
 - `delaunay::cavity_reduction` at TRACE follows a failed extraction through
   subsequent reduction attempts. `delaunay::ridge_fan_dump` at TRACE shows the
   ridge, participating boundary facets and extra simplices. Both work in release.
+  Reduction events include at most 12 conflict keys and report the omitted count.
 - In debug builds, `delaunay::cavity` at TRACE details extraction, filling and
   wiring. `delaunay::hull` at DEBUG summarizes visibility. TRACE adds query
   coordinates, facet orientations and exterior insertion details.
@@ -69,7 +89,8 @@ three negative orientations. No predicates are replayed.
 
 ## Neighbor Wiring
 
-In debug builds, use `delaunay::neighbors` at TRACE for reciprocal pointers
+In debug builds, use `delaunay::neighbors` at DEBUG for seed counts and the
+number of distinct live simplices before local repair. TRACE reports reciprocal pointers
 and `delaunay::ridge_link` at TRACE for witnesses from ridge-link validation.
 Request validation explicitly when an additional audit is needed.
 
@@ -95,9 +116,10 @@ let _guard = tracing::subscriber::set_default(subscriber);
 
 | Target | Level | Evidence |
 |---|---|---|
-| `delaunay::repair::batch` | DEBUG | Cadenced repair seeds, flips, queues and elapsed time |
+| `delaunay::repair::batch` | DEBUG / TRACE | Cadenced repair seeds, flips, queues and elapsed time. TRACE includes failure details. |
+| `delaunay::repair::manifold` | DEBUG / TRACE | Incident simplex and neighbor rebuild failures during error recovery |
 | `delaunay::repair::summary` | DEBUG | Per-attempt statistics and skip samples |
-| `delaunay::repair` | TRACE | Queue seeding, flips, cycles and verification |
+| `delaunay::repair` | TRACE | Queue seeding, flips, cycles and verification. Seed lists and missing keys each show up to eight entries with omitted counts. |
 | `delaunay::repair::predicates` | TRACE | Violating or ambiguous k=2 classifications |
 | `delaunay::repair::ridge` | TRACE | Bounded k=3 ridge snapshots |
 | `delaunay::repair::postcondition` | TRACE | First unresolved facet per attempt, including predecessor context |
@@ -113,7 +135,12 @@ returns a typed error with coordinates. Boundary or unavailable distance
 results leave the robust result intact. Higher dimensions already use the
 distance fallback. Ordinary predicates and validation scans run independently.
 
-With `diagnostics`, `debug_print_first_delaunay_violation` uses
+In debug builds, `delaunay::predicates` warns on a direct contradiction,
+`delaunay::validation` reports validation triggers and
+`delaunay::validation::scan` reports the scope of a Euclidean scan.
+
+With `diagnostics`, `debug_print_first_delaunay_violation` counts the
+requested scan and retains details for only its first violation. It uses
 `delaunay::validation::violation`. DEBUG reports counts, keys and neighbor
 slots. TRACE adds the first violating simplex's coordinates and its witness.
 For a periodic simplex, inspect the base points, offsets and periods together.
@@ -125,6 +152,13 @@ TRACE adds call details. `delaunay::measures` at TRACE reports measure calls.
 
 ## Point Generation
 
+In debug and release builds, `delaunay::generation` at DEBUG emits one
+`Poisson sampling shortfall` event when the attempt budget runs out and
+the sampler returns a partial sample. It reports `dimension`, `requested_points`,
+`accepted_points`, `rejected_candidates` and `attempts`. The event omits the seed
+and coordinates. Callers that need a fixed sample size should check the length
+of the returned vector.
+
 In debug builds, `delaunay::generation` at DEBUG reports random builder
 settings and retries. TRACE adds point and triangulation generator calls.
 
@@ -135,15 +169,27 @@ The subscriber still selects which events to emit.
 
 ```rust
 use delaunay::diagnostics::{DuplicateDetectionCollector, TraceOptions};
+use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
 
-let mut options = TraceOptions::default();
-options.bulk_progress_every = 100;
-options.ridge_min_multiplicity = 3;
-let collector = DuplicateDetectionCollector::default();
-let result = options.scope(|| collector.scope(|| build_mesh()));
-let counts = collector.snapshot();
+fn main() -> DelaunayResult<()> {
+    let sites = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    let mut options = TraceOptions::default();
+    options.bulk_progress_every = 100;
+    options.ridge_min_multiplicity = 3;
+    let collector = DuplicateDetectionCollector::default();
+    let mesh = options.scope(|| {
+        collector.scope(|| DelaunayTriangulationBuilder::new(&sites).build())
+    })?;
+    let counts = collector.snapshot();
+    println!("{counts:?}");
+    assert_eq!(mesh.number_of_vertices(), sites.len());
+    Ok(())
+}
 ```
 
+- `ConstructionTelemetry::has_data()` detects any populated measurement,
+  including a partial snapshot. Insertion wall time counts timed calls that
+  return an error. A failed call adds no inserted or skipped vertex.
 - Progress intervals default to 1,000 bulk vertices and 5,000 visited
   simplices. Set an interval to zero to disable its progress events.
 - Each repair attempt permits 64 ridge snapshots by default across queue
@@ -158,21 +204,28 @@ let counts = collector.snapshot();
   those budgets. Unscoped TRACE can report every chain and fan.
 - Nested scopes restore the previous settings and remaining budgets on return
   or unwind. Scopes apply to synchronous work on the current thread. Install
-  a scope in each worker. Clones of the same collector share counters.
+  a scope in each worker. A scope that returns a future ends before that
+  future is polled. Scope the synchronous work inside the task.
+  Clones of the same collector share counters that saturate at `u64::MAX`.
+  Use a new collector to start from zero.
   `Triangulation::duplicate_detection_metrics()` returns `None` outside a
   collector scope. Metrics work without a subscriber.
 
 ## Large-Scale Debug Test Harness
 
 These variables configure `tests/large_scale_debug.rs` in debug and release
-builds. Seeds are decimal by default. A `0x` or `0X` prefix selects hexadecimal.
-For flags marked **boolean**, an unset variable, an empty trimmed value, `0`,
-or lowercase `false` disables the flag. Other trimmed values enable it.
+builds. Seeds are decimal by default. A `0x` or `0X` prefix must be followed
+by one or more hexadecimal digits. For example, `0x1` is valid and `0x+1` is invalid.
+Flags marked **boolean** accept `1`, `true`, `yes`, or `on` to enable them and
+`0`, `false`, `no`, or `off` to disable them. These words are case-insensitive.
+An unset or empty flag is disabled. The harness trims surrounding whitespace
+and rejects malformed numbers and unrecognized flags with the variable name.
+It reads only the radius or half-width for the selected distribution.
 Both debug modes require `TopologyGuarantee::PLManifold`.
 
 | Variable | Activation | Description |
 |---|---|---|
-| `DELAUNAY_LARGE_DEBUG_N` | **value** | Number of vertices (global default) |
+| `DELAUNAY_LARGE_DEBUG_N` | **value** | Number of vertices (global default, raised to at least `D + 1`) |
 | `DELAUNAY_LARGE_DEBUG_N_{D}D` | **value** | Per-dimension vertex count override (e.g. `_N_3D=35`) |
 | `DELAUNAY_LARGE_DEBUG_SEED` | **value** | Master RNG seed |
 | `DELAUNAY_LARGE_DEBUG_CASE_SEED` | **value** | Per-case RNG seed (global default) |
@@ -190,7 +243,7 @@ Both debug modes require `TopologyGuarantee::PLManifold`.
 | `DELAUNAY_LARGE_DEBUG_REPAIR_EVERY` | **value** | Batch/incremental repair interval (default: 1) |
 | `DELAUNAY_LARGE_DEBUG_REPAIR_MAX_FLIPS` | **value** | Flip budget override |
 | `DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS` | **value** | Timeout, plus up to 100 ms waiting for diagnostics (0 = no cap) |
-| `DELAUNAY_LARGE_DEBUG_MAX_SKIP_PCT` | **value** | Allowed skipped percentage (default 0.0). Positive budgets are for diagnostics only. |
+| `DELAUNAY_LARGE_DEBUG_MAX_SKIP_PCT` | **value** | Allowed skips, 0–100% inclusive (default 0%). Positive budgets are for diagnostics only. |
 | `DELAUNAY_LARGE_DEBUG_ALLOW_SKIPS` | **boolean** | Allow any number of vertex insertion skips |
 | `DELAUNAY_LARGE_DEBUG_SKIP_FINAL_REPAIR` | **boolean** | Skip final global repair pass |
 | `DELAUNAY_LARGE_DEBUG_FALLBACK_REBUILD` | **boolean** | Allow final conversion to rebuild after bounded flip repair fails (disabled by default) |
@@ -198,8 +251,9 @@ Both debug modes require `TopologyGuarantee::PLManifold`.
 The harness selects `warn,delaunay::bulk_progress=debug` by default. Set
 `RUST_LOG` to override the filter. Each run has fresh trace budgets.
 
-The runtime-cap guard cancels and joins its watchdog on normal return or panic.
-Once the timeout wins, a separate reporter gets a 100 ms grace period to write
+On return or panic, the runtime-cap guard reports elapsed time and joins its
+watchdog. Only completion before the deadline cancels the timeout, even if the
+watchdog starts late. A separate reporter gets a 100 ms grace period to write
 and flush the final diagnostic. The watchdog then aborts without joining that
 reporter, even if stderr or logging is blocked. The final message may therefore
 be missing or incomplete; a reporting failure must not suppress the abort.
@@ -215,6 +269,10 @@ duplicate-cloud timings.
 |---|---|---|
 | `DELAUNAY_ALLOW_SLOW_COSPHERICAL_FILTER` | presence | Allow slow cospherical point filtering |
 | `DELAUNAY_EMPTY_CIRCUMSPHERE_MAX_VERTICES_{D}D` | **value** | Cap 4D or 5D vertices in empty-circumsphere properties |
+
+Set `PROPTEST_CASES` to a positive `u32` or leave it unset for the suite default.
+The vertex cap must be at least 6 in 4D or 7 in 5D. Both suites clamp larger
+caps to 12. An invalid override fails the test and names the setting.
 
 ## Benchmarks
 
@@ -243,11 +301,32 @@ Criterion logging. Its CSV `seed` column gives the derived case seed.
 
 These variables configure the focused diagnostic targets through
 `benches/common/profiling_fixtures.rs`. See the [profiling parity inventory](../../benches/README.md#profiling-suite).
+Omit a setting to use its default. Each fixture checks the settings it uses
+before measurement, including when logging is disabled. Seeds and mode flags
+use the [same formats as the debug harness](#large-scale-debug-test-harness).
 
 | Variable | Activation | Description |
 |---|---|---|
-| `DELAUNAY_BENCH_SEED` | **value** (decimal or hexadecimal integer) | Deterministic base seed for random point generation |
-| `DELAUNAY_BENCH_RETRY_ATTEMPTS` | **value** (positive integer) | Shuffled construction retry count (default: 6; zero is clamped to 1) |
+| `DELAUNAY_BENCH_SEED` | **value** (decimal or hexadecimal integer) | Base seed for random fixture generation (default 42) |
+| `DELAUNAY_BENCH_RETRY_ATTEMPTS` | **value** (unsigned integer) | Shuffled attempts for shared construction fixtures (default 6, zero selects 1) |
+| `PROFILING_DEV_MODE` | **boolean** | Reduce auxiliary diagnostic inputs |
+| `BENCH_LARGE_SCALE` | **boolean** | Expand the 4D scaling grid |
+| `BENCH_SAMPLE_SIZE` | **value** (unsigned integer) | Default Criterion sample count, raised to at least 10 |
+| `BENCH_WARMUP_SECS` | **value** (positive integer) | Warm-up time in seconds |
+| `BENCH_MEASUREMENT_TIME` | **value** (unsigned integer) | Measurement time in seconds, raised to at least 1 |
+| `BENCH_PERCENTILE` | **value** (unsigned integer) | Allocation summary percentile, clamped to 1–100 |
+
+Some groups always use **10 samples**, even with a larger `BENCH_SAMPLE_SIZE`.
+
+- RSS measurements use 10 at every size.
+- Construction and traversal use 10 in 5D and in 4D with at least 5,000 points.
+- Validation scaling uses 10 in 5D and for any case with at least 5,000 points.
+
+`DELAUNAY_BENCH_RETRY_ATTEMPTS` applies to construction, traversal, validation
+scaling, memory measurements and `hull_snapshot`. Adversarial validation
+components allow up to eight shuffled retries. Ordinary validation components,
+circumsphere queries and the `algorithmic_bottlenecks` hull group use the
+builder's default retry policy.
 
 ### Pachner Stress Diagnostics and Benchmarks
 
@@ -258,4 +337,4 @@ direct 3D/4D diagnostic workloads with explicit command-line arguments.
 
 | Variable | Activation | Description |
 |---|---|---|
-| `MOVES_PER_SAMPLE` | **value** (integer) | `[release]` Number of independent fixture clones per Pachner stress Criterion sample |
+| `MOVES_PER_SAMPLE` | **value** (positive integer) | `[release]` Number of independent fixture clones per Pachner stress Criterion sample |

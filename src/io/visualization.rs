@@ -6,17 +6,18 @@
 
 #![forbid(unsafe_code)]
 
-use crate::core::collections::NeighborBuffer;
+use crate::core::collections::{NeighborBuffer, SmallBuffer};
 use crate::core::simplex::NeighborSlot;
 use crate::core::tds::{SimplexKey, VertexKey};
 use crate::core::vertex::Vertex;
 use crate::delaunay_model::DelaunayTriangulation;
+use crate::geometry::point::CoordinateSeed;
 use crate::geometry::traits::coordinate::InvalidCoordinateValue;
 use crate::topology::traits::topological_space::{GlobalTopology, TopologyKind};
 use crate::triangulation::Triangulation;
 use crate::triangulation::validation::TopologyGuarantee;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -29,6 +30,13 @@ use std::{
 /// the attribute payload type to implement `Default`.
 const fn no_attributes<Attributes>() -> Option<Attributes> {
     None
+}
+
+/// Field presence supplies the outer option. The payload owns the meaning of null.
+fn present_attributes<'de, Attributes: Deserialize<'de>, De: Deserializer<'de>>(
+    deserializer: De,
+) -> Result<Option<Attributes>, De::Error> {
+    Attributes::deserialize(deserializer).map(Some)
 }
 
 /// Schema name used by [`VisualizationData`].
@@ -50,6 +58,7 @@ pub enum VisualizationTopologyKind {
     /// Hyperbolic topology.
     Hyperbolic,
     /// Unknown topology-kind text from an external JSON producer.
+    /// Serialization rejects a supported name in this variant.
     Unknown {
         /// Raw schema text that did not match a known topology kind.
         actual: String,
@@ -57,6 +66,18 @@ pub enum VisualizationTopologyKind {
 }
 
 impl VisualizationTopologyKind {
+    /// Reserve built-in topology names consistently when reading and writing custom kinds.
+    fn known(name: &str) -> Option<Self> {
+        [
+            Self::Euclidean,
+            Self::Toroidal,
+            Self::Spherical,
+            Self::Hyperbolic,
+        ]
+        .into_iter()
+        .find(|kind| kind.schema_name() == name)
+    }
+
     /// Returns the JSON schema spelling for this topology-kind category.
     fn schema_name(&self) -> &str {
         match self {
@@ -99,6 +120,13 @@ impl Serialize for VisualizationTopologyKind {
     where
         S: Serializer,
     {
+        if let Self::Unknown { actual } = self
+            && Self::known(actual).is_some()
+        {
+            return Err(ser::Error::custom(format_args!(
+                "unknown topology kind uses reserved name {actual:?}"
+            )));
+        }
         serializer.serialize_str(self.schema_name())
     }
 }
@@ -109,13 +137,7 @@ impl<'de> Deserialize<'de> for VisualizationTopologyKind {
         D: Deserializer<'de>,
     {
         let actual = String::deserialize(deserializer)?;
-        Ok(match actual.as_str() {
-            "Euclidean" => Self::Euclidean,
-            "Toroidal" => Self::Toroidal,
-            "Spherical" => Self::Spherical,
-            "Hyperbolic" => Self::Hyperbolic,
-            _ => Self::Unknown { actual },
-        })
+        Ok(Self::known(&actual).unwrap_or(Self::Unknown { actual }))
     }
 }
 
@@ -128,6 +150,7 @@ pub enum VisualizationTopologyGuarantee {
     /// PL-manifold guarantee.
     PLManifold,
     /// Unknown topology-guarantee text from an external JSON producer.
+    /// Serialization rejects a supported name in this variant.
     Unknown {
         /// Raw schema text that did not match a known topology guarantee.
         actual: String,
@@ -135,6 +158,13 @@ pub enum VisualizationTopologyGuarantee {
 }
 
 impl VisualizationTopologyGuarantee {
+    /// Keep custom guarantees from shadowing a built-in name on a serialization round trip.
+    fn known(name: &str) -> Option<Self> {
+        [Self::Pseudomanifold, Self::PLManifold]
+            .into_iter()
+            .find(|guarantee| guarantee.schema_name() == name)
+    }
+
     /// Returns the JSON schema spelling for this topology-guarantee category.
     fn schema_name(&self) -> &str {
         match self {
@@ -173,6 +203,13 @@ impl Serialize for VisualizationTopologyGuarantee {
     where
         S: Serializer,
     {
+        if let Self::Unknown { actual } = self
+            && Self::known(actual).is_some()
+        {
+            return Err(ser::Error::custom(format_args!(
+                "unknown topology guarantee uses reserved name {actual:?}"
+            )));
+        }
         serializer.serialize_str(self.schema_name())
     }
 }
@@ -183,11 +220,7 @@ impl<'de> Deserialize<'de> for VisualizationTopologyGuarantee {
         D: Deserializer<'de>,
     {
         let actual = String::deserialize(deserializer)?;
-        Ok(match actual.as_str() {
-            "Pseudomanifold" => Self::Pseudomanifold,
-            "PLManifold" => Self::PLManifold,
-            _ => Self::Unknown { actual },
-        })
+        Ok(Self::known(&actual).unwrap_or(Self::Unknown { actual }))
     }
 }
 
@@ -198,6 +231,8 @@ impl<'de> Deserialize<'de> for VisualizationTopologyGuarantee {
 /// simplex ids, coordinates, simplex vertex membership, and facet-neighbor
 /// adjacency by stable simplex id. Attribute type parameters let downstream
 /// crates wrap or extend the base records with domain-specific metadata.
+/// Omitted attributes are absent. Present attributes, including JSON `null`,
+/// must decode as the selected attribute type.
 /// Toroidal snapshots also retain periods and ordered lattice offsets in
 /// [`Self::periodic`], allowing repeated quotient UUIDs to identify distinct
 /// lifted vertex images. Schema v2 adds this realization data; nonperiodic v1
@@ -273,10 +308,37 @@ pub struct VisualizationData<
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct PeriodicVisualizationData {
     /// Positive finite fundamental-domain lengths in dimension order.
+    #[serde(deserialize_with = "deserialize_coordinates")]
     pub periods: Vec<f64>,
     /// Ordered lattice offsets for every simplex, keyed by its stable UUID.
     #[serde(deserialize_with = "deserialize_offsets")]
     pub simplex_vertex_offsets: BTreeMap<Uuid, Vec<Vec<i8>>>,
+}
+
+/// Preserve integer tokens until their conversion has been checked. Length
+/// and finiteness remain schema checks on the raw records.
+fn deserialize_coordinates<'de, De: Deserializer<'de>>(
+    deserializer: De,
+) -> Result<Vec<f64>, De::Error> {
+    struct Coordinates;
+
+    impl<'de> de::Visitor<'de> for Coordinates {
+        type Value = Vec<f64>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a sequence of numeric coordinates")
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut values = Vec::new();
+            while let Some(value) = seq.next_element_seed(CoordinateSeed(values.len()))? {
+                values.push(value);
+            }
+            Ok(values)
+        }
+    }
+
+    deserializer.deserialize_seq(Coordinates)
 }
 
 fn deserialize_offsets<'de, De: Deserializer<'de>>(
@@ -310,8 +372,9 @@ impl<const D: usize, VertexAttributes, SimplexAttributes, AdjacencyAttributes, G
 {
     /// Parses this raw visualization/interchange value into a validated wrapper.
     ///
-    /// This consumes the raw DTO and returns a proof-bearing value whose
-    /// borrowed accessors can be used without repeating schema validation.
+    /// This consumes the raw DTO, sorts records by stable identifiers, and
+    /// returns a proof-bearing value whose accessors need no further checks.
+    /// [`ValidatedVisualizationData`] also implements [`TryFrom`] for generic callers.
     ///
     /// # Errors
     ///
@@ -324,7 +387,7 @@ impl<const D: usize, VertexAttributes, SimplexAttributes, AdjacencyAttributes, G
     ///
     /// ```rust
     /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
-    /// use delaunay::prelude::export::{ValidatedVisualizationData, VisualizationDataValidationError};
+    /// use delaunay::prelude::export::VisualizationDataValidationError;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
@@ -335,14 +398,14 @@ impl<const D: usize, VertexAttributes, SimplexAttributes, AdjacencyAttributes, G
     /// let mut invalid = validated.into_raw();
     /// invalid.metadata.schema_version = 0;
     /// std::assert_matches!(
-    ///     ValidatedVisualizationData::try_from_raw(invalid),
+    ///     invalid.into_validated(),
     ///     Err(VisualizationDataValidationError::InvalidSchemaVersion { actual: 0, .. })
     /// );
     /// # Ok(())
     /// # }
     /// ```
     pub fn into_validated(
-        self,
+        mut self,
     ) -> Result<
         ValidatedVisualizationData<
             D,
@@ -353,7 +416,9 @@ impl<const D: usize, VertexAttributes, SimplexAttributes, AdjacencyAttributes, G
         >,
         VisualizationDataValidationError,
     > {
-        ValidatedVisualizationData::try_from_raw(self)
+        self.validate()?;
+        canonicalize_record_order(&mut self);
+        Ok(ValidatedVisualizationData { inner: self })
     }
 
     /// Validates this raw visualization/interchange value against the schema.
@@ -438,12 +503,13 @@ impl<const D: usize, VertexAttributes, SimplexAttributes, AdjacencyAttributes, G
             }
         }
 
-        let mut simplex_ids = HashSet::with_capacity(self.simplices.len());
+        let mut simplex_by_id = HashMap::with_capacity(self.simplices.len());
+        let mut local_vertex_ids = HashSet::new();
         for (simplex_index, simplex) in self.simplices.iter().enumerate() {
             if simplex.id.is_nil() {
                 return Err(VisualizationDataValidationError::NilSimplexId { simplex_index });
             }
-            if !simplex_ids.insert(simplex.id) {
+            if simplex_by_id.insert(simplex.id, simplex).is_some() {
                 return Err(VisualizationDataValidationError::DuplicateSimplexId {
                     simplex_id: simplex.id,
                 });
@@ -458,7 +524,7 @@ impl<const D: usize, VertexAttributes, SimplexAttributes, AdjacencyAttributes, G
                 );
             }
 
-            let mut local_vertex_ids = HashSet::with_capacity(simplex.vertex_ids.len());
+            local_vertex_ids.clear();
             let offsets = self
                 .periodic
                 .as_ref()
@@ -480,7 +546,12 @@ impl<const D: usize, VertexAttributes, SimplexAttributes, AdjacencyAttributes, G
             }
         }
 
-        validate_adjacency::<D, _, _>(&self.adjacency, &self.simplices, self.periodic.as_ref())
+        validate_adjacency::<D, _, _>(
+            &self.adjacency,
+            &self.simplices,
+            &simplex_by_id,
+            self.periodic.as_ref(),
+        )
     }
 }
 
@@ -495,6 +566,20 @@ impl<const D: usize, VertexAttributes, SimplexAttributes, AdjacencyAttributes, G
 /// order by stable ids so serialized validated values remain deterministic.
 /// This remains an owned, detached snapshot; its accessors borrow records from
 /// the validated snapshot, not from the source triangulation.
+///
+/// # Examples
+///
+/// ```rust
+/// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+///
+/// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+/// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+/// let validated = dt.to_visualization_data()?.into_validated()?;
+/// assert_eq!(validated.vertices().len(), 3);
+/// assert_eq!(validated.simplices().len(), 1);
+/// assert_eq!(validated.adjacency().len(), 3);
+/// # Ok::<(), DelaunayError>(())
+/// ```
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct ValidatedVisualizationData<
@@ -522,52 +607,19 @@ impl<const D: usize, VertexAttributes, SimplexAttributes, AdjacencyAttributes, G
         GlobalAttributes,
     >
 {
-    /// Parses a raw visualization/interchange DTO into a validated wrapper.
-    /// Valid inputs are canonicalized by stable ids before storage.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VisualizationDataValidationError`] when schema metadata,
-    /// coordinate values or arity, non-nil ids, connectivity, facet coverage,
-    /// or reciprocal facet-compatible adjacency, including distinct reciprocal
-    /// records for self-neighbor facets, are inconsistent.
+    /// Returns the validated raw DTO without exposing mutable access.
     ///
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
-    /// use delaunay::prelude::export::{ValidatedVisualizationData, VisualizationDataValidationError};
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
     ///
-    /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
-    /// let raw = dt.to_visualization_data()?;
-    /// let validated = ValidatedVisualizationData::try_from_raw(raw)?;
-    /// assert_eq!(validated.vertices().len(), 3);
-    /// let mut invalid = validated.into_raw();
-    /// invalid.metadata.schema_version = 0;
-    /// std::assert_matches!(
-    ///     ValidatedVisualizationData::try_from_raw(invalid),
-    ///     Err(VisualizationDataValidationError::InvalidSchemaVersion { actual: 0, .. })
-    /// );
-    /// # Ok(())
-    /// # }
+    /// let mesh = dt.to_visualization_data()?.into_validated()?;
+    /// assert_eq!(mesh.as_raw().vertices.len(), mesh.metadata().vertex_count);
+    /// # Ok::<(), DelaunayError>(())
     /// ```
-    pub fn try_from_raw(
-        mut raw: VisualizationData<
-            D,
-            VertexAttributes,
-            SimplexAttributes,
-            AdjacencyAttributes,
-            GlobalAttributes,
-        >,
-    ) -> Result<Self, VisualizationDataValidationError> {
-        raw.validate()?;
-        canonicalize_record_order(&mut raw);
-        Ok(Self { inner: raw })
-    }
-
-    /// Returns the validated raw DTO without exposing mutable access.
     pub const fn as_raw(
         &self,
     ) -> &VisualizationData<
@@ -581,6 +633,20 @@ impl<const D: usize, VertexAttributes, SimplexAttributes, AdjacencyAttributes, G
     }
 
     /// Consumes the wrapper and returns the raw DTO, discarding validation proof.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let mesh = dt.to_visualization_data()?.into_validated()?;
+    /// let mut raw = mesh.into_raw();
+    /// raw.metadata.vertex_count += 1;
+    /// assert!(raw.into_validated().is_err());
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn into_raw(
         self,
     ) -> VisualizationData<
@@ -594,21 +660,71 @@ impl<const D: usize, VertexAttributes, SimplexAttributes, AdjacencyAttributes, G
     }
 
     /// Returns validated schema and producer metadata.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let mesh = dt.to_visualization_data()?.into_validated()?;
+    /// assert_eq!(mesh.metadata().dimension, 2);
+    /// assert_eq!(mesh.metadata().simplex_count, 1);
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub const fn metadata(&self) -> &VisualizationMetadata<GlobalAttributes> {
         &self.inner.metadata
     }
 
     /// Returns validated vertex records.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let mesh = dt.to_visualization_data()?.into_validated()?;
+    /// assert_eq!(mesh.vertices().len(), 3);
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn vertices(&self) -> &[VertexRecord<D, VertexAttributes>] {
         &self.inner.vertices
     }
 
     /// Returns validated simplex records.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let mesh = dt.to_visualization_data()?.into_validated()?;
+    /// assert_eq!(mesh.simplices().len(), 1);
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn simplices(&self) -> &[SimplexRecord<SimplexAttributes>] {
         &self.inner.simplices
     }
 
-    /// Returns validated adjacency records.
+    /// Returns one validated record per simplex facet, including boundary facets.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let mesh = dt.to_visualization_data()?.into_validated()?;
+    /// assert_eq!(mesh.adjacency().len(), 3);
+    /// assert!(mesh.adjacency().iter().all(|face| face.neighbor_simplex_id.is_none()));
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn adjacency(&self) -> &[AdjacencyRecord<AdjacencyAttributes>] {
         &self.inner.adjacency
     }
@@ -643,7 +759,7 @@ impl<const D: usize, VertexAttributes, SimplexAttributes, AdjacencyAttributes, G
             GlobalAttributes,
         >,
     ) -> Result<Self, Self::Error> {
-        Self::try_from_raw(raw)
+        raw.into_validated()
     }
 }
 
@@ -667,7 +783,12 @@ pub struct VisualizationMetadata<Attributes = ()> {
     /// Validation/topology guarantee recorded as a stable schema category.
     pub topology_guarantee: VisualizationTopologyGuarantee,
     /// Optional downstream global metadata.
-    #[serde(default = "no_attributes", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default = "no_attributes",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_attributes",
+        bound(deserialize = "Attributes: Deserialize<'de>")
+    )]
     pub attributes: Option<Attributes>,
 }
 
@@ -677,9 +798,15 @@ pub struct VertexRecord<const D: usize, Attributes = ()> {
     /// Stable vertex id.
     pub id: Uuid,
     /// Vertex coordinates in triangulation dimension order.
+    #[serde(deserialize_with = "deserialize_coordinates")]
     pub coordinates: Vec<f64>,
     /// Optional downstream per-vertex metadata.
-    #[serde(default = "no_attributes", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default = "no_attributes",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_attributes",
+        bound(deserialize = "Attributes: Deserialize<'de>")
+    )]
     pub attributes: Option<Attributes>,
 }
 
@@ -691,7 +818,12 @@ pub struct SimplexRecord<Attributes = ()> {
     /// Stable vertex ids in the simplex's stored orientation/order.
     pub vertex_ids: Vec<Uuid>,
     /// Optional downstream per-simplex metadata.
-    #[serde(default = "no_attributes", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default = "no_attributes",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_attributes",
+        bound(deserialize = "Attributes: Deserialize<'de>")
+    )]
     pub attributes: Option<Attributes>,
 }
 
@@ -709,7 +841,12 @@ pub struct AdjacencyRecord<Attributes = ()> {
     /// matching self-neighbor facet.
     pub neighbor_simplex_id: Option<Uuid>,
     /// Optional downstream per-adjacency metadata.
-    #[serde(default = "no_attributes", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default = "no_attributes",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_attributes",
+        bound(deserialize = "Attributes: Deserialize<'de>")
+    )]
     pub attributes: Option<Attributes>,
 }
 
@@ -1111,7 +1248,7 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
             }),
             _ => None,
         };
-        let mut vertices: Vec<_> = self
+        let vertices: Vec<_> = self
             .vertices()
             .map(|(_, vertex)| VertexRecord {
                 id: vertex.uuid(),
@@ -1119,7 +1256,6 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
                 attributes: None,
             })
             .collect();
-        vertices.sort_by_key(|record| record.id);
 
         let mut simplices = Vec::with_capacity(self.number_of_simplices());
         let mut adjacency =
@@ -1160,10 +1296,8 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
                 &mut adjacency,
             )?;
         }
-        simplices.sort_by_key(|record| record.id);
-        adjacency.sort_by_key(|record| (record.simplex_id, record.facet_index));
 
-        Ok(VisualizationData {
+        let mut data = VisualizationData {
             metadata: VisualizationMetadata {
                 schema: VISUALIZATION_SCHEMA.to_owned(),
                 schema_version: VISUALIZATION_SCHEMA_VERSION,
@@ -1179,7 +1313,9 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
             simplices,
             adjacency,
             periodic,
-        })
+        };
+        canonicalize_record_order(&mut data);
+        Ok(data)
     }
 }
 
@@ -1353,34 +1489,27 @@ fn validate_metadata<const D: usize, Attributes>(
     Ok(())
 }
 
+/// Reciprocal counts for a pair of simplices sharing a facet. Keep the first
+/// record so diagnostics follow input order regardless of hash table order.
+struct FacetPair {
+    first_index: usize,
+    forward: usize,
+    reverse: usize,
+}
+
 /// Validates that adjacency records reference known simplices, share their
 /// claimed source facet, cover every facet once, and reciprocate neighbors.
 fn validate_adjacency<const D: usize, SimplexAttributes, AdjacencyAttributes>(
     adjacency: &[AdjacencyRecord<AdjacencyAttributes>],
     simplices: &[SimplexRecord<SimplexAttributes>],
+    simplex_by_id: &HashMap<Uuid, &SimplexRecord<SimplexAttributes>>,
     periodic: Option<&PeriodicVisualizationData>,
 ) -> Result<(), VisualizationDataValidationError> {
     let max_exclusive = visualization_arity::<D>()?;
-    let simplex_by_id: HashMap<_, _> = simplices
-        .iter()
-        .map(|simplex| (simplex.id, simplex))
-        .collect();
     let mut adjacency_slots = HashSet::with_capacity(adjacency.len());
-    // A reciprocal neighbor ID alone does not identify the opposite facet.
-    let mut directed_facets = HashMap::with_capacity(adjacency.len());
-    let facet = |id: Uuid, neighbor: Uuid, omitted: usize| {
-        // Self-links pair different slots. Periodic records have a separate
-        // lifted facet check after reciprocal multiplicities are established.
-        if periodic.is_some() || id == neighbor {
-            return None;
-        }
-        let mut vertices = simplex_by_id[&id].vertex_ids.clone();
-        vertices.swap_remove(omitted);
-        vertices.sort_unstable();
-        Some(vertices)
-    };
+    let mut pairs = HashMap::with_capacity(adjacency.len() / 2);
 
-    for record in adjacency {
+    for (index, record) in adjacency.iter().enumerate() {
         let Some(source_simplex) = simplex_by_id.get(&record.simplex_id) else {
             return Err(VisualizationDataValidationError::MissingAdjacencySimplex {
                 simplex_id: record.simplex_id,
@@ -1415,11 +1544,32 @@ fn validate_adjacency<const D: usize, SimplexAttributes, AdjacencyAttributes>(
                     },
                 );
             }
+            // Non-periodic simplices have the same arity and distinct vertices.
+            // Having checked containment, they share just this facet unless
+            // their entire vertex sets agree. In that case the omitted UUID
+            // uniquely identifies the facet even under a vertex permutation.
+            // Self-links pair different slots. Periodic images are checked below.
             let source = record.simplex_id;
-            let signature = facet(source, neighbor_simplex_id, record.facet_index);
-            *directed_facets
-                .entry((source, neighbor_simplex_id, signature))
-                .or_insert(0_usize) += 1;
+            let omitted = source_simplex.vertex_ids[record.facet_index];
+            let signature = (periodic.is_none()
+                && source != neighbor_simplex_id
+                && neighbor_simplex.vertex_ids.contains(&omitted))
+            .then_some(omitted);
+            let (a, b) = if source <= neighbor_simplex_id {
+                (source, neighbor_simplex_id)
+            } else {
+                (neighbor_simplex_id, source)
+            };
+            let pair = pairs.entry((a, b, signature)).or_insert(FacetPair {
+                first_index: index,
+                forward: 0,
+                reverse: 0,
+            });
+            if source == a {
+                pair.forward += 1;
+            } else {
+                pair.reverse += 1;
+            }
         }
         if !adjacency_slots.insert((record.simplex_id, record.facet_index)) {
             return Err(VisualizationDataValidationError::DuplicateAdjacency {
@@ -1440,29 +1590,27 @@ fn validate_adjacency<const D: usize, SimplexAttributes, AdjacencyAttributes>(
         }
     }
 
-    for record in adjacency {
-        let Some(neighbor_simplex_id) = record.neighbor_simplex_id else {
-            continue;
-        };
-        let source = record.simplex_id;
-        let signature = facet(source, neighbor_simplex_id, record.facet_index);
-        let count = directed_facets[&(source, neighbor_simplex_id, signature.clone())];
-        let paired = if source == neighbor_simplex_id {
-            count.is_multiple_of(2)
-        } else {
-            directed_facets.get(&(neighbor_simplex_id, source, signature)) == Some(&count)
-        };
-        if !paired {
-            return Err(VisualizationDataValidationError::AsymmetricAdjacency {
-                simplex_id: record.simplex_id,
-                facet_index: record.facet_index,
-                neighbor_simplex_id,
-            });
-        }
+    let unpaired = pairs
+        .into_iter()
+        .filter(|((a, b, _), pair)| {
+            if a == b {
+                !pair.forward.is_multiple_of(2)
+            } else {
+                pair.forward != pair.reverse
+            }
+        })
+        .min_by_key(|(_, pair)| pair.first_index);
+    if let Some(((a, b, _), pair)) = unpaired {
+        let record = &adjacency[pair.first_index];
+        return Err(VisualizationDataValidationError::AsymmetricAdjacency {
+            simplex_id: record.simplex_id,
+            facet_index: record.facet_index,
+            neighbor_simplex_id: if record.simplex_id == a { b } else { a },
+        });
     }
 
     if let Some(periodic) = periodic {
-        validate_periodic_adjacency(adjacency, &simplex_by_id, periodic)?;
+        validate_periodic_adjacency(adjacency, simplex_by_id, periodic)?;
     }
 
     Ok(())
@@ -1474,39 +1622,38 @@ fn validate_periodic_adjacency<SimplexAttributes, AdjacencyAttributes>(
     simplex_by_id: &HashMap<Uuid, &SimplexRecord<SimplexAttributes>>,
     periodic: &PeriodicVisualizationData,
 ) -> Result<(), VisualizationDataValidationError> {
-    let signatures: HashMap<_, _> = adjacency
-        .iter()
-        .map(|record| {
-            let simplex = simplex_by_id[&record.simplex_id];
-            let offsets = &periodic.simplex_vertex_offsets[&record.simplex_id];
-            (
-                (record.simplex_id, record.facet_index),
-                periodic_facet_signature(simplex, offsets, record.facet_index),
-            )
-        })
-        .collect();
-    let mut facets_by_simplex = HashMap::<_, Vec<_>>::new();
-    for record in adjacency {
+    // Slot uniqueness was checked above. The record index thus identifies
+    // a facet, including distinct slots of a self-neighbor.
+    let mut signatures = Vec::with_capacity(adjacency.len());
+    let mut facets_by_simplex =
+        HashMap::<_, SmallBuffer<usize, 8>>::with_capacity(simplex_by_id.len());
+    for (index, record) in adjacency.iter().enumerate() {
+        let simplex = simplex_by_id[&record.simplex_id];
+        let offsets = &periodic.simplex_vertex_offsets[&record.simplex_id];
+        signatures.push(periodic_facet_signature(
+            simplex,
+            offsets,
+            record.facet_index,
+        ));
         facets_by_simplex
             .entry(record.simplex_id)
             .or_default()
-            .push(record);
+            .push(index);
     }
-    for record in adjacency {
+
+    for (index, record) in adjacency.iter().enumerate() {
         let neighbor_simplex_id = record.neighbor_simplex_id.ok_or(
             VisualizationDataValidationError::PeriodicBoundary {
                 simplex_id: record.simplex_id,
                 facet_index: record.facet_index,
             },
         )?;
-        let source_slot = (record.simplex_id, record.facet_index);
         let matches = facets_by_simplex[&neighbor_simplex_id]
             .iter()
-            .filter(|candidate| {
-                let candidate_slot = (candidate.simplex_id, candidate.facet_index);
-                candidate_slot != source_slot
-                    && candidate.neighbor_simplex_id == Some(record.simplex_id)
-                    && signatures[&candidate_slot] == signatures[&source_slot]
+            .filter(|&&candidate| {
+                candidate != index
+                    && adjacency[candidate].neighbor_simplex_id == Some(record.simplex_id)
+                    && signatures[candidate] == signatures[index]
             })
             .count();
         if matches != 1 {
@@ -1527,7 +1674,7 @@ fn periodic_facet_signature<Attributes>(
     simplex: &SimplexRecord<Attributes>,
     offsets: &[Vec<i8>],
     facet_index: usize,
-) -> Vec<(Uuid, Vec<i16>)> {
+) -> Vec<(Uuid, SmallBuffer<i16, 8>)> {
     let mut vertices: Vec<_> = simplex
         .vertex_ids
         .iter()
@@ -1540,7 +1687,7 @@ fn periodic_facet_signature<Attributes>(
                 offset
                     .iter()
                     .map(|value| i16::from(*value))
-                    .collect::<Vec<_>>(),
+                    .collect::<SmallBuffer<_, 8>>(),
             )
         })
         .collect();
@@ -1720,7 +1867,7 @@ mod tests {
         assert_eq!(data.validate(), Err(expected.clone()));
         assert_eq!(data.into_validated(), Err(expected.clone()));
         assert_eq!(
-            validate_adjacency::<{ usize::MAX }, (), ()>(&[], &[], None),
+            validate_adjacency::<{ usize::MAX }, (), ()>(&[], &[], &HashMap::new(), None),
             Err(expected)
         );
     }

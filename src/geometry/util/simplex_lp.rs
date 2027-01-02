@@ -9,6 +9,7 @@
 use core::{array::from_fn, ops::ControlFlow};
 
 use la_stack::{BigRational, FromPrimitive, Signed, column_basis, norm_factors, rational_dot};
+use num_traits::{One, Zero};
 
 use crate::core::collections::{MAX_PRACTICAL_DIMENSION_SIZE, SmallBuffer};
 use crate::geometry::matrix::{
@@ -782,6 +783,22 @@ enum RevisedSimplexResult {
     Failed,
 }
 
+/// Appends an identity block so each equality has its own artificial variable.
+fn phase_one_matrix<T: Clone + Zero + One>(matrix: &[Vec<T>]) -> Vec<Vec<T>> {
+    matrix
+        .iter()
+        .enumerate()
+        .map(|(row_index, row)| {
+            let width = row.len() + matrix.len();
+            let mut augmented = Vec::with_capacity(width);
+            augmented.extend_from_slice(row);
+            augmented.resize(width, T::zero());
+            augmented[row.len() + row_index] = T::one();
+            augmented
+        })
+        .collect()
+}
+
 /// Maximizes an exact objective subject to `matrix * x = rhs` and `x >= 0`.
 ///
 /// Phase I introduces one artificial variable per equality. [Bland's pivot
@@ -805,25 +822,10 @@ fn maximize_nonnegative_equality_linear_program(
     }
 
     let total_variable_count = variable_count + constraint_count;
-    let mut phase_matrix = Vec::with_capacity(constraint_count);
-    for (row_index, row) in matrix.iter().enumerate() {
-        let mut phase_row = Vec::with_capacity(total_variable_count);
-        phase_row.extend(row.iter().cloned());
-        phase_row.extend((0..constraint_count).map(|column| {
-            if column == row_index {
-                BigRational::ONE
-            } else {
-                BigRational::ZERO
-            }
-        }));
-        phase_matrix.push(phase_row);
-    }
-
+    let phase_matrix = phase_one_matrix(matrix);
     let mut basis: Vec<usize> = (variable_count..total_variable_count).collect();
     let mut phase_one_objective = vec![BigRational::ZERO; total_variable_count];
-    for coefficient in &mut phase_one_objective[variable_count..] {
-        *coefficient = -BigRational::ONE;
-    }
+    phase_one_objective[variable_count..].fill(-BigRational::ONE);
 
     let phase_one = revised_simplex_maximize(
         &phase_matrix,
@@ -969,41 +971,14 @@ fn revised_simplex_maximize_exact(
             return RevisedSimplexResult::Failed;
         }
 
-        let basic_objective: Vec<_> = basis
-            .iter()
-            .map(|&index| objective[index].clone())
-            .collect();
-        let Ok(dual_solution) = solve_rational_system(
-            &transpose_square_matrix(&current_basis_matrix),
-            &basic_objective,
-        ) else {
+        let Ok(entering) =
+            exact_entering_variable(matrix, objective, entering_variable_count, basis)
+        else {
             return RevisedSimplexResult::Failed;
         };
-
-        let mut entering = None;
-        for candidate in (0..entering_variable_count).filter(|candidate| !basis.contains(candidate))
-        {
-            let Ok(contribution) = rational_dot(&dual_solution, &matrix_column(matrix, candidate))
-            else {
-                return RevisedSimplexResult::Failed;
-            };
-            if (objective[candidate].clone() - contribution).is_positive() {
-                entering = Some(candidate);
-                break;
-            }
-        }
         let Some(entering) = entering else {
-            let mut solution = vec![BigRational::ZERO; objective.len()];
-            for (&variable, value) in basis.iter().zip(&basic_solution) {
-                solution[variable] = value.clone();
-            }
-            let Ok(objective_value) = rational_dot(objective, &solution) else {
-                return RevisedSimplexResult::Failed;
-            };
-            return RevisedSimplexResult::Optimal {
-                objective_value,
-                solution,
-            };
+            return optimal_solution(objective, basis, basic_solution)
+                .unwrap_or(RevisedSimplexResult::Failed);
         };
 
         let Ok(direction) =
@@ -1175,23 +1150,13 @@ fn provisional_phase_dual_axes(
     let Some(total_variable_count) = variable_count.checked_add(constraint_count) else {
         return ProvisionalPhaseDuals::none();
     };
-    let mut phase_matrix = Vec::with_capacity(constraint_count);
-    for (row_index, row) in matrix.iter().enumerate() {
-        let mut phase_row = Vec::with_capacity(total_variable_count);
-        phase_row.extend(row.iter().copied());
-        phase_row.extend((0..constraint_count).map(
-            |column| {
-                if column == row_index { 1.0 } else { 0.0 }
-            },
-        ));
-        phase_matrix.push(phase_row);
+    if matrix.len() != constraint_count || matrix.iter().any(|row| row.len() != variable_count) {
+        return ProvisionalPhaseDuals::none();
     }
-
+    let phase_matrix = phase_one_matrix(matrix);
     let mut basis: Vec<_> = (variable_count..total_variable_count).collect();
     let mut objective = vec![0.0; total_variable_count];
-    for coefficient in &mut objective[variable_count..] {
-        *coefficient = -1.0;
-    }
+    objective[variable_count..].fill(-1.0);
     let Some(phase_one_dual) = navigate_simplex_basis_f64_values(
         &phase_matrix,
         rhs,
@@ -1203,26 +1168,21 @@ fn provisional_phase_dual_axes(
     };
     let phase_one_axis = (phase_one_dual.len() >= 2).then(|| phase_one_dual[2..].to_vec());
 
-    if !pivot_artificial_variables_out_f64(&phase_matrix, rhs, variable_count, &mut basis) {
+    if original_objective.len() != variable_count
+        || !pivot_artificial_variables_out_f64(&phase_matrix, rhs, variable_count, &mut basis)
+    {
         return ProvisionalPhaseDuals {
             infeasibility_axis: phase_one_axis,
             confinement_axis: None,
             confinement_basis: None,
         };
     }
-    let mut phase_two_objective = vec![0.0; total_variable_count];
-    if original_objective.len() != variable_count {
-        return ProvisionalPhaseDuals {
-            infeasibility_axis: phase_one_axis,
-            confinement_axis: None,
-            confinement_basis: None,
-        };
-    }
-    phase_two_objective[..variable_count].clone_from_slice(original_objective);
+    objective[..variable_count].copy_from_slice(original_objective);
+    objective[variable_count..].fill(0.0);
     let phase_two_dual = navigate_simplex_basis_f64_values(
         &phase_matrix,
         rhs,
-        &phase_two_objective,
+        &objective,
         variable_count,
         &mut basis,
     );
@@ -1516,9 +1476,6 @@ where
         })
         .collect();
     let pivot_columns = shared_face_pivot_columns(&constraint_matrix)?;
-    let free_columns: Vec<_> = (0..=D)
-        .filter(|column| !pivot_columns.contains(column))
-        .collect();
     let pivot_matrix: Vec<Vec<f64>> = constraint_matrix
         .iter()
         .map(|row| pivot_columns.iter().map(|&column| row[column]).collect())
@@ -1530,7 +1487,7 @@ where
         return None;
     }
     let mut exact_affine = vec![BigRational::ZERO; D + 1];
-    for free_column in free_columns {
+    for free_column in (0..=D).filter(|column| !pivot_columns.contains(column)) {
         let weight = rational_from_f64(provisional_affine[free_column]);
         exact_affine[free_column] += weight.clone();
         let rhs: Vec<_> = constraint_matrix
@@ -1603,56 +1560,28 @@ fn phase_two_dual_proves_shared_face_confinement(
 ) -> bool {
     let constraint_count = rhs.len();
     let variable_count = objective.len();
-    if matrix.len() != constraint_count
+    if constraint_count == 0
+        || matrix.len() != constraint_count
         || matrix.iter().any(|row| row.len() != variable_count)
         || basis.len() != constraint_count
     {
         return false;
     }
 
-    let total_variable_count = variable_count + constraint_count;
-    let phase_matrix: Vec<_> = matrix
+    // The provisional basis can still refer to one artificial variable per row.
+    if basis
         .iter()
-        .enumerate()
-        .map(|(row_index, row)| {
-            let mut phase_row = Vec::with_capacity(total_variable_count);
-            phase_row.extend(row.iter().cloned());
-            phase_row.extend((0..constraint_count).map(|column| {
-                if column == row_index {
-                    BigRational::ONE
-                } else {
-                    BigRational::ZERO
-                }
-            }));
-            phase_row
-        })
-        .collect();
-    let mut phase_objective = vec![BigRational::ZERO; total_variable_count];
-    phase_objective[..variable_count].clone_from_slice(objective);
-
-    let Some(current_basis_matrix) = basis_matrix(&phase_matrix, basis) else {
-        return false;
-    };
-    let basic_objective: Vec<_> = basis
-        .iter()
-        .filter_map(|&index| phase_objective.get(index).cloned())
-        .collect();
-    if basic_objective.len() != constraint_count {
+        .any(|&column| column >= variable_count + constraint_count)
+    {
         return false;
     }
-    let Ok(dual_solution) = solve_rational_system(
-        &transpose_square_matrix(&current_basis_matrix),
-        &basic_objective,
-    ) else {
+    let Ok(dual_solution) = solve_basis_dual(matrix, objective, basis) else {
         return false;
     };
-    let dual_is_feasible = (0..variable_count).all(|candidate| {
-        rational_dot(&dual_solution, &matrix_column(matrix, candidate)).is_ok_and(|contribution| {
-            objective[candidate].clone() - contribution <= BigRational::ZERO
-        })
-    });
-    dual_is_feasible
-        && rational_dot(rhs, &dual_solution).is_ok_and(|value| value <= BigRational::ZERO)
+    matches!(
+        first_improving_column(matrix, objective, &dual_solution, &[]),
+        Ok(None)
+    ) && rational_dot(rhs, &dual_solution).is_ok_and(|value| value <= BigRational::ZERO)
 }
 
 /// Computes one exact projection along a finite candidate axis.
@@ -1677,29 +1606,91 @@ fn certify_optimal_basis(
         return None;
     }
 
-    let basic_objective: Vec<_> = basis
-        .iter()
-        .map(|&index| objective[index].clone())
-        .collect();
-    let dual_solution = solve_rational_system(
-        &transpose_square_matrix(&current_basis_matrix),
-        &basic_objective,
+    let Ok(None) = exact_entering_variable(matrix, objective, entering_variable_count, basis)
+    else {
+        return None;
+    };
+    optimal_solution(objective, basis, basic_solution)
+}
+
+/// Fill the transposed basis and its costs directly in la-stack, in pivot order.
+/// Callers check the selected columns. In a provisional Phase II basis, columns
+/// beyond the original variables are identity columns with zero cost.
+fn solve_basis_dual(
+    matrix: &[Vec<BigRational>],
+    objective: &[BigRational],
+    basis: &[usize],
+) -> Result<Vec<BigRational>, StackMatrixDispatchError> {
+    solve_rational_from_fn(
+        basis.len(),
+        |i, j| {
+            let column = basis[i];
+            if column < objective.len() {
+                matrix[j][column].clone()
+            } else if column - objective.len() == j {
+                BigRational::ONE
+            } else {
+                BigRational::ZERO
+            }
+        },
+        |i| {
+            objective
+                .get(basis[i])
+                .cloned()
+                .unwrap_or(BigRational::ZERO)
+        },
     )
-    .ok()?;
-    let dual_is_feasible = (0..entering_variable_count)
-        .filter(|candidate| !basis.contains(candidate))
-        .all(|candidate| {
-            rational_dot(&dual_solution, &matrix_column(matrix, candidate)).is_ok_and(
-                |contribution| !(objective[candidate].clone() - contribution).is_positive(),
-            )
-        });
-    if !dual_is_feasible {
+}
+
+/// Both exact pivoting and candidate certification use the same reduced-cost test.
+fn exact_entering_variable(
+    matrix: &[Vec<BigRational>],
+    objective: &[BigRational],
+    entering_variable_count: usize,
+    basis: &[usize],
+) -> Result<Option<usize>, StackMatrixDispatchError> {
+    let dual = solve_basis_dual(matrix, objective, basis)?;
+    Ok(first_improving_column(
+        matrix,
+        &objective[..entering_variable_count],
+        &dual,
+        basis,
+    )?)
+}
+
+/// Preserve Bland's order and stop at the first positive reduced cost or dot-product error.
+fn first_improving_column(
+    matrix: &[Vec<BigRational>],
+    objective: &[BigRational],
+    dual: &[BigRational],
+    excluded: &[usize],
+) -> Result<Option<usize>, LaError> {
+    let mut column = Vec::with_capacity(matrix.len());
+    for (candidate, cost) in objective.iter().enumerate() {
+        if excluded.contains(&candidate) {
+            continue;
+        }
+        column.clear();
+        column.extend(matrix.iter().map(|row| row[candidate].clone()));
+        if *cost > rational_dot(dual, &column)? {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
+}
+
+/// Scatter the exact basic solution into the original variable order.
+fn optimal_solution(
+    objective: &[BigRational],
+    basis: &[usize],
+    basic_solution: Vec<BigRational>,
+) -> Option<RevisedSimplexResult> {
+    if basis.len() != basic_solution.len() {
         return None;
     }
-
     let mut solution = vec![BigRational::ZERO; objective.len()];
-    for (&variable, value) in basis.iter().zip(&basic_solution) {
-        solution[variable] = value.clone();
+    for (&variable, value) in basis.iter().zip(basic_solution) {
+        *solution.get_mut(variable)? = value;
     }
     Some(RevisedSimplexResult::Optimal {
         objective_value: rational_dot(objective, &solution).ok()?,
@@ -1894,11 +1885,20 @@ fn solve_rational_system(
             dim: dimension,
         });
     }
+    solve_rational_from_fn(dimension, |i, j| matrix[i][j].clone(), |i| rhs[i].clone())
+}
+
+/// Dispatch original and transposed systems without materializing another matrix.
+fn solve_rational_from_fn(
+    dimension: usize,
+    entry: impl FnMut(usize, usize) -> BigRational,
+    rhs: impl FnMut(usize) -> BigRational,
+) -> Result<Vec<BigRational>, StackMatrixDispatchError> {
     match dimension {
-        9 => solve_exact_basis(RationalMatrix::<9>::zero(), matrix, rhs),
-        10 => solve_exact_basis(RationalMatrix::<10>::zero(), matrix, rhs),
+        9 => solve_exact_basis(RationalMatrix::<9>::zero(), entry, rhs),
+        10 => solve_exact_basis(RationalMatrix::<10>::zero(), entry, rhs),
         _ => la_stack::try_with_rational_matrix!(dimension, |exact_matrix| -> Result<_, LaError> {
-            solve_exact_basis(exact_matrix, matrix, rhs)
+            solve_exact_basis(exact_matrix, entry, rhs)
         }),
     }
     .map_err(Into::into)
@@ -1907,11 +1907,11 @@ fn solve_rational_system(
 /// Fills a shape-admitted exact matrix using only exact rational coefficients.
 fn solve_exact_basis<const N: usize>(
     _shape: RationalMatrix<N>,
-    rows: &[Vec<BigRational>],
-    rhs: &[BigRational],
+    entry: impl FnMut(usize, usize) -> BigRational,
+    rhs: impl FnMut(usize) -> BigRational,
 ) -> Result<Vec<BigRational>, LaError> {
-    let matrix = RationalMatrix::<N>::try_from_fn(|i, j| rows[i][j].clone())?;
-    let rhs = RationalVector::try_from_fn(|index| rhs[index].clone())?;
+    let matrix = RationalMatrix::<N>::try_from_fn(entry)?;
+    let rhs = RationalVector::try_from_fn(rhs)?;
     matrix
         .solve(&rhs)
         .map(|solution| solution.into_array().into_iter().collect())
@@ -1934,11 +1934,16 @@ fn rational_from_f64(value: f64) -> BigRational {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::geometry::realization::{SimplexIntersectionFailure, validate_simplex_intersection};
+
     use approx::assert_abs_diff_eq;
     use la_stack::BigInt;
     use proptest::prelude::*;
+
     use std::assert_matches;
+    use std::iter::once;
+    use std::slice::from_ref;
 
     /// Classification shared by the optimized predicate and legacy exact oracle.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2247,11 +2252,9 @@ mod tests {
 
         let first = LabeledSimplexRealization::try_new(0..=D, first_coordinates)
             .expect("standard simplex is valid");
-        let second = LabeledSimplexRealization::try_new(
-            (0..D).chain(std::iter::once(D + 1)),
-            second_coordinates,
-        )
-        .expect("opposite simplex is valid");
+        let second =
+            LabeledSimplexRealization::try_new((0..D).chain(once(D + 1)), second_coordinates)
+                .expect("opposite simplex is valid");
         (first, second, (0..D).collect())
     }
 
@@ -2608,7 +2611,7 @@ mod tests {
             Err(StackMatrixDispatchError::ActiveBlockDimensionMismatch { .. })
         );
         assert_matches!(
-            solve_rational_system(&[vec![]], std::slice::from_ref(&one)),
+            solve_rational_system(&[vec![]], from_ref(&one)),
             Err(StackMatrixDispatchError::ActiveBlockDimensionMismatch { .. })
         );
         for dimension in [1, 9, 10] {
@@ -3130,7 +3133,7 @@ mod tests {
             )
             .unwrap();
             let second = LabeledSimplexRealization::try_new(
-                core::iter::once(0).chain(D + 1..=2 * D),
+                once(0).chain(D + 1..=2 * D),
                 coordinates
                     .iter()
                     .map(|point| point.map(|value| 2.0_f64.mul_add(-value, translation))),
@@ -3242,7 +3245,7 @@ mod tests {
             let first =
                 LabeledSimplexRealization::try_new(0..=D, coordinates.iter().copied()).unwrap();
             let second = LabeledSimplexRealization::try_new(
-                core::iter::once(0).chain(D + 1..=2 * D),
+                once(0).chain(D + 1..=2 * D),
                 coordinates.iter().map(|point| {
                     from_fn(|axis| if axis == 0 { point[axis] } else { -point[axis] })
                 }),
@@ -3358,6 +3361,70 @@ mod tests {
             exact_axis_through_shared_face(&simplex, &[0], &[2.0, 0.0]),
             None
         );
+    }
+
+    #[test]
+    fn reduced_cost_scan_stops_at_the_first_improvement_or_error() {
+        let invalid = BigRational::new_raw(BigInt::ONE, BigInt::ZERO);
+        let matrix = [vec![BigRational::ZERO, invalid, BigRational::ZERO]];
+        let objective = [BigRational::ONE, BigRational::ZERO, BigRational::ONE];
+        let dual = [BigRational::ONE];
+        assert_eq!(
+            first_improving_column(&matrix, &objective, &dual, &[]),
+            Ok(Some(0))
+        );
+        assert_matches!(
+            first_improving_column(&matrix, &objective, &dual, &[0]),
+            Err(LaError::NonFinite { .. })
+        );
+        assert_eq!(
+            first_improving_column(&matrix, &objective, &dual, &[0, 1]),
+            Ok(Some(2))
+        );
+    }
+
+    #[test]
+    fn phase_two_dual_uses_selected_columns_in_basis_order() {
+        // The real column (2, 1) and second artificial column (0, 1)
+        // give dual (1/2, 0) in either basis order.
+        let matrix = [
+            vec![BigRational::ONE + BigRational::ONE],
+            vec![BigRational::ONE],
+        ];
+        let objective = [BigRational::ONE];
+        for basis in [[0, 2], [2, 0]] {
+            assert!(phase_two_dual_proves_shared_face_confinement(
+                &matrix,
+                &[BigRational::ZERO, BigRational::ONE],
+                &objective,
+                &basis,
+            ));
+            assert!(!phase_two_dual_proves_shared_face_confinement(
+                &matrix,
+                &[BigRational::ONE, BigRational::ZERO],
+                &objective,
+                &basis,
+            ));
+        }
+    }
+
+    #[test]
+    fn phase_two_dual_rejects_invalid_bases() {
+        let matrix = [vec![BigRational::ONE], vec![BigRational::ONE]];
+        let rhs = [BigRational::ZERO, BigRational::ZERO];
+        let objective = [BigRational::ONE];
+        for basis in [&[0][..], &[0, 0], &[0, 3], &[usize::MAX, 0]] {
+            assert!(
+                !phase_two_dual_proves_shared_face_confinement(&matrix, &rhs, &objective, basis),
+                "invalid basis {basis:?}"
+            );
+        }
+        assert!(!phase_two_dual_proves_shared_face_confinement(
+            &[],
+            &[],
+            &[],
+            &[]
+        ));
     }
 
     #[test]

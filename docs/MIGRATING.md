@@ -15,12 +15,23 @@ After updating your toolchain and code, test with your downstream feature set be
 
 | v0.8.5 | v0.8.6 |
 | --- | --- |
+| `robust_orientation(&points)?` | Use `simplex_orientation` from `delaunay::prelude::geometry`. Exact ties still return `DEGENERATE`. |
+| `hilbert_indices_for_quantized_batch(batch)` | Call `batch.indices()` on the validated `HilbertQuantizedBatch`. |
+| Hilbert batches and sorting | Propagate `HilbertError::IndexBatchTooLarge` for an impossible index layout and `BatchReservation` for storage failures. |
+| `ValidatedVisualizationData::try_from_raw(raw)?` | Use `raw.into_validated()?` or `ValidatedVisualizationData::try_from(raw)?`. |
+| `ConstructionSkipSample::coords_available` | Read `sample.coords` directly. Every skipped vertex sample carries its coordinates. |
+| `measure_with_result` from `tds`, `query` or their preludes | Use `delaunay::prelude::diagnostics::measure_with_result` with `count-allocations`. |
+| `delaunay::tds::usize_to_u8(index, count)` | Use `u8::try_from(index)?` to narrow and `FacetHandle::try_new(&tds, key, index_u8)?` to check bounds. |
 | Jaccard helpers from `delaunay::tds` | Import them from `delaunay::query`. |
 | Jaccard helpers from `delaunay::prelude::tds` | Import them from `delaunay::prelude::query`. |
+| `insphere`, `insphere_distance`, `insphere_lifted` from `query` or `prelude::query` | Import them from `geometry` or `prelude::geometry`. |
+| `prelude::topology::spaces::{euclidean, spherical, toroidal}` | Import the modules from `delaunay::topology::spaces`. Type imports stay the same. |
+| `prelude::topology::validation::validation` | Use `delaunay::topology::characteristics::validation` for the module. |
 | `smallvec` 1 `SmallVec<[T; N]>` | Use `delaunay::prelude::collections::SmallBuffer<T, N>` or migrate to `smallvec` 2 `SmallVec<T, N>`. |
 | `try_fill_simplex_data_from` with `SimplexSecondaryMap<V>` | Store `(simplex.uuid(), value)` for each key. |
 | `Triangulation::duplicate_detection_metrics()` | Returns `None` outside a [collector scope](dev/debug_env_vars.md#sampling-and-metrics). |
 | Strict comparison during ordinary insphere calls | Call `delaunay::geometry::robust_predicates::robust_insphere_checked` for the specific query. |
+| `result.is_consistent()` | Use `!result.has_contradiction()` to preserve the old condition. Match `Unverifiable` separately when comparison is required. |
 | `region.number_of_missed_simplices()` with `diagnostics` | Use `region.number_of_missed_simplices()?` to propagate `ConflictError`. |
 | `try_vertices_from_points(&points)?` | Use `vertices_from_points(&points)` without `?`. |
 | `SphericalPointError::NonFiniteNorm` | Match `NormComputationFailed` and inspect its `LaError` source. |
@@ -32,14 +43,27 @@ After updating your toolchain and code, test with your downstream feature set be
 | Custom kernels with symbolic ties | Set `Kernel::PERIODIC_TIE_POLICY` to `delaunay::geometry::kernel::PeriodicTiePolicy::Symbolic`. |
 | `surface_measure` across periodic seams | Use `periodic_surface_measure(&facets, &domain)` with the mesh's toroidal domain. |
 
+If you import `delaunay::prelude::*`, update calls to `usize_to_u8` and
+`hilbert_indices_for_quantized_batch` too. Import `measure_with_result`
+explicitly from the diagnostics prelude. Only `count-allocations` is required.
+
 Call `build_initial_simplex::<U, V, D>(&vertices)` without a kernel type.
 The strict insertion change applies to both the Delaunay owner and its incremental builder.
 Use `insert_best_effort_with_statistics` for skipped outcomes. The new kernel policy
 applies when exact periodic lifts cannot be represented as binary64 points.
 
 Edge and incident-facet iterators own their results. You can update vertex
-payloads during iteration. Level 4 deletion now requires only `Copy` for
-both payload types. Check exhaustive error matches for these new cases.
+payloads during iteration. Incremental insertion, deletion and flip repair
+accept move-only payloads. Builders that borrow a vertex slice require
+`U: Clone`. You can keep using `DataType` for application code that needs
+the combined traits.
+
+If a generic helper calls `fallback_rebuild(false)`, omit the call to keep
+the default. Calling `fallback_rebuild` now requires `K: ExactPredicates<D>`,
+`U: Clone + PartialEq` and `V: Clone` so reconstruction can snapshot payloads
+and verify each rebuilt vertex.
+
+Check exhaustive error matches for these new cases.
 
 - `CircumcenterFailureReason::BelowCollinearityThreshold` distinguishes
   a nonzero measure below tolerance from exact degeneracy.
@@ -67,9 +91,54 @@ Remove those arms from `TriangulationConstructionError` matches. Initial simplex
 no Level 5 checks, so `InitialSimplexUnexpectedInsertionStage` also drops `DelaunayValidation`,
 `DelaunayRepair` and `FinalDelaunayValidation`.
 
+Vertex and simplex UUIDs must have both version 4 and the RFC variant.
+Use `Uuid::new_v4()` or `make_uuid()` when creating IDs. If you supply IDs,
+handle `UuidValidationError::InvalidVariant`. TDS snapshots now reject unknown
+vertex fields. Store custom metadata in the vertex payload.
+
+Triangle gluing records reject unknown fields in `Cells`, `Edge`, `Triangle` and
+`EdgeUse`. Keep application metadata outside the versioned gluing record.
+
 Schema-v2 checkpoint capture rejects explicit CBOR tags 2 and 3 on byte strings of up to
 16 bytes with `AmbiguousBignumTag`. Use an integer for numeric values within the supported
 range, or store the tag number and byte string as separate fields to retain the encoding.
+
+### Matching structured errors
+
+Update patterns and constructors for these changed fields.
+
+- On `TdsError` and `TdsValidationFailure`, replace
+  `MappingInconsistency { entity, message }` with `MappingInconsistency { source }`.
+  Call `source.entity()` to select the vertex or simplex index. Match `UuidMappingError`
+  for a count mismatch or a failed key lookup. For a lookup, `actual: None` means the
+  UUID is absent and `Some(key)` identifies the incorrect entry.
+- On `NeighborValidationError::FacetOrderUnavailable`, replace `context` with
+  `neighbor_key`, `neighbor_uuid` and `mirror_index`. Inspect `source` for the flip failure.
+- Replace `DelaunayCheckpointError::TdsSerialization { message }` with
+  `TdsSerialization { source }`. Match `DelaunayCheckpointCodecError::ValueEncoding`
+  for a rejected value and `Write` for an output failure. This change leaves the
+  encoded checkpoint format unchanged.
+
+If you used a generic failure to trigger recovery, check these more specific cases.
+
+- `InvalidIncidenceIndex` carries a `VertexIncidenceIndexError`. An invalid incident
+  simplex hint can produce `IncidentSimplexMismatch`. A vertex absent from storage
+  during index reconstruction still produces `VertexNotFound`.
+- Custom `Kernel` implementations must return `-1`, `0`, or `1`. Point location,
+  conflict detection and flips now reject other values with
+  `CoordinateConversionError::InvalidOrientationSign { sign }` or
+  `CoordinateConversionError::InvalidInsphereSign { sign }`. The `sign` field
+  preserves the value returned by the kernel.
+- `FacetError::FacetIncidenceCountMismatch { expected, found }` reports incomplete
+  facet coverage. Both counts measure simplex-local facet slots. A shared facet
+  contributes two slots even when its two sides belong to the same simplex.
+- `ManifoldError::InvalidRidgeStar` and `TriangulationValidationError::InvalidRidgeStar`
+  carry a `RidgeStarError`. Realization checks distinguish `UnsupportedPeriodicOffsets`
+  (including the `OrientationStage`) from `MissingVertexImage`.
+- Match `CavityFillingError::FacetRepairStalled` for a repair that made no progress.
+  It carries the stage, one-based iteration and remaining facet count.
+  For `DelaunayConstructionFailure::PublishedOwnerBootstrapRequiresBuilder`,
+  start construction with a builder.
 
 ### Converting validated points
 
@@ -150,9 +219,20 @@ would incorrectly report a successful traversal.
 
 ### Numeric inputs and linear algebra
 
-- When a decoder supplies integer coordinates, `Point` rejects values that cannot round-trip through
-  `f64`, such as `9007199254740993`. Check the original values before converting them to floating point.
+- Recheck point counts and retained payloads if you use epsilon deduplication or
+  insert sites near the duplicate threshold. Euclidean comparisons now use the
+  exact distance ordering of the stored coordinates. Preprocessing removes
+  distances strictly below the threshold. Insertion rejects distances at or
+  below it. For example, with a threshold of one, `(1, 2⁻²⁷)` is outside the
+  origin's tolerance even though its binary64 distance rounds to one.
+  The policy for choosing an insertion tolerance is unchanged.
+- When a decoder supplies integers, `Point`, visualization coordinates and periods, and schema-v1
+  checkpoint periods reject values that cannot round-trip through `f64`, such as `9007199254740993`.
+  Check the original values before converting them to floating point.
   A decoder that already rounded a value cannot recover the lost precision.
+- For `generate_grid_points`, unset `MAX_GRID_BYTES_SAFETY_CAP` to use the default or supply an
+  unsigned byte count. Invalid overrides return `RandomPointGenerationError::InvalidGridByteCap`.
+  The effective limit cannot exceed `isize::MAX` bytes.
 - If you pass matrices or match errors across crate boundaries, align your direct `la-stack` dependency
   with v0.6.1. Delaunay enables `exact` and disables la-stack's default features. Use `Operand` in place
   of `VectorOperand` or `IntervalOperand`. For exact solves, import `ExactF64Conversion` and choose

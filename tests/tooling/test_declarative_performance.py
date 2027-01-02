@@ -7,6 +7,7 @@ Git revisions are modeled. The profile status test uses disposable repositories.
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -159,6 +160,19 @@ def test_actual_declarations_preserve_scientific_counts_and_release_membership()
     assert dict(plan.measurement.probes)["build-policy"] == ("python", "-I", adapter)
     for config in (topology.measurement, profiling):
         assert dict(config.probes)["build-policy"] == ("research-repo-tools", "performance", "cargo-fingerprint")
+
+
+def test_release_harness_includes_rust_path_modules() -> None:
+    """A baseline export has only the shared harness and its own historical files."""
+    plan = load_measurement(ROOT, "tooling/measurement-release-signal.toml")
+    assert isinstance(plan, SuiteMeasurementPlan)
+    harness = {path for pattern in plan.suites[0].measurement.harness for path in ROOT.glob(pattern)}
+    required = {ROOT / "benches" / f"{name}.rs" for name in benchmark_utils.RELEASE_SIGNAL_BENCH_TARGETS}
+    for source in harness:
+        if source.suffix == ".rs":
+            modules = re.findall(r'^\s*#\[path\s*=\s*"([^"]+)"\]', source.read_text(encoding="utf-8"), re.MULTILINE)
+            required.update(source.parent / module for module in modules)
+    assert required <= harness, sorted(path.relative_to(ROOT).as_posix() for path in required - harness)
 
 
 def test_release_build_policy_compares_v085_with_uninstrumented_rust_1101(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

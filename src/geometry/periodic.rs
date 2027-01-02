@@ -15,6 +15,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::core::util::DedupTolerance;
 use crate::geometry::matrix::BigRational;
 use crate::geometry::point::{Point, ValidatedCoordinates};
 use std::array::from_fn;
@@ -109,10 +110,16 @@ impl<const D: usize> ToroidalDomain<D> {
 
     /// Compare in the quotient, including across a seam or several full periods.
     /// The input coordinates and the scale-aware tolerance are finite by construction.
-    pub(crate) fn within_distance(&self, a: &[f64; D], b: &[f64; D], tolerance: f64) -> bool {
+    pub(crate) fn within_distance(
+        &self,
+        a: &Point<D>,
+        b: &Point<D>,
+        tolerance: DedupTolerance,
+    ) -> bool {
         let exact = |x| BigRational::from_float(x).expect("finite coordinate or length");
+        let tolerance = tolerance.get();
         let mut remaining = exact(tolerance) * exact(tolerance);
-        for ((&x, &y), &period) in a.iter().zip(b).zip(self.periods()) {
+        for ((&x, &y), &period) in a.coords().iter().zip(b.coords()).zip(self.periods()) {
             let residual = minimum_image_delta(&(exact(x) - exact(y)), &exact(period));
             remaining -= &residual * &residual;
             if remaining < BigRational::ZERO {
@@ -237,12 +244,18 @@ impl<const D: usize> TryFrom<[f64; D]> for ToroidalDomain<D> {
 ///
 /// `rem_euclid` can round a tiny negative remainder up to `period`. That endpoint
 /// represents the same periodic position as zero, but is outside the canonical
-/// half-open chart. Non-finite inputs retain the arithmetic's NaN result;
-/// fallible callers must reject them before modifying caller-owned coordinates.
+/// half-open chart. Exact negative multiples can produce `-0.0`. Give the
+/// origin one bit representation across all period translations.
+/// Non-finite inputs retain the arithmetic's NaN result. Fallible callers
+/// must reject them before modifying caller-owned coordinates.
 #[inline]
 pub(crate) fn wrap_coordinate(value: f64, period: f64) -> f64 {
     let wrapped = value.rem_euclid(period);
-    if wrapped >= period { 0.0 } else { wrapped }
+    if wrapped == 0.0 || wrapped >= period {
+        0.0
+    } else {
+        wrapped
+    }
 }
 
 #[cfg(test)]
@@ -261,10 +274,16 @@ mod tests {
         let mut expected = [0.75; D];
         expected[0] = tiny;
         assert_eq!(stored, Point::try_new(expected).unwrap());
-        assert!(domain.within_distance(stored.coords(), point.coords(), 0.0));
+        let zero = DedupTolerance::try_new(0.0).unwrap();
+        assert!(domain.within_distance(&stored, &point, zero));
         expected[0] = 0.0;
-        assert!(!domain.within_distance(stored.coords(), &expected, 0.0));
-        assert!(domain.within_distance(stored.coords(), &expected, tiny.abs()));
+        let seam = Point::try_new(expected).unwrap();
+        assert!(!domain.within_distance(&stored, &seam, zero));
+        assert!(domain.within_distance(
+            &stored,
+            &seam,
+            DedupTolerance::try_new(tiny.abs()).unwrap()
+        ));
     }
 
     macro_rules! representative_tests {

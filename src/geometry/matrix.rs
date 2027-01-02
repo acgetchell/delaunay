@@ -33,13 +33,12 @@
 //! directly on ambient slices, avoiding an unrepresentable full length.
 //! Fixed-size distances use [`la_stack::Vector::norm`], which can return a finite
 //! length even when its square overflows. Rounded squared quantities use
-//! [`la_stack::Vector::norm_squared`]; predicate-specific exact lifting still forms squares
-//! from rational source coordinates. The former `geometry::util::{hypot,
+//! [`la_stack::Vector::norm_squared`]. Exact lifting forms squares from rational
+//! source coordinates. The former `geometry::util::{hypot,
 //! squared_norm}` helpers and their prelude exports have been removed. Downstream
 //! callers replacing those imports must declare their own direct `la-stack`
-//! dependency. Construct a vector with [`la_stack::Vector::try_new`], then call
-//! [`norm`](la_stack::Vector::norm) or [`norm_squared`](la_stack::Vector::norm_squared)
-//! and handle the typed backend errors.
+//! dependency. Construct a vector with [`la_stack::Vector::try_new`], choose
+//! the length or squared length above, and handle the typed backend errors.
 //!
 //! The former `determinant(&matrix)` helper has also been removed. Use
 //! [`Matrix::det`] for a floating-point estimate, preserving numerical
@@ -56,12 +55,12 @@ use core::array::from_fn;
 /// geometry errors can preserve exact failure context without
 /// exposing the rest of `la-stack` to downstream callers.
 pub use la_stack::LaError;
-use la_stack::Matrix as LaMatrix;
 pub(crate) use la_stack::{
     BigRational, DEFAULT_SINGULAR_TOL, DeterminantSign, ExactF64Conversion, Interval,
     IntervalDeterminantSign, IntervalMatrix, RationalMatrix, RationalVector, Signed,
     SingularityReason, Tolerance, Vector as LaVector, gram_matrix,
 };
+use la_stack::{MAX_STACK_MATRIX_DISPATCH_DIM, Matrix as LaMatrix};
 use thiserror::Error;
 
 /// Stack-matrix dispatch limit.
@@ -73,7 +72,7 @@ use thiserror::Error;
 /// With `MAX_STACK_MATRIX_DIM = 7`, the relative predicate supports through
 /// `D = 6`. Absolute lifted matrices still require `D+2` rows and therefore
 /// have a lower stack limit.
-pub const MAX_STACK_MATRIX_DIM: usize = la_stack::MAX_STACK_MATRIX_DISPATCH_DIM;
+pub const MAX_STACK_MATRIX_DIM: usize = MAX_STACK_MATRIX_DISPATCH_DIM;
 
 /// Stack-allocated matrix type used by this crate for fixed-size linear algebra.
 ///
@@ -217,7 +216,7 @@ pub(crate) mod test_support {
     use super::{Matrix, StackMatrixDispatchError};
 
     /// Keeps checked matrix reads available to predicate diagnostics in unit tests.
-    pub fn matrix_get<const D: usize>(
+    pub(crate) fn matrix_get<const D: usize>(
         matrix: &Matrix<D>,
         row: usize,
         column: usize,

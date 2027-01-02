@@ -124,7 +124,7 @@ pub(super) type TriangulationBuildWithTopologyEvidence<K, U, V, const D: usize> 
 /// use delaunay::prelude::geometry::{AdaptiveKernel, CoordinateConversionError};
 /// use delaunay::prelude::tds::{TdsBuilder, TdsBuilderError};
 /// use delaunay::prelude::triangulation::{
-///     TriangulationBuildFailure, TriangulationBuilder,
+///     TriangulationBuildFailure, TriangulationBuilder, vertex,
 /// };
 ///
 /// # #[derive(Debug, thiserror::Error)]
@@ -138,9 +138,9 @@ pub(super) type TriangulationBuildWithTopologyEvidence<K, U, V, const D: usize> 
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = [
-///     delaunay::vertex![0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0]?,
+///     vertex![0.0, 0.0]?,
+///     vertex![1.0, 0.0]?,
+///     vertex![0.0, 1.0]?,
 /// ];
 /// let simplices = [vec![0, 1, 2]];
 /// let tds = TdsBuilder::new(&vertices, &simplices).build()?;
@@ -173,13 +173,13 @@ impl<K, U, V, const D: usize> TriangulationBuilder<K, U, V, D> {
     /// ```rust
     /// use delaunay::prelude::geometry::FastKernel;
     /// use delaunay::prelude::tds::Tds;
-    /// use delaunay::prelude::triangulation::TriangulationBuilder;
+    /// use delaunay::prelude::triangulation::{TriangulationBuilder, TopologyGuarantee};
     ///
     /// let tds: Tds<(), (), 2> = Tds::empty();
     /// let builder = TriangulationBuilder::new(tds, FastKernel::<f64>::new());
     /// assert_eq!(
     ///     builder.selected_topology_guarantee(),
-    ///     delaunay::TopologyGuarantee::DEFAULT
+    ///     TopologyGuarantee::DEFAULT
     /// );
     /// ```
     pub const fn new(tds: Tds<U, V, D>, kernel: K) -> Self {
@@ -195,12 +195,55 @@ impl<K, U, V, const D: usize> TriangulationBuilder<K, U, V, D> {
     }
 
     /// Selects the Level 3 topology guarantee proved by [`build`](Self::build).
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::geometry::AdaptiveKernel;
+    /// use delaunay::prelude::tds::Tds;
+    /// use delaunay::prelude::triangulation::{TopologyGuarantee, TriangulationBuilder};
+    ///
+    /// let tds = Tds::<(), (), 2>::empty();
+    /// let builder = TriangulationBuilder::new(tds, AdaptiveKernel::<f64>::new())
+    ///     .topology_guarantee(TopologyGuarantee::Pseudomanifold);
+    /// assert_eq!(builder.selected_topology_guarantee(), TopologyGuarantee::Pseudomanifold);
+    /// ```
     pub const fn topology_guarantee(mut self, topology_guarantee: TopologyGuarantee) -> Self {
         self.topology_guarantee = topology_guarantee;
         self
     }
 
     /// Selects the global topology context used by Levels 3–4 validation.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::GlobalTopology;
+    /// use delaunay::prelude::geometry::{AdaptiveKernel, CoordinateConversionError};
+    /// use delaunay::prelude::tds::{TdsBuilder, TdsBuilderError};
+    /// use delaunay::prelude::triangulation::{
+    ///     TriangulationBuildFailure, TriangulationBuilder, vertex,
+    /// };
+    ///
+    /// # #[derive(Debug, thiserror::Error)]
+    /// # enum ExampleError {
+    /// #     #[error(transparent)]
+    /// #     Coordinate(#[from] CoordinateConversionError),
+    /// #     #[error(transparent)]
+    /// #     Tds(#[from] TdsBuilderError),
+    /// #     #[error(transparent)]
+    /// #     Triangulation(#[from] TriangulationBuildFailure<(), (), 2>),
+    /// # }
+    /// # fn main() -> Result<(), ExampleError> {
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let tds = TdsBuilder::new(&vertices, &[vec![0, 1, 2]]).build()?;
+    /// let tri = TriangulationBuilder::new(tds, AdaptiveKernel::new())
+    ///     .global_topology(GlobalTopology::Euclidean)
+    ///     .build()?;
+    /// assert_eq!(tri.global_topology(), GlobalTopology::Euclidean);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub const fn global_topology(mut self, global_topology: GlobalTopology<D>) -> Self {
         self.global_topology = global_topology;
         self
@@ -210,12 +253,71 @@ impl<K, U, V, const D: usize> TriangulationBuilder<K, U, V, D> {
     ///
     /// Compatibility with the selected [`TopologyGuarantee`] is checked by
     /// [`build`](Self::build), keeping this configuration step infallible.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::validation::ValidationPolicy;
+    /// use delaunay::prelude::geometry::{AdaptiveKernel, CoordinateConversionError};
+    /// use delaunay::prelude::tds::{TdsBuilder, TdsBuilderError};
+    /// use delaunay::prelude::triangulation::{
+    ///     TriangulationBuildFailure, TriangulationBuilder, vertex,
+    /// };
+    ///
+    /// # #[derive(Debug, thiserror::Error)]
+    /// # enum ExampleError {
+    /// #     #[error(transparent)]
+    /// #     Coordinate(#[from] CoordinateConversionError),
+    /// #     #[error(transparent)]
+    /// #     Tds(#[from] TdsBuilderError),
+    /// #     #[error(transparent)]
+    /// #     Triangulation(#[from] TriangulationBuildFailure<(), (), 2>),
+    /// # }
+    /// # fn main() -> Result<(), ExampleError> {
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let tds = TdsBuilder::new(&vertices, &[vec![0, 1, 2]]).build()?;
+    /// let tri = TriangulationBuilder::new(tds, AdaptiveKernel::new())
+    ///     .validation_policy(ValidationPolicy::Always)
+    ///     .build()?;
+    /// assert_eq!(tri.validation_policy(), ValidationPolicy::Always);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub const fn validation_policy(mut self, validation_policy: ValidationPolicy) -> Self {
         self.validation_policy = Some(validation_policy);
         self
     }
 
     /// Selects transactional positive-orientation canonicalization before certification.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::geometry::{AdaptiveKernel, CoordinateConversionError};
+    /// use delaunay::prelude::tds::{TdsBuilder, TdsBuilderError};
+    /// use delaunay::prelude::triangulation::{
+    ///     TriangulationBuildFailure, TriangulationBuilder, vertex,
+    /// };
+    ///
+    /// # #[derive(Debug, thiserror::Error)]
+    /// # enum ExampleError {
+    /// #     #[error(transparent)]
+    /// #     Coordinate(#[from] CoordinateConversionError),
+    /// #     #[error(transparent)]
+    /// #     Tds(#[from] TdsBuilderError),
+    /// #     #[error(transparent)]
+    /// #     Triangulation(#[from] TriangulationBuildFailure<(), (), 2>),
+    /// # }
+    /// # fn main() -> Result<(), ExampleError> {
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let tds = TdsBuilder::new(&vertices, &[vec![0, 2, 1]]).build()?;
+    /// let tri = TriangulationBuilder::new(tds, AdaptiveKernel::new())
+    ///     .canonicalizing()
+    ///     .build()?;
+    /// assert!(tri.is_coherently_oriented());
+    /// # Ok(())
+    /// # }
+    /// ```
     pub const fn canonicalizing(mut self) -> Self {
         self.build_mode = TriangulationBuildMode::Canonicalizing;
         self
@@ -231,6 +333,18 @@ impl<K, U, V, const D: usize> TriangulationBuilder<K, U, V, D> {
     }
 
     /// Returns the currently selected topology guarantee.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::geometry::AdaptiveKernel;
+    /// use delaunay::prelude::tds::Tds;
+    /// use delaunay::prelude::triangulation::{TopologyGuarantee, TriangulationBuilder};
+    ///
+    /// let tds = Tds::<(), (), 2>::empty();
+    /// let builder = TriangulationBuilder::new(tds, AdaptiveKernel::<f64>::new());
+    /// assert_eq!(builder.selected_topology_guarantee(), TopologyGuarantee::PLManifold);
+    /// ```
     #[must_use]
     pub const fn selected_topology_guarantee(&self) -> TopologyGuarantee {
         self.topology_guarantee
@@ -294,11 +408,19 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::construction::{
+        is_non_retryable_construction_error, map_insertion_error,
+        map_orientation_canonicalization_error,
+    };
     use crate::core::tds::TdsBuilder;
     use crate::geometry::kernel::{AdaptiveKernel, FastKernel};
     use crate::geometry::traits::coordinate::CoordinateConversionError;
-    use crate::vertex;
+    use crate::triangulation::validation::TriangulationValidationError;
+    use crate::{DelaunayConstructionFailure, vertex};
+
     use std::assert_matches;
+    use std::error::Error as StdError;
 
     #[test]
     fn build_mode_defaults_to_strict_certification() {
@@ -350,20 +472,25 @@ mod tests {
             && detail.key == simplex_key && detail.uuid == simplex_uuid
             && detail.vertices.as_slice() == vertex_keys
             && detail.vertex_uuids.as_slice() == vertex_uuids);
-        // Error mapping is dimension-independent; the Delaunay owner itself
-        // requires an exact-predicate dimension supported by its kernel.
         for mapped in [
-            crate::DelaunayTriangulation::<AdaptiveKernel<f64>, (), (), 2>::map_orientation_canonicalization_error(*source.clone()).into(),
-            crate::DelaunayTriangulation::<AdaptiveKernel<f64>, (), (), 2>::map_insertion_error(*source.clone()),
+            map_orientation_canonicalization_error(*source.clone()).into(),
+            map_insertion_error(*source.clone()),
         ] {
-            assert_matches!(&mapped, crate::DelaunayConstructionFailure::InsertionRealizationValidation {
-                source: TriangulationRealizationValidationError::PredicateFailed {
-                    source: CoordinateConversionError::UnsupportedMatrixDimension { requested: 8, max: 7 }, ..
+            assert_matches!(
+                &mapped,
+                DelaunayConstructionFailure::InsertionRealizationValidation {
+                    source: TriangulationRealizationValidationError::PredicateFailed {
+                        source: CoordinateConversionError::UnsupportedMatrixDimension {
+                            requested: 8,
+                            max: 7
+                        },
+                        ..
+                    }
                 }
-            });
-            assert!(crate::DelaunayTriangulation::<AdaptiveKernel<f64>, (), (), 2>::is_non_retryable_construction_error(&mapped.into()));
+            );
+            assert!(is_non_retryable_construction_error(&mapped.into()));
         }
-        let mut cause: &dyn std::error::Error = failure.reason();
+        let mut cause: &dyn StdError = failure.reason();
         let predicate = loop {
             if let Some(source) = cause.downcast_ref::<CoordinateConversionError>() {
                 break source;
@@ -540,7 +667,7 @@ mod tests {
                 if matches!(
                     source.as_ref(),
                     InvariantError::Triangulation {
-                        source: crate::triangulation::validation::TriangulationValidationError::HighDimensionalVertexLinkUnproven { .. }
+                        source: TriangulationValidationError::HighDimensionalVertexLinkUnproven { .. }
                     }
                 )
         );
@@ -573,7 +700,7 @@ mod tests {
         )
         .into_unpublished_triangulation();
         canonicalized_probe
-            .normalize_and_promote_positive_orientation()
+            .normalize_and_promote_orientation()
             .unwrap();
         assert_ne!(
             serde_json::to_value(&canonicalized_probe.tds).unwrap(),

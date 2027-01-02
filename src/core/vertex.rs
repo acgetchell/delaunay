@@ -10,7 +10,7 @@
 //!   the crate's supported caller-visible coordinate scalar
 //! - **Unique Identification**: Each vertex has a UUID for consistent identification
 //! - **Optional Data Storage**: [`Vertex`] supports arbitrary user data `U`;
-//!   serialization adds [`DataSerialize`] / [`DataDeserialize`] bounds when needed
+//!   serialization uses [`DataSerialize`] and decoding can borrow from the input
 //! - **Incident Simplex Tracking**: Maintains references to containing simplices
 //! - **Serialization Support**: Serde support for persistence (`incident_simplex` is reconstructed by TDS)
 //!
@@ -31,7 +31,7 @@
 
 use super::{
     tds::{EntityKind, SimplexKey, TdsConstructionError},
-    traits::{DataDeserialize, DataSerialize},
+    traits::DataSerialize,
     util::{UuidValidationError, make_uuid, validate_uuid},
 };
 use crate::geometry::{
@@ -103,12 +103,30 @@ pub struct VertexValidationReport {
 
 impl VertexValidationReport {
     /// Returns `true` if no violations were recorded.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::VertexValidationReport;
+    ///
+    /// let report = VertexValidationReport { violations: Vec::new() };
+    /// assert!(report.is_empty());
+    /// ```
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.violations.is_empty()
     }
 
     /// Returns the recorded vertex invariant violations.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::VertexValidationReport;
+    ///
+    /// let report = VertexValidationReport { violations: Vec::new() };
+    /// assert_eq!(report.violations().len(), 0);
+    /// ```
     #[must_use]
     pub fn violations(&self) -> &[VertexValidationError] {
         &self.violations
@@ -203,11 +221,12 @@ macro_rules! vertex {
 /// # Constraints
 ///
 /// - `U` has no bound for standalone [`Vertex`] construction or access.
-///   Serialization uses [`DataSerialize`] / [`DataDeserialize`]; TDS and
-///   triangulation algorithms add [`DataType`](crate::prelude::DataType)
-///   only where they need copy/debug/serde metadata behavior.
+///   Serialization uses [`DataSerialize`]. Decoding requires `U: Deserialize<'de>`
+///   and can borrow from the input.
+///   Builders that take a vertex slice require `U: Clone`. Incremental
+///   insertion moves each payload into its vertex.
 ///
-/// # Usage
+/// # Examples
 ///
 /// Vertices are typically created from raw coordinates with [`vertex!`],
 /// [`Vertex::try_new`], or [`Vertex::try_new_with_data`].
@@ -238,12 +257,33 @@ pub struct Vertex<U, const D: usize> {
 
 impl<U, const D: usize> Vertex<U, D> {
     /// Returns the UUID of the vertex.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, vertex};
+    ///
+    /// let v = vertex![1.0, 2.0]?;
+    /// let copy = v;
+    /// assert_eq!(copy.uuid(), v.uuid());
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     pub const fn uuid(&self) -> Uuid {
         self.uuid
     }
 
     /// Returns the spatial dimension of the vertex.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, vertex};
+    ///
+    /// let v = vertex![1.0, 2.0]?;
+    /// assert_eq!(v.dim(), 2);
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     pub const fn dim(&self) -> usize {
         D
@@ -255,14 +295,14 @@ impl<U, const D: usize> Vertex<U, D> {
     ///
     /// A reference to the Point representing the vertex's coordinates.
     ///
-    /// # Example
+    /// # Examples
     ///
     /// ```
     /// use delaunay::prelude::Vertex;
     /// use delaunay::prelude::geometry::Coordinate;
     ///
     /// # fn main() -> Result<(), delaunay::prelude::geometry::CoordinateConversionError> {
-    /// let vertex: Vertex<(), 3> = delaunay::prelude::Vertex::<(), _>::try_new([1.0, 2.0, 3.0])?;
+    /// let vertex: Vertex<(), 3> = Vertex::<(), _>::try_new([1.0, 2.0, 3.0])?;
     /// let retrieved_point = vertex.point();
     /// assert_eq!(retrieved_point.coords(), &[1.0, 2.0, 3.0]);
     /// # Ok(())
@@ -292,9 +332,9 @@ impl<U, const D: usize> Vertex<U, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = vec![
-    ///     delaunay::prelude::Vertex::<(), _>::try_new([0.0, 0.0])?,
-    ///     delaunay::prelude::Vertex::<(), _>::try_new([1.0, 0.0])?,
-    ///     delaunay::prelude::Vertex::<(), _>::try_new([0.0, 1.0])?,
+    ///     Vertex::<(), _>::try_new([0.0, 0.0])?,
+    ///     Vertex::<(), _>::try_new([1.0, 0.0])?,
+    ///     Vertex::<(), _>::try_new([0.0, 1.0])?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((_, vertex)) = dt.vertices().next() else {
@@ -319,10 +359,10 @@ impl<U, const D: usize> Vertex<U, D> {
     /// use delaunay::prelude::Vertex;
     ///
     /// # fn main() -> Result<(), delaunay::prelude::geometry::CoordinateConversionError> {
-    /// let v: Vertex<i32, 2> = delaunay::prelude::Vertex::<_, _>::try_new_with_data([1.0, 2.0], 42)?;
+    /// let v: Vertex<i32, 2> = Vertex::<_, _>::try_new_with_data([1.0, 2.0], 42)?;
     /// assert_eq!(v.data(), Some(&42));
     ///
-    /// let v_no_data: Vertex<(), 2> = delaunay::prelude::Vertex::<(), _>::try_new([1.0, 2.0])?;
+    /// let v_no_data: Vertex<(), 2> = Vertex::<(), _>::try_new([1.0, 2.0])?;
     /// assert_eq!(v_no_data.data(), None);
     /// # Ok(())
     /// # }
@@ -417,23 +457,50 @@ impl<'de> Deserializer<'de> for PayloadNull {
 /// during deserialization, including validation of required fields.
 impl<'de, U, const D: usize> Deserialize<'de> for Vertex<U, D>
 where
-    U: DataDeserialize,
+    U: Deserialize<'de>,
 {
     fn deserialize<De>(deserializer: De) -> Result<Self, De::Error>
     where
         De: Deserializer<'de>,
     {
-        struct VertexVisitor<U, const D: usize>
-        where
-            U: DataDeserialize,
-        {
+        Self::deserialize_record(deserializer, VertexRecordKind::Standalone)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum VertexRecordKind {
+    Standalone,
+    Snapshot,
+}
+
+impl<U, const D: usize> Vertex<U, D> {
+    /// Durable snapshots have a closed schema. Standalone vertices remain extensible.
+    pub(super) fn deserialize_snapshot<'de, De: Deserializer<'de>>(
+        deserializer: De,
+    ) -> Result<Self, De::Error>
+    where
+        U: Deserialize<'de>,
+    {
+        Self::deserialize_record(deserializer, VertexRecordKind::Snapshot)
+    }
+
+    /// Share vertex decoding while allowing extra fields only in standalone records.
+    fn deserialize_record<'de, De: Deserializer<'de>>(
+        deserializer: De,
+        kind: VertexRecordKind,
+    ) -> Result<Self, De::Error>
+    where
+        U: Deserialize<'de>,
+    {
+        struct VertexVisitor<U, const D: usize> {
+            kind: VertexRecordKind,
             null: PayloadNull,
             _phantom: PhantomData<U>,
         }
 
         impl<'de, U, const D: usize> Visitor<'de> for VertexVisitor<U, D>
         where
-            U: DataDeserialize,
+            U: Deserialize<'de>,
         {
             type Value = Vertex<U, D>;
 
@@ -481,6 +548,9 @@ where
                             }
                             data = Some(map.next_value()?);
                         }
+                        _ if matches!(self.kind, VertexRecordKind::Snapshot) => {
+                            return Err(de::Error::unknown_field(&key, FIELDS));
+                        }
                         _ => {
                             let _ = map.next_value::<IgnoredAny>()?;
                         }
@@ -502,12 +572,7 @@ where
                     (_, value) => value.flatten(),
                 };
 
-                Ok(Vertex {
-                    point,
-                    uuid,
-                    incident_simplex: None,
-                    data,
-                })
+                Ok(Vertex::from_validated_point_with_uuid(point, uuid, data))
             }
         }
 
@@ -519,6 +584,7 @@ where
             "Vertex",
             FIELDS,
             VertexVisitor {
+                kind,
                 null,
                 _phantom: PhantomData,
             },
@@ -573,7 +639,7 @@ impl<U, const D: usize> Vertex<U, D> {
     #[inline]
     pub fn try_new<T>(coords: [T; D]) -> Result<Self, CoordinateConversionError>
     where
-        T: cast::NumCast + Copy + fmt::Debug + PartialEq,
+        T: cast::NumCast + fmt::Debug + PartialEq,
     {
         Point::try_from(coords).map(|point| Self::from_validated_point(point, None))
     }
@@ -616,7 +682,7 @@ impl<U, const D: usize> Vertex<U, D> {
     #[inline]
     pub fn try_new_with_data<T>(coords: [T; D], data: U) -> Result<Self, CoordinateConversionError>
     where
-        T: cast::NumCast + Copy + fmt::Debug + PartialEq,
+        T: cast::NumCast + fmt::Debug + PartialEq,
     {
         Point::try_from(coords).map(|point| Self::from_validated_point(point, Some(data)))
     }
@@ -636,7 +702,7 @@ impl<U, const D: usize> Vertex<U, D> {
     /// Returns [`TdsConstructionError::DuplicateUuid`] if the input contains
     /// duplicate vertex UUIDs.
     ///
-    /// # Example
+    /// # Examples
     ///
     /// ```
     /// use std::collections::HashMap;
@@ -650,8 +716,8 @@ impl<U, const D: usize> Vertex<U, D> {
     /// #     Tds(#[from] delaunay::prelude::tds::TdsConstructionError),
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
-    /// let v1: Vertex<(), 2> = delaunay::prelude::Vertex::<(), _>::try_new([1.0, 2.0])?;
-    /// let v2: Vertex<(), 2> = delaunay::prelude::Vertex::<(), _>::try_new([3.0, 4.0])?;
+    /// let v1: Vertex<(), 2> = Vertex::<(), _>::try_new([1.0, 2.0])?;
+    /// let v2: Vertex<(), 2> = Vertex::<(), _>::try_new([3.0, 4.0])?;
     ///
     /// let map: HashMap<_, _> = Vertex::try_into_hashmap([v1, v2])?;
     /// assert_eq!(map.len(), 2);
@@ -695,7 +761,7 @@ impl<U, const D: usize> Vertex<U, D> {
     /// version 4. The typed [`UuidValidationError`]
     /// source distinguishes these UUID failures.
     ///
-    /// # Example
+    /// # Examples
     ///
     /// ```
     /// use delaunay::prelude::{Point, Vertex, VertexValidationError};
@@ -733,10 +799,19 @@ impl<U, const D: usize> Vertex<U, D> {
         // - Tds::assign_incident_simplices() ensures proper simplex assignment
         // - Tds::is_valid() validates simplex mappings and references
         // Individual vertices cannot validate incident_simplex without TDS context.
-        // User data validation (if U: DataType requires it) could be added here.
     }
 
     /// Returns the first standalone vertex validation diagnostic, if any.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, vertex};
+    ///
+    /// let v = vertex![1.0, 2.0]?;
+    /// assert!(v.vertex_diagnostic().is_none());
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
     pub fn vertex_diagnostic(&self) -> Option<VertexValidationError> {
         self.is_valid().err()
@@ -751,6 +826,16 @@ impl<U, const D: usize> Vertex<U, D> {
     ///
     /// Returns a [`VertexValidationReport`] containing all checkable vertex
     /// violations.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, vertex};
+    ///
+    /// let v = vertex![1.0, 2.0]?;
+    /// assert_eq!(v.vertex_report(), Ok(()));
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn vertex_report(&self) -> Result<(), VertexValidationReport> {
         let mut violations = Vec::new();
 
@@ -781,7 +866,7 @@ impl<U, const D: usize> Vertex<U, D> {
     /// Returns [`VertexValidationError::InvalidUuid`] if `uuid` is nil or
     /// otherwise fails UUID validation.
     ///
-    /// # Example
+    /// # Examples
     ///
     /// ```rust
     /// use delaunay::prelude::{Point, Vertex};
@@ -813,28 +898,22 @@ impl<U, const D: usize> Vertex<U, D> {
         Ok(Self::from_validated_point_with_uuid(point, uuid, data))
     }
 
-    /// Creates a vertex with a UUID already known to be valid.
-    ///
-    /// This crate-internal constructor preserves stable vertex identity while
-    /// transforming already-valid vertices or rebuilding topology that has
-    /// validated UUIDs at the boundary. Public callers with raw UUIDs must use
-    /// [`Self::try_new_with_uuid`] so the UUID proof is established before the
-    /// value is stored.
-    ///
-    /// # Arguments
-    ///
-    /// * `point` - The point coordinates for the vertex
-    /// * `uuid` - The UUID to assign to the vertex (must be unique!)
-    /// * `data` - Optional user data for the vertex
-    ///
-    /// # Returns
-    ///
-    /// A new `Vertex` with the specified UUID and data.
-    pub(crate) const fn from_validated_point_with_uuid(
-        point: Point<D>,
-        uuid: Uuid,
-        data: Option<U>,
-    ) -> Self {
+    /// Keeps the identity and payload when changing charts or retrying an insertion.
+    /// An incident key from the old owner does not follow the point.
+    pub(crate) const fn into_detached_at(mut self, point: Point<D>) -> Self {
+        self.point = point;
+        self.incident_simplex = None;
+        self
+    }
+
+    /// Copies the point and identity without carrying a storage-local key.
+    pub(crate) const fn detached_with_data<T>(&self, data: Option<T>) -> Vertex<T, D> {
+        Vertex::from_validated_point_with_uuid(self.point, self.uuid, data)
+    }
+
+    /// Only this module may supply a raw UUID after validating it or copying
+    /// it from a vertex. Uniqueness is checked by the receiving owner.
+    const fn from_validated_point_with_uuid(point: Point<D>, uuid: Uuid, data: Option<U>) -> Self {
         Self {
             point,
             uuid,
@@ -954,12 +1033,27 @@ impl<U, const D: usize> Hash for Vertex<U, D> {
 // =============================================================================
 
 #[cfg(test)]
+mod test_support {
+    use super::{Point, Uuid, Vertex};
+
+    impl<const D: usize> Vertex<(), D> {
+        /// Builds a deliberately corrupt fixture for the cumulative validation tests.
+        pub(crate) const fn with_nil_uuid_for_test(point: Point<D>) -> Self {
+            Self::from_validated_point_with_uuid(point, Uuid::nil(), None)
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::core::collections::{FastHashMap, FastHashSet};
-    use crate::core::traits::DataType;
+    use crate::core::tds::{Tds, TdsBuilder};
     use crate::core::util::usize_to_u8;
+    use crate::geometry::point::test_support::assert_nonfinite_point;
     use crate::geometry::traits::coordinate::InvalidCoordinateValue;
+
     use approx::{assert_abs_diff_eq, assert_relative_eq};
     use ciborium::{de::from_reader as read_cbor, ser::into_writer as write_cbor};
     use serde_json::{
@@ -967,8 +1061,10 @@ mod tests {
         to_value as to_json_value,
     };
     use slotmap::KeyData;
+
     use std::assert_matches;
-    use std::collections::hash_map::DefaultHasher;
+    use std::hash::DefaultHasher;
+    use std::iter::repeat_n;
 
     // Test enum for demonstrating vertex data usage
     #[repr(u8)]
@@ -1006,9 +1102,7 @@ mod tests {
                 1 => Ok(Self::Boundary),
                 2 => Ok(Self::Interior),
                 3 => Ok(Self::Corner),
-                _ => Err(serde::de::Error::custom(format!(
-                    "Invalid PointType: {value}"
-                ))),
+                _ => Err(de::Error::custom(format!("Invalid PointType: {value}"))),
             }
         }
     }
@@ -1018,10 +1112,10 @@ mod tests {
     // =============================================================================
 
     /// Simplified helper function to test basic vertex properties
-    fn assert_vertex_properties<U, const D: usize>(vertex: &Vertex<U, D>, expected_coords: [f64; D])
-    where
-        U: DataType,
-    {
+    fn assert_vertex_properties<U, const D: usize>(
+        vertex: &Vertex<U, D>,
+        expected_coords: [f64; D],
+    ) {
         assert_abs_diff_eq!(
             vertex.point().coords().as_slice(),
             expected_coords.as_slice()
@@ -1178,10 +1272,10 @@ mod tests {
             vertex![1.0, 0.0; data = Some(17)].unwrap(),
             Vertex::try_new([0.0, 1.0]).unwrap(),
         ];
-        let tds = crate::core::tds::TdsBuilder::new(&vertices, &[vec![0, 1, 2]])
+        let tds = TdsBuilder::new(&vertices, &[vec![0, 1, 2]])
             .build()
             .unwrap();
-        let restored: crate::core::tds::Tds<Option<u32>, (), 2> =
+        let restored: Tds<Option<u32>, (), 2> =
             serde_json::from_value(serde_json::to_value(&tds).unwrap()).unwrap();
         for vertex in vertices {
             let key = restored.vertex_key_from_uuid(&vertex.uuid()).unwrap();
@@ -1345,6 +1439,27 @@ mod tests {
     }
 
     #[test]
+    fn detached_vertices_preserve_identity_and_discard_incidence() {
+        let mut vertex = Vertex::try_new_with_data([0.0, 1.0], String::from("payload")).unwrap();
+        let incident = SimplexKey::from(KeyData::from_ffi(1));
+        vertex.set_incident_simplex(Some(incident));
+        let uuid = vertex.uuid();
+        let mapped = vertex.detached_with_data(Some(17));
+        assert_eq!(mapped.uuid(), uuid);
+        assert_eq!(mapped.point(), vertex.point());
+        assert_eq!(mapped.data(), Some(&17));
+        assert_eq!(mapped.incident_simplex(), None);
+        assert_eq!(vertex.incident_simplex(), Some(incident));
+
+        let target = Point::try_new([1.0, 0.0]).unwrap();
+        let shifted = vertex.into_detached_at(target);
+        assert_eq!(shifted.uuid(), uuid);
+        assert_eq!(shifted.point(), &target);
+        assert_eq!(shifted.data().map(String::as_str), Some("payload"));
+        assert_eq!(shifted.incident_simplex(), None);
+    }
+
+    #[test]
     fn test_try_into_hashmap_rejects_duplicate_uuid() {
         let uuid = make_uuid();
         let first: Vertex<(), 2> = Vertex::from_validated_point_with_uuid(
@@ -1358,7 +1473,7 @@ mod tests {
             None,
         );
 
-        assert_matches!(Vertex::try_into_hashmap(std::iter::repeat_n(first, usize::MAX)),
+        assert_matches!(Vertex::try_into_hashmap(repeat_n(first, usize::MAX)),
             Err(TdsConstructionError::DuplicateUuid { entity: EntityKind::Vertex, uuid: id }) if id == uuid);
         assert_matches!(
             Vertex::try_into_hashmap([first, second]),
@@ -1367,6 +1482,29 @@ mod tests {
                 uuid: duplicate_uuid,
             }) if duplicate_uuid == uuid
         );
+    }
+
+    #[test]
+    fn vertex_requires_a_v4_uuid_with_the_rfc_variant() {
+        let mut bytes = *Uuid::new_v4().as_bytes();
+        for variant_octet in [0x00, 0x7f, 0xc0, 0xe0] {
+            bytes[8] = variant_octet;
+            let uuid = Uuid::from_bytes(bytes);
+            assert_eq!(uuid.get_version_num(), 4);
+            let point = Point::<2>::default();
+            let error = Vertex::<(), 2>::try_new_with_uuid(point, uuid, None).unwrap_err();
+            assert_eq!(
+                error,
+                VertexValidationError::InvalidUuid {
+                    source: UuidValidationError::InvalidVariant {
+                        octet: variant_octet,
+                    },
+                }
+            );
+            let wire = serde_json::json!({"point": point, "uuid": uuid});
+            let error = serde_json::from_value::<Vertex<(), 2>>(wire).unwrap_err();
+            assert!(error.to_string().contains("variant"), "{error}");
+        }
     }
 
     #[test]
@@ -1932,13 +2070,13 @@ mod tests {
         let valid_5d: Vertex<(), 5> = Vertex::<(), _>::try_new([1.0, 2.0, 3.0, 4.0, 5.0]).unwrap();
         assert!(valid_5d.is_valid().is_ok());
 
-        assert!(Point::<3>::try_new([1.0, f64::NAN, 3.0]).is_err());
-        assert!(Point::<3>::try_new([f64::NAN, f64::NAN, f64::NAN]).is_err());
-        assert!(Point::<1>::try_new([f64::NAN]).is_err());
-        assert!(Point::<5>::try_new([1.0, 2.0, f64::NAN, 4.0, 5.0]).is_err());
-        assert!(Point::<3>::try_new([1.0, f64::INFINITY, 3.0]).is_err());
-        assert!(Point::<3>::try_new([1.0, f64::NEG_INFINITY, 3.0]).is_err());
-        assert!(Point::<3>::try_new([f64::NAN, f64::INFINITY, 1.0]).is_err());
+        assert_nonfinite_point::<3>([1.0, f64::NAN, 3.0], 1);
+        assert_nonfinite_point::<3>([f64::NAN, f64::NAN, f64::NAN], 0);
+        assert_nonfinite_point::<1>([f64::NAN], 0);
+        assert_nonfinite_point::<5>([1.0, 2.0, f64::NAN, 4.0, 5.0], 2);
+        assert_nonfinite_point::<3>([1.0, f64::INFINITY, 3.0], 1);
+        assert_nonfinite_point::<3>([1.0, f64::NEG_INFINITY, 3.0], 1);
+        assert_nonfinite_point::<3>([f64::NAN, f64::INFINITY, 1.0], 0);
 
         // Test UUID validation
         let valid_vertex: Vertex<(), 3> = Vertex::<(), _>::try_new([1.0, 2.0, 3.0]).unwrap();
@@ -1959,7 +2097,7 @@ mod tests {
         assert!(invalid_uuid_vertex.point().validate().is_ok());
         assert!(invalid_uuid_vertex.uuid().is_nil()); // UUID is nil
 
-        assert!(Point::<3>::try_new([f64::NAN, 2.0, 3.0]).is_err());
+        assert_nonfinite_point::<3>([f64::NAN, 2.0, 3.0], 0);
     }
 
     // =============================================================================

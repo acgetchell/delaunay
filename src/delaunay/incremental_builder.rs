@@ -16,14 +16,12 @@
 
 #![forbid(unsafe_code)]
 
-use thiserror::Error;
-
-use crate::construction::default_duplicate_tolerance;
 use crate::core::algorithms::insertion::{
     CavityFillingError, InitialSimplexConstructionError, InsertionError,
 };
 use crate::core::collections::{
-    SimplexVertexKeyBuffer, SmallBuffer, spatial_hash_grid::HashGridIndex,
+    SimplexVertexKeyBuffer, SmallBuffer,
+    spatial_hash_grid::{GridCellSize, HashGridIndex},
 };
 use crate::core::operations::{
     DelaunayInsertionState, InsertedVertex, InsertionOutcome, InsertionResult, InsertionStatistics,
@@ -31,7 +29,6 @@ use crate::core::operations::{
 use crate::core::tds::{
     TdsDraft, TdsDraftError, TdsDraftInsertionError, TdsError, TdsRollbackSavepoint, VertexKey,
 };
-use crate::core::traits::data_type::DataType;
 use crate::core::util::coords_within_epsilon_inclusive;
 use crate::core::vertex::Vertex;
 use crate::delaunay_model::{DelaunayTriangulation, EuclideanDelaunayReportDomain};
@@ -53,6 +50,11 @@ use crate::triangulation::validation::{
 };
 use crate::validation::DelaunayTriangulationValidationError;
 use crate::validation_report::TriangulationValidationReport;
+
+use thiserror::Error;
+
+use std::iter::once;
+use std::mem::{self, DropGuard};
 
 /// Typed failures while operating or finishing an incremental Delaunay builder.
 ///
@@ -180,7 +182,9 @@ impl<K, U, V, const D: usize> DelaunayBootstrapWorkspace<K, U, V, D> {
             global_topology,
             validation_policy: topology_guarantee.default_validation_policy(),
             insertion_state: DelaunayInsertionState::new(),
-            spatial_index: HashGridIndex::try_new(default_duplicate_tolerance()).ok(),
+            spatial_index: Some(HashGridIndex::from_cell_size(
+                GridCellSize::DEFAULT_DUPLICATE,
+            )),
             euclidean_report_domain: if global_topology.is_euclidean() {
                 EuclideanDelaunayReportDomain::CompletePointSet
             } else {
@@ -248,22 +252,12 @@ impl<K, U, V, const D: usize> DelaunayBootstrapWorkspace<K, U, V, D> {
         })
     }
 
-    /// Inserts one bootstrap vertex without constructing a higher-layer owner.
-    fn insert_vertex(
+    /// Stages a coordinate-distinct bootstrap vertex under the caller's savepoint.
+    fn insert_distinct_vertex(
         &mut self,
         vertex: Vertex<U, D>,
-    ) -> Result<(InsertionOutcome, InsertionStatistics), DelaunayIncrementalBuilderError> {
+    ) -> Result<InsertedVertex, DelaunayIncrementalBuilderError> {
         let coords = *vertex.point().coords();
-        if let Some(error) = self.duplicate_coordinates_error(&coords) {
-            return Ok((
-                InsertionOutcome::Skipped { error },
-                InsertionStatistics {
-                    attempts: 1,
-                    simplices_removed_during_repair: 0,
-                    result: InsertionResult::SkippedDuplicate,
-                },
-            ));
-        }
 
         // Stage the vertex under the caller's savepoint so duplicate UUIDs
         // retain their structural error even for a dependent prefix.
@@ -278,15 +272,10 @@ impl<K, U, V, const D: usize> DelaunayBootstrapWorkspace<K, U, V, D> {
             self.check_prefix()?;
         }
 
-        let hint = if self.vertex_keys.len() + 1 == D + 1 {
+        let hint = if self.vertex_keys.len() == D {
             Some(
                 self.tds
-                    .insert_simplex(
-                        self.vertex_keys
-                            .iter()
-                            .copied()
-                            .chain(std::iter::once(vertex_key)),
-                    )
+                    .insert_simplex(self.vertex_keys.iter().copied().chain(once(vertex_key)))
                     .map_err(
                         |source| DelaunayIncrementalBuilderError::BootstrapAssembly { source },
                     )?,
@@ -303,14 +292,7 @@ impl<K, U, V, const D: usize> DelaunayBootstrapWorkspace<K, U, V, D> {
             index.insert_vertex(vertex_key, &coords);
         }
 
-        Ok((
-            InsertionOutcome::Inserted { vertex_key, hint },
-            InsertionStatistics {
-                attempts: 1,
-                simplices_removed_during_repair: 0,
-                result: InsertionResult::Inserted,
-            },
-        ))
+        Ok(InsertedVertex { vertex_key, hint })
     }
 }
 
@@ -326,7 +308,7 @@ where
         RefinementError<Self, DelaunayIncrementalBuilderError>,
     > {
         let savepoint = self.tds.begin_rollback_savepoint();
-        let tds = match std::mem::take(&mut self.tds).finish_recoverable() {
+        let tds = match mem::take(&mut self.tds).finish_recoverable() {
             Ok(tds) => tds,
             Err(failure) => {
                 let (mut tds, source) = failure.into_parts();
@@ -352,7 +334,7 @@ where
             Err(failure) => {
                 let (mut tds, source) = failure.into_parts();
                 tds.rollback_savepoint(savepoint);
-                self.tds = TdsDraft::from_rolled_back_storage(tds);
+                self.tds = TdsDraft::from_unpublished_storage(tds);
                 return Err(RefinementError::new(
                     self,
                     DelaunayIncrementalBuilderError::TriangulationPublication { source },
@@ -375,7 +357,7 @@ where
                 let (triangulation, source) = failure.into_parts();
                 let mut tds = triangulation.into_tds();
                 tds.rollback_savepoint(savepoint);
-                self.tds = TdsDraft::from_rolled_back_storage(tds);
+                self.tds = TdsDraft::from_unpublished_storage(tds);
                 Err(RefinementError::new(
                     self,
                     DelaunayIncrementalBuilderError::DelaunayCertification { source },
@@ -393,14 +375,14 @@ where
         spatial_index_before: Option<HashGridIndex<D>>,
         insertion_state_before: DelaunayInsertionState,
     ) -> Result<DelaunayTriangulation<K, U, V, D>, DelaunayIncrementalBuilderError> {
-        let tds_draft = std::mem::take(&mut self.tds);
+        let tds_draft = mem::take(&mut self.tds);
         let tds = match tds_draft.finish_recoverable() {
             Ok(tds) => tds,
             Err(failure) => {
-                let (mut tds_draft, source) = failure.into_parts();
-                tds_draft.rollback_savepoint(savepoint);
-                self.tds = tds_draft;
-                self.restore_auxiliary_after_failed_insertion(
+                let (tds_draft, source) = failure.into_parts();
+                self.rollback_publication(
+                    tds_draft,
+                    savepoint,
                     inserted_vertex_key,
                     spatial_index_before,
                     insertion_state_before,
@@ -422,10 +404,10 @@ where
             Ok(triangulation) => triangulation,
             Err(failure) => {
                 // The kernel may unwind on drop. Restore the full workspace first.
-                let ((mut tds, _kernel), source) = failure.into_parts();
-                tds.rollback_savepoint(savepoint);
-                self.tds = TdsDraft::from_rolled_back_storage(tds);
-                self.restore_auxiliary_after_failed_insertion(
+                let ((tds, _kernel), source) = failure.into_parts();
+                self.rollback_publication(
+                    TdsDraft::from_unpublished_storage(tds),
+                    savepoint,
                     inserted_vertex_key,
                     spatial_index_before,
                     insertion_state_before,
@@ -448,10 +430,9 @@ where
             Err(failure) => {
                 let (triangulation, source) = failure.into_parts();
                 // Keep the rejected owner's kernel alive across rollback.
-                let mut tds = triangulation.tds;
-                tds.rollback_savepoint(savepoint);
-                self.tds = TdsDraft::from_rolled_back_storage(tds);
-                self.restore_auxiliary_after_failed_insertion(
+                self.rollback_publication(
+                    TdsDraft::from_unpublished_storage(triangulation.tds),
+                    savepoint,
                     inserted_vertex_key,
                     spatial_index_before,
                     insertion_state_before,
@@ -461,9 +442,13 @@ where
         }
     }
 
-    /// Restores non-TDS fields after the TDS savepoint has removed the candidate vertex.
-    fn restore_auxiliary_after_failed_insertion(
+    /// Reattach the draft and restore auxiliary state before journal cleanup
+    /// can run the rejected vertex's destructor. The journal restores the TDS
+    /// in place before releasing any payloads.
+    fn rollback_publication(
         &mut self,
+        draft: TdsDraft<U, V, D>,
+        savepoint: TdsRollbackSavepoint,
         inserted_vertex_key: VertexKey,
         spatial_index_before: Option<HashGridIndex<D>>,
         insertion_state_before: DelaunayInsertionState,
@@ -475,6 +460,8 @@ where
         );
         self.spatial_index = spatial_index_before;
         self.insertion_state = insertion_state_before;
+        self.tds = draft;
+        self.tds.rollback_savepoint(savepoint);
     }
 }
 
@@ -486,6 +473,9 @@ enum DelaunayIncrementalBuilderState<K, U, V, const D: usize> {
 }
 
 /// Public stateful workflow for incremental [`DelaunayTriangulation`] construction.
+///
+/// Insertion takes ownership of the vertex and its payload. Neither vertex
+/// nor simplex data needs to implement `Copy` or `Clone`.
 ///
 /// The builder owns bootstrap vertices before they span a full-dimensional
 /// simplex. The insertion that first creates one failure-atomically establishes
@@ -511,6 +501,7 @@ enum DelaunayIncrementalBuilderState<K, U, V, const D: usize> {
 /// use delaunay::prelude::construction::{
 ///     DelaunayIncrementalBuilder, DelaunayResult, vertex,
 /// };
+/// use delaunay::prelude::validation::RefinementError;
 ///
 /// # fn main() -> DelaunayResult<()> {
 /// let mut builder: DelaunayIncrementalBuilder<_, (), (), 2> =
@@ -523,7 +514,7 @@ enum DelaunayIncrementalBuilderState<K, U, V, const D: usize> {
 ///     builder.insert_vertex(vertex)?;
 /// }
 ///
-/// let triangulation = builder.finish().map_err(delaunay::RefinementError::into_reason)?;
+/// let triangulation = builder.finish().map_err(RefinementError::into_reason)?;
 /// assert_eq!(triangulation.number_of_vertices(), 3);
 /// triangulation.validate()?;
 /// # Ok(())
@@ -540,11 +531,32 @@ where
     AdaptiveKernel<f64>: ExactPredicates<D>,
 {
     /// Starts an empty incremental builder using the default adaptive kernel and topology.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::DelaunayIncrementalBuilder;
+    ///
+    /// let builder = DelaunayIncrementalBuilder::<_, (), (), 2>::new();
+    /// assert_eq!(builder.number_of_vertices(), 0);
+    /// assert_eq!(builder.number_of_simplices(), 0);
+    /// ```
     pub fn new() -> Self {
         Self::with_kernel(AdaptiveKernel::new())
     }
 
     /// Starts an empty incremental builder with an explicit topology guarantee.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayIncrementalBuilder, TopologyGuarantee};
+    ///
+    /// let builder = DelaunayIncrementalBuilder::<_, (), (), 2>::with_topology_guarantee(
+    ///     TopologyGuarantee::Pseudomanifold,
+    /// );
+    /// assert_eq!(builder.topology_guarantee(), TopologyGuarantee::Pseudomanifold);
+    /// ```
     pub fn with_topology_guarantee(topology_guarantee: TopologyGuarantee) -> Self {
         Self::with_kernel_and_topology_guarantee(AdaptiveKernel::new(), topology_guarantee)
     }
@@ -564,6 +576,16 @@ where
     K: ExactPredicates<D>,
 {
     /// Starts an empty incremental builder with a caller-selected kernel.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::geometry::RobustKernel;
+    /// use delaunay::prelude::construction::DelaunayIncrementalBuilder;
+    ///
+    /// let builder = DelaunayIncrementalBuilder::<_, u32, (), 3>::with_kernel(RobustKernel::new());
+    /// assert_eq!(builder.number_of_vertices(), 0);
+    /// ```
     pub fn with_kernel(kernel: K) -> Self {
         Self::with_kernel_and_topology_context(
             kernel,
@@ -573,6 +595,18 @@ where
     }
 
     /// Starts an empty incremental builder with a kernel and topology guarantee.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::geometry::RobustKernel;
+    /// use delaunay::prelude::construction::{DelaunayIncrementalBuilder, TopologyGuarantee};
+    ///
+    /// let builder = DelaunayIncrementalBuilder::<_, (), (), 3>::with_kernel_and_topology_guarantee(
+    ///     RobustKernel::new(), TopologyGuarantee::PLManifold,
+    /// );
+    /// assert_eq!(builder.topology_guarantee(), TopologyGuarantee::PLManifold);
+    /// ```
     pub fn with_kernel_and_topology_guarantee(
         kernel: K,
         topology_guarantee: TopologyGuarantee,
@@ -600,6 +634,18 @@ where
 
 impl<K, U, V, const D: usize> DelaunayIncrementalBuilder<K, U, V, D> {
     /// Returns the number of vertices currently accumulated by the builder.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayIncrementalBuilder, vertex};
+    ///
+    /// let mut builder = DelaunayIncrementalBuilder::<_, (), (), 2>::new();
+    /// builder.insert_vertex(vertex![0.0, 1.0]?)?;
+    /// assert_eq!(builder.number_of_vertices(), 1);
+    /// assert_eq!(builder.number_of_simplices(), 0);
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
     pub fn number_of_vertices(&self) -> usize {
         match &self.state {
@@ -611,6 +657,19 @@ impl<K, U, V, const D: usize> DelaunayIncrementalBuilder<K, U, V, D> {
     }
 
     /// Returns the number of maximal simplices currently accumulated by the builder.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayIncrementalBuilder, vertex};
+    ///
+    /// let mut builder = DelaunayIncrementalBuilder::<_, (), (), 2>::new();
+    /// for v in [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?] {
+    ///     builder.insert_vertex(v)?;
+    /// }
+    /// assert_eq!(builder.number_of_simplices(), 1);
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
     pub fn number_of_simplices(&self) -> usize {
         match &self.state {
@@ -621,7 +680,18 @@ impl<K, U, V, const D: usize> DelaunayIncrementalBuilder<K, U, V, D> {
         }
     }
 
-    /// Returns the current dimensionality reported by the builder state.
+    /// Returns the current dimension, starting at `-1` for an empty builder.
+    ///
+    /// Each additional bootstrap vertex raises the dimension by one until `D` is reached.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::DelaunayIncrementalBuilder;
+    ///
+    /// let builder = DelaunayIncrementalBuilder::<_, (), (), 2>::new();
+    /// assert_eq!(builder.dim(), -1);
+    /// ```
     #[must_use]
     pub fn dim(&self) -> i32 {
         match &self.state {
@@ -631,6 +701,17 @@ impl<K, U, V, const D: usize> DelaunayIncrementalBuilder<K, U, V, D> {
     }
 
     /// Returns the topology guarantee selected for eventual publication.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayIncrementalBuilder, TopologyGuarantee};
+    ///
+    /// let builder = DelaunayIncrementalBuilder::<_, (), (), 2>::with_topology_guarantee(
+    ///     TopologyGuarantee::Pseudomanifold,
+    /// );
+    /// assert_eq!(builder.topology_guarantee(), TopologyGuarantee::Pseudomanifold);
+    /// ```
     #[must_use]
     pub const fn topology_guarantee(&self) -> TopologyGuarantee {
         match &self.state {
@@ -642,6 +723,15 @@ impl<K, U, V, const D: usize> DelaunayIncrementalBuilder<K, U, V, D> {
     }
 
     /// Returns the global topology selected for eventual publication.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayIncrementalBuilder, GlobalTopology};
+    ///
+    /// let builder = DelaunayIncrementalBuilder::<_, (), (), 2>::new();
+    /// assert_eq!(builder.global_topology(), GlobalTopology::Euclidean);
+    /// ```
     #[must_use]
     pub const fn global_topology(&self) -> GlobalTopology<D> {
         match &self.state {
@@ -653,6 +743,15 @@ impl<K, U, V, const D: usize> DelaunayIncrementalBuilder<K, U, V, D> {
     }
 
     /// Returns the high-level topology kind selected for the builder.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayIncrementalBuilder, TopologyKind};
+    ///
+    /// let builder = DelaunayIncrementalBuilder::<_, (), (), 2>::new();
+    /// assert_eq!(builder.topology_kind(), TopologyKind::Euclidean);
+    /// ```
     #[must_use]
     pub const fn topology_kind(&self) -> TopologyKind {
         match &self.state {
@@ -662,6 +761,17 @@ impl<K, U, V, const D: usize> DelaunayIncrementalBuilder<K, U, V, D> {
     }
 
     /// Returns the insertion-time validation policy selected for the builder.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::DelaunayIncrementalBuilder;
+    /// use delaunay::prelude::validation::ValidationPolicy;
+    ///
+    /// let mut builder = DelaunayIncrementalBuilder::<_, (), (), 2>::new();
+    /// assert!(builder.try_set_validation_policy(ValidationPolicy::Always).is_ok());
+    /// assert_eq!(builder.validation_policy(), ValidationPolicy::Always);
+    /// ```
     #[must_use]
     pub const fn validation_policy(&self) -> ValidationPolicy {
         match &self.state {
@@ -678,6 +788,18 @@ impl<K, U, V, const D: usize> DelaunayIncrementalBuilder<K, U, V, D> {
     ///
     /// Returns [`ValidationConfigurationError`] when the policy cannot support
     /// the selected topology guarantee.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::DelaunayIncrementalBuilder;
+    /// use delaunay::prelude::validation::ValidationPolicy;
+    ///
+    /// let mut builder = DelaunayIncrementalBuilder::<_, (), (), 2>::new();
+    /// let original = builder.validation_policy();
+    /// assert!(builder.try_set_validation_policy(ValidationPolicy::Never).is_err());
+    /// assert_eq!(builder.validation_policy(), original);
+    /// ```
     pub fn try_set_validation_policy(
         &mut self,
         policy: ValidationPolicy,
@@ -703,6 +825,17 @@ impl<K, U, V, const D: usize> DelaunayIncrementalBuilder<K, U, V, D> {
     }
 
     /// Returns the Level 5 checking cadence used by the builder.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::DelaunayIncrementalBuilder;
+    /// use delaunay::prelude::repair::DelaunayCheckPolicy;
+    ///
+    /// let mut builder = DelaunayIncrementalBuilder::<_, (), (), 2>::new();
+    /// builder.set_delaunay_check_policy(DelaunayCheckPolicy::EveryN(std::num::NonZeroUsize::MIN));
+    /// assert!(builder.delaunay_check_policy().should_check(1));
+    /// ```
     #[must_use]
     pub const fn delaunay_check_policy(&self) -> DelaunayCheckPolicy {
         match &self.state {
@@ -716,6 +849,17 @@ impl<K, U, V, const D: usize> DelaunayIncrementalBuilder<K, U, V, D> {
     }
 
     /// Sets the Level 5 checking cadence used by the builder.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::DelaunayIncrementalBuilder;
+    /// use delaunay::prelude::repair::DelaunayCheckPolicy;
+    ///
+    /// let mut builder = DelaunayIncrementalBuilder::<_, (), (), 2>::new();
+    /// builder.set_delaunay_check_policy(DelaunayCheckPolicy::EndOnly);
+    /// assert!(!builder.delaunay_check_policy().should_check(1));
+    /// ```
     pub const fn set_delaunay_check_policy(&mut self, policy: DelaunayCheckPolicy) {
         match &mut self.state {
             DelaunayIncrementalBuilderState::Bootstrap(state) => {
@@ -728,6 +872,19 @@ impl<K, U, V, const D: usize> DelaunayIncrementalBuilder<K, U, V, D> {
     }
 
     /// Returns whether the builder's currently assembled simplices are coherently oriented.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayIncrementalBuilder, vertex};
+    ///
+    /// let mut builder = DelaunayIncrementalBuilder::<_, (), (), 2>::new();
+    /// for v in [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?] {
+    ///     builder.insert_vertex(v)?;
+    /// }
+    /// assert!(builder.is_coherently_oriented());
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
     pub fn is_coherently_oriented(&self) -> bool {
         match &self.state {
@@ -744,6 +901,17 @@ impl<K, U, V, const D: usize> DelaunayIncrementalBuilder<K, U, V, D> {
     ///
     /// Returns the first structural error in the builder state. A successful result does
     /// not imply that enough vertices exist to publish a full-dimensional owner.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayIncrementalBuilder, vertex};
+    ///
+    /// let mut builder = DelaunayIncrementalBuilder::<_, (), (), 2>::new();
+    /// builder.insert_vertex(vertex![0.0, 1.0]?)?;
+    /// builder.validate_structure()?;
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn validate_structure(&self) -> Result<(), TdsError> {
         match &self.state {
             DelaunayIncrementalBuilderState::Bootstrap(state) => state.tds.validate_structure(),
@@ -770,7 +938,7 @@ impl<K, U, V, const D: usize> DelaunayIncrementalBuilder<K, U, V, D> {
     ///
     /// ```rust
     /// use delaunay::prelude::construction::{
-    ///     DelaunayIncrementalBuilder, DelaunayIncrementalBuilderError,
+    ///     DelaunayIncrementalBuilder, DelaunayIncrementalBuilderError, vertex,
     /// };
     /// use delaunay::prelude::geometry::CoordinateConversionError;
     ///
@@ -786,9 +954,9 @@ impl<K, U, V, const D: usize> DelaunayIncrementalBuilder<K, U, V, D> {
     /// assert!(builder.owner_topology_report().is_none());
     ///
     /// for vertex in [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ] {
     ///     let _ = builder.insert_vertex(vertex)?;
     /// }
@@ -807,6 +975,17 @@ impl<K, U, V, const D: usize> DelaunayIncrementalBuilder<K, U, V, D> {
     }
 
     /// Returns a staged vertex by key without exposing the unpublished owner.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayIncrementalBuilder, vertex};
+    ///
+    /// let mut builder = DelaunayIncrementalBuilder::<_, (), (), 2>::new();
+    /// let key = builder.insert_vertex(vertex![0.0, 1.0]?)?;
+    /// assert_eq!(builder.vertex(key).map(|v| *v.point().coords()), Some([0.0, 1.0]));
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
     pub fn vertex(&self, key: VertexKey) -> Option<&Vertex<U, D>> {
         match &self.state {
@@ -819,8 +998,6 @@ impl<K, U, V, const D: usize> DelaunayIncrementalBuilder<K, U, V, D> {
 impl<K, U, V, const D: usize> DelaunayIncrementalBuilder<K, U, V, D>
 where
     K: ExactPredicates<D>,
-    U: DataType,
-    V: DataType,
 {
     /// Incrementally inserts a vertex through the builder.
     ///
@@ -848,6 +1025,18 @@ where
     /// The builder rejects an affinely dependent prefix before committing it.
     /// Publication failures restore the pre-insertion bootstrap, leaving the
     /// builder reusable.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayIncrementalBuilder, vertex};
+    ///
+    /// let mut builder = DelaunayIncrementalBuilder::<_, (), (), 2>::new();
+    /// let key = builder.insert_vertex(vertex![0.0, 1.0]?)?;
+    /// assert!(builder.vertex(key).is_some());
+    /// assert_eq!(builder.dim(), 0);
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn insert_vertex(
         &mut self,
         vertex: Vertex<U, D>,
@@ -885,7 +1074,7 @@ where
     ///
     /// ```rust
     /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayIncrementalBuilder, DelaunayIncrementalBuilderError,
+    ///     DelaunayResult, DelaunayIncrementalBuilder, DelaunayIncrementalBuilderError, vertex,
     /// };
     /// use delaunay::prelude::insertion::InsertionError;
     ///
@@ -893,13 +1082,13 @@ where
     /// let mut dt: DelaunayIncrementalBuilder<_, (), (), 3> =
     ///     DelaunayIncrementalBuilder::new();
     ///
-    /// let vertex = delaunay::vertex![0.0, 0.0, 0.0]?;
+    /// let vertex = vertex![0.0, 0.0, 0.0]?;
     /// let (outcome, stats) = dt.insert_with_statistics(vertex)?;
     ///
     /// assert!(stats.success());
     /// assert_eq!(dt.vertex(outcome.vertex_key).map(|v| v.point()), Some(vertex.point()));
     ///
-    /// let duplicate_vertex = delaunay::vertex![0.0, 0.0, 0.0]?;
+    /// let duplicate_vertex = vertex![0.0, 0.0, 0.0]?;
     /// let duplicate = dt.insert_with_statistics(duplicate_vertex);
     /// std::assert_matches!(
     ///     duplicate,
@@ -951,24 +1140,25 @@ where
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayIncrementalBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayIncrementalBuilder, vertex};
     /// use delaunay::prelude::insertion::InsertionOutcome;
+    /// use std::assert_matches;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let mut dt: DelaunayIncrementalBuilder<_, (), (), 3> =
     ///     DelaunayIncrementalBuilder::new();
     ///
     /// let (outcome, stats) = dt
-    ///     .insert_best_effort_with_statistics(delaunay::vertex![0.0, 0.0, 0.0]?)?;
+    ///     .insert_best_effort_with_statistics(vertex![0.0, 0.0, 0.0]?)?;
     ///
     /// assert!(stats.success());
-    /// std::assert_matches!(outcome, InsertionOutcome::Inserted { .. });
+    /// assert_matches!(outcome, InsertionOutcome::Inserted { .. });
     ///
     /// let vertices_before_duplicate = dt.number_of_vertices();
     /// let (duplicate_outcome, duplicate_stats) = dt
-    ///     .insert_best_effort_with_statistics(delaunay::vertex![0.0, 0.0, 0.0]?)?;
+    ///     .insert_best_effort_with_statistics(vertex![0.0, 0.0, 0.0]?)?;
     ///
-    /// std::assert_matches!(duplicate_outcome, InsertionOutcome::Skipped { .. });
+    /// assert_matches!(duplicate_outcome, InsertionOutcome::Skipped { .. });
     /// assert!(duplicate_stats.skipped_duplicate());
     /// assert_eq!(dt.number_of_vertices(), vertices_before_duplicate);
     /// # Ok(())
@@ -978,78 +1168,82 @@ where
         &mut self,
         vertex: Vertex<U, D>,
     ) -> Result<(InsertionOutcome, InsertionStatistics), DelaunayIncrementalBuilderError> {
-        let mut publication = None;
-        let result = match &mut self.state {
-            DelaunayIncrementalBuilderState::Bootstrap(state) => {
-                // Kernel::clone is caller code and may unwind. Prepare the only
-                // owned kernel needed by publication before opening the journal
-                // or changing bootstrap storage. First-simplex canonicalization
-                // uses raw chart predicates, and Euclidean Level 5 has no other
-                // vertices to test; neither invokes caller kernel predicates.
-                let publication_kernel = (state.vertex_keys.len() == D
-                    && state
-                        .duplicate_coordinates_error(vertex.point().coords())
-                        .is_none())
-                .then(|| state.kernel.clone());
-                let publication_savepoint = state.tds.begin_rollback_savepoint();
-                // Bootstrap contains at most D vertices. Preserve the complete
-                // small cache, including usability, across first publication.
-                let spatial_index_before = state.spatial_index.clone();
-                let insertion_state_before = state.insertion_state;
-                let (outcome, statistics) = match state.insert_vertex(vertex) {
-                    Ok(result) => result,
-                    Err(DelaunayIncrementalBuilderError::Insertion { source })
-                        if source.is_retryable() =>
-                    {
-                        state.tds.rollback_savepoint(publication_savepoint);
-                        return Ok((
-                            InsertionOutcome::Skipped { error: *source },
-                            InsertionStatistics {
-                                attempts: 1,
-                                simplices_removed_during_repair: 0,
-                                result: InsertionResult::SkippedDegeneracy,
-                            },
-                        ));
-                    }
-                    Err(error) => {
-                        state.tds.rollback_savepoint(publication_savepoint);
-                        return Err(error);
-                    }
-                };
-                if let InsertionOutcome::Inserted { vertex_key, hint } = outcome {
-                    state.insertion_state.last_inserted_simplex = hint;
-                    state.insertion_state.delaunay_repair_insertion_count = state
-                        .insertion_state
-                        .delaunay_repair_insertion_count
-                        .saturating_add(1);
-                    if let Some(publication_kernel) = publication_kernel {
-                        publication = Some(state.try_into_owner_after_insertion(
-                            publication_kernel,
-                            publication_savepoint,
-                            vertex_key,
-                            spatial_index_before,
-                            insertion_state_before,
-                        )?);
-                    } else {
-                        state.tds.commit_savepoint(publication_savepoint);
-                    }
-                } else {
-                    state.tds.commit_savepoint(publication_savepoint);
-                }
-                (outcome, statistics)
-            }
+        let state = match &mut self.state {
+            DelaunayIncrementalBuilderState::Bootstrap(state) => state,
             DelaunayIncrementalBuilderState::Owner(triangulation) => {
                 return triangulation
                     .insert_best_effort_with_statistics(vertex)
                     .map_err(Into::into);
             }
         };
-
-        if let Some(triangulation) = publication {
-            self.state = DelaunayIncrementalBuilderState::Owner(triangulation);
+        let statistics = |result| InsertionStatistics {
+            attempts: 1,
+            simplices_removed_during_repair: 0,
+            result,
+        };
+        if let Some(error) = state.duplicate_coordinates_error(vertex.point().coords()) {
+            return Ok((
+                InsertionOutcome::Skipped { error },
+                statistics(InsertionResult::SkippedDuplicate),
+            ));
         }
 
-        Ok(result)
+        // Kernel::clone is caller code and may unwind. Prepare it before opening
+        // the journal. Only first publication can fail after updating the grid,
+        // so only that attempt needs its complete backup, including usability.
+        let publication = (state.vertex_keys.len() == D).then(|| {
+            (
+                state.kernel.clone(),
+                state.spatial_index.clone(),
+                state.insertion_state,
+            )
+        });
+        let savepoint = state.tds.begin_rollback_savepoint();
+        // UUID rejection can drop the incoming payload before insert returns.
+        // Guard the savepoint until the vertex has been staged successfully.
+        let mut staging = DropGuard::new((state, savepoint), |(state, savepoint)| {
+            state.tds.rollback_savepoint(savepoint);
+        });
+        let InsertedVertex { vertex_key, hint } = match staging.0.insert_distinct_vertex(vertex) {
+            Ok(inserted) => inserted,
+            Err(error) => {
+                return match error {
+                    DelaunayIncrementalBuilderError::Insertion { source }
+                        if source.is_retryable() =>
+                    {
+                        Ok((
+                            InsertionOutcome::Skipped { error: *source },
+                            statistics(InsertionResult::SkippedDegeneracy),
+                        ))
+                    }
+                    other => Err(other),
+                };
+            }
+        };
+
+        let (state, savepoint) = DropGuard::dismiss(staging);
+        state.insertion_state.last_inserted_simplex = hint;
+        state.insertion_state.delaunay_repair_insertion_count = state
+            .insertion_state
+            .delaunay_repair_insertion_count
+            .saturating_add(1);
+        if let Some((kernel, spatial_index_before, insertion_state_before)) = publication {
+            let owner = state.try_into_owner_after_insertion(
+                kernel,
+                savepoint,
+                vertex_key,
+                spatial_index_before,
+                insertion_state_before,
+            )?;
+            self.state = DelaunayIncrementalBuilderState::Owner(owner);
+        } else {
+            state.tds.commit_savepoint(savepoint);
+        }
+
+        Ok((
+            InsertionOutcome::Inserted { vertex_key, hint },
+            statistics(InsertionResult::Inserted),
+        ))
     }
 }
 
@@ -1144,11 +1338,15 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::core::simplex::SimplexValidationError;
     use crate::geometry::kernel::{Kernel, RobustKernel};
     use crate::geometry::point::Point;
     use crate::geometry::traits::coordinate::CoordinateConversionError;
     use crate::vertex;
+
+    use std::assert_matches;
+    use std::fmt::Debug;
     use std::{
         cell::Cell,
         num::NonZeroUsize,
@@ -1291,9 +1489,21 @@ mod tests {
         let control = Rc::new(PanicControl::default());
         let mut builder: DelaunayIncrementalBuilder<_, (), (), 2> =
             DelaunayIncrementalBuilder::with_kernel(UnwindingKernel(Rc::clone(&control)));
-        builder.insert_vertex(vertex![0.0, 0.0].unwrap()).unwrap();
+        let first = vertex![0.0, 0.0].unwrap();
+        builder.insert_vertex(first).unwrap();
         builder.insert_vertex(vertex![1.0, 0.0].unwrap()).unwrap();
-        control.clones.set(0);
+        // At the publication boundary, duplicate coordinates take precedence
+        // over the repeated UUID and must not prepare a publication kernel.
+        let (outcome, stats) = builder.insert_best_effort_with_statistics(first).unwrap();
+        assert_matches!(
+            outcome,
+            InsertionOutcome::Skipped {
+                error: InsertionError::DuplicateCoordinates { .. }
+            }
+        );
+        assert_eq!(stats.result, InsertionResult::SkippedDuplicate);
+        assert_eq!(stats.attempts, 1);
+        assert_eq!(control.clones.get(), 0);
         control.panic_at_clone.set(2);
         control.panic_at_predicate.set(true);
         // Both previously suspected post-mutation callbacks are armed. The
@@ -1512,13 +1722,13 @@ mod tests {
             None,
         )
         .unwrap();
-        std::assert_matches!(builder.insert_best_effort_with_statistics(repeated),
+        assert_matches!(builder.insert_best_effort_with_statistics(repeated),
             Err(DelaunayIncrementalBuilderError::Insertion { source })
             if matches!(*source, InsertionError::DuplicateUuid { .. }));
         let (outcome, stats) = builder
             .insert_best_effort_with_statistics(vertex![2.0, 0.0, 0.0].unwrap())
             .unwrap();
-        std::assert_matches!(outcome, InsertionOutcome::Skipped { error } if error.is_retryable());
+        assert_matches!(outcome, InsertionOutcome::Skipped { error } if error.is_retryable());
         assert_eq!(stats.result, InsertionResult::SkippedDegeneracy);
         let mut recovered = builder.finish().unwrap_err().into_owner();
         assert_eq!(recovered.number_of_vertices(), 2);
@@ -1894,12 +2104,63 @@ mod tests {
         });
     }
 
-    fn assert_failed_publication_restores_workspace<K: ExactPredicates<2> + std::fmt::Debug>(
-        mut builder: DelaunayIncrementalBuilder<K, (), (), 2>,
-        reject: impl FnOnce(&mut DelaunayIncrementalBuilder<K, (), (), 2>),
+    #[derive(Debug, Default)]
+    struct BootstrapPayload {
+        panic_on_drop: bool,
+    }
+
+    impl Drop for BootstrapPayload {
+        fn drop(&mut self) {
+            assert!(!self.panic_on_drop, "injected vertex payload drop panic");
+        }
+    }
+
+    fn reject_with_panicking_payload(duplicate_uuid: bool) {
+        assert_failed_publication_restores_workspace(
+            DelaunayIncrementalBuilder::with_kernel(AdaptiveKernel::new()),
+            |builder| {
+                let mut vertex =
+                    vertex![1.0e10, 0.0; data = BootstrapPayload { panic_on_drop: true }].unwrap();
+                if duplicate_uuid {
+                    let DelaunayIncrementalBuilderState::Bootstrap(state) = &builder.state else {
+                        panic!("expected bootstrap");
+                    };
+                    let uuid = state.tds.vertex(state.vertex_keys[0]).unwrap().uuid();
+                    vertex = Vertex::try_new_with_uuid(*vertex.point(), uuid, vertex.data.take())
+                        .unwrap();
+                }
+                let result = catch_unwind(AssertUnwindSafe(|| builder.insert_vertex(vertex)));
+                let payload = result.expect_err("the rejected payload must be dropped");
+                assert_eq!(
+                    payload.downcast_ref::<&str>(),
+                    Some(&"injected vertex payload drop panic")
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn rejected_payload_drop_restores_first_publication() {
+        reject_with_panicking_payload(false);
+    }
+
+    #[test]
+    fn rejected_payload_drop_closes_duplicate_uuid_savepoint() {
+        reject_with_panicking_payload(true);
+    }
+
+    fn assert_failed_publication_restores_workspace<
+        K: ExactPredicates<2> + Debug,
+        U: Debug + Default,
+    >(
+        mut builder: DelaunayIncrementalBuilder<K, U, (), 2>,
+        reject: impl FnOnce(&mut DelaunayIncrementalBuilder<K, U, (), 2>),
     ) {
-        builder.insert_vertex(vertex![0.0, 0.0].unwrap()).unwrap();
-        builder.insert_vertex(vertex![1.0, 0.0].unwrap()).unwrap();
+        let first = vertex![0.0, 0.0; data = U::default()].unwrap();
+        let second = vertex![1.0, 0.0; data = U::default()].unwrap();
+        let uuids = [first.uuid(), second.uuid()];
+        builder.insert_vertex(first).unwrap();
+        builder.insert_vertex(second).unwrap();
         let DelaunayIncrementalBuilderState::Bootstrap(before) = &builder.state else {
             panic!("two 2D vertices cannot publish");
         };
@@ -1910,7 +2171,7 @@ mod tests {
         let grid_before = before.spatial_index.as_ref().unwrap().debug_snapshot();
         assert!(before.spatial_index.as_ref().unwrap().is_usable());
 
-        // This collinear point disables grid keying before publication rejects it.
+        // The collinear point disables grid keying unless its UUID is rejected first.
         reject(&mut builder);
         let DelaunayIncrementalBuilderState::Bootstrap(restored) = &builder.state else {
             panic!("failed publication must restore bootstrap state");
@@ -1925,14 +2186,19 @@ mod tests {
         );
         assert_eq!(restored.tds.number_of_vertices(), 2);
         assert_eq!(restored.tds.number_of_simplices(), 0);
-        assert!(
-            keys_before
-                .iter()
-                .all(|&key| restored.tds.vertex(key).is_some())
-        );
+        assert!(!restored.tds.has_active_savepoint());
+        restored.tds.validate_structure().unwrap();
+        assert_eq!(keys_before.len(), uuids.len());
+        for (&key, uuid) in keys_before.iter().zip(uuids) {
+            let vertex = restored.tds.vertex(key).unwrap();
+            assert_eq!(vertex.uuid(), uuid);
+            assert!(vertex.data().is_some());
+        }
 
-        builder.insert_vertex(vertex![0.0, 1.0].unwrap()).unwrap();
+        let retry = vertex![0.0, 1.0; data = U::default()].unwrap();
+        let retry_key = builder.insert_vertex(retry).unwrap();
         let owner = builder.finish().unwrap();
+        assert!(owner.vertex(retry_key).unwrap().data().is_some());
         assert!(owner.spatial_index.as_ref().unwrap().is_usable());
         assert!(owner.validate().is_ok());
     }

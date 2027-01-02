@@ -10,16 +10,12 @@
 
 #![forbid(unsafe_code)]
 
-use std::array::from_fn;
-
-use la_stack::{BigInt, Ldlt, UnrepresentableReason, rational_dot};
-use num_traits::{Float, Signed, Zero};
-
 use super::circumsphere::{
     CircumcenterError, CircumcenterFailureReason, DegenerateGeometry, DegenerateMeasure,
-    round_subnormal_sqrt,
+    rounded_sqrt,
 };
 use super::conversions::{ValueConversionError, safe_usize_to_scalar};
+
 #[cfg(feature = "count-calls")]
 use crate::call_counts::Operation;
 use crate::core::collections::SimplexVertexBuffer;
@@ -31,8 +27,15 @@ use crate::geometry::matrix::{
 use crate::geometry::periodic::ToroidalDomain;
 use crate::geometry::point::Point;
 use crate::geometry::predicates::exact_periodic_image;
-use crate::geometry::traits::coordinate::{CoordinateConversionValue, InvalidCoordinateValue};
+use crate::geometry::traits::coordinate::{
+    CoordinateConversionValue, CoordinateValidationError, InvalidCoordinateValue,
+};
 use crate::tds::FacetError;
+
+use la_stack::{BigInt, Ldlt, UnrepresentableReason, rational_dot};
+use num_traits::{Float, Signed, Zero};
+
+use std::array::from_fn;
 
 /// Error type for surface measure computation operations.
 ///
@@ -70,7 +73,7 @@ pub enum SurfaceMeasureError {
         axis: usize,
         /// Failed coordinate validation.
         #[source]
-        source: crate::geometry::traits::coordinate::CoordinateValidationError,
+        source: CoordinateValidationError,
     },
     /// The facet offset slots are malformed.
     #[error("Invalid periodic facet coordinates or offsets")]
@@ -292,7 +295,7 @@ fn exact_triangle_area<const D: usize, const N: usize>(
     if projections.iter().filter(|x| !x.is_zero()).count() > 1
         && squared < exact(2.0 * f64::MIN_POSITIVE).pow(2)
     {
-        let area = round_subnormal_sqrt(&(squared / exact(4.0)));
+        let area = rounded_sqrt(&(squared / exact(4.0)))?;
         ensure_positive_measure_value(area, DegenerateMeasure::Area)?;
         return Ok(area);
     }
@@ -416,8 +419,10 @@ fn volume_from_determinant(
 /// This relative cutoff scales with coordinate units; it is a conservative
 /// numerical policy, not a certified rank test. After that test succeeds in
 /// 4D, a zero, subnormal or overflowing pivot product triggers a homogeneous
-/// 5×5 determinant. Gram entries and the final measure must still fit, as
-/// must the Gram determinant above dimension four.
+/// 5×5 determinant. In higher dimensions, range loss in the pivot product or
+/// overflow of the factorial triggers an exact determinant of the rounded Gram
+/// matrix. Recovery divides by the squared factorial before taking the square
+/// root. Gram entries and the final measure must fit.
 ///
 /// # Mathematical Background
 ///
@@ -444,11 +449,9 @@ fn volume_from_determinant(
 ///   direct formula, unrecoverable non-finite measure intermediates, a
 ///   non-positive Gram determinant after any recovery, or normalization underflow to zero.
 ///   The [`CircumcenterFailureReason`] identifies the geometric failure.
-/// - [`CircumcenterError::LinearAlgebraFailure`] if the exact 3D or 4D volume
-///   cannot be rounded to a finite value or if checked Gram construction or
-///   LDLT fails. After successful factorization, 4D recovers an overflowing,
-///   zero or subnormal determinant with the homogeneous formula. In higher
-///   dimensions determinant overflow propagates as a backend failure.
+/// - [`CircumcenterError::LinearAlgebraFailure`] if checked Gram construction,
+///   LDLT, or exact recovery fails, including when the recovered volume cannot
+///   be rounded to a finite value.
 ///   The preserved [`LaError`] distinguishes rejected pivots
 ///   ([`LaError::Singular`]), a rounded Gram matrix that is not positive
 ///   semidefinite ([`LaError::NotPositiveSemidefinite`]), and non-finite arithmetic
@@ -458,9 +461,9 @@ fn volume_from_determinant(
 ///   factorial normalization cannot be represented as `f64`.
 ///
 /// Stored [`Point`] coordinates are already finite. Failures can still arise
-/// when subtracting coordinates or computing dot products. Exact determinant
-/// fallbacks start from the original coordinates and divide by the dimension
-/// factorial before rounding to the nearest `f64`.
+/// when subtracting coordinates or computing dot products. Through dimension
+/// four, exact determinant fallbacks start from the original coordinates.
+/// Higher dimensions retain rounding in the Gram entries.
 ///
 /// # Examples
 ///
@@ -580,7 +583,7 @@ pub fn simplex_volume<const D: usize>(points: &[Point<D>]) -> Result<f64, Circum
 /// Preserves geometric failure reasons before a Gram determinant is square-rooted.
 ///
 /// Exact Gram matrices are positive semidefinite, but rounded construction can
-/// lose that property or numerical rank. After [`gram_determinant_ldlt`] preserves
+/// lose that property or numerical rank. After [`factor_gram`] preserves
 /// backend failures, this guard classifies a non-finite, negative, or zero result
 /// without clamping it or hiding its sign behind an absolute tolerance.
 fn validate_gram_determinant(det: f64) -> Result<f64, CircumcenterError> {
@@ -590,14 +593,12 @@ fn validate_gram_determinant(det: f64) -> Result<f64, CircumcenterError> {
         });
     }
 
-    if det < 0.0 {
-        return Err(CircumcenterError::InvalidMeasure {
-            reason: CircumcenterFailureReason::NegativeGramDeterminant,
-        });
-    }
+    require_positive_gram_determinant(det)
+}
 
-    // Degenerate case: zero determinant means no volume
-    if det == 0.0 {
+/// Keep zero and negative determinants distinct in both arithmetic paths.
+fn require_positive_gram_determinant<T: Signed>(det: T) -> Result<T, CircumcenterError> {
+    if det.is_zero() {
         return Err(CircumcenterError::InvalidMeasure {
             reason: CircumcenterFailureReason::DegenerateSimplex {
                 measure: DegenerateMeasure::Volume,
@@ -605,7 +606,11 @@ fn validate_gram_determinant(det: f64) -> Result<f64, CircumcenterError> {
             },
         });
     }
-
+    if det.is_negative() {
+        return Err(CircumcenterError::InvalidMeasure {
+            reason: CircumcenterFailureReason::NegativeGramDeterminant,
+        });
+    }
     Ok(det)
 }
 
@@ -624,16 +629,6 @@ fn factorial_f64(n: usize) -> Result<f64, CircumcenterError> {
         value *= k_f64;
     }
     Ok(value)
-}
-
-/// Compute a Gram determinant using `la-stack`'s stack-allocated LDLT factorization.
-///
-/// This helper preserves typed backend failures so public measure APIs can
-/// distinguish invalid linear-algebra state from geometric degeneracy reported
-/// by [`validate_gram_determinant`].
-#[inline]
-fn gram_determinant_ldlt<const D: usize>(gram_matrix: Matrix<D>) -> Result<f64, CircumcenterError> {
-    Ok(factor_gram(gram_matrix)?.det()?)
 }
 
 /// Keep rank failures distinct from range loss in the product of accepted pivots.
@@ -729,28 +724,39 @@ fn canonical_gram<const N: usize, const D: usize>(
     result
 }
 
-/// Use the dispatched matrix order for the intrinsic dimension of a volume or facet.
-fn simplex_gram_root<const N: usize, const D: usize>(
+/// Use the intrinsic dimension for both the Gram order and the factorial.
+/// Recover range loss only after a successful rank test.
+fn simplex_gram_measure<const N: usize, const D: usize>(
     _shape: Matrix<N>,
     points: &[Point<D>],
 ) -> Result<f64, CircumcenterError> {
     let gram = canonical_gram::<N, D>(points)?;
-    let det = validate_gram_determinant(gram_determinant_ldlt(gram)?)?;
-    if !det.is_subnormal() {
-        return Ok(det.sqrt());
-    }
-    // A subnormal pivot product may have only one significant bit. Scaling
-    // the entries by factor² scales the determinant by factor^(2N).
-    // Spread 64 exponent bits across the pivots to lift even the smallest
-    // subnormal into the normal range without overflowing at higher orders.
-    let shift = 32_usize.div_ceil(N.max(1));
-    let factor = (0..shift).fold(1.0_f64, |value, _| value * 2.0);
-    let scaled = Matrix::try_from_rows(
-        gram.into_rows()
-            .map(|row| row.map(|x| x * (factor * factor))),
-    )?;
-    let root = validate_gram_determinant(gram_determinant_ldlt(scaled)?)?.sqrt();
-    Ok((0..N).fold(root, |value, _| value / factor))
+    let measure = match factor_gram(gram)?.det() {
+        Ok(det) if det == 0.0 || det.is_subnormal() => recover_gram_measure(&gram)?,
+        Ok(det) => {
+            let det = validate_gram_determinant(det)?;
+            let factorial = factorial_f64(N)?;
+            if factorial.is_finite() {
+                det.sqrt() / factorial
+            } else {
+                recover_gram_measure(&gram)?
+            }
+        }
+        Err(LaError::NonFinite { .. }) => recover_gram_measure(&gram)?,
+        Err(source) => return Err(source.into()),
+    };
+    ensure_positive_measure_value(measure, DegenerateMeasure::Volume)?;
+    Ok(measure)
+}
+
+/// Preserve the rounded Gram model, but avoid rounding its determinant before
+/// taking the root. This works for rectangular facet edge matrices too.
+#[cold]
+fn recover_gram_measure<const N: usize>(gram: &Matrix<N>) -> Result<f64, CircumcenterError> {
+    let det = require_positive_gram_determinant(gram.det_exact()?)?;
+    let factorial = (2..=N).fold(BigInt::from(1_u32), |acc, i| acc * i);
+    let squared = det / BigRational::from_integer(factorial.pow(2));
+    Ok(rounded_sqrt(&squared)?)
 }
 
 /// Calculate the volume of a D-dimensional simplex using the Gram matrix method.
@@ -768,10 +774,7 @@ fn simplex_gram_root<const N: usize, const D: usize>(
 fn simplex_volume_gram_matrix<const D: usize>(
     points: &[Point<D>],
 ) -> Result<f64, CircumcenterError> {
-    let volume_f64 = simplex_gram_root(Matrix::<D>::zero(), points)? / factorial_f64(D)?;
-
-    ensure_positive_measure_value(volume_f64, DegenerateMeasure::Volume)?;
-    Ok(volume_f64)
+    simplex_gram_measure(Matrix::<D>::zero(), points)
 }
 
 /// Keep the 5×5 determinant and exact replay off the ordinary 4D stack frame.
@@ -967,8 +970,8 @@ fn round_reciprocal_root_sum(squared: &[BigRational]) -> Result<f64, LaError> {
 /// [`LaError::Unrepresentable`]. Higher dimensions use a rounded Gram matrix and LDLT
 /// determinant. Forming a Gram matrix squares the edge matrix's spectral condition
 /// number, so nearly dependent edges can lose numerical rank.
-/// The relative LDLT pivot cutoff matches [`simplex_volume`]. Facets require a
-/// representable Gram determinant because their edge matrices are rectangular.
+/// The relative LDLT pivot cutoff and the recovery of a zero, subnormal
+/// or overflowing pivot product match the higher-dimensional [`simplex_volume`] path.
 ///
 /// # Arguments
 ///
@@ -1003,8 +1006,8 @@ fn round_reciprocal_root_sum(squared: &[BigRational]) -> Result<f64, LaError> {
 /// As with [`simplex_volume`], finite [`Point`] coordinates do not guarantee
 /// representable edge differences or dot products. The 3D fallback recovers
 /// overflowing edge differences and the projected determinants exactly.
-/// The Gram path for `D >= 4` has no
-/// exact fallback or certified error bound for the measure.
+/// For `D >= 4`, exact recovery applies to the rounded Gram matrix. It does
+/// not certify the rank or bound the error of the original edge geometry.
 ///
 /// # Examples
 ///
@@ -1153,13 +1156,9 @@ fn facet_measure_gram_matrix<const D: usize>(
     // For a (D-1)-simplex realized in D dimensions, there are (D-1) edge vectors from
     // one vertex to the remaining vertices, so the Gram matrix is (D-1)×(D-1).
     let gram_dim = D - 1;
-    let root = la_stack::try_with_stack_matrix!(gram_dim, |shape| -> _ {
-        simplex_gram_root(shape, points)
-    })?;
-    let volume_f64 = root / factorial_f64(D - 1)?;
-
-    ensure_positive_measure_value(volume_f64, DegenerateMeasure::Volume)?;
-    Ok(volume_f64)
+    Ok(la_stack::try_with_stack_matrix!(gram_dim, |shape| -> _ {
+        simplex_gram_measure(shape, points)
+    })?)
 }
 
 /// Calculate the surface area of a triangulated boundary by summing facet measures.
@@ -1188,7 +1187,6 @@ fn facet_measure_gram_matrix<const D: usize>(
 ///
 /// ```
 /// use delaunay::prelude::{construction::*, geometry::*};
-/// use delaunay::prelude::geometry::surface_measure;
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -1208,10 +1206,10 @@ fn facet_measure_gram_matrix<const D: usize>(
 /// # fn main() -> Result<(), ExampleError> {
 /// // Create a triangulation and calculate surface measure of boundary facets
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 ///
@@ -1359,14 +1357,17 @@ fn measure_facets<U, V, const D: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::core::simplex::Simplex;
-    use crate::tds::Tds;
-    use crate::{
-        core::vertex::Vertex, delaunay_model::DelaunayTriangulation, tds::TdsDraft, vertex,
-    };
+    use crate::tds::{Tds, TdsDraft};
+    use crate::{core::vertex::Vertex, delaunay_model::DelaunayTriangulation, vertex};
+
     use approx::assert_relative_eq;
     use la_stack::ArithmeticOperation;
+
     use std::assert_matches;
+    use std::slice::from_ref;
+    use std::thread;
 
     const TRIANGLE_ORDERS: [[usize; 3]; 6] = [
         [0, 1, 2],
@@ -1632,6 +1633,11 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Exercise the raw backend determinant separately from measure recovery.
+    fn gram_determinant_ldlt<const D: usize>(gram: Matrix<D>) -> Result<f64, CircumcenterError> {
+        Ok(factor_gram(gram)?.det()?)
     }
 
     /// Exercises Gram construction and LDLT against independently known determinants.
@@ -2326,7 +2332,14 @@ mod tests {
             Point::try_new([1.0, 0.0]).expect("finite point coordinates"),
         ];
         let result = simplex_volume::<2>(&points);
-        assert!(result.is_err());
+        assert_eq!(
+            result,
+            Err(CircumcenterError::InvalidSimplex {
+                actual: 2,
+                expected: 3,
+                dimension: 2,
+            })
+        );
     }
 
     // =============================================================================
@@ -2483,7 +2496,15 @@ mod tests {
             Point::try_new([2.0, 0.0]).expect("finite point coordinates"),
         ];
         let result = inradius(&collinear);
-        assert!(result.is_err()); // Should fail for degenerate simplex
+        assert_eq!(
+            result,
+            Err(CircumcenterError::InvalidMeasure {
+                reason: CircumcenterFailureReason::DegenerateSimplex {
+                    measure: DegenerateMeasure::Volume,
+                    degeneracy: DegenerateGeometry::CollinearPoints,
+                },
+            })
+        );
     }
 
     // =============================================================================
@@ -3060,7 +3081,7 @@ mod tests {
             })
             .expect("Should find the target facet");
 
-        let surface_area = surface_measure(std::slice::from_ref(tarfacet)).unwrap();
+        let surface_area = surface_measure(from_ref(tarfacet)).unwrap();
 
         // Should be area of right triangle: 3 * 4 / 2 = 6.0
         assert_relative_eq!(surface_area, 6.0, epsilon = 1e-10);
@@ -3560,10 +3581,8 @@ mod tests {
         // The upper endpoint is one half-ulp past the period. Rounding
         // that endpoint first changes the edge from 1.5 ulps to 2 ulps.
         let half_ulp = 2.0_f64.powi(-54);
-        let (tds, keys) = crate::tds::Tds::periodic_grid_t2_with_displacement_for_test(Some((
-            0,
-            [0.0, half_ulp],
-        )));
+        let (tds, keys) =
+            Tds::periodic_grid_t2_with_displacement_for_test(Some((0, [0.0, half_ulp])));
         let (key, _) = tds
             .simplices()
             .find(|(_, s)| s.vertices() == [keys[2], keys[3], keys[0]])
@@ -3668,6 +3687,50 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn accepted_gram_pivots_preserve_measures_outside_squared_range() {
+        // Orthogonal edges give the product of their lengths divided by n!.
+        // Their Gram entries and the result fit, but the squared product does not.
+        for sign in [-1, 1] {
+            let simplex = scaled_axis_simplex([2.0_f64.powi(sign * 120); 5]);
+            assert_relative_eq!(
+                simplex_volume(&simplex).unwrap(),
+                2.0_f64.powi(sign * 600) / 120.0,
+                epsilon = 0.0,
+                max_relative = 4.0 * f64::EPSILON
+            );
+            let facet = scaled_axis_simplex([2.0_f64.powi(sign * 180); 4]);
+            assert_relative_eq!(
+                facet_measure(&facet[..4]).unwrap(),
+                2.0_f64.powi(sign * 540) / 6.0,
+                epsilon = 0.0,
+                max_relative = 4.0 * f64::EPSILON
+            );
+        }
+    }
+
+    #[test]
+    fn volume_survives_factorial_overflow() {
+        // 171! is the first factorial outside binary64. Both the Gram
+        // determinant (4^171) and the volume (2^171 / 171!) fit.
+        // Reserve stack space for the 171 × 171 matrices in debug builds.
+        thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                let simplex = scaled_axis_simplex([2.0; 171]);
+                let expected = (1..=171).fold(1.0, |v, k| v * (2.0 / f64::from(k)));
+                assert_relative_eq!(
+                    simplex_volume(&simplex).unwrap(),
+                    expected,
+                    epsilon = 0.0,
+                    max_relative = 1e-13
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

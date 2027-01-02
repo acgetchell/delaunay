@@ -1,3 +1,5 @@
+//! Checks checkpoint loading downstream without enabling `serde_json` float roundtrips.
+
 #![forbid(unsafe_code)]
 
 use delaunay::prelude::checkpoint::{

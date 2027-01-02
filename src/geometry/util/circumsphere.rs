@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 
 use core::{array::from_fn, fmt, hint::cold_path};
-use la_stack::rational_dot;
+use la_stack::{BigInt, rational_dot};
 
 use super::conversions::ValueConversionError;
 #[cfg(feature = "count-calls")]
@@ -350,7 +350,7 @@ impl From<LaError> for CircumcenterError {
 /// - The linear solve fails due to degeneracy
 /// - The computed center cannot be represented with finite coordinates
 ///
-/// # Example
+/// # Examples
 ///
 /// ```
 /// use delaunay::prelude::geometry::{CircumcenterError, Coordinate, Point, circumcenter};
@@ -562,7 +562,7 @@ fn exact_circumcenter_from_points<const D: usize>(
                 center,
                 offset: CircumsphereOffset::Subnormal {
                     vector,
-                    radius: round_subnormal_sqrt(&squared),
+                    radius: rounded_sqrt(&squared)?,
                 },
             });
         }
@@ -573,18 +573,26 @@ fn exact_circumcenter_from_points<const D: usize>(
     })
 }
 
-/// Round a nonnegative square root up to the smallest normal value.
-/// With t = 2^-1074, the squared length in units of t is scaled by 2^2148.
-/// Compare to the squared midpoint between adjacent subnormals, ties to even.
-pub(super) fn round_subnormal_sqrt(squared: &BigRational) -> f64 {
+/// Round a nonnegative square root once without requiring the square to fit.
+/// Express the root in units of t = 2^-1074. Above the subnormal range,
+/// keep 53 significant bits and compare with the midpoint on that grid.
+pub(super) fn rounded_sqrt(squared: &BigRational) -> Result<f64, LaError> {
     let numerator = squared.numer() << 2148_usize;
     let denominator = squared.denom();
-    let lower = (&numerator / denominator).sqrt();
-    let midpoint = (&lower * 2_u32 + 1_u32).pow(2) * denominator;
+    let units = (&numerator / denominator).sqrt();
+    let shift = units.bits().saturating_sub(u64::from(f64::MANTISSA_DIGITS));
+    let lower = units >> shift;
+    let midpoint = ((&lower * 2_u32 + 1_u32).pow(2) * denominator) << (2 * shift);
     let scaled = numerator << 2_usize;
     let round_up = scaled > midpoint || (scaled == midpoint && lower.bit(0));
-    let bits = u64::try_from(lower).expect("at most 2^52 subnormal units");
-    f64::from_bits(bits + u64::from(round_up))
+    let rounded = lower + u32::from(round_up);
+    if shift == 0 {
+        return Ok(f64::from_bits(
+            u64::try_from(rounded).expect("at most 53 bits plus carry"),
+        ));
+    }
+    // This conversion only places the significand and checks for overflow.
+    BigRational::new(rounded << shift, BigInt::from(1_u32) << 1074_usize).to_rounded_f64()
 }
 
 /// Returns the exact center and its offset from the reference vertex.
@@ -631,7 +639,7 @@ pub(crate) fn exact_circumsphere_from_coordinates<const D: usize>(
 /// displacement or norm returns [`CircumcenterError::LinearAlgebraFailure`]
 /// with the underlying [`LaError`].
 ///
-/// # Example
+/// # Examples
 ///
 /// ```
 /// use delaunay::prelude::geometry::{CircumcenterError, Coordinate, Point, circumradius};
@@ -687,7 +695,7 @@ pub fn circumradius<const D: usize>(points: &[Point<D>]) -> Result<f64, Circumce
 /// - [`CircumcenterError::LinearAlgebraFailure`] if a displacement or its norm
 ///   is not representable, preserving the underlying [`LaError`].
 ///
-/// # Example
+/// # Examples
 ///
 /// ```
 /// use delaunay::prelude::geometry::{
@@ -737,6 +745,35 @@ mod tests {
     use super::*;
     use crate::geometry::predicates::{InSphere, insphere_distance};
     use crate::geometry::util::conversions::{ValueConversionFailureReason, safe_usize_to_scalar};
+
+    #[test]
+    fn rounded_sqrt_breaks_exact_midpoint_ties_to_even() {
+        for lower in [
+            0.0,
+            f64::from_bits(1),
+            f64::MIN_POSITIVE.next_down(),
+            f64::MIN_POSITIVE,
+            1.0,
+            1.0_f64.next_up(),
+            2.0_f64.powi(601),
+            f64::MAX.next_down(),
+        ] {
+            let upper = lower.next_up();
+            let midpoint = (BigRational::from_float(lower).unwrap()
+                + BigRational::from_float(upper).unwrap())
+                / BigInt::from(2_u32);
+            let expected = if lower.to_bits().is_multiple_of(2) {
+                lower
+            } else {
+                upper
+            };
+            assert_eq!(
+                rounded_sqrt(&midpoint.pow(2)).unwrap().to_bits(),
+                expected.to_bits(),
+                "lower endpoint {lower:e}"
+            );
+        }
+    }
 
     #[test]
     fn translated_circumsphere_preserves_offset_and_inside_query() {
@@ -1176,7 +1213,14 @@ mod tests {
         ];
         let center = circumcenter(&points);
 
-        assert!(center.is_err());
+        assert_eq!(
+            center,
+            Err(CircumcenterError::InvalidSimplex {
+                actual: 3,
+                expected: 4,
+                dimension: 3,
+            })
+        );
     }
 
     #[test]

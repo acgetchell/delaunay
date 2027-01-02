@@ -1,5 +1,7 @@
 //! Exercise the shared benchmark abort adapter in a standalone process.
 
+#![forbid(unsafe_code)]
+
 mod bench_utils;
 
 use bench_utils::OrAbort;

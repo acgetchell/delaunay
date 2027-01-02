@@ -9,7 +9,15 @@
 //!
 //! Dimension coverage: 2D–5D via `gen_dedup_batch_tests!`.
 
-use delaunay::construction::DelaunayConstructionRetryFailure;
+#![forbid(unsafe_code)]
+
+#[path = "common/construction_failure.rs"]
+mod construction_failure;
+#[path = "../src/tests/tracing_support.rs"]
+mod tracing_support;
+use tracing_support::test_tracing;
+
+use construction_failure::is_geometric_degeneracy_or_retry_exhausted;
 use delaunay::prelude::construction::{
     ConstructionOptions, DedupPolicy, DelaunayConstructionFailure, DelaunayTriangulation,
     DelaunayTriangulationConstructionError, InsertionOrderStrategy, Vertex,
@@ -19,44 +27,6 @@ use delaunay::vertex;
 // =============================================================================
 // HELPERS
 // =============================================================================
-
-fn init_tracing() {
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_test_writer()
-            .try_init();
-    });
-}
-
-/// Return whether construction failed with a direct geometric degeneracy error.
-const fn is_geometric_degeneracy_error(error: &DelaunayTriangulationConstructionError) -> bool {
-    matches!(
-        error,
-        DelaunayTriangulationConstructionError::Triangulation {
-            source: DelaunayConstructionFailure::GeometricDegeneracy { .. }
-        }
-    )
-}
-
-/// Accept direct degeneracy failures and retry exhaustion wrapping that same typed source.
-fn is_geometric_degeneracy_or_retry_exhausted(
-    error: &DelaunayTriangulationConstructionError,
-) -> bool {
-    match error {
-        DelaunayTriangulationConstructionError::Triangulation {
-            source: DelaunayConstructionFailure::ShuffledRetryExhausted { source, .. },
-        } => matches!(
-            source.as_ref(),
-            DelaunayConstructionRetryFailure::Construction { source }
-                if is_geometric_degeneracy_error(source)
-        ),
-        other => is_geometric_degeneracy_error(other),
-    }
-}
 
 /// Build D+1 standard simplex vertices: origin + D unit vectors.
 fn simplex_vertices<const D: usize>() -> Vec<Vertex<(), D>> {
@@ -132,7 +102,7 @@ macro_rules! gen_dedup_batch_tests {
         pastey::paste! {
             #[test]
             fn [<test_batch_construction_deduplicates_exact_duplicates_ $dim d>]() {
-                init_tracing();
+                let _tracing = test_tracing("warn");
                 let (vertices, distinct) = simplex_with_interior_and_duplicates::<$dim>();
                 assert!(vertices.len() > distinct);
 
@@ -164,7 +134,7 @@ macro_rules! gen_dedup_batch_tests {
 
             #[test]
             fn [<test_batch_construction_all_duplicates_fails_without_hidden_dedup_ $dim d>]() {
-                init_tracing();
+                let _tracing = test_tracing("warn");
                 let vertices = all_identical_vertices::<$dim>($dim + 2);
 
                 let result: Result<DelaunayTriangulation<_, (), (), $dim>, _> =
@@ -181,7 +151,7 @@ macro_rules! gen_dedup_batch_tests {
 
             #[test]
             fn [<test_batch_construction_all_duplicates_with_exact_dedup_fails_ $dim d>]() {
-                init_tracing();
+                let _tracing = test_tracing("warn");
                 // D+2 identical vertices → collapses to 1 → insufficient for simplex
                 let vertices = all_identical_vertices::<$dim>($dim + 2);
 
@@ -204,7 +174,7 @@ macro_rules! gen_dedup_batch_tests {
 
             #[test]
             fn [<test_explicit_dedup_exact_input_order_ $dim d>]() {
-                init_tracing();
+                let _tracing = test_tracing("warn");
                 let (vertices, distinct) = simplex_with_one_duplicate::<$dim>();
 
                 let opts = ConstructionOptions::default()
@@ -231,7 +201,7 @@ macro_rules! gen_dedup_batch_tests {
 
             #[test]
             fn [<test_batch_construction_many_duplicates_ $dim d>]() {
-                init_tracing();
+                let _tracing = test_tracing("warn");
                 // D+2 distinct vertices, each repeated 5× = 5(D+2) total
                 let (base, distinct_count_raw) = simplex_with_interior_and_duplicates::<$dim>();
                 // Take only the distinct portion using the helper's reported count.
@@ -283,7 +253,7 @@ gen_dedup_batch_tests!(5);
 /// Two points differing by ~1×10⁻¹⁰ will collide at quantization resolution.
 #[test]
 fn test_hilbert_dedup_quantized_collision_2d() {
-    init_tracing();
+    let _tracing = test_tracing("warn");
     let mut vertices = simplex_vertices::<2>();
     vertices.push(vertex!([0.5, 0.5]).unwrap());
     vertices.push(vertex!([0.5 + 1e-10, 0.5]).unwrap()); // quantizes to same simplex

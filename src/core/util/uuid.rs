@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use thiserror::Error;
-use uuid::Uuid;
+use uuid::{Uuid, Variant};
 
 /// Errors that can occur during UUID validation.
 ///
@@ -27,14 +27,18 @@ pub enum UuidValidationError {
         /// The version number that was found.
         found: usize,
     },
+    /// The version nibble is 4, but the variant does not use the RFC layout.
+    #[error("invalid UUID variant octet {octet:#04x}, expected RFC version 4 bits 10xxxxxx")]
+    InvalidVariant {
+        /// Ninth octet of the UUID, including the variant bits.
+        octet: u8,
+    },
 }
 
-/// Validates that a UUID is not nil and is version 4.
+/// Checks the non-nil RFC version 4 layout of a UUID.
 ///
-/// This function performs comprehensive UUID validation to ensure that UUIDs
-/// used throughout the system meet our requirements:
-/// - Must not be nil (all zeros)
-/// - Must be version 4 (randomly generated)
+/// The version and variant bits establish the layout. The caller remains
+/// responsible for generation, and the owning collection checks uniqueness.
 ///
 /// # Arguments
 ///
@@ -47,7 +51,8 @@ pub enum UuidValidationError {
 /// # Errors
 ///
 /// Returns `UuidValidationError::NilUuid` if the UUID is nil,
-/// or `UuidValidationError::InvalidVersion` if the UUID is not version 4.
+/// `UuidValidationError::InvalidVersion` if the version is not 4, or
+/// `UuidValidationError::InvalidVariant` for a non-RFC variant.
 ///
 /// # Examples
 ///
@@ -75,6 +80,12 @@ pub const fn validate_uuid(uuid: &Uuid) -> Result<(), UuidValidationError> {
         return Err(UuidValidationError::InvalidVersion { found: version });
     }
 
+    if !matches!(uuid.get_variant(), Variant::RFC4122) {
+        return Err(UuidValidationError::InvalidVariant {
+            octet: uuid.as_bytes()[8],
+        });
+    }
+
     Ok(())
 }
 
@@ -85,7 +96,7 @@ pub const fn validate_uuid(uuid: &Uuid) -> Result<(), UuidValidationError> {
 /// a randomly generated [Uuid] (Universally Unique Identifier) using the
 /// `new_v4` method from the [Uuid] struct.
 ///
-/// # Example
+/// # Examples
 ///
 /// ```
 /// use delaunay::prelude::tds::make_uuid;
@@ -100,6 +111,17 @@ pub fn make_uuid() -> Uuid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both ends of the RFC variant range share the required high bits despite different low
+    /// bits.
+    #[test]
+    fn both_rfc_variant_boundaries_are_valid() {
+        let mut bytes = *make_uuid().as_bytes();
+        for octet in [0x80, 0xbf] {
+            bytes[8] = octet;
+            assert_eq!(validate_uuid(&Uuid::from_bytes(bytes)), Ok(()));
+        }
+    }
 
     #[test]
     fn test_validate_uuid_comprehensive() {

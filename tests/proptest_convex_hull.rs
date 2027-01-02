@@ -9,20 +9,28 @@
 //!
 //! Tests are generated for dimensions 2D-5D using macros to reduce duplication.
 
+#![forbid(unsafe_code)]
+
 #[path = "common/full_dimensional_vertices.rs"]
 mod full_dimensional_vertices;
 
 #[macro_use]
 #[path = "common/proptest_config.rs"]
 mod proptest_config;
+#[path = "common/proptest_points.rs"]
+mod proptest_points;
 
-use delaunay::assert_jaccard_gte;
 use delaunay::prelude::construction::{DelaunayTriangulation, TopologyGuarantee};
 use delaunay::prelude::query::*;
-use delaunay::vertices_from_points;
+use delaunay::{assert_jaccard_gte, vertices_from_points};
+
 use full_dimensional_vertices::full_dimensional_vertices;
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
+use proptest_points::finite_point;
+use uuid::Uuid;
+
+use std::array::from_fn;
 use std::collections::{HashMap, HashSet};
 
 // =============================================================================
@@ -32,6 +40,50 @@ use std::collections::{HashMap, HashSet};
 /// Strategy for generating finite f64 coordinates
 fn finite_coordinate() -> impl Strategy<Value = f64> {
     (-100.0..100.0).prop_filter("must be finite", |x: &f64| x.is_finite())
+}
+
+/// Enumerate the codimension-one faces independently of the hull and
+/// boundary iterators. A boundary face belongs to exactly one simplex.
+fn check_hull_facets<K, const D: usize>(
+    dt: &DelaunayTriangulation<K, (), (), D>,
+    hull: &ConvexHull<(), D>,
+) -> Result<(), TestCaseError> {
+    let mut counts = HashMap::new();
+    for (_, simplex) in dt.simplices() {
+        let mut ids = Vec::with_capacity(D + 1);
+        for &key in simplex.vertices() {
+            let vertex = dt.vertex(key).ok_or_else(|| {
+                TestCaseError::fail(format!("{D}D simplex refers to missing vertex {key:?}"))
+            })?;
+            ids.push(vertex.uuid());
+        }
+        ids.sort_unstable();
+        prop_assert_eq!(ids.len(), D + 1);
+        for omitted in 0..ids.len() {
+            let facet: [Uuid; D] = from_fn(|i| ids[if i < omitted { i } else { i + 1 }]);
+            *counts.entry(facet).or_insert(0_usize) += 1;
+        }
+    }
+    let mut expected = Vec::new();
+    for (face, count) in counts {
+        prop_assert!(count <= 2, "{D}D face {face:?} has multiplicity {count}");
+        if count == 1 {
+            expected.push(face);
+        }
+    }
+    let mut actual = Vec::with_capacity(hull.number_of_facets());
+    for facet in hull.facets() {
+        let mut ids = facet.vertices().map(ConvexHullVertex::uuid);
+        prop_assert_eq!(ids.len(), D);
+        let mut face: [Uuid; D] = from_fn(|_| ids.next().expect("checked facet arity"));
+        face.sort_unstable();
+        actual.push(face);
+    }
+    expected.sort_unstable();
+    actual.sort_unstable();
+    prop_assert_eq!(hull.number_of_facets(), expected.len());
+    prop_assert_eq!(actual, expected);
+    Ok(())
 }
 
 fn count_boundary_facets<K, U, V, const D: usize>(dt: &DelaunayTriangulation<K, U, V, D>) -> usize {
@@ -135,6 +187,8 @@ macro_rules! test_convex_hull_properties {
                     );
                     let hull = hull_result.expect("checked random hull construction");
 
+                    check_hull_facets(&dt, &hull)?;
+                    prop_assert_eq!(hull.number_of_facets(), boundary_count);
                     // Facet count should be positive
                     prop_assert!(
                         hull.number_of_facets() > 0,
@@ -199,7 +253,7 @@ macro_rules! test_convex_hull_properties {
                 #[test]
                 fn [<prop_hull_snapshot_independence_ $dim d>](
                     initial_vertices in full_dimensional_vertices::<$dim>($min_vertices, $max_vertices),
-                    new_point in prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates"))
+                    new_point in finite_point::<$dim>(finite_coordinate())
                 ) {
                     // Only raw coordinate equality can exclude an insertion case.
                     prop_assume!(initial_vertices.iter().all(|vertex| {
@@ -220,6 +274,8 @@ macro_rules! test_convex_hull_properties {
                             "{}D initial hull extraction failed for {initial_vertices:?}: {error:?}", $dim
                         )))?;
 
+                    check_hull_facets(&dt, &hull)?;
+                    prop_assert_eq!(hull.number_of_facets(), initial_boundary_count);
                     let original_facets = extract_hull_facet_set(&hull);
 
                     // Modify the triangulation by inserting a new vertex
@@ -250,7 +306,8 @@ macro_rules! test_convex_hull_properties {
                     );
                     let new_hull = new_hull_result.expect("checked modified hull construction");
 
-                    prop_assert!(new_hull.number_of_facets() > 0);
+                    prop_assert_eq!(new_hull.number_of_facets(), modified_boundary_count);
+                    check_hull_facets(&dt, &new_hull)?;
                 }
 
                 /// Property: Hull vertices are a subset of triangulation vertices
@@ -316,6 +373,8 @@ macro_rules! test_convex_hull_properties {
                             "{}D second hull extraction failed for {vertices:?}: {error:?}", $dim
                         )))?;
 
+                    check_hull_facets(&dt, &hull1)?;
+                    check_hull_facets(&dt, &hull2)?;
                     // Both hulls should have the same facet count
                     prop_assert_eq!(
                         hull1.number_of_facets(),

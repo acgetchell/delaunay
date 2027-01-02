@@ -9,8 +9,7 @@
 #![forbid(unsafe_code)]
 
 use crate::core::algorithms::flips::{
-    DelaunayRepairError, verify_complete_euclidean_tds_via_robust_flip_predicates,
-    verify_tds_via_flip_predicates_assuming_connected,
+    DelaunayRepairError, verify_connected_tds_with_flips, verify_euclidean_tds_with_robust_flips,
 };
 use crate::core::collections::ViolationBuffer;
 use crate::core::tds::{SimplexKey, Tds, TdsError, TopologyOwnerId};
@@ -91,16 +90,16 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     ///
     /// ```rust
     /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder,
-    ///     DelaunayTriangulationConstructionError,
+    ///     DelaunayResult, DelaunayTriangulationBuilder, DelaunayTriangulationConstructionError,
+    ///     vertex,
     /// };
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![4.0, 0.0]?,
-    ///     delaunay::vertex![4.0, 2.0]?,
-    ///     delaunay::vertex![1.0, 2.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![4.0, 0.0]?,
+    ///     vertex![4.0, 2.0]?,
+    ///     vertex![1.0, 2.0]?,
     /// ];
     /// let simplices = vec![vec![0, 1, 2], vec![0, 2, 3]];
     /// let triangulation =
@@ -122,16 +121,19 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
 
     /// Logs the first Level 5 violation in this generic triangulation.
     ///
+    /// Requires the `diagnostics` feature. Use [`Self::delaunay_violation_report`]
+    /// to inspect all violations without a tracing subscriber.
+    ///
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let triangulation = DelaunayTriangulationBuilder::new(&vertices)
     ///     .build_triangulation()?;
@@ -243,7 +245,7 @@ where
             });
         }
     } else {
-        verify_tds_via_flip_predicates_assuming_connected(
+        verify_connected_tds_with_flips(
             &triangulation.tds,
             &triangulation.kernel,
             triangulation.global_topology,
@@ -401,15 +403,15 @@ impl From<&DelaunayVerificationError> for DelaunayVerificationErrorKind {
 /// # Examples
 ///
 /// ```rust
-/// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+/// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
 /// use delaunay::prelude::validation::DelaunayTriangulationValidationError;
 ///
 /// # fn main() -> DelaunayResult<()> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 ///
@@ -613,18 +615,12 @@ impl ValidationCadence {
     /// );
     /// ```
     pub const fn from_optional_every(validate_every: Option<usize>) -> Self {
-        match validate_every {
-            None | Some(0) => Self::Never,
-            Some(every) => {
-                if let Some(every) = NonZeroUsize::new(every) {
-                    Self::EveryN(every)
-                } else {
-                    // Logically unreachable because `Some(0)` is matched above.
-                    // Keep this branch so the function remains const without
-                    // introducing unsafe code to construct `NonZeroUsize`.
-                    Self::Never
-                }
-            }
+        let Some(every) = validate_every else {
+            return Self::Never;
+        };
+        match NonZeroUsize::new(every) {
+            Some(interval) => Self::EveryN(interval),
+            None => Self::Never,
         }
     }
 
@@ -690,15 +686,15 @@ where
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices_4d = [
-    ///     delaunay::vertex![0.0, 0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices_4d).build()?;
     ///
@@ -710,7 +706,7 @@ where
     pub fn is_valid_delaunay(&self) -> Result<(), DelaunayTriangulationValidationError> {
         if self.global_topology().is_euclidean() {
             if self.euclidean_report_domain.supports_local_certificate()
-                && verify_complete_euclidean_tds_via_robust_flip_predicates(&self.tri.tds).is_ok()
+                && verify_euclidean_tds_with_robust_flips(&self.tri.tds).is_ok()
             {
                 return Ok(());
             }
@@ -857,15 +853,13 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{
-    ///     DelaunayResult, DelaunayTriangulationBuilder,
-    /// };
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -881,7 +875,7 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
         if simplices_to_check.is_none()
             && self.global_topology().is_euclidean()
             && self.euclidean_report_domain.supports_local_certificate()
-            && verify_complete_euclidean_tds_via_robust_flip_predicates(&self.tri.tds).is_ok()
+            && verify_euclidean_tds_with_robust_flips(&self.tri.tds).is_ok()
         {
             return Ok(DelaunayViolationReport {
                 number_of_vertices: self.number_of_vertices(),
@@ -897,19 +891,19 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
 
     /// Logs detailed information for the first Delaunay violation, when present.
     ///
-    /// This diagnostics-only method keeps debug workflows on the high-level
-    /// triangulation owner instead of requiring public TDS access.
+    /// Requires the `diagnostics` feature. The DEBUG event identifies the
+    /// simplex and witness. TRACE also includes their coordinates.
     ///
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -944,14 +938,14 @@ impl<K: Kernel<D, Scalar = f64>, U, V, const D: usize> DelaunayTriangulation<K, 
     /// # Examples
     ///
     /// ```
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     ///
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
@@ -962,11 +956,7 @@ impl<K: Kernel<D, Scalar = f64>, U, V, const D: usize> DelaunayTriangulation<K, 
     /// # }
     /// ```
     pub fn verify_via_flip_predicates(&self) -> Result<(), DelaunayRepairError> {
-        verify_tds_via_flip_predicates_assuming_connected(
-            &self.tri.tds,
-            &self.tri.kernel,
-            self.tri.global_topology,
-        )
+        verify_connected_tds_with_flips(&self.tri.tds, &self.tri.kernel, self.tri.global_topology)
     }
 
     /// Performs cumulative validation for Levels 1–5.
@@ -984,15 +974,15 @@ impl<K: Kernel<D, Scalar = f64>, U, V, const D: usize> DelaunayTriangulation<K, 
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices_4d = [
-    ///     delaunay::vertex![0.0, 0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices_4d).build()?;
     ///
@@ -1024,14 +1014,14 @@ impl<K: Kernel<D, Scalar = f64>, U, V, const D: usize> DelaunayTriangulation<K, 
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder};
+    /// use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 0.0, 1.0]?,
+    ///     vertex![0.0, 0.0, 0.0]?,
+    ///     vertex![1.0, 0.0, 0.0]?,
+    ///     vertex![0.0, 1.0, 0.0]?,
+    ///     vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
@@ -1150,15 +1140,14 @@ mod tests {
         DelaunayRepairDiagnostics, DelaunayRepairPostconditionFailure, RepairQueueOrder,
     };
     use crate::core::tds::{TdsBuilder, VertexKey};
-    use crate::core::traits::data_type::DataType;
     use crate::core::vertex::Vertex;
     use crate::delaunay_model::EuclideanDelaunayReportDomain;
-    use crate::delaunay_test_support::init_tracing;
     use crate::geometry::coordinate_range::CoordinateRange;
     use crate::geometry::kernel::{AdaptiveKernel, ExactPredicates, RobustKernel};
     use crate::geometry::point::Point;
     use crate::geometry::traits::coordinate::CoordinateConversionError;
     use crate::geometry::util::generate_random_points_in_range_seeded;
+    use crate::tests::{standard_delaunay_simplex, test_tracing};
     use crate::topology::traits::topological_space::ToroidalConstructionMode;
     use crate::vertex;
     use slotmap::KeyData;
@@ -1297,8 +1286,6 @@ mod tests {
     impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D>
     where
         K: Kernel<D, Scalar = f64>,
-        U: DataType,
-        V: DataType,
     {
         /// Restores a test TDS with explicit topology context and no provenance.
         pub(crate) fn try_restore_from_tds_with_topology_context(
@@ -1550,7 +1537,7 @@ mod tests {
             &[[0.0, 0.0], [2.0, 0.0], [0.0, 2.0], [0.25, 0.25]],
             &[vec![0, 1, 2]],
         );
-        assert!(verify_complete_euclidean_tds_via_robust_flip_predicates(&tds).is_ok());
+        assert!(verify_euclidean_tds_with_robust_flips(&tds).is_ok());
 
         let triangulation = DelaunayTriangulationDraft::assemble_unchecked_for_test(
             tds,
@@ -1613,8 +1600,61 @@ mod tests {
             tds_delaunay_violation_report(&dt.tri.tds, &dt.global_topology(), None).unwrap();
         assert!(!global.is_valid());
         assert_eq!(dt.delaunay_violation_report(None).unwrap(), global);
-        assert!(dt.is_valid_delaunay().is_err());
-        assert!(dt.delaunay_report().is_err());
+        // Conversely ABCE has center (0, 3/4, 0) and radius 5/4, so D
+        // is inside it. Each tetrahedron must name its sole external vertex.
+        let tds = &dt.tri.tds;
+        let expected: Vec<_> = tds
+            .simplices()
+            .map(|(key, simplex)| {
+                let external = tds
+                    .vertex_keys()
+                    .find(|v| !simplex.vertices().contains(v))
+                    .unwrap();
+                (key, external)
+            })
+            .collect();
+        assert_eq!(expected.len(), 2);
+        assert_eq!(global.violation_details.len(), expected.len());
+        let witness = |error: &DelaunayTriangulationValidationError| {
+            let DelaunayTriangulationValidationError::VerificationFailed { source } = error else {
+                panic!("expected a Level 5 error, got {error:?}");
+            };
+            let DelaunayVerificationError::EmptyCircumsphere { source } = source.as_ref() else {
+                panic!("expected an empty-sphere error, got {error:?}");
+            };
+            let DelaunayValidationError::DelaunayViolation {
+                simplex_key,
+                offending_vertex: Some(vertex),
+                ..
+            } = source.as_ref()
+            else {
+                panic!("missing violation witness in {error:?}");
+            };
+            (*simplex_key, *vertex)
+        };
+        assert!(expected.contains(&witness(&dt.is_valid_delaunay().unwrap_err())));
+        let report = dt.delaunay_report().unwrap_err();
+        let actual: Vec<_> = report
+            .violations
+            .iter()
+            .map(|violation| {
+                assert_eq!(violation.kind, InvariantKind::DelaunayProperty);
+                let InvariantError::Delaunay { source } = &violation.error else {
+                    panic!("expected a Delaunay violation, got {violation:?}");
+                };
+                witness(source)
+            })
+            .collect();
+        assert_eq!(actual.len(), expected.len());
+        for (key, external) in expected {
+            assert!(
+                actual.contains(&(key, external)),
+                "missing {key:?} and {external:?} in {actual:?}"
+            );
+            assert!(global.violation_details.iter().any(|detail| {
+                detail.simplex_key == key && detail.offending_vertex == Some(external)
+            }));
+        }
     }
 
     #[test]
@@ -1628,7 +1668,7 @@ mod tests {
             .build_triangulation()
             .unwrap();
 
-        verify_tds_via_flip_predicates_assuming_connected(
+        verify_connected_tds_with_flips(
             &triangulation.tds,
             &triangulation.kernel,
             triangulation.global_topology,
@@ -1794,7 +1834,7 @@ mod tests {
 
     #[test]
     fn try_from_tds_rejects_non_delaunay_connectivity() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let tds = non_delaunay_quad_tds();
 
         let err = DelaunayTriangulation::try_restore_from_tds_with_topology_context(
@@ -1844,7 +1884,7 @@ mod tests {
 
     #[test]
     fn tds_audit_rejects_structural_corruption_before_proof_consumption() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let vertices = [
             test_vertex([0.0, 0.0, 0.0]),
             test_vertex([1.0, 0.0, 0.0]),
@@ -1867,7 +1907,7 @@ mod tests {
 
     #[test]
     fn try_from_tds_rejects_topology_validation_failure() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let err = DelaunayTriangulation::try_restore_from_tds_with_topology_context(
             isolated_vertex_tds_3d(),
             AdaptiveKernel::new(),
@@ -1919,31 +1959,15 @@ mod tests {
 
     #[test]
     fn test_validation_report_ok_for_valid_triangulation() {
-        init_tracing();
-        let vertices = [
-            test_vertex([0.0, 0.0, 0.0]),
-            test_vertex([1.0, 0.0, 0.0]),
-            test_vertex([0.0, 1.0, 0.0]),
-            test_vertex([0.0, 0.0, 1.0]),
-        ];
-
-        let dt: DelaunayTriangulation<_, (), (), 3> =
-            DelaunayTriangulation::builder(&vertices).build().unwrap();
+        let _tracing = test_tracing("warn");
+        let dt = standard_delaunay_simplex::<3>();
         assert!(dt.validation_report().is_ok());
     }
 
     #[test]
     fn test_validation_report_returns_mapping_failures_only() {
-        init_tracing();
-        let vertices = [
-            test_vertex([0.0, 0.0, 0.0]),
-            test_vertex([1.0, 0.0, 0.0]),
-            test_vertex([0.0, 1.0, 0.0]),
-            test_vertex([0.0, 0.0, 1.0]),
-        ];
-
-        let mut dt: DelaunayTriangulation<_, (), (), 3> =
-            DelaunayTriangulation::builder(&vertices).build().unwrap();
+        let _tracing = test_tracing("warn");
+        let mut dt = standard_delaunay_simplex::<3>();
 
         // Break UUID↔key mappings: remove one vertex UUID entry.
         let uuid = dt.tri.tds.vertices().next().unwrap().1.uuid();
@@ -1969,16 +1993,8 @@ mod tests {
 
     #[test]
     fn test_validation_report_includes_vertex_incidence_violation() {
-        init_tracing();
-        let vertices = [
-            test_vertex([0.0, 0.0, 0.0]),
-            test_vertex([1.0, 0.0, 0.0]),
-            test_vertex([0.0, 1.0, 0.0]),
-            test_vertex([0.0, 0.0, 1.0]),
-        ];
-
-        let mut dt: DelaunayTriangulation<_, (), (), 3> =
-            DelaunayTriangulation::builder(&vertices).build().unwrap();
+        let _tracing = test_tracing("warn");
+        let mut dt = standard_delaunay_simplex::<3>();
 
         // Corrupt a `Vertex::incident_simplex` pointer.
         let vertex_key = dt.tri.tds.vertices().next().unwrap().0;
@@ -1999,7 +2015,7 @@ mod tests {
 
     #[test]
     fn validation_report_includes_delaunay_after_realization_violations() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let tds = tds_from_2d_vertices_and_simplices(
             &[[0.0, 0.0], [2.0, 0.0], [0.0, 2.0], [2.0, 2.0], [1.0, -1.0]],
             &[vec![0, 1, 2], vec![2, 1, 3], vec![3, 2, 4]],
@@ -2026,15 +2042,8 @@ mod tests {
 
     #[test]
     fn test_dt_validate_maps_tds_error_to_tds_variant() {
-        init_tracing();
-        let vertices = [
-            test_vertex([0.0, 0.0, 0.0]),
-            test_vertex([1.0, 0.0, 0.0]),
-            test_vertex([0.0, 1.0, 0.0]),
-            test_vertex([0.0, 0.0, 1.0]),
-        ];
-        let mut dt: DelaunayTriangulation<_, (), (), 3> =
-            DelaunayTriangulation::builder(&vertices).build().unwrap();
+        let _tracing = test_tracing("warn");
+        let mut dt = standard_delaunay_simplex::<3>();
 
         // Break vertex mapping so Level 2 structural validation fails.
         let vk = dt.vertices().next().unwrap().0;
@@ -2053,15 +2062,8 @@ mod tests {
 
     #[test]
     fn test_dt_validate_maps_topology_error_to_triangulation_variant() {
-        init_tracing();
-        let vertices = [
-            test_vertex([0.0, 0.0, 0.0]),
-            test_vertex([1.0, 0.0, 0.0]),
-            test_vertex([0.0, 1.0, 0.0]),
-            test_vertex([0.0, 0.0, 1.0]),
-        ];
-        let mut dt: DelaunayTriangulation<_, (), (), 3> =
-            DelaunayTriangulation::builder(&vertices).build().unwrap();
+        let _tracing = test_tracing("warn");
+        let mut dt = standard_delaunay_simplex::<3>();
 
         // Add an isolated vertex so Level 3 (topology) fails.
         let _ = dt
@@ -2086,18 +2088,8 @@ mod tests {
 mod summary_tests {
     use super::*;
     use crate::core::algorithms::flips::DelaunayRepairPostconditionFailure;
+    use crate::tests::repair_fixtures::synthetic_delaunay_verification_error;
     use crate::topology::traits::topological_space::TopologyKind;
-
-    fn synthetic_delaunay_verification_error() -> DelaunayTriangulationValidationError {
-        DelaunayTriangulationValidationError::VerificationFailed {
-            source: DelaunayVerificationError::from(DelaunayRepairError::PostconditionFailed {
-                reason: Box::new(DelaunayRepairPostconditionFailure::Disconnected {
-                    simplex_count: 1,
-                }),
-            })
-            .into(),
-        }
-    }
 
     #[test]
     fn delaunay_validation_error_kind_from_error_preserves_all_variants() {

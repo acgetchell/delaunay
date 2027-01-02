@@ -66,10 +66,10 @@ Implementation entry points:
 - `Triangulation::validate_geometric_simplex_orientation()` evaluates each simplex
   in its active chart and rejects negative signs as
   `TriangulationRealizationValidationError::NegativeSimplexOrientation`.
-- `Triangulation::normalize_and_promote_positive_orientation()` first runs
+- `Triangulation::normalize_and_promote_orientation()` first runs
   coherent-orientation normalization, then canonicalizes the global sign, then
   performs a bounded per-simplex promotion fallback for near-degenerate edge cases.
-- `Triangulation::canonicalize_positive_orientation_for_simplices()` is used on
+- `Triangulation::canonicalize_local_positive_orientation()` is used on
   newly inserted simplices so incremental insertion does not leave negative simplices in
   the mutation frontier.
 - `Triangulation::validate_geometric_nondegeneracy()` is stricter: it rejects
@@ -103,7 +103,7 @@ Swapping any two vertices flips the orientation sign. Even permutations preserve
 the sign; odd permutations reverse it.
 
 For ordinary coordinates, canonicalization and validation use
-[`robust_orientation`](../src/geometry/robust_predicates.rs).
+[`simplex_orientation`](../src/geometry/predicates.rs).
 Periodic image-point charts use the exact sum of each canonical coordinate
 and its integer offset times the period. Rounding that sum before testing
 orientation can turn a nonzero determinant into zero after a common shift.
@@ -127,12 +127,16 @@ Dimension notes:
 For adjacent simplices, the shared facet is represented by the vertex ordering
 obtained from each simplex after omitting the opposite vertex slot.
 
-The coherent boundary-orientation convention is not simply "the two facet
-orders must always be an odd permutation." The omitted slot contributes a sign,
-so the expected parity depends on both facet indices:
+Each omitted vertex contributes a sign to the induced boundary orientation.
+The facet orders must differ by an odd permutation when the two omitted slots
+have the same parity and by an even permutation otherwise.
 
 ```rust
-let expected_odd_permutation = (facet_idx + mirror_idx).is_multiple_of(2);
+let expected_odd_permutation = |facet_idx: usize, mirror_idx: usize| {
+    facet_idx % 2 == mirror_idx % 2
+};
+assert!(expected_odd_permutation(0, 2));
+assert!(!expected_odd_permutation(1, 2));
 ```
 
 `Tds::facet_permutation_parity()` computes:
@@ -177,10 +181,10 @@ have been validated. The validation report records it as
 
 `src/triangulation/` owns geometric sign handling:
 
-- Initial simplex construction calls `robust_orientation`, rejects
+- Initial simplex construction calls `simplex_orientation`, rejects
   `DEGENERATE`, and swaps two vertex keys when the sign is negative.
 - Incremental cavity filling inserts new simplices, then calls
-  `canonicalize_positive_orientation_for_simplices(&new_simplices)`.
+  `canonicalize_local_positive_orientation(&new_simplices)`.
 - Local insertion validation calls both
   `tds.validate_coherent_orientation_for_simplices(simplices)` and
   `validate_local_realization_orientation(simplices)`.
@@ -222,7 +226,7 @@ Replacement orientation is independent of the selected kernel.
 `src/delaunay/builder.rs` normalizes explicit and periodic construction:
 
 - `try_from_vertices_and_simplices(...)` validates user-provided simplex specs
-  before storage, assembles the TDS, calls `normalize_and_promote_positive_orientation()`,
+  before storage, assembles the TDS, calls `normalize_and_promote_orientation()`,
   validates TDS structure/topology, rejects geometrically degenerate simplices,
   and then enforces the Delaunay property.
 - `.try_toroidal([..])` builds an image-point triangulation and then runs
@@ -288,7 +292,7 @@ When adding or changing a path that creates, removes, rewires, or reorders simpl
 - Preserve simplex-local vertex/neighbor/periodic-offset slot alignment when
   swapping vertex slots.
 - Use the exact periodic image predicate for lifted charts and
-  `robust_orientation` for ordinary coordinates when checking geometric
+  `simplex_orientation` for ordinary coordinates when checking geometric
   simplex sign or degeneracy.
 - Normalize coherent orientation after assembling simplices whose relative parity is
   not already fixed by construction.

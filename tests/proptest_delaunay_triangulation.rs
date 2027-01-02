@@ -18,7 +18,7 @@
 //!
 //! ### Delaunay Property
 //! - **Empty circumsphere condition** - No vertex lies strictly inside any simplex's circumsphere (2D-5D)
-//! - **Insertion-order robustness** - Levels 1–3 validity across insertion orders (2D-5D; Delaunay property not asserted; see Issue #120)
+//! - **Insertion-order robustness** - Levels 1–5 across input orders in 2D–5D and identical tetrahedra in 3D general position.
 //! - **Duplicate cloud integration** - Full pipeline with messy real-world inputs (2D-5D: duplicates + near-duplicates)
 //!
 //! All structural tests construct with `DelaunayTriangulation::builder(...).topology_guarantee(TopologyGuarantee::PLManifold).build()`
@@ -31,15 +31,23 @@
 //! case and the exact global empty-circumsphere check when the stronger local
 //! flip-normal-form check is inconclusive.
 
+#![forbid(unsafe_code)]
+
+#[path = "common/duplicate_cloud.rs"]
+mod duplicate_cloud;
 #[path = "common/owner_snapshot.rs"]
 mod owner_snapshot;
 #[macro_use]
 #[path = "common/proptest_config.rs"]
 mod proptest_config;
+#[path = "common/proptest_points.rs"]
+mod proptest_points;
 #[path = "common/proptest_tracing.rs"]
 mod proptest_tracing;
-use proptest_tracing::{init_tracing, report_cases};
-
+#[path = "../src/tests/tracing_support.rs"]
+mod tracing_support;
+#[path = "common/vertex_count.rs"]
+mod vertex_count;
 use delaunay::prelude::construction::{
     ConstructionOptions, DedupPolicy, DelaunayIncrementalBuilder, DelaunayTriangulation,
     InsertionOrderStrategy, TopologyGuarantee, Vertex,
@@ -47,21 +55,31 @@ use delaunay::prelude::construction::{
 use delaunay::prelude::geometry::*;
 use delaunay::prelude::insertion::{InsertionError, InsertionOutcome};
 use delaunay::prelude::validation::ValidationPolicy;
-use delaunay::vertex;
-use delaunay::vertices_from_points;
+use delaunay::{vertex, vertices_from_points};
+
+use duplicate_cloud::{duplicate_cloud_options, expected_duplicate_cloud_ids};
 use la_stack::{BigInt, BigRational};
 use num_traits::{One, Zero};
 use owner_snapshot::{FailureSnapshot, snapshot_failure_state};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
 use proptest_config::{repository_default, with_default_cases};
+use proptest_points::finite_point;
+use proptest_tracing::report_cases;
 use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
-use std::{array, cell::RefCell, collections::HashSet, time::Instant};
+use serde_json::{Error as JsonError, Value};
+use tracing_support::test_tracing;
+use uuid::Uuid;
+use vertex_count::{coordinate_bits, unique_point_count, unique_vertex_count};
+
+use std::cmp::Ordering;
+use std::process::Command;
+use std::{array, cell::RefCell, collections::HashSet, env, time::Instant};
 
 /// Include runtime identities and incidence omitted by UUID-based serialization.
 fn rollback_state<K, const D: usize>(
     triangulation: &DelaunayTriangulation<K, (), (), D>,
-) -> Result<(FailureSnapshot<D>, serde_json::Value), serde_json::Error>
+) -> Result<(FailureSnapshot<D>, Value), JsonError>
 where
     K: Clone,
 {
@@ -86,7 +104,7 @@ const PROPTEST_COORD_NONZERO_EPS: f64 = 1e-6;
 /// Those cases are useful to test, but they tend to dominate shrinking and can turn unrelated
 /// failures into “degenerate topology” noise.
 ///
-/// We therefore exclude `|x| <= 1e-6` as a **shrink guard**. The value `1e-6` is intentionally tiny
+/// We therefore exclude `|x| < 1e-6` as a **shrink guard**. The value `1e-6` is intentionally tiny
 /// relative to the generated range `[-100, 100]` (1e-8 of the range), and is **not** intended to
 /// be a geometric tolerance.
 ///
@@ -94,10 +112,6 @@ const PROPTEST_COORD_NONZERO_EPS: f64 = 1e-6;
 /// [`tests/delaunay_edge_cases.rs`](tests/delaunay_edge_cases.rs:1)), which can be expanded if we
 /// need stronger coverage of coordinate-scaling issues.
 fn finite_coordinate() -> impl Strategy<Value = f64> {
-    // Proptest shrinkers aggressively drive floating-point values toward `0.0`. In this crate,
-    // a large fraction of the `~0` input space corresponds to geometric degeneracies.
-    //
-    // Exclude `|x| <= 1e-6` as a shrink guard (not a geometric tolerance).
     let eps = PROPTEST_COORD_NONZERO_EPS;
     prop_oneof![(-100.0..=-eps), (eps..=100.0)]
 }
@@ -107,49 +121,13 @@ fn non_finite_coordinate() -> impl Strategy<Value = f64> {
     prop_oneof![Just(f64::NAN), Just(f64::INFINITY), Just(f64::NEG_INFINITY),]
 }
 
-/// Strategy for generating 2D vertices
-fn vertex_2d() -> impl Strategy<Value = Point<2>> {
-    prop::array::uniform2(finite_coordinate())
-        .prop_map(|coords| Point::try_new(coords).expect("finite point coordinates"))
-}
-
-/// Strategy for generating 3D vertices
-fn vertex_3d() -> impl Strategy<Value = Point<3>> {
-    prop::array::uniform3(finite_coordinate())
-        .prop_map(|coords| Point::try_new(coords).expect("finite point coordinates"))
-}
-
-/// Strategy for generating 4D vertices
-fn vertex_4d() -> impl Strategy<Value = Point<4>> {
-    prop::array::uniform4(finite_coordinate())
-        .prop_map(|coords| Point::try_new(coords).expect("finite point coordinates"))
-}
-
-/// Strategy for generating 5D vertices
-fn vertex_5d() -> impl Strategy<Value = Point<5>> {
-    prop::array::uniform5(finite_coordinate())
-        .prop_map(|coords| Point::try_new(coords).expect("finite point coordinates"))
-}
-
-/* Deduplicate helpers to avoid pathological degeneracies in property tests */
-fn dedup_vertices_by_coords<const D: usize>(vertices: Vec<Vertex<(), D>>) -> Vec<Vertex<(), D>> {
-    let mut unique: Vec<Vertex<(), D>> = Vec::with_capacity(vertices.len());
-    'outer: for v in vertices {
-        let vc = *v.point().coords();
-        for u in &unique {
-            let uc = *u.point().coords();
-            // Compare using bit representation to avoid float_cmp lint and match exact duplicates
-            if vc
-                .iter()
-                .zip(uc.iter())
-                .all(|(a, b)| a.to_bits() == b.to_bits())
-            {
-                continue 'outer; // skip exact coordinate duplicate
-            }
-        }
-        unique.push(v);
-    }
-    unique
+/// Keep the first vertex at each exact coordinate in input order.
+fn dedup_vertices_by_coords<const D: usize>(
+    mut vertices: Vec<Vertex<(), D>>,
+) -> Vec<Vertex<(), D>> {
+    let mut seen = HashSet::with_capacity(vertices.len());
+    vertices.retain(|vertex| seen.insert(coordinate_bits(vertex.point())));
+    vertices
 }
 
 /// Guardrail filter: reject pathological shrink targets with too many points lying exactly on any
@@ -182,7 +160,7 @@ fn has_no_coordinate_hyperplane_degeneracy<const D: usize>(vertices: &[Vertex<()
 /// - Nearly-coplanar tetrahedra are a common proptest shrink target and correlate with 3D
 ///   cavity-boundary ridge-fan degeneracy / topology-repair edge cases.
 /// - This property is specifically scoped to the “standard incremental path” where we want
-///   insertion-order invariance for **validation Levels 1–3** (elements + structure + topology),
+///   the same validated tetrahedralization across insertion orders,
 ///   leaving degenerate/perturbation behavior to dedicated suites.
 fn has_no_nearly_coplanar_tetrahedra_3d(vertices: &[Vertex<(), 3>]) -> bool {
     // Relative threshold: volume6 scales with L^3, so compare against scale^3.
@@ -233,7 +211,7 @@ fn has_no_nearly_coplanar_tetrahedra_3d(vertices: &[Vertex<(), 3>]) -> bool {
 
                     // If scale is 0 (or NaN), we treat as degenerate (reject),
                     // though earlier dedup should have removed exact duplicates.
-                    if scale.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+                    if scale.partial_cmp(&0.0) != Some(Ordering::Greater) {
                         return false;
                     }
 
@@ -259,7 +237,7 @@ fn has_no_nearly_coplanar_tetrahedra_3d(vertices: &[Vertex<(), 3>]) -> bool {
 ///   (ridge fan: >2 boundary facets sharing an edge) and where insertion-order can change
 ///   the chosen triangulation.
 /// - This property is intentionally scoped to a slice of 3D space where we expect insertion-order
-///   invariance for **validation Levels 1–3** without depending on perturbation heuristics.
+///   invariance of the tetrahedron set without depending on perturbation heuristics.
 fn has_no_cospherical_5_tuples_3d(vertices: &[Vertex<(), 3>]) -> Result<bool, TestCaseError> {
     const MAX_N: usize = 15;
     let n = vertices.len();
@@ -268,7 +246,7 @@ fn has_no_cospherical_5_tuples_3d(vertices: &[Vertex<(), 3>]) -> Result<bool, Te
     }
     // One independent 4x4 determinant per unordered tuple, rather than five
     // calls to the production predicate whose behavior this property exercises.
-    let allow_slow = std::env::var_os("DELAUNAY_ALLOW_SLOW_COSPHERICAL_FILTER").is_some();
+    let allow_slow = env::var_os("DELAUNAY_ALLOW_SLOW_COSPHERICAL_FILTER").is_some();
     assert!(
         n <= MAX_N || allow_slow,
         "cospherical admission exceeds MAX_N={MAX_N}; set DELAUNAY_ALLOW_SLOW_COSPHERICAL_FILTER=1 for intentional larger inputs"
@@ -622,7 +600,7 @@ fn insert_vertices_3d_no_retry_or_skip(
             ))
         })?;
 
-        if stats.attempts > 1 {
+        if stats.attempts != 1 {
             return Err(TestCaseError::fail(format!(
                 "3D insertion-order run required {} attempts at input {idx} ({:?}): {stats:?}",
                 stats.attempts,
@@ -714,6 +692,13 @@ fn regression_insertion_order_3d_case_001() {
             }
         }
     }
+    let owner = dt
+        .finish()
+        .expect("regression sequence must publish a Delaunay owner");
+    assert_eq!(owner.number_of_vertices(), vertices.len());
+    owner
+        .validate()
+        .expect("regression sequence must satisfy all five levels");
 }
 
 // =============================================================================
@@ -875,10 +860,10 @@ macro_rules! gen_incremental_insertion_validity {
                 $(#[$attr])*
                 #[test]
                 fn [<prop_incremental_insertion_maintains_validity_ $dim d>](
-                    initial_points in prop::collection::vec([<vertex_ $dim d>](), $min..=$max),
-                    additional_point in [<vertex_ $dim d>](),
+                    initial_points in prop::collection::vec(finite_point::<$dim>(finite_coordinate()), $min..=$max),
+                    additional_point in finite_point::<$dim>(finite_coordinate()),
                 ) {
-                    init_tracing();
+                    let _tracing = test_tracing("warn");
                     // Dedup exact duplicates to avoid pathological degeneracies during shrinking.
                     let initial_vertices =
                         dedup_vertices_by_coords::<$dim>(
@@ -908,10 +893,10 @@ gen_incremental_insertion_validity!(2, 3, 5);
 repo_proptest! {
     #[test]
     fn prop_incremental_insertion_maintains_validity_3d(
-        initial_points in prop::collection::vec(vertex_3d(), 4..=6),
-        additional_point in vertex_3d(),
+        initial_points in prop::collection::vec(finite_point::<3>(finite_coordinate()), 4..=6),
+        additional_point in finite_point::<3>(finite_coordinate()),
     ) {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         // Dedup exact duplicates to avoid pathological degeneracies during shrinking.
         let initial_vertices =
             dedup_vertices_by_coords::<3>(
@@ -934,14 +919,8 @@ repo_proptest! {
             vertex!(additional_point.into()).unwrap();
 
         // Avoid duplicate insertion cases here; duplicate-handling is tested in dedicated suites.
-        let add_coords = *additional_vertex.point().coords();
-        let is_dup = initial_vertices.iter().any(|u| {
-            let uc = *u.point().coords();
-            add_coords
-                .iter()
-                .zip(uc.iter())
-                .all(|(a, b)| a.to_bits() == b.to_bits())
-        });
+        let add_coords = coordinate_bits(additional_vertex.point());
+        let is_dup = initial_vertices.iter().any(|vertex| coordinate_bits(vertex.point()) == add_coords);
         prop_assume!(!is_dup);
 
         // Ensure the combined set (including the new vertex) remains in general position.
@@ -994,7 +973,7 @@ repo_proptest! {
         side_lengths in prop::array::uniform2(1i32..=16),
         seed in any::<u64>(),
     ) {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let points = shuffle_points(rectangle_corners_2d(origin, side_lengths), seed);
 
         assert_on_suspicion_sequence_valid(&points)?;
@@ -1006,7 +985,7 @@ repo_proptest! {
         side_lengths in prop::array::uniform3(1i32..=8),
         seed in any::<u64>(),
     ) {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let mut points = cuboid_corners_3d(origin, side_lengths);
         let tail = points.split_off(4);
         points.extend(shuffle_points(tail, seed));
@@ -1025,7 +1004,7 @@ macro_rules! gen_non_finite_insert_rejection_tests {
                         value in non_finite_coordinate(),
                         axis in 0usize..$dim,
                     ) {
-                        init_tracing();
+                        let _tracing = test_tracing("warn");
                         let vertices = unit_simplex_vertices::<$dim>();
                         let coords = non_finite_coords::<$dim>(axis, value);
 
@@ -1102,18 +1081,13 @@ macro_rules! gen_duplicate_coords_test {
                 #[test]
                 fn [<prop_duplicate_coordinates_rejected_ $dim d>](
                     vertices in prop::collection::vec(
-                        prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
+                        finite_point::<$dim>(finite_coordinate()),
                         $min..=$max
                     ).prop_map(|v| vertices_from_points(&v))
                 ) {
                     // Exact duplicates can leave fewer than D+1 vertices, outside the
                     // construction domain exercised by this property.
-                    let unique_vertex_count = vertices
-                        .iter()
-                        .map(|vertex| vertex.point().coords().map(f64::to_bits))
-                        .collect::<HashSet<_>>()
-                        .len();
-                    prop_assume!(unique_vertex_count > $dim);
+                    prop_assume!(unique_vertex_count(&vertices) > $dim);
 
                     let options = ConstructionOptions::default()
                         .with_dedup_policy(DedupPolicy::Exact);
@@ -1145,6 +1119,23 @@ gen_duplicate_coords_test!(3, 4, 12);
 gen_duplicate_coords_test!(4, 5, 14);
 gen_duplicate_coords_test!(5, 6, 16, #[cfg(feature = "slow-tests")]);
 
+#[test]
+fn invalid_circumsphere_limit_cannot_silently_change_the_workload() {
+    const KEY: &str = "DELAUNAY_EMPTY_CIRCUMSPHERE_MAX_VERTICES_4D";
+    for raw in ["not-a-count", "5", "0"] {
+        let output = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "prop_empty_circumsphere_4d", "--nocapture"])
+            .env(KEY, raw)
+            .env("PROPTEST_CASES", "1")
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success() && String::from_utf8_lossy(&output.stderr).contains(KEY),
+            "invalid cap {raw:?} should name {KEY}: {output:?}"
+        );
+    }
+}
+
 /// Allow runtime tuning for the empty-circumsphere property in higher dimensions.
 ///
 /// These tests are expensive in 4D/5D; you can clamp the max vertex count (in addition to
@@ -1158,21 +1149,24 @@ fn empty_circumsphere_max_vertices(dim: usize, min_vertices: usize, default_max:
         _ => return default_max,
     };
 
-    let Ok(value) = std::env::var(env_key) else {
+    let Some(value) = env::var_os(env_key) else {
         return default_max;
     };
-
-    match value.parse::<usize>() {
-        Ok(parsed) if parsed >= min_vertices => parsed.min(default_max),
-        _ => default_max,
-    }
+    value
+        .to_str()
+        .and_then(|text| text.parse::<usize>().ok())
+        .filter(|&count| count >= min_vertices)
+        .unwrap_or_else(|| {
+            panic!("{env_key} must be an integer of at least {min_vertices}, got {value:?}")
+        })
+        .min(default_max)
 }
 
 macro_rules! empty_circumsphere_vertices {
     ($dim:literal, $min_vertices:literal, $max_vertices:literal) => {
         pastey::paste! {{
             let max_vertices = empty_circumsphere_max_vertices($dim, $min_vertices, $max_vertices);
-            prop::collection::vec([<vertex_ $dim d>](), $min_vertices..=max_vertices)
+            prop::collection::vec(finite_point::<$dim>(finite_coordinate()), $min_vertices..=max_vertices)
                 .prop_map(|pts| {
                     dedup_vertices_by_coords::<$dim>(
                         vertices_from_points(&pts),
@@ -1186,6 +1180,60 @@ macro_rules! empty_circumsphere_vertices {
 // DELAUNAY EMPTY CIRCUMSPHERE PROPERTY
 // =============================================================================
 
+/// The unit simplex has sphere power F(x) = Σ(xᵢ² − xᵢ). For p = (1/8, …),
+/// F(p) = −7D/64 and every barycentric coordinate λᵢ(p) is positive for D < 8.
+/// Replacing vertex i by p gives sphere power F(x) − F(p) λᵢ(x) / λᵢ(p).
+/// This vanishes on the new cell and is strictly positive at its only other
+/// site, the omitted vertex. Thus all D+1 replacements are required, and the
+/// original simplex is forbidden, independently of the production validator.
+#[test]
+fn every_cell_matches_the_analytic_empty_sphere_subdivision() {
+    fn check<const D: usize>()
+    where
+        AdaptiveKernel<f64>: ExactPredicates<D>,
+    {
+        let mut vertices = unit_simplex_vertices::<D>();
+        let basis: Vec<_> = vertices.iter().map(|v| *v.point()).collect();
+        let site = vertex!([0.125; D]).unwrap();
+        let interior = *site.point();
+        assert_eq!(insphere(&basis, interior).unwrap(), InSphere::INSIDE);
+        vertices.push(site);
+        let dt = DelaunayTriangulation::builder(&vertices).build().unwrap();
+        assert_eq!(dt.number_of_vertices(), D + 2);
+        assert_eq!(dt.number_of_simplices(), D + 1);
+
+        // Replacing row i scales the homogeneous determinant (−1)^D by λᵢ(p).
+        let orientation = if D.is_multiple_of(2) {
+            Orientation::POSITIVE
+        } else {
+            Orientation::NEGATIVE
+        };
+        for (i, &omitted) in basis.iter().enumerate() {
+            let mut cell = basis.clone();
+            cell[i] = interior;
+            assert_eq!(simplex_orientation(&cell).unwrap(), orientation);
+            assert_eq!(insphere(&cell, omitted).unwrap(), InSphere::OUTSIDE);
+            assert!(
+                dt.simplices().any(|(_, simplex)| {
+                    cell.iter().all(|point| {
+                        simplex
+                            .vertices()
+                            .iter()
+                            .any(|&key| dt.vertex(key).unwrap().point() == point)
+                    })
+                }),
+                "{D}D cell opposite site {i} missing"
+            );
+        }
+        dt.validate().unwrap();
+    }
+    check::<2>();
+    check::<3>();
+    check::<4>();
+    check::<5>();
+    check::<6>();
+}
+
 macro_rules! test_empty_circumsphere {
     ($dim:literal, $min_vertices:literal, $max_vertices:literal $(, #[$attr:meta])*) => {
         pastey::paste! {
@@ -1197,7 +1245,7 @@ repo_proptest! {
                 fn [<prop_empty_circumsphere_ $dim d>](
                     vertices in empty_circumsphere_vertices!($dim, $min_vertices, $max_vertices)
                 ) {
-                    init_tracing();
+                    let _tracing = test_tracing("warn");
                     // Build Delaunay triangulation with PL-manifold guarantee, triangulating all vertices together.
                     // This ensures the entire triangulation (including initial simplex) satisfies Delaunay property
 
@@ -1263,7 +1311,7 @@ macro_rules! gen_high_dim_delaunay_smoke {
                     duplicate_cloud_failures: usize,
                 }
 
-                init_tracing();
+                let _tracing = test_tracing("warn");
 
                 let config = Config {
                     max_shrink_iters: 16,
@@ -1272,7 +1320,7 @@ macro_rules! gen_high_dim_delaunay_smoke {
                 let target_cases = config.cases;
                 let mut runner = TestRunner::new(config);
                 let strategy = prop::collection::vec(
-                    [<vertex_ $dim d>](),
+                    finite_point::<$dim>(finite_coordinate()),
                     $min_vertices..=$max_vertices,
                 )
                 .prop_map(|pts| {
@@ -1343,9 +1391,10 @@ macro_rules! gen_high_dim_delaunay_smoke {
 
                     let cloud_vertices =
                         vertices_from_points(&cloud_points);
-                    let options = ConstructionOptions::default()
-                        .with_dedup_policy(DedupPolicy::try_epsilon(1e-6).unwrap());
-                    let cloud_dt = match DelaunayTriangulation::builder(&cloud_vertices).construction_options(options).build() {
+                    let cloud_dt = match DelaunayTriangulation::builder(&cloud_vertices)
+                        .construction_options(duplicate_cloud_options())
+                        .build()
+                    {
                         Ok(dt) => dt,
                         Err(err) => {
                             stats.duplicate_cloud_failures += 1;
@@ -1400,6 +1449,41 @@ gen_high_dim_delaunay_smoke!(5, 7, 9);
 // =============================================================================
 // INSERTION-ORDER INVARIANCE (2D-5D)
 // =============================================================================
+
+/// General position makes the tetrahedralization unique. Comparing UUIDs
+/// ignores allocation order and orientation but catches different incidence.
+fn general_position_cells(
+    dt: &DelaunayTriangulation<AdaptiveKernel<f64>, (), (), 3>,
+    input: &[Vertex<(), 3>],
+) -> Result<Vec<Vec<Uuid>>, TestCaseError> {
+    dt.validate().map_err(|e| {
+        TestCaseError::fail(format!(
+            "3D clean publication failed validation for {input:?}: {e:?}"
+        ))
+    })?;
+    prop_assert_eq!(dt.number_of_vertices(), input.len());
+    let sites = |v: &Vertex<(), 3>| (v.uuid(), v.point().coords().map(f64::to_bits));
+    prop_assert_eq!(
+        dt.vertices().map(|(_, v)| sites(v)).collect::<HashSet<_>>(),
+        input.iter().map(sites).collect::<HashSet<_>>()
+    );
+    let mut cells = Vec::new();
+    for (_, simplex) in dt.simplices() {
+        let mut ids = Vec::new();
+        for &key in simplex.vertices() {
+            let v = dt.vertex(key).ok_or_else(|| {
+                TestCaseError::fail(format!("3D tetrahedron refers to missing site {key:?}"))
+            })?;
+            ids.push(v.uuid());
+        }
+        prop_assert_eq!(ids.len(), 4);
+        ids.sort_unstable();
+        cells.push(ids);
+    }
+    prop_assert!(!cells.is_empty());
+    cells.sort_unstable();
+    Ok(cells)
+}
 
 fn check_input_orders<const D: usize>(
     a: &[Vertex<(), D>],
@@ -1465,8 +1549,12 @@ where
                 v.uuid()
             );
         }
+        let mut sampled = HashSet::new();
+        prop_assert_eq!(stats.skip_samples.len(), missing.len().min(8));
         for sample in &stats.skip_samples {
-            prop_assert!(missing.iter().any(|v| v.uuid() == sample.uuid));
+            prop_assert!(sampled.insert(sample.uuid));
+            prop_assert!(missing.iter().any(|v| v.uuid() == sample.uuid
+                && v.point().coords().as_slice() == sample.coords.as_slice()));
             prop_assert!(
                 matches!(sample.error, InsertionError::DuplicateCoordinates { .. }),
                 "unexpected skip: {:?}",
@@ -1506,26 +1594,15 @@ macro_rules! gen_insertion_order_robustness_test {
             repo_proptest! {
                 /// Property: Delaunay triangulations remain valid across different insertion orders.
                 ///
-                /// **Status**: Passing - validates insertion-order robustness.
-                ///
-                /// This test verifies that the triangulation algorithm produces valid triangulations
-                /// regardless of the insertion order of the input points:
-                /// - Both triangulations are structurally/topologically valid (Levels 1–3)
-                /// - Same vertex counts (all input points successfully inserted)
-                ///
-                /// The Delaunay property (Level 5) is not asserted here (see Issue #120).
-                ///
-                /// **Note**: The exact edge sets may differ between different insertion orders, as
-                /// Delaunay triangulation is not unique for degenerate/co-spherical point sets.
-                /// Multiple valid triangulations can exist for the same point set.
-                ///
+                /// Check both explicit input order and default builder order through
+                /// Level 5. Cospherical inputs may have different valid simplex sets.
                 /// The test uses filtering to reduce degeneracies:
                 /// - Deduplicates exact coordinate matches
                 /// - Rejects configurations with > D points on any axis
                 #[test]
                 fn [<prop_insertion_order_robustness_ $dim d>](
                     points in prop::collection::vec(
-                        prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
+                        finite_point::<$dim>(finite_coordinate()),
                         $min_vertices..=$max_vertices
                     ).prop_map(|pts| {
                         dedup_vertices_by_coords::<$dim>(
@@ -1549,10 +1626,10 @@ macro_rules! gen_insertion_order_robustness_test {
                             $dim,
                         )))?;
 
-                    let validation_a = dt_a.as_triangulation().validate();
+                    let validation_a = dt_a.validate();
                     prop_assert!(
                         validation_a.is_ok(),
-                        "{}D: Triangulation A failed Levels 1–3 validation: {:?}",
+                        "{}D: Triangulation A failed cumulative validation: {:?}",
                         $dim,
                         validation_a.err()
                     );
@@ -1564,7 +1641,7 @@ macro_rules! gen_insertion_order_robustness_test {
                     if points_shuffled.iter().map(Vertex::uuid).eq(points.iter().map(Vertex::uuid)) {
                         points_shuffled.rotate_left(1);
                     }
-                    check_input_orders(&points,&points_shuffled)?;
+                    check_input_orders(&points, &points_shuffled)?;
 
                     let dt_b = DelaunayTriangulation::builder(&points_shuffled)
                         .topology_guarantee(TopologyGuarantee::PLManifold)
@@ -1574,34 +1651,16 @@ macro_rules! gen_insertion_order_robustness_test {
                             $dim,
                         )))?;
 
-                    let validation_b = dt_b.as_triangulation().validate();
+                    let validation_b = dt_b.validate();
                     prop_assert!(
                         validation_b.is_ok(),
-                        "{}D: Triangulation B failed Levels 1–3 validation: {:?}",
+                        "{}D: Triangulation B failed cumulative validation: {:?}",
                         $dim,
                         validation_b.err()
                     );
 
-                    // Verify both triangulations have the same number of vertices
-                    // With early degeneracy detection, different insertion orders may reject
-                    // different vertices during initial simplex construction, so we only verify
-                    // that both succeeded and are valid, not that they have identical counts
-                    let verts_a = dt_a.number_of_vertices();
-                    let verts_b = dt_b.number_of_vertices();
-
-                    // Both should have at least D+1 vertices (valid simplex)
-                    prop_assert!(verts_a > $dim, "{}D: Triangulation A should have > {} vertices, got {}", $dim, $dim, verts_a);
-                    prop_assert!(verts_b > $dim, "{}D: Triangulation B should have > {} vertices, got {}", $dim, $dim, verts_b);
-
-                    // Both triangulations are valid - this is the key invariant
-                    // The exact topology (edge sets, simplex counts) may differ for degenerate/co-spherical
-                    // point sets, which is expected and valid behavior
-
-                    // TODO: Once bistellar flips are implemented to ensure unique canonical triangulations,
-                    // add explicit Level-5 checks here:
-                    // prop_assert!(dt_a.is_valid_delaunay().is_ok(), "{}D: Triangulation A must satisfy Delaunay property", $dim);
-                    // prop_assert!(dt_b.is_valid_delaunay().is_ok(), "{}D: Triangulation B must satisfy Delaunay property", $dim);
-                    // Bistellar flips will produce canonical triangulations, making edge-set comparison more meaningful.
+                    prop_assert!(dt_a.number_of_vertices() > $dim);
+                    prop_assert!(dt_b.number_of_vertices() > $dim);
                 }
             }
         }
@@ -1633,10 +1692,6 @@ gen_insertion_order_robustness_test!(2, 6, 10);
 //   to improve the generator or to strengthen the underlying 3D robustness (rather than to
 //   further weaken the property).
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Large property-based test with generator-admission tracking and diagnostics"
-)]
 fn prop_insertion_order_robustness_3d() {
     /// Generator-admission tracking for the specialized 3D insertion-order property.
     ///
@@ -1655,7 +1710,7 @@ fn prop_insertion_order_robustness_3d() {
         rejected_cospherical: usize,
     }
 
-    init_tracing();
+    let _tracing = test_tracing("warn");
 
     let config = repository_default();
     let target_cases = config.cases;
@@ -1700,99 +1755,45 @@ fn prop_insertion_order_robustness_3d() {
             ));
         }
 
-        // Build triangulation A via incremental insertion, requiring a "clean run":
-        // - no retry/perturbation (stats.attempts == 1 for all insertions)
-        // - no skipped vertices
-        let mut dt_a: DelaunayIncrementalBuilder<_, (), (), 3> =
-            DelaunayIncrementalBuilder::with_topology_guarantee(TopologyGuarantee::PLManifold);
-        insert_vertices_3d_no_retry_or_skip(&mut dt_a, &points)?;
+        // Each admitted order must succeed without skipping or perturbing a site.
+        let incremental_cells = |input: &[Vertex<(), 3>]| {
+            let mut builder =
+                DelaunayIncrementalBuilder::with_topology_guarantee(TopologyGuarantee::PLManifold);
+            insert_vertices_3d_no_retry_or_skip(&mut builder, input)?;
+            let dt = builder.finish().map_err(|error| {
+                TestCaseError::fail(format!(
+                    "3D incremental publication failed for {input:?}: {error:?}"
+                ))
+            })?;
+            general_position_cells(&dt, input)
+        };
+        let expected_cells = incremental_cells(&points)?;
 
-        let dt_a = dt_a.finish().map_err(|error| {
-            TestCaseError::fail(format!(
-                "3D: Triangulation A clean insertion run failed owner publication: {error:?}"
-            ))
-        })?;
-
-        // Build triangulation B with shuffled order under the same clean-run requirement.
         let mut rng = StdRng::seed_from_u64(0x00DE_C0DE);
         let mut points_shuffled = points.clone();
         points_shuffled.shuffle(&mut rng);
+        if points_shuffled
+            .iter()
+            .map(Vertex::uuid)
+            .eq(points.iter().map(Vertex::uuid))
+        {
+            points_shuffled.rotate_left(1);
+        }
 
-        let mut dt_b: DelaunayIncrementalBuilder<_, (), (), 3> =
-            DelaunayIncrementalBuilder::with_topology_guarantee(TopologyGuarantee::PLManifold);
-        insert_vertices_3d_no_retry_or_skip(&mut dt_b, &points_shuffled)?;
+        prop_assert_eq!(&incremental_cells(&points_shuffled)?, &expected_cells);
 
-        let dt_b = dt_b.finish().map_err(|error| {
-            TestCaseError::fail(format!(
-                "3D: Triangulation B clean insertion run failed owner publication: {error:?}"
-            ))
-        })?;
-
-        // Both should have inserted all vertices (we reject Skipped cases above).
-        prop_assert_eq!(
-            dt_a.number_of_vertices(),
-            dt_b.number_of_vertices(),
-            "3D: both triangulations should insert the same number of vertices"
-        );
-
-        // Both should have at least D+1 vertices (valid simplex).
-        let verts_a = dt_a.number_of_vertices();
-        let verts_b = dt_b.number_of_vertices();
-        prop_assert!(
-            verts_a > 3,
-            "3D: Triangulation A should have > {} vertices, got {}",
-            3,
-            verts_a
-        );
-        prop_assert!(
-            verts_b > 3,
-            "3D: Triangulation B should have > {} vertices, got {}",
-            3,
-            verts_b
-        );
-
-        // Parity check: the high-level builder path should also
-        // succeed for the same generated inputs. This helps prevent maintenance drift vs the
-        // 2D/4D/5D insertion-order tests which use `new()` directly.
-        let dt_new_a = DelaunayTriangulation::builder(&points)
-            .topology_guarantee(TopologyGuarantee::PLManifold)
-            .build()
-            .map_err(|error| {
-                TestCaseError::fail(format!(
-                    "3D: builder PL-manifold construction failed for admitted order A: {error:?}"
-                ))
-            })?;
-
-        let dt_new_b = DelaunayTriangulation::builder(&points_shuffled)
-            .topology_guarantee(TopologyGuarantee::PLManifold)
-            .build()
-            .map_err(|error| {
-                TestCaseError::fail(format!(
-                    "3D: builder PL-manifold construction failed for admitted order B: {error:?}"
-                ))
-            })?;
-
-        prop_assert_eq!(
-            dt_new_a.number_of_vertices(),
-            points.len(),
-            "3D: builder PL-manifold construction skipped vertices for admitted order A"
-        );
-        prop_assert_eq!(
-            dt_new_b.number_of_vertices(),
-            points.len(),
-            "3D: builder PL-manifold construction skipped vertices for admitted order B"
-        );
-
-        dt_new_a.as_triangulation().validate().map_err(|error| {
-            TestCaseError::fail(format!(
-                "3D: Triangulation A builder result failed Levels 1–3 publication validation: {error:?}"
-            ))
-        })?;
-        dt_new_b.as_triangulation().validate().map_err(|error| {
-            TestCaseError::fail(format!(
-                "3D: Triangulation B builder result failed Levels 1–3 publication validation: {error:?}"
-            ))
-        })?;
+        // Exercise the high-level builder on both raw orders as well.
+        for input in [&points, &points_shuffled] {
+            let dt = DelaunayTriangulation::builder(input)
+                .topology_guarantee(TopologyGuarantee::PLManifold)
+                .build()
+                .map_err(|error| {
+                    TestCaseError::fail(format!(
+                        "3D batch construction failed for {input:?}: {error:?}"
+                    ))
+                })?;
+            prop_assert_eq!(&general_position_cells(&dt, input)?, &expected_cells);
+        }
 
         stats.accepted += 1;
         Ok(())
@@ -1838,14 +1839,14 @@ macro_rules! gen_insertion_order_robustness_high_dim_impl {
                     rejected_coordinate_hyperplane: usize,
                 }
 
-                init_tracing();
+                let _tracing = test_tracing("warn");
 
                 let config = repository_default();
                 let target_cases = config.cases;
                 let mut runner = TestRunner::new(config);
 
                 let strategy = prop::collection::vec(
-                    [<vertex_ $dim d>](),
+                    finite_point::<$dim>(finite_coordinate()),
                     $min_vertices..=$max_vertices,
                 )
                 .prop_map(|pts| {
@@ -1887,9 +1888,9 @@ macro_rules! gen_insertion_order_robustness_high_dim_impl {
                             $dim,
                         )))?;
 
-                    dt_a.as_triangulation().validate().map_err(|error| {
+                    dt_a.validate().map_err(|error| {
                         TestCaseError::fail(format!(
-                            "{}D: Triangulation A failed Levels 1–3 publication validation: {error:?}",
+                            "{}D: Triangulation A failed cumulative publication validation: {error:?}",
                             $dim,
                         ))
                     })?;
@@ -1910,9 +1911,9 @@ macro_rules! gen_insertion_order_robustness_high_dim_impl {
                             $dim,
                         )))?;
 
-                    dt_b.as_triangulation().validate().map_err(|error| {
+                    dt_b.validate().map_err(|error| {
                         TestCaseError::fail(format!(
-                            "{}D: Triangulation B failed Levels 1–3 publication validation: {error:?}",
+                            "{}D: Triangulation B failed cumulative publication validation: {error:?}",
                             $dim,
                         ))
                     })?;
@@ -1983,18 +1984,6 @@ gen_insertion_order_robustness_high_dim!(5, 7, 12, #[cfg(feature = "slow-tests")
 // DUPLICATE CLOUD INTEGRATION TESTS
 // =============================================================================
 
-/// Count unique coordinate tuples using bitwise equality.
-/// Used to ensure at least D+1 distinct points before attempting triangulation.
-fn count_unique_coords_by_bits<const D: usize>(pts: &[Point<D>]) -> usize {
-    let mut set: HashSet<Vec<u64>> = HashSet::with_capacity(pts.len());
-    for p in pts {
-        let coords = *p.coords();
-        let key: Vec<u64> = coords.iter().map(|x| x.to_bits()).collect();
-        set.insert(key);
-    }
-    set.len()
-}
-
 macro_rules! gen_duplicate_cloud_test {
     ($dim:literal, $min_vertices:literal $(, #[$attr:meta])*) => {
         pastey::paste! {
@@ -2003,7 +1992,7 @@ macro_rules! gen_duplicate_cloud_test {
             $(#[$attr])*
             fn [<cloud_with_duplicates_ $dim d>]() -> impl Strategy<Value = Vec<Point<$dim>>> {
                 prop::collection::vec(
-                    prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
+                    finite_point::<$dim>(finite_coordinate()),
                     6..=12,
                 )
                 .prop_map(|mut pts| {
@@ -2038,9 +2027,9 @@ macro_rules! gen_duplicate_cloud_test {
                 fn [<prop_cloud_with_duplicates_is_delaunay_ $dim d>](
                     points in [<cloud_with_duplicates_ $dim d>]()
                 ) {
-                    init_tracing();
+                    let _tracing = test_tracing("warn");
                     // Require at least D+1 distinct points
-                    let unique = count_unique_coords_by_bits(&points);
+                    let unique = unique_point_count(&points);
                     prop_assume!(unique > $min_vertices);
 
                     let vertices: Vec<Vertex<(), $dim>> =
@@ -2050,10 +2039,8 @@ macro_rules! gen_duplicate_cloud_test {
                         target: "delaunay::proptest::coverage", tracing::Level::INFO,
                         message, dim, points, unique, kept_vertices, build_elapsed
                     )).then(Instant::now);
-                    let options = ConstructionOptions::default()
-                        .with_dedup_policy(DedupPolicy::try_epsilon(1e-6).unwrap());
                     let dt = DelaunayTriangulation::builder(&vertices)
-                        .construction_options(options)
+                        .construction_options(duplicate_cloud_options())
                         .build()
                         .map_err(|error| TestCaseError::fail(format!(
                             "{}D duplicate-cloud construction failed: {error:?}",
@@ -2069,6 +2056,11 @@ macro_rules! gen_duplicate_cloud_test {
                             "prop_cloud_with_duplicates_is_delaunay build complete"
                         );
                     }
+
+                    prop_assert_eq!(
+                        dt.vertices().map(|(_, v)| v.uuid()).collect::<HashSet<_>>(),
+                        expected_duplicate_cloud_ids(&vertices)
+                    );
 
                     // Structural/topological validity (Levels 1–3) for kept subset
                     prop_assert_levels_1_to_3_valid!($dim, &dt, "triangulation (kept subset)");
@@ -2105,7 +2097,7 @@ gen_duplicate_cloud_test!(5, 5, #[cfg(feature = "slow-tests")]);
 
 #[test]
 fn duplicate_cloud_4d_ignores_geometrically_unavailable_inverse_flips() {
-    init_tracing();
+    let _tracing = test_tracing("warn");
     let points = [
         [1e-6, -93.508_455_015_806_32, -78.945_537_198_317_24, 1e-6],
         [1e-6, -1e-6, 32.624_409_067_227_11, -91.061_618_050_876_49],
@@ -2139,11 +2131,8 @@ fn duplicate_cloud_4d_ignores_geometrically_unavailable_inverse_flips() {
     ]
     .map(|coords| Point::try_new(coords).expect("finite point coordinates"));
     let vertices = vertices_from_points(&points);
-    let options =
-        ConstructionOptions::default().with_dedup_policy(DedupPolicy::try_epsilon(1e-6).unwrap());
-
     let dt = DelaunayTriangulation::builder(&vertices)
-        .construction_options(options)
+        .construction_options(duplicate_cloud_options())
         .build()
         .expect("the globally Delaunay duplicate cloud should publish");
 

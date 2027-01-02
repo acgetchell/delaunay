@@ -11,7 +11,7 @@ use delaunay::prelude::construction::{
     DelaunayTriangulation, DelaunayTriangulationBuilder, Vertex,
 };
 use delaunay::prelude::geometry::AdaptiveKernel;
-use delaunay::prelude::query::DataType;
+use delaunay::prelude::tds::DataSerde;
 use serde_json::{from_slice, to_vec};
 use std::hint::black_box;
 
@@ -19,8 +19,8 @@ use std::hint::black_box;
 pub mod bench_utils;
 use bench_utils::{OrAbort, OrAbortWithContext};
 
-fn representative_triangulation<T: DataType>(
-    payload: impl Fn(u32) -> T,
+fn representative_triangulation<T: Clone>(
+    mut payload: impl FnMut(u32) -> T,
 ) -> DelaunayTriangulation<AdaptiveKernel<f64>, T, T, 2> {
     let mut vertices = Vec::with_capacity(64);
     for row in 0_u32..8 {
@@ -46,10 +46,10 @@ fn representative_triangulation<T: DataType>(
 }
 
 /// Verify each fixture before timing writes. Only the scalar case measures restoration.
-fn register_checkpoint<T: DataType>(
+fn register_checkpoint<T: Clone + DataSerde>(
     group: &mut BenchmarkGroup<'_, WallTime>,
     prefix: &str,
-    payload: impl Fn(u32) -> T,
+    payload: impl FnMut(u32) -> T,
 ) {
     let triangulation = representative_triangulation(payload);
     let checkpoint_json = to_vec(&triangulation).or_abort();

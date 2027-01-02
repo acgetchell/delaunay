@@ -10,9 +10,8 @@ use std::{fmt::Debug, hash::Hash};
 
 /// Marker for data payloads that can be copied without ownership transfer.
 ///
-/// This is the storage-level requirement used by much of the triangulation
-/// code when vertex or simplex data has to be duplicated while preserving rollback
-/// semantics.
+/// Use this when callers require implicit copies of a payload. Storage and
+/// incremental insertion accept move-only values.
 pub trait DataCopy: Copy {}
 
 impl<T> DataCopy for T where T: Copy {}
@@ -48,9 +47,9 @@ impl<T> DataSerde for T where T: DataSerialize + DataDeserialize {}
 
 /// Combined payload contract for APIs that need copying, identity, diagnostics, and serde.
 ///
-/// This trait combines the requirements used by higher-level construction and mutation
-/// APIs. Basic vertex and TDS storage is unconstrained; individual operations require
-/// only the traits they use. APIs with this combined bound require `Copy`.
+/// Use this shorthand when an application needs all four capabilities.
+/// Vertex and simplex storage accept arbitrary payloads. Builders that take
+/// a vertex slice clone its payloads, and incremental insertion takes ownership.
 ///
 /// # Required Traits
 ///
@@ -63,13 +62,13 @@ impl<T> DataSerde for T where T: DataSerialize + DataDeserialize {}
 /// contract. For example, serde implementations should use [`DataSerialize`] or
 /// [`DataDeserialize`] when they do not inspect, hash, order, or copy payloads.
 ///
-/// # Usage
+/// # Examples
 ///
 /// ```rust
-/// use delaunay::prelude::DataType;
+/// use delaunay::prelude::tds::DataType;
 ///
 /// fn process_data<T: DataType>(data: T) {
-///     // T has all the necessary bounds for use as vertex/simplex data
+///     // The caller can copy, sort, hash, format, and persist these values.
 /// }
 ///
 /// // Examples of types that implement DataType:
@@ -79,23 +78,12 @@ impl<T> DataSerde for T where T: DataSerialize + DataDeserialize {}
 /// // - Custom Copy enums with serde support
 /// ```
 ///
-/// # String Data Limitations
+/// # String labels
 ///
-/// `String` and string slices can be stored in `Vertex` and `Tds`, but they do not
-/// satisfy this combined contract:
-/// - `String` does not implement `Copy`.
-/// - Neither `&str` nor `&'static str` implements `DeserializeOwned`: deserializing
-///   a borrowed string requires the input lifetime to outlive that string reference.
-///   A string literal's static lifetime does not remove this restriction.
-///
-/// **Recommended alternatives for string-like data:**
-/// - Numeric IDs with external `HashMap` lookup (most flexible)
-/// - Character codes (`char` type for single characters)
-/// - Custom Copy enums for predefined categories
-/// - Fixed-size byte arrays for very short strings
-///
-/// The `vertex_string_data_usage_examples` test demonstrates unconstrained vertex
-/// storage, not conformance to `DataType`.
+/// Both `String` and `&str` work as vertex and simplex data. Neither implements
+/// this combined trait. `String` needs an explicit clone, and `&str` borrows
+/// its input during deserialization. Choose `String` for checkpoint restoration,
+/// which requires [`DataDeserialize`].
 pub trait DataType: DataCopy + DataIdentity + DataDebug + DataSerde {}
 
 // Blanket implementation for all types that satisfy the bounds

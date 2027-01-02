@@ -42,26 +42,38 @@
 
 use criterion::measurement::WallTime;
 use criterion::{BatchSize, BenchmarkGroup, BenchmarkId, Criterion, Throughput, criterion_group};
-use delaunay::DelaunayRefinementBuilder;
 use delaunay::flips::{FacetHandle, RidgeHandle, SimplexKey};
 use delaunay::prelude::collections::FastHashMap;
 use delaunay::prelude::construction::{
     ConstructionOptions, DelaunayTriangulation, DelaunayTriangulationBuilder, GlobalTopology,
     RetryPolicy, TopologyGuarantee, Vertex,
 };
+use delaunay::prelude::delaunayize::DelaunayRefinementBuilder;
 use delaunay::prelude::generators::generate_random_points_in_range_seeded;
 use delaunay::prelude::geometry::{
     AdaptiveKernel, CoordinateRange, ExactPredicates, Point, RobustKernel,
 };
-use delaunay::prelude::query::ConvexHull;
+use delaunay::prelude::query::{ConvexHull, ConvexHullFacetView};
 use delaunay::prelude::tds::{Tds, VertexKey};
 use delaunay::prelude::triangulation::{Triangulation, TriangulationBuilder};
-use std::{cell::LazyCell, env, hint::black_box, num::NonZeroUsize, sync::Once};
+use la_stack::BigRational;
+use std::{
+    cell::LazyCell,
+    env,
+    hint::black_box,
+    io::{self, Write},
+    num::NonZeroUsize,
+    sync::Once,
+};
 
 /// Shared benchmark setup error helpers.
 #[path = "common/bench_utils.rs"]
 pub mod bench_utils;
 use bench_utils::{OrAbort, OrAbortWithContext, abort_benchmark, retry_attempts};
+
+#[path = "common/diagnostic_args.rs"]
+mod diagnostic_args;
+use diagnostic_args::{ConstructionTask, Diagnostic};
 
 #[path = "common/flip_fixtures.rs"]
 mod flip_fixtures;
@@ -634,7 +646,7 @@ fn discover_adversarial_seed<const D: usize>(
     for offset in 0..search_limit {
         let candidate_seed = start_seed.wrapping_add(offset as u64);
         if stable_adv_points::<D>(candidate_seed, count, attempts).is_some() {
-            println!("ADV_SEED {D} {count} {candidate_seed}");
+            writeln!(io::stdout().lock(), "ADV_SEED {D} {count} {candidate_seed}").or_abort();
             return;
         }
     }
@@ -920,13 +932,6 @@ fn bench_k3_roundtrip_case<const D: usize>(
     });
 }
 
-/// Diagnostics run before Criterion is created and never enter its measurement loop.
-#[derive(Clone, Copy)]
-enum ConstructionTask {
-    DiscoverSeeds { limit: usize },
-    ExportMetrics,
-}
-
 fn construction_task<const D: usize>(
     task: ConstructionTask,
     filter: &str,
@@ -952,6 +957,7 @@ where
         let bounds = CoordinateRange::try_new(-100.0_f64, 100.0).or_abort();
         match task {
             ConstructionTask::DiscoverSeeds { limit } => {
+                let limit = limit.get();
                 if adversarial {
                     discover_adversarial_seed::<D>(dim_seed, count, attempts, limit);
                 } else {
@@ -962,7 +968,11 @@ where
                     .or_abort(format_args!(
                         "seed_search_failed dim={D} count={count} start_seed={start} limit={limit}"
                     ));
-                    println!("seed_search_found dim={D} count={count} seed={seed}");
+                    writeln!(
+                        io::stdout().lock(),
+                        "seed_search_found dim={D} count={count} seed={seed}"
+                    )
+                    .or_abort();
                 }
             }
             ConstructionTask::ExportMetrics => {
@@ -984,39 +994,18 @@ where
 }
 
 fn main() {
-    // Cargo appends --bench. All ordinary invocations belong to Criterion,
-    // including --test, --list and their filters.
-    let mut args = env::args().skip(1).collect::<Vec<_>>();
-    if args.last().is_some_and(|arg| arg == "--bench") {
-        args.pop();
-    }
-    let task = match args.first().map(String::as_str) {
-        Some("--discover-seeds") => {
-            let limit = args.get(2).map_or(2000, |arg| {
-                arg.parse::<NonZeroUsize>()
-                    .unwrap_or_else(|_| {
-                        abort_benchmark(format_args!("expected a positive seed search limit"))
-                    })
-                    .get()
-            });
-            ConstructionTask::DiscoverSeeds { limit }
+    let (task, filter) = match Diagnostic::parse(env::args_os().skip(1)).or_abort() {
+        Some(Diagnostic::Construction { task, filter }) => (task, filter),
+        Some(Diagnostic::CallProfile(_)) => {
+            abort_benchmark("use construction_scaling for --count-calls")
         }
-        Some("--export-metrics") if args.len() <= 2 => ConstructionTask::ExportMetrics,
-        Some("--export-metrics") => {
-            abort_benchmark(format_args!("expected --export-metrics [filter]"))
-        }
-        _ => {
+        None => {
             benches();
             Criterion::default().configure_from_args().final_summary();
             return;
         }
     };
-    let filter = args.get(1).map_or("", String::as_str);
-    if args.len() > 3 || filter.starts_with('-') {
-        abort_benchmark(format_args!(
-            "expected a construction filter, optionally followed by a discovery limit"
-        ));
-    }
+    let filter = filter.as_str();
     let matched = construction_task::<2>(task, filter, 42, CANARY_COUNT_2D)
         + construction_task::<3>(task, filter, 123, CANARY_COUNT_3D)
         + construction_task::<4>(task, filter, 456, CANARY_COUNT_4D)
@@ -1054,11 +1043,13 @@ fn emit_construction_metric<const D: usize>(
         .build()
         .or_abort();
     require_vertex_count(&dt, vertices.len());
-    println!(
+    writeln!(
+        io::stdout().lock(),
         "api_benchmark_metric benchmark_id={benchmark_id} vertices={} simplices={}",
         dt.number_of_vertices(),
         dt.number_of_simplices()
-    );
+    )
+    .or_abort();
 }
 
 /// Use the committed construction inputs for each calibrated dimension.
@@ -1253,6 +1244,41 @@ fn exterior_hull_query_point<const D: usize>(dt: &BenchTriangulation<D>) -> Poin
     finite_point(coords)
 }
 
+/// Check the winner before timing. The variance identity gives D² times
+/// the squared distance to the mean without constructing a centroid.
+fn check_nearest_visible_facet<const D: usize>(hull: &ConvexHull<(), D>, query: &Point<D>) {
+    let squared = |a: &Point<D>, b: &Point<D>| {
+        let exact = |x| BigRational::from_float(x).or_abort("finite hull coordinate");
+        a.coords()
+            .iter()
+            .zip(b.coords())
+            .map(|(&x, &y)| (exact(x) - exact(y)).pow(2))
+            .sum::<BigRational>()
+    };
+    let cost = |facet: ConvexHullFacetView<'_, (), D>| {
+        let mut total = BigRational::ZERO;
+        for (i, vertex) in facet.vertices().enumerate() {
+            total += BigRational::from_integer(D.into()) * squared(vertex.point(), query);
+            for other in facet.vertices().take(i) {
+                total -= squared(vertex.point(), other.point());
+            }
+        }
+        total
+    };
+    let visible = hull.find_visible_facets(query).or_abort();
+    let nearest = hull
+        .find_nearest_visible_facet(query)
+        .or_abort()
+        .or_abort("exterior query must have a nearest visible facet");
+    let expected = visible
+        .into_iter()
+        .min_by_key(|&facet| cost(facet))
+        .or_abort("exterior query must see a facet");
+    if nearest.index() != expected.index() {
+        abort_benchmark("nearest visible facet disagrees with exact squared distances");
+    }
+}
+
 fn bench_hull_query_case<const D: usize>(
     group: &mut BenchmarkGroup<'_, WallTime>,
     dimension: usize,
@@ -1276,6 +1302,7 @@ fn bench_hull_query_case<const D: usize>(
             "ConvexHull::is_point_outside should validate the exterior query point: {error}"
         )),
     }
+    check_nearest_visible_facet(&hull, &outside_point);
 
     group.throughput(Throughput::Elements(count as u64));
     group.bench_function(

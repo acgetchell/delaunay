@@ -10,7 +10,7 @@
 
 use criterion::{criterion_group, criterion_main};
 #[path = "common/bench_utils.rs"]
-mod bench_utils;
+pub mod bench_utils;
 #[cfg(feature = "bench-logging")]
 #[path = "common/benchmark_logging.rs"]
 mod benchmark_logging;
@@ -19,24 +19,30 @@ mod allocation_contracts {
     use super::bench_utils::{OrAbort, OrAbortWithContext, retry_attempts};
     #[cfg(feature = "bench-logging")]
     use super::benchmark_logging::{setup_filter, with_setup_logging};
-    use allocation_counter::AllocationInfo;
-    use approx::assert_relative_eq;
-    use criterion::{BenchmarkGroup, BenchmarkId, Criterion, measurement::WallTime};
+
     use delaunay::prelude::algorithms::LocateResult;
     use delaunay::prelude::collections::FastHashSet;
     use delaunay::prelude::construction::{
-        ConstructionOptions, DelaunayIncrementalBuilder, DelaunayTriangulation, RetryPolicy, Vertex,
+        ConstructionOptions, DelaunayIncrementalBuilder, DelaunayTriangulation, RetryPolicy,
+        Vertex, vertex, vertices_from_points,
     };
+    use delaunay::prelude::diagnostics::measure_with_result;
     use delaunay::prelude::generators::generate_random_points_in_range_seeded;
     use delaunay::prelude::geometry::{
-        AdaptiveKernel, CoordinateRange, ExactPredicates, Point, inradius, safe_usize_to_scalar,
-        simplex_volume, surface_measure,
+        AdaptiveKernel, CircumcenterError, CoordinateRange, ExactPredicates, Point, inradius,
+        safe_usize_to_scalar, simplex_volume, surface_measure,
     };
-    use delaunay::prelude::query::{EdgeKey, measure_with_result};
+    use delaunay::prelude::query::EdgeKey;
     use delaunay::prelude::tds::{SimplexKey, TdsError, VertexKey, facet_key_from_vertices};
-    use delaunay::{vertex, vertices_from_points};
-    use std::{assert_matches, hint::black_box, time::Duration};
+
+    use allocation_counter::AllocationInfo;
+    use approx::assert_relative_eq;
+    use criterion::{BenchmarkGroup, BenchmarkId, Criterion, measurement::WallTime};
     use thiserror::Error;
+    #[cfg(feature = "bench-logging")]
+    use tracing::Level;
+
+    use std::{assert_matches, hint::black_box, time::Duration};
 
     const CANARY_COUNT_2D: usize = 4_000;
     const CANARY_COUNT_3D: usize = 750;
@@ -67,6 +73,13 @@ mod allocation_contracts {
             vertex_key: VertexKey,
         },
 
+        #[error("failed to measure allocation fixture simplex {simplex_key:?}: {source}")]
+        Volume {
+            simplex_key: SimplexKey,
+            #[source]
+            source: Box<CircumcenterError>,
+        },
+
         #[error("TDS lookup failed: {source}")]
         Tds {
             #[from]
@@ -91,15 +104,6 @@ mod allocation_contracts {
         let points =
             generate_random_points_in_range_seeded::<D>(count, benchmark_bounds(), seed).or_abort();
         vertices_from_points(&points)
-    }
-
-    fn first_simplex_key<const D: usize>(
-        dt: &BenchTriangulation<D>,
-    ) -> Result<SimplexKey, AllocationBenchError> {
-        dt.simplices()
-            .map(|(simplex_key, _)| simplex_key)
-            .next()
-            .ok_or(AllocationBenchError::MissingSimplex { dimension: D })
     }
 
     fn simplex_points<const D: usize>(
@@ -127,13 +131,15 @@ mod allocation_contracts {
 
         for (simplex_key, _) in dt.simplices() {
             let points = simplex_points(dt, simplex_key)?;
-            let Ok(volume) = simplex_volume(&points) else {
-                continue;
-            };
-            let volume = volume.abs();
-            if !volume.is_finite() || volume <= 0.0 {
-                continue;
-            }
+            let volume =
+                simplex_volume(&points).map_err(|source| AllocationBenchError::Volume {
+                    simplex_key,
+                    source: Box::new(source),
+                })?;
+            assert!(
+                volume.is_finite() && volume > 0.0,
+                "invalid volume {volume} for {simplex_key:?}"
+            );
 
             match best {
                 Some((_, best_volume)) if best_volume >= volume => {}
@@ -141,7 +147,8 @@ mod allocation_contracts {
             }
         }
 
-        best.map_or_else(|| first_simplex_key(dt), |(simplex_key, _)| Ok(simplex_key))
+        best.map(|(simplex_key, _)| simplex_key)
+            .ok_or(AllocationBenchError::MissingSimplex { dimension: D })
     }
 
     fn first_facet_vertices<const D: usize>(
@@ -512,7 +519,7 @@ mod allocation_contracts {
         );
         #[cfg(feature = "bench-logging")]
         with_setup_logging(setup_filter(), || {
-            if !tracing::event_enabled!(target: "delaunay::bench::allocation", tracing::Level::INFO,
+            if !tracing::event_enabled!(target: "delaunay::bench::allocation", Level::INFO,
                 message, dimension, vertices, simplices, edges, legacy_reserve_bytes, observed_bytes)
             {
                 return;

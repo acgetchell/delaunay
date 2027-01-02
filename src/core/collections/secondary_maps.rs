@@ -36,6 +36,7 @@ use slotmap::SparseSecondaryMap;
 ///
 /// ```rust
 /// use delaunay::prelude::construction::*;
+/// use delaunay::prelude::collections::SimplexSecondaryMap;
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -46,15 +47,14 @@ use slotmap::SparseSecondaryMap;
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
 /// let dt: DelaunayTriangulation<_, _, _, 3> =
 ///     DelaunayTriangulationBuilder::new(&vertices).build()?;
 ///
-/// use delaunay::prelude::collections::SimplexSecondaryMap;
 /// let mut in_conflict: SimplexSecondaryMap<bool> = SimplexSecondaryMap::new();
 /// for (simplex_key, _) in dt.simplices() {
 ///     in_conflict.insert(simplex_key, true);
@@ -88,6 +88,7 @@ pub type SimplexSecondaryMap<V> = SparseSecondaryMap<SimplexKey, V>;
 ///
 /// ```rust
 /// use delaunay::prelude::construction::*;
+/// use delaunay::prelude::collections::VertexSecondaryMap;
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -98,15 +99,14 @@ pub type SimplexSecondaryMap<V> = SparseSecondaryMap<SimplexKey, V>;
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
 /// let dt: DelaunayTriangulation<_, _, _, 3> =
 ///     DelaunayTriangulationBuilder::new(&vertices).build()?;
 ///
-/// use delaunay::prelude::collections::VertexSecondaryMap;
 /// let mut processing_order: VertexSecondaryMap<usize> = VertexSecondaryMap::new();
 /// for (idx, (vertex_key, _)) in dt.vertices().enumerate() {
 ///     processing_order.insert(vertex_key, idx);

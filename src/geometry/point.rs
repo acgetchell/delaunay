@@ -4,19 +4,64 @@
 
 #![forbid(unsafe_code)]
 
+use crate::geometry::matrix::{BigRational, Interval, LaError, LaVector, RationalVector};
 use crate::geometry::traits::coordinate::{
     Coordinate, CoordinateConversionError, CoordinateConversionValue, CoordinateValidationError,
     HashCoordinate, InvalidCoordinateValue,
 };
+
 use num_traits::cast;
 use serde::de::{DeserializeSeed, Error, IgnoredAny, SeqAccess, Visitor};
 use serde::ser::SerializeTuple;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::any;
+
 use std::cmp::Ordering;
 use std::convert::TryFrom;
-use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::{any, array, fmt};
+
+/// Select whether an unrepresentable length is itself an error. Only
+/// Poisson sampling requires that additional check.
+#[derive(Clone, Copy)]
+pub(crate) enum DistanceRequirement {
+    OrderingOnly,
+    FiniteLength,
+}
+
+/// Compare Euclidean distance to a nonnegative radius on the original finite
+/// binary64 inputs. Bound subtraction before squaring. Overlap or overflow
+/// cannot certify a sign, so recompute the squared comparison exactly.
+pub(crate) fn compare_distance<const D: usize>(
+    left: &[f64; D],
+    right: &[f64; D],
+    radius: f64,
+    requirement: DistanceRequirement,
+) -> Result<Ordering, LaError> {
+    let squared = left
+        .iter()
+        .zip(right)
+        .try_fold(Interval::ZERO, |sum, (&a, &b)| {
+            sum.try_add(&Interval::try_from_subtraction(a, b)?.try_square()?)
+        });
+    let threshold = Interval::point(radius)?.try_square();
+    if let (Ok(distance), Ok(limit)) = (squared, threshold) {
+        if distance.upper() < limit.lower() {
+            return Ok(Ordering::Less);
+        }
+        if distance.lower() > limit.upper() {
+            return Ok(Ordering::Greater);
+        }
+    } else if matches!(requirement, DistanceRequirement::FiniteLength) {
+        // Squares can overflow while the length still fits. Retain the
+        // sampler's typed error for an unrepresentable difference or norm.
+        LaVector::<D>::try_new(array::from_fn(|i| left[i] - right[i]))?.norm()?;
+    }
+
+    let exact = |value| BigRational::from_float(value).expect("finite coordinates and radius");
+    let delta = RationalVector::<D>::try_from_fn(|i| exact(left[i]) - exact(right[i]))?;
+    let radius = exact(radius);
+    Ok(delta.dot(&delta).cmp(&(&radius * &radius)))
+}
 
 // =============================================================================
 // POINT STRUCT DEFINITION
@@ -28,7 +73,11 @@ pub(crate) struct ValidatedCoordinates<const D: usize> {
 }
 
 impl<const D: usize> ValidatedCoordinates<D> {
-    #[inline]
+    #[expect(
+        clippy::inline_always,
+        reason = "measured 4D and 5D circumsphere solves benefit from inlining center validation"
+    )]
+    #[inline(always)]
     pub(crate) fn try_new(mut values: [f64; D]) -> Result<Self, CoordinateValidationError> {
         for (index, coord) in values.iter_mut().enumerate() {
             if !coord.is_finite() {
@@ -38,9 +87,7 @@ impl<const D: usize> ValidatedCoordinates<D> {
                     dimension: D,
                 });
             }
-            if *coord == 0.0 {
-                *coord = 0.0;
-            }
+            *coord = canonical_zero(*coord);
         }
         Ok(Self { values })
     }
@@ -60,9 +107,7 @@ impl<const D: usize> ValidatedCoordinates<D> {
             );
         }
         for coord in &mut values {
-            if *coord == 0.0 {
-                *coord = 0.0;
-            }
+            *coord = canonical_zero(*coord);
         }
         Self { values }
     }
@@ -214,7 +259,7 @@ impl<const D: usize> Point<D> {
     /// Use [`Self::to_array`] when an owned array should be explicit without
     /// an `Into` target-type annotation.
     ///
-    /// # Example
+    /// # Examples
     ///
     /// ```rust
     /// use delaunay::prelude::geometry::Point;
@@ -338,7 +383,7 @@ impl<const D: usize> Serialize for Point<D> {
 
 /// Request an f64 from typed codecs while preserving integer tokens supplied
 /// by self-describing codecs until their round-trip check has succeeded.
-struct CoordinateSeed(usize);
+pub(crate) struct CoordinateSeed(pub(crate) usize);
 
 impl<'de> DeserializeSeed<'de> for CoordinateSeed {
     type Value = f64;
@@ -360,27 +405,25 @@ impl Visitor<'_> for CoordinateSeed {
     }
 
     fn visit_i64<E: Error>(self, value: i64) -> Result<f64, E> {
-        self.checked_integer(value)
+        self.checked_integer(&value)
     }
 
     fn visit_u64<E: Error>(self, value: u64) -> Result<f64, E> {
-        self.checked_integer(value)
+        self.checked_integer(&value)
     }
 }
 
 impl CoordinateSeed {
-    fn checked_integer<T: cast::NumCast + Copy + fmt::Debug + PartialEq, E: Error>(
+    fn checked_integer<T: cast::NumCast + fmt::Debug + PartialEq, E: Error>(
         self,
-        value: T,
+        value: &T,
     ) -> Result<f64, E> {
-        Point::<1>::try_from([value])
-            .map(|point| point.to_array()[0])
-            .map_err(|_| {
-                E::custom(format_args!(
-                    "integer coordinate {value:?} at index {} cannot be represented exactly as f64",
-                    self.0
-                ))
-            })
+        exact_coordinate(value, self.0).map_err(|_| {
+            E::custom(format_args!(
+                "integer coordinate {value:?} at index {} cannot be represented exactly as f64",
+                self.0
+            ))
+        })
     }
 }
 
@@ -433,58 +476,58 @@ impl<'de, const D: usize> Deserialize<'de> for Point<D> {
 /// Signed zero is canonicalized during conversion: `-0.0` is stored as `0.0`.
 impl<T, const D: usize> TryFrom<[T; D]> for Point<D>
 where
-    T: cast::NumCast + Copy + fmt::Debug + PartialEq,
+    T: cast::NumCast + fmt::Debug + PartialEq,
 {
     type Error = CoordinateConversionError;
 
     #[inline]
     fn try_from(coords: [T; D]) -> Result<Self, Self::Error> {
-        let mut out = [0.0; D];
-        for (i, c) in coords.into_iter().enumerate() {
-            // Keep the original value on failure. Converting the diagnostic
-            // through f64 can display a different, exactly representable integer.
-            let original = || CoordinateConversionValue::Other(format!("{c:?}"));
-            // Attempt numeric cast
-            let v: f64 =
-                cast::cast(c).ok_or_else(|| CoordinateConversionError::ConversionFailed {
-                    coordinate_index: i,
-                    coordinate_value: original(),
-                    from_type: any::type_name::<T>(),
-                    to_type: any::type_name::<f64>(),
-                })?;
-            // Validate finiteness after cast
-            if !v.is_finite() {
-                return Err(CoordinateConversionError::NonFiniteValue {
-                    coordinate_index: i,
-                    coordinate_value: InvalidCoordinateValue::from_debug(&v),
-                });
-            }
-            let round_trip: T =
-                cast::cast(v).ok_or_else(|| CoordinateConversionError::ConversionFailed {
-                    coordinate_index: i,
-                    coordinate_value: original(),
-                    from_type: any::type_name::<T>(),
-                    to_type: any::type_name::<f64>(),
-                })?;
-            if round_trip != c {
-                return Err(CoordinateConversionError::ConversionFailed {
-                    coordinate_index: i,
-                    coordinate_value: original(),
-                    from_type: any::type_name::<T>(),
-                    to_type: any::type_name::<f64>(),
-                });
-            }
-            out[i] = if v == 0.0 { 0.0 } else { v };
+        let mut values = [0.0; D];
+        for (index, coordinate) in coords.iter().enumerate() {
+            values[index] = exact_coordinate(coordinate, index)?;
         }
         Ok(Self::from_validated_coordinates(ValidatedCoordinates {
-            values: out,
+            values,
         }))
     }
 }
 
+/// Give both signed zeros the same bitwise equality, ordering, and hash.
+#[inline]
+const fn canonical_zero(value: f64) -> f64 {
+    if value == 0.0 { 0.0 } else { value }
+}
+
+/// Accept a numeric coordinate only when the finite binary64 value round-trips.
+#[inline]
+fn exact_coordinate<T: cast::NumCast + fmt::Debug + PartialEq>(
+    value: &T,
+    coordinate_index: usize,
+) -> Result<f64, CoordinateConversionError> {
+    // Formatting the rounded value could report a different integer.
+    let conversion_failed = || CoordinateConversionError::ConversionFailed {
+        coordinate_index,
+        coordinate_value: CoordinateConversionValue::Other(format!("{value:?}")),
+        from_type: any::type_name::<T>(),
+        to_type: any::type_name::<f64>(),
+    };
+    let converted = value.to_f64().ok_or_else(conversion_failed)?;
+    if !converted.is_finite() {
+        return Err(CoordinateConversionError::NonFiniteValue {
+            coordinate_index,
+            coordinate_value: InvalidCoordinateValue::from_debug(&converted),
+        });
+    }
+    let round_trip: T = cast::cast(converted).ok_or_else(conversion_failed)?;
+    if round_trip != *value {
+        return Err(conversion_failed());
+    }
+    Ok(canonical_zero(converted))
+}
+
 /// Converts an owned [`Point`] into its coordinate array.
 impl<const D: usize> From<Point<D>> for [f64; D] {
-    /// # Example
+    /// # Examples
     ///
     /// ```rust
     /// use delaunay::prelude::geometry::Point;
@@ -501,7 +544,7 @@ impl<const D: usize> From<Point<D>> for [f64; D] {
 
 /// Copies the coordinates of a borrowed [`Point`] into an array.
 impl<const D: usize> From<&Point<D>> for [f64; D] {
-    /// # Example
+    /// # Examples
     ///
     /// ```rust
     /// use delaunay::prelude::geometry::Point;
@@ -517,19 +560,79 @@ impl<const D: usize> From<&Point<D>> for [f64; D] {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::{
+        CoordinateConversionError, CoordinateValidationError, InvalidCoordinateValue, Point,
+    };
+
+    /// A degenerate simplex in the hyperplane with zero last coordinate.
+    #[must_use]
+    pub(crate) fn degenerate_simplex<const D: usize>() -> Vec<Point<D>> {
+        let mut points = Vec::with_capacity(D + 1);
+        points.push(Point::try_new([0.0; D]).expect("finite point coordinates"));
+        for i in 0..D.saturating_sub(1) {
+            let mut coords = [0.0; D];
+            coords[i] = 1.0;
+            points.push(Point::try_new(coords).expect("finite point coordinates"));
+        }
+        let mut bary = [0.0; D];
+        for c in bary.iter_mut().take(D.saturating_sub(1)) {
+            *c = 0.5;
+        }
+        points.push(Point::try_new(bary).expect("finite point coordinates"));
+        points
+    }
+
+    /// Verify the first invalid axis and its value through both point constructors.
+    pub(crate) fn assert_nonfinite_point<const D: usize>(
+        coords: [f64; D],
+        coordinate_index: usize,
+    ) {
+        let raw = coords[coordinate_index];
+        assert!(
+            !raw.is_finite(),
+            "expected a non-finite fixture at axis {coordinate_index}"
+        );
+        let coordinate_value = if raw.is_nan() {
+            InvalidCoordinateValue::Nan
+        } else if raw.is_sign_positive() {
+            InvalidCoordinateValue::PositiveInfinity
+        } else {
+            InvalidCoordinateValue::NegativeInfinity
+        };
+        assert_eq!(
+            Point::try_new(coords),
+            Err(CoordinateValidationError::InvalidCoordinate {
+                coordinate_index,
+                coordinate_value: coordinate_value.clone(),
+                dimension: D,
+            })
+        );
+        assert_eq!(
+            Point::try_from(coords),
+            Err(CoordinateConversionError::NonFiniteValue {
+                coordinate_index,
+                coordinate_value,
+            })
+        );
+    }
+}
+
+#[cfg(test)]
 #[expect(
     clippy::similar_names,
     reason = "conversion tests label coordinates and points by scalar type and dimension"
 )]
 mod tests {
+    use super::test_support::assert_nonfinite_point;
     use super::*;
+
     use approx::assert_relative_eq;
-    use std::assert_matches;
 
-    use std::collections::hash_map::DefaultHasher;
     use std::collections::{HashMap, HashSet};
-
-    use std::mem;
+    use std::f64::consts::PI;
+    use std::hash::DefaultHasher;
+    use std::{assert_matches, mem};
 
     // Helper function to hash any hashable value with the default hasher.
     fn hash_of<T: Hash>(value: &T) -> u64 {
@@ -703,24 +806,24 @@ mod tests {
                 // 2D - valid and invalid
                 let valid_2d = Point::try_new([1.0, 2.0]).expect("finite point coordinates");
                 assert!(valid_2d.validate().is_ok());
-                assert!(Point::<2>::try_new([f64::NAN, 2.0]).is_err());
+                assert_nonfinite_point::<2>([f64::NAN, 2.0], 0);
 
                 // 3D
                 let valid_3d = Point::try_new([1.0, 2.0, 3.0]).expect("finite point coordinates");
                 assert!(valid_3d.validate().is_ok());
-                assert!(Point::<3>::try_new([1.0, f64::INFINITY, 3.0]).is_err());
+                assert_nonfinite_point::<3>([1.0, f64::INFINITY, 3.0], 1);
 
                 // 4D
                 let valid_4d =
                     Point::try_new([1.0, 2.0, 3.0, 4.0]).expect("finite point coordinates");
                 assert!(valid_4d.validate().is_ok());
-                assert!(Point::<4>::try_new([1.0, 2.0, f64::NEG_INFINITY, 4.0]).is_err());
+                assert_nonfinite_point::<4>([1.0, 2.0, f64::NEG_INFINITY, 4.0], 2);
 
                 // 5D
                 let valid_5d =
                     Point::try_new([1.0, 2.0, 3.0, 4.0, 5.0]).expect("finite point coordinates");
                 assert!(valid_5d.validate().is_ok());
-                assert!(Point::<5>::try_new([1.0, 2.0, 3.0, f64::NAN, 5.0]).is_err());
+                assert_nonfinite_point::<5>([1.0, 2.0, 3.0, f64::NAN, 5.0], 3);
             }
         };
 
@@ -1150,18 +1253,18 @@ mod tests {
         assert!(valid_mixed.validate().is_ok());
 
         // Test invalid f64 input with NaN
-        assert!(Point::<3>::try_new([1.0, f64::NAN, 3.0]).is_err());
-        assert!(Point::<3>::try_new([f64::NAN, f64::NAN, f64::NAN]).is_err());
-        assert!(Point::<3>::try_new([f64::NAN, 2.0, 3.0]).is_err());
-        assert!(Point::<3>::try_new([1.0, 2.0, f64::NAN]).is_err());
+        assert_nonfinite_point::<3>([1.0, f64::NAN, 3.0], 1);
+        assert_nonfinite_point::<3>([f64::NAN, f64::NAN, f64::NAN], 0);
+        assert_nonfinite_point::<3>([f64::NAN, 2.0, 3.0], 0);
+        assert_nonfinite_point::<3>([1.0, 2.0, f64::NAN], 2);
 
         // Test invalid f64 input with infinity
-        assert!(Point::<3>::try_new([1.0, f64::INFINITY, 3.0]).is_err());
-        assert!(Point::<3>::try_new([1.0, f64::NEG_INFINITY, 3.0]).is_err());
-        assert!(Point::<2>::try_new([f64::INFINITY, f64::NEG_INFINITY]).is_err());
+        assert_nonfinite_point::<3>([1.0, f64::INFINITY, 3.0], 1);
+        assert_nonfinite_point::<3>([1.0, f64::NEG_INFINITY, 3.0], 1);
+        assert_nonfinite_point::<2>([f64::INFINITY, f64::NEG_INFINITY], 0);
 
         // Test mixed invalid cases
-        assert!(Point::<3>::try_new([f64::NAN, f64::INFINITY, 1.0]).is_err());
+        assert_nonfinite_point::<3>([f64::NAN, f64::INFINITY, 1.0], 0);
     }
 
     #[test]
@@ -1170,19 +1273,19 @@ mod tests {
         let valid_1d_f64 = Point::try_new([42.0]).expect("finite point coordinates");
         assert!(valid_1d_f64.validate().is_ok());
 
-        assert!(Point::<1>::try_new([f64::NAN]).is_err());
+        assert_nonfinite_point::<1>([f64::NAN], 0);
 
         // Test 2D points
         let valid_2d = Point::try_new([1.0, 2.0]).expect("finite point coordinates");
         assert!(valid_2d.validate().is_ok());
 
-        assert!(Point::<2>::try_new([1.0, f64::INFINITY]).is_err());
+        assert_nonfinite_point::<2>([1.0, f64::INFINITY], 1);
 
         // Test higher dimensional points
         let valid_5d = Point::try_new([1.0, 2.0, 3.0, 4.0, 5.0]).expect("finite point coordinates");
         assert!(valid_5d.validate().is_ok());
 
-        assert!(Point::<5>::try_new([1.0, 2.0, f64::NAN, 4.0, 5.0]).is_err());
+        assert_nonfinite_point::<5>([1.0, 2.0, f64::NAN, 4.0, 5.0], 2);
 
         // Test 10D point
         let valid_10d = Point::try_new([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0])
@@ -1201,7 +1304,7 @@ mod tests {
             9.0,
             10.0,
         ];
-        assert!(Point::<10>::try_new(invalid_10d).is_err());
+        assert_nonfinite_point::<10>(invalid_10d, 5);
     }
 
     #[test]
@@ -1226,11 +1329,11 @@ mod tests {
         assert!(zero_point.validate().is_ok());
 
         // Mixed valid and invalid in same point should be invalid
-        assert!(Point::<5>::try_new([1.0, 2.0, 3.0, f64::NAN, 5.0]).is_err());
+        assert_nonfinite_point::<5>([1.0, 2.0, 3.0, f64::NAN, 5.0], 3);
 
         // All coordinates must be valid for point to be valid
         let one_invalid = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, f64::INFINITY];
-        assert!(Point::<8>::try_new(one_invalid).is_err());
+        assert_nonfinite_point::<8>(one_invalid, 7);
     }
 
     #[test]
@@ -1243,9 +1346,9 @@ mod tests {
         assert!(nan1.is_nan());
         assert!(nan2.is_nan());
         assert!(nan3.is_nan());
-        assert!(Point::<2>::try_new([nan1, 1.0]).is_err());
-        assert!(Point::<2>::try_new([nan2, 1.0]).is_err());
-        assert!(Point::<2>::try_new([nan3, 1.0]).is_err());
+        assert_nonfinite_point::<2>([nan1, 1.0], 0);
+        assert_nonfinite_point::<2>([nan2, 1.0], 0);
+        assert_nonfinite_point::<2>([nan3, 1.0], 0);
     }
 
     #[test]
@@ -1294,15 +1397,15 @@ mod tests {
         // Test high dimensional point with NaN
         let mut coords_with_nan = [1.0; 25];
         coords_with_nan[12] = f64::NAN;
-        assert!(Point::<25>::try_new(coords_with_nan).is_err());
+        assert_nonfinite_point::<25>(coords_with_nan, 12);
 
         // Test equality for high dimensional points
         let point_20d_copy = Point::try_new([1.0; 20]).expect("finite point coordinates");
         assert_eq!(point_20d, point_20d_copy);
 
         // Test with 30D points
-        let coords_30d_a = [std::f64::consts::PI; 30];
-        let coords_30d_b = [std::f64::consts::PI; 30];
+        let coords_30d_a = [PI; 30];
+        let coords_30d_b = [PI; 30];
         let point_30d_a = Point::try_new(coords_30d_a).expect("finite point coordinates");
         let point_30d_b = Point::try_new(coords_30d_b).expect("finite point coordinates");
         assert_eq!(point_30d_a, point_30d_b);
@@ -1392,9 +1495,9 @@ mod tests {
         let zero_b = Point::try_new([0.0, 0.0]).expect("finite point coordinates");
         assert_eq!(zero_a.partial_cmp(&zero_b), Some(Ordering::Equal));
 
-        assert!(Point::<1>::try_new([f64::INFINITY]).is_err());
-        assert!(Point::<1>::try_new([f64::NEG_INFINITY]).is_err());
-        assert!(Point::<1>::try_new([f64::NAN]).is_err());
+        assert_nonfinite_point::<1>([f64::INFINITY], 0);
+        assert_nonfinite_point::<1>([f64::NEG_INFINITY], 0);
+        assert_nonfinite_point::<1>([f64::NAN], 0);
     }
 
     #[test]
@@ -1476,12 +1579,12 @@ mod tests {
 
     #[test]
     fn point_rejects_nan_infinity_public_construction() {
-        assert!(Point::<3>::try_new([f64::NAN, 1.0, 2.0]).is_err());
-        assert!(Point::<3>::try_new([f64::NAN, f64::NAN, 1.0]).is_err());
-        assert!(Point::<2>::try_new([f64::NAN, f64::NAN]).is_err());
-        assert!(Point::<2>::try_new([f64::INFINITY, 1.0]).is_err());
-        assert!(Point::<2>::try_new([1.0, f64::NEG_INFINITY]).is_err());
-        assert!(Point::<4>::try_new([f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.0,]).is_err());
+        assert_nonfinite_point::<3>([f64::NAN, 1.0, 2.0], 0);
+        assert_nonfinite_point::<3>([f64::NAN, f64::NAN, 1.0], 0);
+        assert_nonfinite_point::<2>([f64::NAN, f64::NAN], 0);
+        assert_nonfinite_point::<2>([f64::INFINITY, 1.0], 0);
+        assert_nonfinite_point::<2>([1.0, f64::NEG_INFINITY], 1);
+        assert_nonfinite_point::<4>([f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.0], 0);
     }
 
     #[test]
@@ -1816,75 +1919,27 @@ mod tests {
 
     #[test]
     fn point_validation_error_details() {
-        // Test CoordinateValidationError with specific error details
-
-        // Test invalid coordinate at specific index
-        let result = Point::<3>::try_new([1.0, f64::NAN, 3.0]);
-        assert!(result.is_err());
-
-        if let Err(CoordinateValidationError::InvalidCoordinate {
-            coordinate_index,
-            coordinate_value,
-            dimension,
-        }) = result
-        {
-            assert_eq!(coordinate_index, 1);
-            assert_eq!(dimension, 3);
-            assert_eq!(coordinate_value, InvalidCoordinateValue::Nan);
-        } else {
-            panic!("Expected InvalidCoordinate error");
-        }
-
-        // Test with infinity at different positions
-        let result = Point::<4>::try_new([f64::INFINITY, 2.0, 3.0, 4.0]);
-        if let Err(CoordinateValidationError::InvalidCoordinate {
-            coordinate_index,
-            coordinate_value,
-            dimension,
-        }) = result
-        {
-            assert_eq!(coordinate_index, 0);
-            assert_eq!(dimension, 4);
-            assert_eq!(coordinate_value, InvalidCoordinateValue::PositiveInfinity);
-        } else {
-            panic!("Expected InvalidCoordinate error");
-        }
-
-        // Test with negative infinity at last position
-        let result = Point::<3>::try_new([1.0, 2.0, f64::NEG_INFINITY]);
-        assert_matches!(
-            result,
-            Err(CoordinateValidationError::InvalidCoordinate {
-                coordinate_index: 2,
-                dimension: 3,
-                coordinate_value: InvalidCoordinateValue::NegativeInfinity
-            })
-        );
+        assert_nonfinite_point([1.0, f64::NAN, 3.0], 1);
+        assert_nonfinite_point([f64::INFINITY, 2.0, 3.0, 4.0], 0);
+        assert_nonfinite_point([1.0, 2.0, f64::NEG_INFINITY], 2);
     }
 
     #[test]
     fn point_validation_error_display() {
-        // Test error message formatting
-        let result = Point::<3>::try_new([1.0, f64::NAN, 3.0]);
+        let nan = Point::try_new([1.0, f64::NAN, 3.0])
+            .unwrap_err()
+            .to_string();
+        assert!(nan.contains("Invalid coordinate at index 1"), "{nan}");
+        assert!(nan.contains("in dimension 3"), "{nan}");
+        assert!(nan.contains("NaN"), "{nan}");
 
-        if let Err(error) = result {
-            let error_msg = format!("{error}");
-            assert!(error_msg.contains("Invalid coordinate at index 1"));
-            assert!(error_msg.contains("in dimension 3"));
-            assert!(error_msg.contains("NaN"));
-        } else {
-            panic!("Expected validation error");
-        }
-
-        // Test with infinity
-        let result = Point::<1>::try_new([f64::INFINITY]);
-
-        if let Err(error) = result {
-            let error_msg = format!("{error}");
-            assert!(error_msg.contains("Invalid coordinate at index 0"));
-            assert!(error_msg.contains("in dimension 1"));
-            assert!(error_msg.contains("inf"));
-        }
+        let infinity = Point::try_new([f64::INFINITY]).unwrap_err().to_string();
+        assert!(
+            infinity.contains("Invalid coordinate at index 0"),
+            "{infinity}"
+        );
+        assert!(infinity.contains("in dimension 1"), "{infinity}");
+        assert!(infinity.contains("inf"), "{infinity}");
     }
 
     #[test]
@@ -2105,13 +2160,13 @@ mod tests {
 
         // Valid conversion - all finite
         let valid_coords: [i32; 3] = [1, 2, 3];
-        let result: Result<Point<3>, _> = Point::try_from(valid_coords);
-        assert!(result.is_ok());
+        let point = Point::try_from(valid_coords).unwrap();
+        assert_eq!(
+            point.coords().map(f64::to_bits),
+            [1.0, 2.0, 3.0].map(f64::to_bits)
+        );
 
-        // Invalid - input contains infinity
-        let invalid_coords = [1.0, f64::INFINITY, 3.0];
-        let result: Result<Point<3>, _> = Point::try_from(invalid_coords);
-        assert!(result.is_err());
+        assert_nonfinite_point([1.0, f64::INFINITY, 3.0], 1);
     }
 
     // =============================================================================
@@ -2239,7 +2294,7 @@ mod tests {
 
         // Validation
         assert!(point.validate().is_ok());
-        assert!(Point::<1>::try_new([f64::NAN]).is_err());
+        assert_nonfinite_point::<1>([f64::NAN], 0);
 
         // Origin
         let origin: Point<1> = Point::origin();

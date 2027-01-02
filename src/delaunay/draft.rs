@@ -5,12 +5,17 @@
 use crate::core::collections::spatial_hash_grid::HashGridIndex;
 use crate::core::operations::DelaunayInsertionState;
 use crate::delaunay_model::{DelaunayTriangulation, EuclideanDelaunayReportDomain};
+use crate::delaunayize::{
+    DelaunayRepairStats, DelaunayizeError, DelaunayizeOutcome, DelaunayizeRefinementError,
+    DelaunayizeResult,
+};
 use crate::geometry::kernel::Kernel;
 use crate::refinement::RefinementError;
 use crate::triangulation::Triangulation;
+use crate::triangulation::rollback::TriangulationRollbackTransaction;
 use crate::validation::{
     DelaunayLevelFiveCertificate, DelaunayTriangulationRefinementError,
-    certify_level_five_for_refinement,
+    DelaunayTriangulationValidationError, certify_level_five_for_refinement,
 };
 
 /// Unpublished Level 5 draft containing an already proven Levels 1–4 owner.
@@ -21,10 +26,6 @@ use crate::validation::{
 /// consuming transition keeps the Level 5 check adjacent to construction of
 /// the final [`DelaunayTriangulation`].
 #[derive(Clone, Debug)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "explicit crate visibility distinguishes unpublished state from the public owner"
-)]
 pub(crate) struct DelaunayTriangulationDraft<K, U, V, const D: usize> {
     triangulation: Triangulation<K, U, V, D>,
     insertion_state: DelaunayInsertionState,
@@ -91,8 +92,7 @@ where
         self,
     ) -> Result<DelaunayTriangulation<K, U, V, D>, DelaunayTriangulationRefinementError<K, U, V, D>>
     {
-        let certified = self.try_certify_level_five()?;
-        Ok(certified.publish())
+        self.try_into_delaunay_with_certificate(None)
     }
 
     /// Publishes using retained Level 5 evidence when it still matches exactly.
@@ -104,34 +104,67 @@ where
         certificate: Option<&DelaunayLevelFiveCertificate<D>>,
     ) -> Result<DelaunayTriangulation<K, U, V, D>, DelaunayTriangulationRefinementError<K, U, V, D>>
     {
-        if let Some(certificate) =
-            certificate.filter(|certificate| certificate.applies_to(&self.triangulation))
-        {
-            return Ok(CertifiedDelaunayTriangulationDraft {
-                draft: self,
-                _certificate: certificate.clone(),
-            }
-            .publish());
-        }
-        self.try_into_delaunay()
-    }
-
-    /// Consumes the draft into a state carrying fresh Level 5 evidence for its exact owner.
-    fn try_certify_level_five(
-        self,
-    ) -> Result<
-        CertifiedDelaunayTriangulationDraft<K, U, V, D>,
-        DelaunayTriangulationRefinementError<K, U, V, D>,
-    > {
-        let certificate = match certify_level_five_for_refinement(&self.triangulation) {
+        let certificate = match Self::certificate_for(&self.triangulation, certificate.cloned()) {
             Ok(certificate) => certificate,
-            Err(reason) => {
-                return Err(RefinementError::new(self.triangulation, reason));
-            }
+            Err(reason) => return Err(RefinementError::new(self.triangulation, reason)),
         };
         Ok(CertifiedDelaunayTriangulationDraft {
             draft: self,
             _certificate: certificate,
+        }
+        .publish())
+    }
+
+    /// Recheck Level 5 before committing if evidence is absent, stale, or from another owner.
+    fn certificate_for(
+        triangulation: &Triangulation<K, U, V, D>,
+        certificate: Option<DelaunayLevelFiveCertificate<D>>,
+    ) -> Result<DelaunayLevelFiveCertificate<D>, DelaunayTriangulationValidationError> {
+        match certificate {
+            Some(proof) if proof.applies_to(triangulation) => Ok(proof),
+            _ => certify_level_five_for_refinement(triangulation),
+        }
+    }
+
+    /// Keep the input recoverable until the exact repaired owner has Level 5 evidence.
+    /// A foreign or stale certificate can require another fallible check.
+    #[expect(
+        clippy::result_large_err,
+        reason = "recoverable Delaunayize failures preserve typed sources on a cold conversion error path"
+    )]
+    pub(crate) fn try_from_repair(
+        mut triangulation: Triangulation<K, U, V, D>,
+        repair: impl FnOnce(
+            &mut TriangulationRollbackTransaction<'_, K, U, V, D>,
+        ) -> Result<
+            (DelaunayRepairStats, DelaunayLevelFiveCertificate<D>),
+            DelaunayizeError,
+        >,
+    ) -> Result<DelaunayizeResult<K, U, V, D>, DelaunayizeRefinementError<K, U, V, D>> {
+        let mut transaction = TriangulationRollbackTransaction::begin(&mut triangulation);
+        let result = repair(&mut transaction).and_then(|(stats, certificate)| {
+            Self::certificate_for(transaction.triangulation_mut(), Some(certificate))
+                .map(|proof| (stats, proof))
+                .map_err(|source| DelaunayizeError::FinalValidationFailed { source })
+        });
+        let (delaunay_repair, certificate) = match result {
+            Ok(verified) => verified,
+            Err(reason) => {
+                transaction.rollback();
+                return Err(RefinementError::new(triangulation, reason));
+            }
+        };
+        transaction.commit();
+        let certified = CertifiedDelaunayTriangulationDraft {
+            draft: Self::from_triangulation(triangulation),
+            _certificate: certificate,
+        };
+        Ok(DelaunayizeResult {
+            triangulation: certified.publish(),
+            outcome: DelaunayizeOutcome {
+                delaunay_repair,
+                used_fallback_rebuild: false,
+            },
         })
     }
 }
@@ -145,7 +178,7 @@ mod test_support {
 
     impl<K, U, V, const D: usize> DelaunayTriangulationDraft<K, U, V, D> {
         /// Builds an intentionally unproven test draft from raw parts.
-        pub const fn assemble_unchecked_for_test(
+        pub(crate) const fn assemble_unchecked_for_test(
             tds: Tds<U, V, D>,
             kernel: K,
             topology_guarantee: TopologyGuarantee,
@@ -168,7 +201,7 @@ mod test_support {
 
         /// Deliberately bypasses Level 5 promotion for validation and internal
         /// repair failure tests.
-        pub fn into_unproven_delaunay_for_test(self) -> DelaunayTriangulation<K, U, V, D> {
+        pub(crate) fn into_unproven_delaunay_for_test(self) -> DelaunayTriangulation<K, U, V, D> {
             DelaunayTriangulation {
                 tri: self.triangulation,
                 insertion_state: self.insertion_state,
@@ -178,7 +211,7 @@ mod test_support {
         }
 
         /// Overrides report provenance for tests that exercise stale evidence.
-        pub fn set_euclidean_report_domain_for_test(
+        pub(crate) fn set_euclidean_report_domain_for_test(
             &mut self,
             euclidean_report_domain: EuclideanDelaunayReportDomain,
         ) {
@@ -192,7 +225,6 @@ mod tests {
     use super::*;
     use crate::builder::DelaunayTriangulationBuilder;
     use crate::core::simplex::Simplex;
-    use crate::validation::DelaunayTriangulationValidationError;
     use crate::vertex;
 
     #[test]

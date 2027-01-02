@@ -27,11 +27,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::fmt;
-
-use la_stack::{LaError, norm_factors};
-use thiserror::Error;
-
 use crate::builder::DelaunayTriangulationBuilder;
 use crate::collections::{FastHashMap, MAX_PRACTICAL_DIMENSION_SIZE, SmallBuffer};
 use crate::construction::{
@@ -53,8 +48,8 @@ use crate::topology::characteristics::validation::{
 };
 use crate::topology::manifold::{
     HighDimensionalLinkEvidence, ManifoldError, ValidatedFacetDegreeMap,
-    validate_closed_boundary_from_validated_facet_map, validate_ridge_links,
-    validate_vertex_links_from_validated_facet_map_with_evidence,
+    validate_closed_boundary_from_facets, validate_ridge_links,
+    validate_vertex_links_with_evidence,
 };
 use crate::topology::spaces::spherical::{
     SphericalMetric, SphericalPoint, SphericalPointError, ambient_array_from_slice,
@@ -63,6 +58,12 @@ use crate::topology::traits::topological_space::{GlobalTopology, TopologyError};
 use crate::triangulation::validation::invariant_error_from_topology_error;
 use crate::validation_report::InvariantError;
 use crate::{TopologyGuarantee, Triangulation, TriangulationValidationError, vertex};
+
+use la_stack::{LaError, norm_factors};
+use thiserror::Error;
+
+use std::collections::{BTreeMap, hash_map::Entry};
+use std::fmt;
 
 /// Default tracking issue for full spherical triangulation support.
 const SPHERICAL_ROADMAP_ISSUE: u32 = 414;
@@ -222,7 +223,7 @@ impl<const D: usize> SphericalSimplex<D> {
 pub struct SphericalDelaunayTriangulation<const D: usize> {
     points: Vec<SphericalPoint<D>>,
     simplices: Vec<SphericalSimplex<D>>,
-    radius: f64,
+    metric: SphericalMetric<D>,
     construction_provenance: SphericalConstructionProvenance,
 }
 
@@ -330,7 +331,7 @@ impl<const D: usize> SphericalDelaunayTriangulation<D> {
     /// ```
     #[must_use]
     pub const fn radius(&self) -> f64 {
-        self.radius
+        self.metric.radius()
     }
 
     /// Returns the intrinsic sphere dimension.
@@ -469,8 +470,7 @@ impl<const D: usize> SphericalDelaunayTriangulation<D> {
                 vertex_count: self.points.len(),
             },
         )?;
-        SphericalMetric::<D>::try_new(self.radius)
-            .map_err(|source| SphericalDelaunayValidationError::Metric { source })?
+        self.metric
             .try_distance(left_point, right_point)
             .map_err(
                 |source| SphericalDelaunayValidationError::GeodesicDistance {
@@ -624,8 +624,6 @@ impl<const D: usize> SphericalDelaunayTriangulation<D> {
     /// # Ok::<(), SphericalDelaunayConstructionError>(())
     /// ```
     pub fn validate_topology(&self) -> Result<(), SphericalDelaunayValidationError> {
-        SphericalMetric::<D>::try_new(self.radius)
-            .map_err(|source| SphericalDelaunayValidationError::Metric { source })?;
         if self.simplices.is_empty() {
             return Err(SphericalDelaunayValidationError::NoSimplices);
         }
@@ -649,11 +647,11 @@ impl<const D: usize> SphericalDelaunayTriangulation<D> {
             // Compare near unity without forming a possibly overflowing length.
             // Underflow of scale/radius already puts the point far outside tolerance.
             let norm_over_radius =
-                factors.map_or(0.0, |f| (f.scale() / self.radius) * f.scaled_norm());
+                factors.map_or(0.0, |f| (f.scale() / self.radius()) * f.scaled_norm());
             if (norm_over_radius - 1.0).abs() > 1.0e-12 {
                 return Err(SphericalDelaunayValidationError::PointNotOnSphere {
                     point_index,
-                    radius: self.radius,
+                    radius: self.radius(),
                     norm: factors.map_or(0.0, |f| f.scale() * f.scaled_norm()),
                 });
             }
@@ -663,21 +661,28 @@ impl<const D: usize> SphericalDelaunayTriangulation<D> {
         let mut facet_counts: FastHashMap<Vec<usize>, usize> = FastHashMap::default();
         let mut used_vertices = vec![false; self.points.len()];
         for (simplex_index, simplex) in self.simplices.iter().enumerate() {
-            SphericalSimplex::<D>::try_new(simplex.vertex_indices().to_vec(), self.points.len())
-                .map_err(|source| SphericalDelaunayValidationError::InvalidSimplex {
-                    simplex_index,
-                    source,
-                })?;
-            let mut simplex_key = simplex.vertex_indices().to_vec();
+            let mut simplex_key = SphericalSimplex::<D>::try_new(
+                simplex.vertex_indices().to_vec(),
+                self.points.len(),
+            )
+            .map_err(|source| SphericalDelaunayValidationError::InvalidSimplex {
+                simplex_index,
+                source,
+            })?
+            .vertices;
             simplex_key.sort_unstable();
-            if let Some(previous_simplex_index) =
-                simplex_indices.insert(simplex_key.clone(), simplex_index)
-            {
-                return Err(SphericalDelaunayValidationError::DuplicateSimplex {
-                    simplex_index,
-                    previous_simplex_index,
-                    simplex_vertices: simplex_key,
-                });
+            match simplex_indices.entry(simplex_key) {
+                Entry::Vacant(entry) => {
+                    entry.insert(simplex_index);
+                }
+                Entry::Occupied(entry) => {
+                    let (simplex_vertices, previous_simplex_index) = entry.remove_entry();
+                    return Err(SphericalDelaunayValidationError::DuplicateSimplex {
+                        simplex_index,
+                        previous_simplex_index,
+                        simplex_vertices,
+                    });
+                }
             }
             for omitted_index in 0..=D {
                 let key = simplex.facet_key_omitting(omitted_index);
@@ -786,13 +791,10 @@ impl<const D: usize> SphericalDelaunayTriangulation<D> {
         let facet_to_simplices =
             ValidatedFacetDegreeMap::try_from_facet_map(&tds, &facet_to_simplices)
                 .map_err(intrinsic_manifold_error)?;
-        validate_closed_boundary_from_validated_facet_map(
-            facet_to_simplices,
-            GlobalTopology::Spherical,
-        )
-        .map_err(intrinsic_manifold_error)?;
+        validate_closed_boundary_from_facets(facet_to_simplices, GlobalTopology::Spherical)
+            .map_err(intrinsic_manifold_error)?;
         validate_ridge_links(&tds).map_err(intrinsic_manifold_error)?;
-        validate_vertex_links_from_validated_facet_map_with_evidence(
+        validate_vertex_links_with_evidence(
             facet_to_simplices,
             GlobalTopology::Spherical,
             self.construction_provenance.link_evidence(),
@@ -1076,7 +1078,7 @@ impl<const D: usize> SphericalDelaunayTriangulation<D> {
             facets.push((SphericalSimplex { vertices }, witness));
         }
         for point in (0..self.points.len()).filter(|i| !seed.contains(i)) {
-            let mut horizon = std::collections::BTreeMap::new();
+            let mut horizon = BTreeMap::new();
             let mut retained = Vec::with_capacity(facets.len());
             for (index, (facet, witness)) in facets.into_iter().enumerate() {
                 let side = |i| {
@@ -1140,7 +1142,7 @@ impl<const D: usize> SphericalDelaunayTriangulation<D> {
 #[must_use = "call build to construct a spherical triangulation"]
 pub struct SphericalDelaunayBuilder<const D: usize> {
     points: Vec<SphericalPoint<D>>,
-    radius: f64,
+    metric: SphericalMetric<D>,
     construction_options: ConstructionOptions,
 }
 
@@ -1225,7 +1227,7 @@ impl<const D: usize> SphericalDelaunayBuilder<D> {
 
         Ok(Self {
             points: normalized,
-            radius,
+            metric,
             construction_options: ConstructionOptions::default(),
         })
     }
@@ -1271,13 +1273,15 @@ impl<const D: usize> SphericalDelaunayBuilder<D> {
     pub fn try_from_points(
         points: Vec<SphericalPoint<D>>,
     ) -> Result<Self, SphericalDelaunayConstructionError> {
-        let radius = points.first().map_or(1.0, SphericalPoint::radius);
+        let metric = points
+            .first()
+            .map_or_else(SphericalMetric::unit, SphericalPoint::metric);
         for (point_index, point) in points.iter().enumerate() {
-            if point.radius().to_bits() != radius.to_bits() {
+            if point.metric() != metric {
                 return Err(SphericalDelaunayConstructionError::Point {
                     point_index,
                     source: SphericalPointError::MismatchedRadius {
-                        expected: radius,
+                        expected: metric.radius(),
                         actual: point.radius(),
                     },
                 });
@@ -1285,7 +1289,7 @@ impl<const D: usize> SphericalDelaunayBuilder<D> {
         }
         Ok(Self {
             points,
-            radius,
+            metric,
             construction_options: ConstructionOptions::default(),
         })
     }
@@ -1445,7 +1449,7 @@ impl<const D: usize> SphericalDelaunayBuilder<D> {
         Self::certify_ambient_hull::<A>(SphericalDelaunayTriangulation {
             points: self.points,
             simplices,
-            radius: self.radius,
+            metric: self.metric,
             construction_provenance: SphericalConstructionProvenance::AmbientConvexHullBoundary,
         })
     }
@@ -2186,7 +2190,7 @@ mod tests {
         let triangulation = SphericalDelaunayTriangulation::<2> {
             points: tetrahedron_boundary_points(),
             simplices: Vec::new(),
-            radius: 1.0,
+            metric: SphericalMetric::unit(),
             construction_provenance: SphericalConstructionProvenance::Unproven,
         };
 
@@ -2206,7 +2210,7 @@ mod tests {
                 spherical_triangle([0, 1, 2], vertex_count),
                 spherical_triangle([2, 1, 0], vertex_count),
             ],
-            radius: 1.0,
+            metric: SphericalMetric::unit(),
             construction_provenance: SphericalConstructionProvenance::Unproven,
         };
 
@@ -2228,7 +2232,7 @@ mod tests {
             simplices: vec![SphericalSimplex {
                 vertices: vec![0, 1, 4],
             }],
-            radius: 1.0,
+            metric: SphericalMetric::unit(),
             construction_provenance: SphericalConstructionProvenance::Unproven,
         };
 
@@ -2251,7 +2255,7 @@ mod tests {
         let triangulation = SphericalDelaunayTriangulation::<2> {
             points,
             simplices: vec![spherical_triangle([0, 1, 2], vertex_count)],
-            radius: 1.0,
+            metric: SphericalMetric::unit(),
             construction_provenance: SphericalConstructionProvenance::Unproven,
         };
 
@@ -2272,7 +2276,7 @@ mod tests {
         let triangulation = SphericalDelaunayTriangulation::<2> {
             points,
             simplices: tetrahedron_boundary_simplices(vertex_count),
-            radius: 1.0,
+            metric: SphericalMetric::unit(),
             construction_provenance: SphericalConstructionProvenance::Unproven,
         };
 
@@ -2289,7 +2293,7 @@ mod tests {
         let triangulation = SphericalDelaunayTriangulation::<2> {
             points,
             simplices: tetrahedron_boundary_simplices(vertex_count),
-            radius: 2.0,
+            metric: SphericalMetric::try_new(2.0).unwrap(),
             construction_provenance: SphericalConstructionProvenance::Unproven,
         };
 
@@ -2312,7 +2316,7 @@ mod tests {
         let triangulation = SphericalDelaunayTriangulation::<2> {
             points: vec![unit, radius_two],
             simplices: Vec::new(),
-            radius: 1.0,
+            metric: SphericalMetric::unit(),
             construction_provenance: SphericalConstructionProvenance::Unproven,
         };
 
@@ -2334,7 +2338,7 @@ mod tests {
         let triangulation = SphericalDelaunayTriangulation::<2> {
             simplices: tetrahedron_boundary_simplices(points.len()),
             points,
-            radius,
+            metric: SphericalMetric::try_new(radius).unwrap(),
             construction_provenance: SphericalConstructionProvenance::Unproven,
         };
 
@@ -2351,7 +2355,7 @@ mod tests {
         let triangulation = SphericalDelaunayTriangulation::<2> {
             points,
             simplices: tetrahedron_boundary_simplices(vertex_count),
-            radius,
+            metric: SphericalMetric::try_new(radius).unwrap(),
             construction_provenance: SphericalConstructionProvenance::Unproven,
         };
 
@@ -2383,7 +2387,7 @@ mod tests {
         let triangulation = SphericalDelaunayTriangulation::<4> {
             points,
             simplices,
-            radius: 1.0,
+            metric: SphericalMetric::unit(),
             construction_provenance: SphericalConstructionProvenance::AmbientConvexHullBoundary,
         };
 
@@ -2496,7 +2500,7 @@ mod tests {
             ]
             .map(|face| spherical_triangle(face, 5))
             .to_vec(),
-            radius: 1.0,
+            metric: SphericalMetric::unit(),
             construction_provenance: SphericalConstructionProvenance::Unproven,
         };
         mesh.validate_realization().unwrap();
@@ -2526,7 +2530,7 @@ mod tests {
                 spherical_triangle([0, 2, 3], vertex_count),
                 spherical_triangle([1, 2, 3], vertex_count),
             ],
-            radius: 1.0,
+            metric: SphericalMetric::unit(),
             construction_provenance: SphericalConstructionProvenance::Unproven,
         };
 
@@ -2559,7 +2563,7 @@ mod tests {
                 spherical_triangle([0, 2, 3], vertex_count),
                 spherical_triangle([1, 2, 3], vertex_count),
             ],
-            radius: 1.0,
+            metric: SphericalMetric::unit(),
             construction_provenance: SphericalConstructionProvenance::Unproven,
         };
 
@@ -2601,7 +2605,7 @@ mod tests {
                 spherical_triangle([0, 5, 6], vertex_count),
                 spherical_triangle([4, 5, 6], vertex_count),
             ],
-            radius: 1.0,
+            metric: SphericalMetric::unit(),
             construction_provenance: SphericalConstructionProvenance::Unproven,
         };
 

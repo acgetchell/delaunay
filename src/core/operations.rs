@@ -13,6 +13,7 @@ use crate::core::algorithms::insertion::InsertionError;
 use crate::core::tds::{SimplexKey, VertexKey};
 use crate::repair::{DelaunayCheckPolicy, DelaunayRepairPolicy};
 use crate::triangulation::validation::TopologyGuarantee;
+use std::time::{Duration, Instant};
 
 /// Semantic classification of topological modifications to a triangulation.
 ///
@@ -96,6 +97,21 @@ pub enum RepairSkipReason {
 
 impl DelaunayRepairPolicy {
     /// Decide whether a flip-based repair should run, given topology and operation constraints.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::operations::{RepairDecision, TopologicalOperation};
+    /// use delaunay::prelude::repair::{DelaunayRepairPolicy, TopologyGuarantee};
+    ///
+    /// let policy = DelaunayRepairPolicy::EveryInsertion;
+    /// let operation = TopologicalOperation::CavityFlip;
+    /// assert_eq!(policy.decide(1, TopologyGuarantee::PLManifold, operation), RepairDecision::Proceed);
+    /// std::assert_matches!(
+    ///     policy.decide(1, TopologyGuarantee::Pseudomanifold, operation),
+    ///     RepairDecision::Skip { .. }
+    /// );
+    /// ```
     #[must_use]
     pub const fn decide(
         self,
@@ -125,6 +141,17 @@ impl DelaunayRepairPolicy {
 
 impl TopologicalOperation {
     /// Returns `true` if this operation requires a PL-manifold topology guarantee.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::operations::TopologicalOperation;
+    /// use delaunay::prelude::construction::TopologyGuarantee;
+    ///
+    /// let operation = TopologicalOperation::FacetFlip;
+    /// assert!(operation.requires_pl_manifold());
+    /// assert!(!operation.is_admissible_under(TopologyGuarantee::Pseudomanifold));
+    /// ```
     #[must_use]
     pub const fn requires_pl_manifold(self) -> bool {
         // Bistellar moves require the local link conditions certified by a
@@ -133,6 +160,17 @@ impl TopologicalOperation {
     }
 
     /// Returns `true` if this operation is admissible under the given topology guarantee.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::operations::TopologicalOperation;
+    /// use delaunay::prelude::construction::TopologyGuarantee;
+    ///
+    /// let operation = TopologicalOperation::FacetFlip;
+    /// assert!(!operation.is_admissible_under(TopologyGuarantee::Pseudomanifold));
+    /// assert!(operation.is_admissible_under(TopologyGuarantee::PLManifold));
+    /// ```
     #[must_use]
     pub const fn is_admissible_under(self, topology: TopologyGuarantee) -> bool {
         match topology {
@@ -142,6 +180,16 @@ impl TopologicalOperation {
     }
 
     /// Returns the minimum topology guarantee required for this operation.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::operations::TopologicalOperation;
+    /// use delaunay::prelude::construction::TopologyGuarantee;
+    ///
+    /// let operation = TopologicalOperation::FacetFlip;
+    /// assert_eq!(operation.required_topology(), TopologyGuarantee::PLManifold);
+    /// ```
     #[must_use]
     pub const fn required_topology(self) -> TopologyGuarantee {
         if self.requires_pl_manifold() {
@@ -202,18 +250,51 @@ pub struct InsertionStatistics {
 
 impl InsertionStatistics {
     /// Returns true if perturbation was applied (attempts > 1).
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::operations::{InsertionResult, InsertionStatistics};
+    ///
+    /// let stats = InsertionStatistics {
+    ///     attempts: 2, result: InsertionResult::Inserted, ..Default::default()
+    /// };
+    /// assert!(stats.used_perturbation());
+    /// ```
     #[must_use]
     pub const fn used_perturbation(&self) -> bool {
         self.attempts > 1
     }
 
     /// Returns true if the insertion succeeded.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::operations::{InsertionResult, InsertionStatistics};
+    ///
+    /// let stats = InsertionStatistics {
+    ///     attempts: 1, result: InsertionResult::Inserted, ..Default::default()
+    /// };
+    /// assert!(stats.success());
+    /// ```
     #[must_use]
     pub const fn success(&self) -> bool {
         matches!(self.result, InsertionResult::Inserted)
     }
 
     /// Returns true if the vertex was skipped (any reason).
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::operations::{InsertionResult, InsertionStatistics};
+    ///
+    /// let stats = InsertionStatistics {
+    ///     attempts: 1, result: InsertionResult::SkippedDegeneracy, ..Default::default()
+    /// };
+    /// assert!(stats.skipped());
+    /// ```
     #[must_use]
     pub const fn skipped(&self) -> bool {
         matches!(
@@ -223,6 +304,17 @@ impl InsertionStatistics {
     }
 
     /// Returns true if the vertex was skipped due to duplicate coordinates.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::operations::{InsertionResult, InsertionStatistics};
+    ///
+    /// let stats = InsertionStatistics {
+    ///     attempts: 1, result: InsertionResult::SkippedDuplicate, ..Default::default()
+    /// };
+    /// assert!(stats.skipped_duplicate());
+    /// ```
     #[must_use]
     pub const fn skipped_duplicate(&self) -> bool {
         matches!(self.result, InsertionResult::SkippedDuplicate)
@@ -240,10 +332,17 @@ pub(crate) enum InsertionTelemetryMode {
 }
 
 impl InsertionTelemetryMode {
-    /// Returns true when the insertion path should start `Instant` timers.
-    pub(crate) const fn records_timings(self) -> bool {
-        matches!(self, Self::CountsAndTimings)
+    /// Counts-only insertions must not read the clock for individual phases.
+    #[inline]
+    pub(crate) fn start_timer(self) -> Option<Instant> {
+        matches!(self, Self::CountsAndTimings).then(Instant::now)
     }
+}
+
+/// All telemetry counters saturate at the same nanosecond limit.
+#[inline]
+pub(crate) fn duration_nanos_saturating(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// Release-visible telemetry for one transactional insertion.
@@ -335,7 +434,7 @@ pub(crate) struct DelaunayInsertionState {
 impl DelaunayInsertionState {
     /// Create a fresh insertion state with default repair policy.
     #[must_use]
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             last_inserted_simplex: None,
             delaunay_repair_policy: DelaunayRepairPolicy::EveryInsertion,
@@ -453,6 +552,18 @@ pub struct SuspicionFlags {
 
 impl SuspicionFlags {
     /// Returns `true` if any suspicious condition was observed.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::operations::SuspicionFlags;
+    /// use delaunay::prelude::validation::ValidationPolicy;
+    ///
+    /// let flags = SuspicionFlags { fallback_star_split: true, ..Default::default() };
+    /// assert!(flags.is_suspicious());
+    /// assert!(ValidationPolicy::OnSuspicion.should_validate(flags));
+    /// assert!(!ValidationPolicy::ExplicitOnly.should_validate(flags));
+    /// ```
     #[inline]
     #[must_use]
     pub const fn is_suspicious(&self) -> bool {
@@ -469,6 +580,22 @@ impl SuspicionFlags {
 mod tests {
     use super::*;
     use std::assert_matches;
+
+    #[test]
+    fn telemetry_clocks_are_optional_and_nanoseconds_saturate() {
+        assert!(InsertionTelemetryMode::CountsOnly.start_timer().is_none());
+        assert!(
+            InsertionTelemetryMode::CountsAndTimings
+                .start_timer()
+                .is_some()
+        );
+        assert_eq!(duration_nanos_saturating(Duration::from_nanos(17)), 17);
+        assert_eq!(
+            duration_nanos_saturating(Duration::from_nanos(u64::MAX)),
+            u64::MAX
+        );
+        assert_eq!(duration_nanos_saturating(Duration::MAX), u64::MAX);
+    }
 
     #[test]
     fn test_topological_operation_admissibility() {

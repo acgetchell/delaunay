@@ -50,7 +50,7 @@ Orientation and insphere predicates use staged evaluation:
    matrix to `la_stack::RationalMatrix::det_sign`. This distinction matters:
    sending already-rounded `f64` differences or squared norms to an exact
    determinant would only compute the exact sign of the wrong matrix.
-3. **Exact ties and kernel policy** — `simplex_orientation` and `robust_orientation` report
+3. **Exact ties and kernel policy** — `simplex_orientation` reports
    `DEGENERATE` for zero orientation. For a nondegenerate simplex, an exactly cospherical query
    gives `BOUNDARY` before symbolic tie-breaking.
 
@@ -87,9 +87,9 @@ concrete `CircumcenterError` as its primary `source`.
 
 ### Robust predicates (`geometry::robust_predicates`)
 
-The crate includes robust orientation and insphere predicates (e.g.
-`robust_orientation`, `robust_insphere`) for near-degenerate configurations.
-These functions preserve exact degeneracy signals. `robust_insphere` uses
+Use `simplex_orientation` from `geometry::predicates` and `robust_insphere`
+from `geometry::robust_predicates` to preserve exact degeneracy signals.
+Both are available from `delaunay::prelude::geometry`. `robust_insphere` uses
 a geometric fallback outside the supported exact insphere range. Symbolic
 tie-breaking belongs to the `AdaptiveKernel` policy layered over exact predicates.
 
@@ -100,6 +100,14 @@ both classifications and the input coordinates. If either result is
 `BOUNDARY` or the distance calculation fails, the robust result stands.
 For D > 6, the robust predicate already uses the distance method, so the
 checked function skips the comparison.
+
+If you already have a determinant classification for the same simplex and
+query, call `verify_insphere_consistency(&simplex, &query, classification)`
+to compare it with the distance method without repeating the determinant.
+`ConsistencyResult::has_contradiction()` is true only for `Inconsistent`.
+`Consistent` includes a completed comparison involving a boundary, while
+`Unverifiable` means the distance calculation failed. Callers that need exact
+agreement must compare the two successful classifications directly.
 
 Most users won't call these functions directly; instead, select a kernel.
 
@@ -148,23 +156,22 @@ different kernel for incremental construction, use
 `DelaunayIncrementalBuilder::with_kernel(...)`.
 
 ```rust
+use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
 use delaunay::prelude::geometry::RobustKernel;
-use delaunay::prelude::construction::{DelaunayTriangulation, DelaunayTriangulationBuilder, vertex};
 
-let kernel = RobustKernel::<f64>::new();
+fn main() -> DelaunayResult<()> {
+    let kernel = RobustKernel::<f64>::new();
+    let vertices = [
+        vertex![0.0, 0.0, 0.0]?,
+        vertex![1.0, 0.0, 0.0]?,
+        vertex![0.0, 1.0, 0.0]?,
+        vertex![0.0, 0.0, 1.0]?,
+    ];
 
-let vertices = vec![
-    vertex![0.0, 0.0, 0.0]?,
-    vertex![1.0, 0.0, 0.0]?,
-    vertex![0.0, 1.0, 0.0]?,
-    vertex![0.0, 0.0, 1.0]?,
-];
-
-let dt: DelaunayTriangulation<RobustKernel<f64>, (), (), 3> =
-    DelaunayTriangulationBuilder::new(&vertices)
-        .build_with_kernel(&kernel)?;
-
-assert!(dt.is_valid_delaunay().is_ok());
+    let dt = DelaunayTriangulationBuilder::new(&vertices).build_with_kernel(&kernel)?;
+    assert!(dt.is_valid_delaunay().is_ok());
+    Ok(())
+}
 ```
 
 ### Identity-based SoS perturbation via canonical vertex ordering
@@ -246,32 +253,8 @@ with telemetry.
 symbolically, so perturbation retries are rarely needed. The primary remaining retryable
 cases involve cavity/topology failures rather than predicate degeneracies.
 
-Use `insert_best_effort_with_statistics()` to observe this behavior:
-
-```rust
-use delaunay::prelude::construction::{DelaunayIncrementalBuilder, vertex};
-use delaunay::prelude::insertion::InsertionOutcome;
-
-let mut dt: DelaunayIncrementalBuilder<_, (), (), 3> =
-    DelaunayIncrementalBuilder::new();
-
-let (outcome, stats) = dt
-    .insert_best_effort_with_statistics(vertex![0.5, 0.5, 0.5]?)?;
-
-if stats.used_perturbation() {
-    println!("used perturbation (attempts={})", stats.attempts);
-}
-
-match outcome {
-    InsertionOutcome::Inserted { vertex_key, hint: _ } => {
-        println!("inserted: {vertex_key:?}");
-    }
-    InsertionOutcome::Skipped { error } => {
-        println!("skipped: {error}");
-        println!("retryable? {}", error.is_retryable());
-    }
-}
-```
+The [insertion statistics example](USING_TRIANGULATIONS.md#builder-api-insertion-statistics)
+shows how to check `stats.used_perturbation()` and inspect the cause of a skipped insertion.
 
 ### Flip-based repair and Delaunay verification (v0.7.3+)
 
@@ -392,6 +375,41 @@ divided by 24. Reordering vertices preserves this unsigned volume.
 The LDLT rank test still runs first. The fallback cannot bypass rejected
 pivots or recover a Gram entry that overflowed during construction.
 
+The same range problem affects full simplices above 4D and facets of
+intrinsic dimension three or higher. Once LDLT accepts the pivots, a zero,
+subnormal or overflowing product triggers an exact determinant of the
+**rounded Gram matrix**. For intrinsic dimension `n`, the fallback divides
+by `(n!)²` before rounding the square root to binary64. This preserves
+representable measures even when their squares fall outside binary64 range.
+The original edge differences and Gram entries still need to fit, and their
+rounding can affect the numerical rank.
+
+### Nearest visible hull facet
+
+`ConvexHull::find_nearest_visible_facet` orders visible facets by Euclidean
+distance to their centroids. A rounded centroid can reverse the ordering
+when the coordinates have a large common offset. Each stored mean is rounded
+once, so its two adjacent binary64 values enclose the exact coordinate.
+Distances to the nearest and farthest points of that box bound the true
+distance. The query rounds each subtraction and fused multiply-add outward.
+
+Disjoint bounds settle the comparison. When they overlap or the squares
+overflow, the query compares `‖Σᵢ (q − vᵢ)‖²` exactly from the query `q`
+and original facet vertices `vᵢ`. The common denominator `D²` cancels.
+An exact tie keeps the first visible facet. An unrepresentable displacement
+or length still returns a distance error.
+
+### Spherical arc lengths
+
+An angle can round to zero while its arc length remains representable.
+For example, a transverse offset of `2^-600` on a sphere of radius `2^600`
+subtends about `2^-1200` radians. Projection preserves the offset by applying
+the radius before the unit coordinate loses precision. For angles below
+the smallest normal binary64 value and radii above one, the metric computes
+the length from the scaled exterior product. The relative difference
+between the angle and its sine is smaller than the square of the angle.
+The result remains a floating-point approximation.
+
 ### Certified simplex-intersection separation
 
 Standalone simplex-intersection queries support geometric dimensions through
@@ -478,9 +496,12 @@ Insertion rejects distances at or below the tolerance. Epsilon preprocessing
 uses the strict comparison `distance < epsilon`. For `f64`, the relative factor
 for insertion is `1e-10`.
 The actual tolerance is estimated from a nearby simplex span or local feature
-scale, with a small ULP-scaled floor for translated coordinate systems. The
-comparison is overflow-safe: it compares squared distances against
-`tolerance²` when possible and falls back to square roots for extreme scales.
+scale, with a small ULP-scaled floor for translated coordinate systems.
+For the resulting binary64 tolerance, Euclidean comparisons are exact on
+stored coordinates. A strict gap on one axis proves separation. Otherwise
+outward-rounded intervals bound the differences and their squared sum.
+Overlapping bounds or overflow trigger an exact rational comparison from the
+original coordinates, including when a rounded subtraction would produce a tie.
 
 If a duplicate is detected, strict APIs return
 `InsertionError::DuplicateCoordinates` and the triangulation is unchanged.
@@ -515,13 +536,14 @@ See `validate_simplex_coordinate_uniqueness` in
 
 ### User-facing dedup utilities
 
-For explicit preprocessing, the crate provides public deduplication functions in
-`delaunay::prelude`:
+Import preprocessing helpers from `delaunay::prelude::construction`.
 
 - `dedup_vertices_exact(&[Vertex])` — removes exact coordinate duplicates (O(n²))
-- `try_dedup_vertices_epsilon(&[Vertex], epsilon)` — fallible epsilon dedup
-  that removes near-duplicates within Euclidean distance `epsilon` (O(n²)) and
-  rejects negative, NaN, or infinite tolerances with a typed error
+- `dedup_vertices_epsilon(&[Vertex], tolerance)` reuses a `DedupTolerance` from
+  construction. It discards a vertex only if its distance to a retained vertex
+  is strictly below the threshold (O(n²)). Zero keeps even exact duplicates.
+- `try_dedup_vertices_epsilon(&[Vertex], epsilon)` validates a raw threshold
+  before the same scan and rejects negative, NaN, or infinite values.
 - `filter_vertices_excluding(&[Vertex], &[Vertex])` — excludes vertices matching
   reference coordinates (e.g. an initial simplex)
 

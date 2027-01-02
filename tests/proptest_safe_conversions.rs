@@ -3,10 +3,13 @@
 //! Finite checks must preserve input bits and retain typed, indexed failures.
 //! Integer conversions must preserve values within their supported precision.
 
+#![forbid(unsafe_code)]
+
 #[macro_use]
 #[path = "common/proptest_config.rs"]
 mod proptest_config;
 
+use core::cmp::Ordering;
 use delaunay::prelude::geometry::{
     CoordinateConversionError, InvalidCoordinateValue, safe_usize_to_scalar, try_finite_coords,
     try_finite_scalar,
@@ -152,14 +155,14 @@ repo_proptest! {
         let converted2 = result2.unwrap();
 
         match value1.cmp(&value2) {
-            core::cmp::Ordering::Less => {
-                prop_assert_eq!(converted1.partial_cmp(&converted2), Some(core::cmp::Ordering::Less), "Conversion should be monotonic");
+            Ordering::Less => {
+                prop_assert_eq!(converted1.partial_cmp(&converted2), Some(Ordering::Less), "Conversion should be monotonic");
             }
-            core::cmp::Ordering::Equal => {
-                prop_assert_eq!(converted1.partial_cmp(&converted2), Some(core::cmp::Ordering::Equal), "Equal inputs should give equal outputs");
+            Ordering::Equal => {
+                prop_assert_eq!(converted1.partial_cmp(&converted2), Some(Ordering::Equal), "Equal inputs should give equal outputs");
             }
-            core::cmp::Ordering::Greater => {
-                prop_assert_eq!(converted1.partial_cmp(&converted2), Some(core::cmp::Ordering::Greater), "Conversion should be monotonic");
+            Ordering::Greater => {
+                prop_assert_eq!(converted1.partial_cmp(&converted2), Some(Ordering::Greater), "Conversion should be monotonic");
             }
         }
     }

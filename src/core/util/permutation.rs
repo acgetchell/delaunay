@@ -1,8 +1,29 @@
-//! Shared permutation parity for TDS validation and flip orientation.
+//! Shared index combinations and permutation parity for simplex algorithms.
 
 #![forbid(unsafe_code)]
 
-use crate::core::collections::{MAX_PRACTICAL_DIMENSION_SIZE, SmallBuffer};
+use crate::core::collections::{MAX_PRACTICAL_DIMENSION_SIZE, SimplexVertexBuffer, SmallBuffer};
+use std::iter::repeat_n;
+
+/// Visit each strictly increasing selection from `0..n` in lexicographic
+/// order. The empty selection occurs once. Reuse one buffer for all visits.
+pub(crate) fn for_each_combination(n: usize, size: usize, mut visit: impl FnMut(&[usize])) {
+    let Some(slack) = n.checked_sub(size) else {
+        return;
+    };
+    let mut indices: SimplexVertexBuffer<usize> = (0..size).collect();
+    loop {
+        visit(&indices);
+        // Move the rightmost index with room for the remaining suffix.
+        let Some(pivot) = (0..size).rfind(|&i| indices[i] < slack + i) else {
+            return;
+        };
+        indices[pivot] += 1;
+        for next in pivot + 1..size {
+            indices[next] = indices[next - 1] + 1;
+        }
+    }
+}
 
 /// Returns whether the permutation from `source_order` to `target_order` is odd.
 ///
@@ -20,7 +41,7 @@ pub(crate) fn permutation_odd<Id: PartialEq>(
     let mut target_positions: SmallBuffer<usize, MAX_PRACTICAL_DIMENSION_SIZE> =
         SmallBuffer::with_capacity(source_order.len());
     let mut used_target_indices: SmallBuffer<bool, MAX_PRACTICAL_DIMENSION_SIZE> =
-        std::iter::repeat_n(false, target_order.len()).collect();
+        repeat_n(false, target_order.len()).collect();
 
     for source_vertex in source_order {
         let mut matched_target_position = None;
@@ -48,7 +69,21 @@ pub(crate) fn permutation_odd<Id: PartialEq>(
 
 #[cfg(test)]
 mod tests {
-    use super::permutation_odd;
+    use super::{for_each_combination, permutation_odd};
+
+    /// Protect deterministic enumeration, including the empty, full and oversized selections.
+    #[test]
+    fn combinations_visit_each_selection_in_lexicographic_order() {
+        let mut pairs = Vec::new();
+        for_each_combination(4, 2, |indices| pairs.push(indices.to_vec()));
+        assert_eq!(pairs, [[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]]);
+
+        let mut lengths = Vec::new();
+        for size in [0, 4, 5] {
+            for_each_combination(4, size, |indices| lengths.push(indices.len()));
+        }
+        assert_eq!(lengths, [0, 4]);
+    }
 
     #[test]
     fn test_permutation_odd_matches_occurrences() {

@@ -86,6 +86,7 @@ pub enum TdsDraftError {
 /// use delaunay::prelude::tds::{
 ///     TdsConstructionError, TdsDraft, TdsDraftError, TdsDraftInsertionError,
 /// };
+/// use delaunay::prelude::construction::vertex;
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -100,9 +101,9 @@ pub enum TdsDraftError {
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let mut draft: TdsDraft<(), (), 2> = TdsDraft::new();
-/// let a = draft.insert_vertex(delaunay::vertex![0.0, 0.0]?)?;
-/// let b = draft.insert_vertex(delaunay::vertex![1.0, 0.0]?)?;
-/// let c = draft.insert_vertex(delaunay::vertex![0.0, 1.0]?)?;
+/// let a = draft.insert_vertex(vertex![0.0, 0.0]?)?;
+/// let b = draft.insert_vertex(vertex![1.0, 0.0]?)?;
+/// let c = draft.insert_vertex(vertex![0.0, 1.0]?)?;
 /// draft.insert_simplex([a, b, c])?;
 ///
 /// let tds = draft.finish()?;
@@ -119,6 +120,15 @@ pub struct TdsDraft<U, V, const D: usize> {
 
 impl<U, V, const D: usize> TdsDraft<U, V, D> {
     /// Creates an empty unpublished assembly workspace.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::tds::TdsDraft;
+    ///
+    /// let draft = TdsDraft::<(), (), 2>::new();
+    /// assert_eq!(draft.number_of_vertices(), 0);
+    /// ```
     pub fn new() -> Self {
         Self {
             storage: UnverifiedTds::empty_unpublished(),
@@ -134,6 +144,18 @@ impl<U, V, const D: usize> TdsDraft<U, V, D> {
     ///
     /// Returns [`TdsConstructionError`] when the vertex cannot be inserted
     /// without violating a local TDS invariant.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, vertex};
+    /// use delaunay::prelude::tds::TdsDraft;
+    ///
+    /// let mut draft = TdsDraft::<(), (), 2>::new();
+    /// let key = draft.insert_vertex(vertex![1.0, 0.0]?)?;
+    /// assert!(draft.vertex(key).is_some());
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn insert_vertex(
         &mut self,
         vertex: Vertex<U, D>,
@@ -161,6 +183,7 @@ impl<U, V, const D: usize> TdsDraft<U, V, D> {
     /// use delaunay::prelude::tds::{
     ///     TdsConstructionError, TdsDraft, TdsDraftError, TdsDraftInsertionError,
     /// };
+    /// use delaunay::prelude::construction::vertex;
     ///
     /// # #[derive(Debug, thiserror::Error)]
     /// # enum ExampleError {
@@ -175,9 +198,9 @@ impl<U, V, const D: usize> TdsDraft<U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let mut draft = TdsDraft::<(), (), 2>::new();
-    /// let a = draft.insert_vertex(delaunay::vertex![0.0, 0.0]?)?;
-    /// let b = draft.insert_vertex(delaunay::vertex![1.0, 0.0]?)?;
-    /// let c = draft.insert_vertex(delaunay::vertex![0.0, 1.0]?)?;
+    /// let a = draft.insert_vertex(vertex![0.0, 0.0]?)?;
+    /// let b = draft.insert_vertex(vertex![1.0, 0.0]?)?;
+    /// let c = draft.insert_vertex(vertex![0.0, 1.0]?)?;
     /// draft.insert_simplex([a, b, c])?;
     /// assert_eq!(draft.finish()?.number_of_simplices(), 1);
     /// # Ok(())
@@ -205,6 +228,7 @@ impl<U, V, const D: usize> TdsDraft<U, V, D> {
     /// use delaunay::prelude::tds::{
     ///     TdsConstructionError, TdsDraft, TdsDraftError, TdsDraftInsertionError,
     /// };
+    /// use delaunay::prelude::construction::vertex;
     ///
     /// # #[derive(Debug, thiserror::Error)]
     /// # enum ExampleError {
@@ -219,9 +243,9 @@ impl<U, V, const D: usize> TdsDraft<U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let mut draft = TdsDraft::<(), u8, 2>::new();
-    /// let a = draft.insert_vertex(delaunay::vertex![0.0, 0.0]?)?;
-    /// let b = draft.insert_vertex(delaunay::vertex![1.0, 0.0]?)?;
-    /// let c = draft.insert_vertex(delaunay::vertex![0.0, 1.0]?)?;
+    /// let a = draft.insert_vertex(vertex![0.0, 0.0]?)?;
+    /// let b = draft.insert_vertex(vertex![1.0, 0.0]?)?;
+    /// let c = draft.insert_vertex(vertex![0.0, 1.0]?)?;
     /// let key = draft.insert_simplex_with_data([a, b, c], Some(7))?;
     /// let tds = draft.finish()?;
     /// assert_eq!(tds.simplex(key).and_then(|s| s.data()), Some(&7));
@@ -255,35 +279,104 @@ impl<U, V, const D: usize> TdsDraft<U, V, D> {
     }
 
     /// Returns the number of vertices currently staged by the draft.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, vertex};
+    /// use delaunay::prelude::tds::TdsDraft;
+    ///
+    /// let mut draft = TdsDraft::<(), (), 2>::new();
+    /// draft.insert_vertex(vertex![1.0, 0.0]?)?;
+    /// assert_eq!(draft.number_of_vertices(), 1);
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
     pub fn number_of_vertices(&self) -> usize {
         self.storage.number_of_vertices()
     }
 
     /// Returns the number of maximal simplices currently staged by the draft.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, vertex};
+    /// use delaunay::prelude::tds::TdsDraft;
+    ///
+    /// let mut draft = TdsDraft::<(), (), 2>::new();
+    /// draft.insert_vertex(vertex![1.0, 0.0]?)?;
+    /// assert_eq!(draft.number_of_simplices(), 0);
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
     pub fn number_of_simplices(&self) -> usize {
         self.storage.number_of_simplices()
     }
 
     /// Returns the dimension implied by the currently staged vertex count.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::tds::TdsDraft;
+    ///
+    /// let draft = TdsDraft::<(), (), 2>::new();
+    /// assert_eq!(draft.dim(), -1);
+    /// ```
     #[must_use]
     pub fn dim(&self) -> i32 {
         self.storage.dim()
     }
 
     /// Returns a staged vertex by key.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, vertex};
+    /// use delaunay::prelude::tds::TdsDraft;
+    ///
+    /// let mut draft = TdsDraft::<(), (), 2>::new();
+    /// let key = draft.insert_vertex(vertex![1.0, 0.0]?)?;
+    /// assert_eq!(draft.vertex(key).map(|v| v.dim()), Some(2));
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
     pub fn vertex(&self, key: VertexKey) -> Option<&Vertex<U, D>> {
         self.storage.vertex(key)
     }
 
     /// Iterates over the vertices currently staged by the draft.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, vertex};
+    /// use delaunay::prelude::tds::TdsDraft;
+    ///
+    /// let mut draft = TdsDraft::<(), (), 2>::new();
+    /// let key = draft.insert_vertex(vertex![1.0, 0.0]?)?;
+    /// assert_eq!(draft.vertices().map(|(k, _)| k).collect::<Vec<_>>(), [key]);
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn vertices(&self) -> impl Iterator<Item = (VertexKey, &Vertex<U, D>)> {
         self.storage.vertices()
     }
 
     /// Returns whether the currently staged simplices are coherently oriented.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, vertex};
+    /// use delaunay::prelude::tds::TdsDraft;
+    ///
+    /// let mut draft = TdsDraft::<(), (), 2>::new();
+    /// draft.insert_vertex(vertex![1.0, 0.0]?)?;
+    /// assert!(draft.is_coherently_oriented());
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
     pub fn is_coherently_oriented(&self) -> bool {
         self.storage.is_coherently_oriented()
@@ -298,6 +391,18 @@ impl<U, V, const D: usize> TdsDraft<U, V, D> {
     /// # Errors
     ///
     /// Returns the first cumulative Levels 1–2 validation failure.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, vertex};
+    /// use delaunay::prelude::tds::TdsDraft;
+    ///
+    /// let mut draft = TdsDraft::<(), (), 2>::new();
+    /// draft.insert_vertex(vertex![1.0, 0.0]?)?;
+    /// draft.validate_structure()?;
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     pub fn validate_structure(&self) -> Result<(), TdsError> {
         self.storage.validate()
     }
@@ -308,7 +413,7 @@ impl<U, V, const D: usize> TdsDraft<U, V, D> {
         simplex: Simplex<V, D>,
     ) -> Result<SimplexKey, TdsConstructionError> {
         self.storage
-            .insert_simplex_with_mapping_prechecked_topology(simplex)
+            .insert_simplex_with_prechecked_topology(simplex)
     }
 
     /// Consumes the draft and publishes it only after Levels 1–2 validation.
@@ -318,6 +423,16 @@ impl<U, V, const D: usize> TdsDraft<U, V, D> {
     /// Returns [`TdsDraftError`] when derived adjacency, incidence,
     /// orientation, or cumulative validation fails. The rejected workspace is
     /// dropped rather than exposed as a `Tds`.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::tds::TdsDraft;
+    ///
+    /// let draft = TdsDraft::<(), (), 2>::new();
+    /// let result = draft.finish();
+    /// assert!(result.is_ok_and(|tds| tds.number_of_vertices() == 0));
+    /// ```
     pub fn finish(self) -> Result<Tds<U, V, D>, TdsDraftError> {
         self.finish_recoverable()
             .map_err(RefinementError::into_reason)
@@ -377,8 +492,8 @@ impl<U, V, const D: usize> TdsDraft<U, V, D> {
         })
     }
 
-    /// Rewraps storage after an internal rollback restored its unpublished state.
-    pub(crate) const fn from_rolled_back_storage(storage: Tds<U, V, D>) -> Self {
+    /// Returns unpublished storage to the draft, including any open savepoint.
+    pub(crate) const fn from_unpublished_storage(storage: Tds<U, V, D>) -> Self {
         Self {
             storage: UnverifiedTds { storage },
         }
@@ -397,6 +512,11 @@ mod test_support {
     use super::*;
 
     impl<U, V, const D: usize> TdsDraft<U, V, D> {
+        /// Detects a leaked savepoint even when a rejected insert changed no slots.
+        pub(crate) fn has_active_savepoint(&self) -> bool {
+            !self.storage.rollback_journals.is_empty()
+        }
+
         /// Returns the staged storage identity for rollback regression tests.
         pub(crate) fn topology_owner_id(&self) -> TopologyOwnerId {
             self.storage.topology_owner_id()
@@ -412,8 +532,10 @@ mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::tds::TriangulationConstructionState;
     use crate::vertex;
-    use std::assert_matches;
+    use std::iter::repeat_n;
+    use std::{assert_matches, iter};
 
     #[test]
     fn empty_draft_publishes_as_the_verified_empty_complex() {
@@ -424,7 +546,7 @@ mod tests {
         assert_eq!(tds.number_of_simplices(), 0);
         assert_matches!(
             tds.construction_state(),
-            crate::core::tds::TriangulationConstructionState::Constructed
+            TriangulationConstructionState::Constructed
         );
     }
 
@@ -432,18 +554,22 @@ mod tests {
     fn draft_rejects_unbounded_arity_without_mutation() {
         let mut draft: TdsDraft<(), (), 2> = TdsDraft::new();
         let key = draft.insert_vertex(vertex![0.0, 0.0].unwrap()).unwrap();
-        let keys = std::iter::repeat_n(key, 4)
-            .chain(std::iter::from_fn(|| panic!("read beyond excess vertex")));
+        let keys = repeat_n(key, 4).chain(iter::from_fn(|| panic!("read beyond excess vertex")));
         assert_matches!(
             draft.insert_simplex(keys),
             Err(TdsDraftInsertionError::SimplexCreation {
                 source: SimplexValidationError::VertexCountMismatch { actual: 4, .. }
             })
         );
-        assert!(
-            draft
-                .insert_simplex(std::iter::repeat_n(key, usize::MAX))
-                .is_err()
+        assert_matches!(
+            draft.insert_simplex(repeat_n(key, usize::MAX)),
+            Err(TdsDraftInsertionError::SimplexCreation {
+                source: SimplexValidationError::VertexCountMismatch {
+                    actual: usize::MAX,
+                    expected: 3,
+                    dimension: 2,
+                }
+            })
         );
         assert_eq!(draft.number_of_vertices(), 1);
         assert_eq!(draft.number_of_simplices(), 0);

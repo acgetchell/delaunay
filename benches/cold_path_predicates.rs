@@ -49,20 +49,18 @@ use criterion::{
 };
 use delaunay::prelude::generators::generate_random_points_in_range_seeded;
 use delaunay::prelude::geometry::{
-    AdaptiveKernel, CoordinateRange, InSphere, Kernel, RobustKernel, robust_insphere,
-    sos_insphere_sign, sos_orientation_sign,
+    AdaptiveKernel, CoordinateRange, InSphere, Kernel, Point, RobustKernel, insphere,
+    insphere_lifted, robust_insphere, sos_insphere_sign, sos_orientation_sign,
 };
-use delaunay::prelude::query::*;
 use std::hint::black_box;
 
 /// Shared benchmark setup error helpers.
 #[path = "common/bench_utils.rs"]
 pub mod bench_utils;
 use bench_utils::{OrAbort, abort_benchmark};
-
-fn finite_point<const D: usize>(coords: [f64; D]) -> Point<D> {
-    Point::try_new(coords).or_abort()
-}
+#[path = "common/simplex.rs"]
+mod simplex;
+use simplex::{finite_point, standard_simplex};
 
 fn coordinate_range(min: f64, max: f64) -> CoordinateRange<f64> {
     CoordinateRange::try_new(min, max).or_abort()
@@ -77,18 +75,6 @@ const CENTERED_QUERY_SEED: u64 = 0x0000_0000_0000_BEEF_u64;
 const HOT_QUERIES: usize = 10_000;
 /// Number of queries per centered-query benchmark.
 const CENTERED_QUERIES: usize = 1_000;
-
-/// Standard D-dimensional simplex: origin + unit basis vectors.
-fn standard_simplex<const D: usize>() -> Vec<Point<D>> {
-    let mut pts = Vec::with_capacity(D + 1);
-    pts.push(finite_point([0.0; D]));
-    for i in 0..D {
-        let mut coords = [0.0; D];
-        coords[i] = 1.0;
-        pts.push(finite_point(coords));
-    }
-    pts
-}
 
 /// D+1 co-hyperplanar points that require symbolic orientation resolution.
 fn degenerate_orientation_points<const D: usize>() -> Vec<Point<D>> {
@@ -142,15 +128,21 @@ fn hot_queries<const D: usize>(simplex: &[Point<D>]) -> Vec<Point<D>> {
 /// Uses a narrow range around the standard simplex's circumsphere center. For
 /// the standard simplex this cube lies well inside the circumsphere, so this
 /// fixture must not be used as evidence that Stage 2 is exercised.
-fn centered_queries<const D: usize>() -> Vec<Point<D>> {
+fn centered_queries<const D: usize>(simplex: &[Point<D>]) -> Vec<Point<D>> {
     // Centered on the circumsphere center of the standard simplex. Preserve the
     // existing distribution so saved performance baselines remain comparable.
-    generate_random_points_in_range_seeded(
+    let queries = generate_random_points_in_range_seeded(
         CENTERED_QUERIES,
         coordinate_range(0.40, 0.60),
         CENTERED_QUERY_SEED,
     )
-    .or_abort()
+    .or_abort();
+    // Every term x(x-1) is negative throughout this cube.
+    for &query in &queries {
+        assert_eq!(insphere(simplex, query).or_abort(), InSphere::INSIDE);
+        assert_eq!(insphere_lifted(simplex, query).or_abort(), InSphere::INSIDE);
+    }
+    queries
 }
 
 /// Run `insphere` across `queries` against `simplex`, black-boxing each result.
@@ -414,7 +406,7 @@ fn bench_centered_queries(c: &mut Criterion) {
 
     {
         let simplex = standard_simplex::<2>();
-        let queries = centered_queries::<2>();
+        let queries = centered_queries(&simplex);
         group.bench_with_input(
             BenchmarkId::new("insphere_2d", CENTERED_QUERIES),
             &(),
@@ -433,7 +425,7 @@ fn bench_centered_queries(c: &mut Criterion) {
 
     {
         let simplex = standard_simplex::<3>();
-        let queries = centered_queries::<3>();
+        let queries = centered_queries(&simplex);
         group.bench_with_input(
             BenchmarkId::new("insphere_3d", CENTERED_QUERIES),
             &(),
@@ -452,7 +444,7 @@ fn bench_centered_queries(c: &mut Criterion) {
 
     {
         let simplex = standard_simplex::<4>();
-        let queries = centered_queries::<4>();
+        let queries = centered_queries(&simplex);
         group.bench_with_input(
             BenchmarkId::new("insphere_4d", CENTERED_QUERIES),
             &(),

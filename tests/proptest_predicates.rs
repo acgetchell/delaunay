@@ -6,13 +6,21 @@
 //! - Insphere transitivity and symmetry properties
 //! - Robustness under small perturbations
 
+#![forbid(unsafe_code)]
+
+#[path = "common/axis_aligned_simplex.rs"]
+mod axis_aligned_simplex;
 #[macro_use]
 #[path = "common/proptest_config.rs"]
 mod proptest_config;
+#[path = "common/proptest_points.rs"]
+mod proptest_points;
 
+use axis_aligned_simplex::{axis_aligned_simplex, well_conditioned_edge_length};
 use delaunay::prelude::geometry::Orientation::{DEGENERATE, NEGATIVE, POSITIVE};
 use delaunay::prelude::geometry::*;
 use proptest::prelude::*;
+use proptest_points::finite_point;
 
 // =============================================================================
 // TEST CONFIGURATION
@@ -22,49 +30,6 @@ use proptest::prelude::*;
 fn finite_coordinate() -> impl Strategy<Value = f64> {
     // Avoid extremely large values that might cause numerical issues
     (-1000.0..1000.0).prop_filter("must be finite", |x: &f64| x.is_finite())
-}
-
-/// Generates non-degenerate simplex edges by construction for properties that
-/// require a circumcenter or circumradius.
-fn well_conditioned_edge_length() -> impl Strategy<Value = f64> {
-    0.25_f64..50.0
-}
-
-/// Builds a full-dimensional simplex whose domain validity follows directly
-/// from the positive generated side lengths.
-fn axis_aligned_simplex<const D: usize>(base: [f64; D], side_lengths: [f64; D]) -> Vec<Point<D>> {
-    let mut simplex = Vec::with_capacity(D + 1);
-    simplex.push(Point::try_new(base).expect("finite point coordinates"));
-    for (axis, side_length) in side_lengths.iter().copied().enumerate() {
-        let mut coords = base;
-        coords[axis] += side_length;
-        simplex.push(Point::try_new(coords).expect("finite point coordinates"));
-    }
-    simplex
-}
-
-/// Strategy for generating 2D points
-fn point_2d() -> impl Strategy<Value = Point<2>> {
-    prop::array::uniform2(finite_coordinate())
-        .prop_map(|coords| Point::try_new(coords).expect("finite point coordinates"))
-}
-
-/// Strategy for generating 3D points
-fn point_3d() -> impl Strategy<Value = Point<3>> {
-    prop::array::uniform3(finite_coordinate())
-        .prop_map(|coords| Point::try_new(coords).expect("finite point coordinates"))
-}
-
-/// Strategy for generating 4D points
-fn point_4d() -> impl Strategy<Value = Point<4>> {
-    prop::array::uniform4(finite_coordinate())
-        .prop_map(|coords| Point::try_new(coords).expect("finite point coordinates"))
-}
-
-/// Strategy for generating 5D points
-fn point_5d() -> impl Strategy<Value = Point<5>> {
-    prop::array::uniform5(finite_coordinate())
-        .prop_map(|coords| Point::try_new(coords).expect("finite point coordinates"))
 }
 
 // =============================================================================
@@ -78,7 +43,7 @@ macro_rules! gen_orientation_sign_flip {
             repo_proptest! {
                 #[test]
                 fn [<prop_orientation_sign_flip_ $dim d>](
-                    simplex in prop::collection::vec([<point_ $dim d>](), $dim + 1)
+                    simplex in prop::collection::vec(finite_point::<$dim>(finite_coordinate()), $dim + 1)
                 ) {
                     let simplex1 = simplex.clone();
                     let mut simplex2 = simplex.clone();
@@ -123,7 +88,7 @@ macro_rules! gen_orientation_cyclic_invariance {
             repo_proptest! {
                 #[test]
                 fn [<prop_orientation_cyclic_invariance_ $dim d>](
-                    simplex in prop::collection::vec([<point_ $dim d>](), $dim + 1)
+                    simplex in prop::collection::vec(finite_point::<$dim>(finite_coordinate()), $dim + 1)
                 ) {
                     // For 2D: simplex has 3 points
                     let simplex1 = simplex.clone();
@@ -154,7 +119,7 @@ macro_rules! gen_insphere_simplex_vertices_on_boundary {
             repo_proptest! {
                 #[test]
                 fn [<prop_insphere_simplex_vertices_on_boundary_ $dim d>](
-                    simplex in prop::collection::vec([<point_ $dim d>](), $dim + 1)
+                    simplex in prop::collection::vec(finite_point::<$dim>(finite_coordinate()), $dim + 1)
                 ) {
                     for vertex in &simplex {
                         let result = insphere(&simplex, *vertex).map_err(|error| {
@@ -435,7 +400,7 @@ repo_proptest! {
     /// This test verifies that we handle degenerate cases gracefully.
     #[test]
     fn prop_degenerate_orientation_insphere_robustness_2d(
-        p0 in point_2d(),
+        p0 in finite_point::<2>(finite_coordinate()),
         scale in 0.0..1.0,  // Small scale to create near-degenerate simplices
     ) {
         // Create a nearly degenerate simplex (three nearly collinear points)

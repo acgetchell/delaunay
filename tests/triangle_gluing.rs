@@ -212,6 +212,27 @@ fn closed_periodic_gluing_preserves_parallel_edges_and_wire_identity()
 }
 
 #[test]
+fn versioned_gluing_rejects_unknown_nested_fields() -> Result<(), TriangleGluingError> {
+    let disk = TriangleGluing::try_new(simplicial_cells(&[[0, 1, 2]]))?;
+    for path in [
+        "/cells",
+        "/cells/edges/0",
+        "/cells/triangles/0",
+        "/cells/triangles/0/sides/0",
+    ] {
+        let mut wire = serde_json::to_value(&disk).unwrap();
+        wire.pointer_mut(path).unwrap()["unexpected"] = true.into();
+        let error = serde_json::from_value::<TriangleGluing>(wire)
+            .expect_err("unknown fields must not silently disappear on restore");
+        assert!(
+            error.to_string().contains("unknown field `unexpected`"),
+            "{path}: {error}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn wraps_both_pairs_of_square_edges_into_a_torus() -> Result<(), TriangleGluingError> {
     let disk = TriangleGluing::try_new(simplicial_cells(&[[0, 1, 2], [0, 2, 3]]))?;
     let mut gluing = disk.clone();

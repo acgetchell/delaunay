@@ -22,8 +22,7 @@ use crate::core::tds::{
 };
 use crate::core::vertex::Vertex;
 use crate::geometry::point::Point;
-use crate::geometry::predicates::Orientation;
-use crate::geometry::robust_predicates::robust_orientation;
+use crate::geometry::predicates::{Orientation, simplex_orientation};
 use crate::geometry::traits::coordinate::{
     CoordinateConversionError, CoordinateValidationError, CoordinateValues,
 };
@@ -73,7 +72,8 @@ impl fmt::Display for FinalTopologyValidationContext {
 ///
 /// ```rust
 /// use delaunay::prelude::triangulation::{
-///     FastKernel, Triangulation, TriangulationConstructionError,
+///     FastKernel, Triangulation, TriangulationConstructionError, vertex,
+///     build_initial_simplex,
 /// };
 ///
 /// # #[derive(Debug, thiserror::Error)]
@@ -85,12 +85,12 @@ impl fmt::Display for FinalTopologyValidationContext {
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0]?,
+///     vertex![0.0, 0.0]?,
+///     vertex![1.0, 0.0]?,
+///     vertex![0.0, 1.0]?,
 /// ];
 /// let result: Result<_, TriangulationConstructionError> =
-///     delaunay::prelude::triangulation::build_initial_simplex::<(), (), 2>(&vertices);
+///     build_initial_simplex::<(), (), 2>(&vertices);
 /// assert!(result.is_ok());
 /// # Ok(())
 /// # }
@@ -526,7 +526,7 @@ pub enum TriangulationConstructionError {
 /// with explicit boundary neighbor slots. The simplex is validated to
 /// ensure it is non-degenerate (vertices span full D-dimensional space).
 ///
-/// **Design Note**: This method uses [`robust_orientation`] directly \[1]
+/// **Design Note**: This method uses [`simplex_orientation`] directly \[1]
 /// (Shewchuk robust predicates; see `REFERENCES.md`) for
 /// the non-degeneracy check, bypassing the kernel. This avoids `SoS`
 /// tie-breaking that would mask truly degenerate input and keeps the
@@ -549,7 +549,7 @@ pub enum TriangulationConstructionError {
 /// # Examples
 ///
 /// ```rust
-/// use delaunay::prelude::triangulation::build_initial_simplex;
+/// use delaunay::prelude::triangulation::{build_initial_simplex, vertex};
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -560,9 +560,9 @@ pub enum TriangulationConstructionError {
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0]?,
+///     vertex![0.0, 0.0]?,
+///     vertex![1.0, 0.0]?,
+///     vertex![0.0, 1.0]?,
 /// ];
 /// let tds = build_initial_simplex::<(), (), 2>(&vertices)?;
 /// assert_eq!(tds.number_of_vertices(), 3);
@@ -608,7 +608,7 @@ pub fn build_initial_simplex<U: Clone, V, const D: usize>(
     let points: SmallBuffer<Point<D>, MAX_PRACTICAL_DIMENSION_SIZE> =
         vertices.iter().map(|v| *v.point()).collect();
 
-    let exact_orientation = robust_orientation(&points[..]).map_err(|source| {
+    let exact_orientation = simplex_orientation(&points[..]).map_err(|source| {
         TriangulationConstructionError::InitialSimplexOrientationPredicate { source }
     })?;
 
@@ -625,16 +625,6 @@ pub fn build_initial_simplex<U: Clone, V, const D: usize>(
         });
     }
 
-    let orientation = match exact_orientation {
-        Orientation::POSITIVE => 1,
-        Orientation::NEGATIVE => -1,
-        Orientation::DEGENERATE => {
-            return Err(TriangulationConstructionError::GeometricDegeneracy {
-                message: format!("Degenerate initial simplex in {D}D (unreachable)"),
-            });
-        }
-    };
-
     let mut draft = TdsDraft::new();
     let mut vertex_keys = SmallBuffer::<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE>::new();
     for vertex in vertices {
@@ -642,7 +632,7 @@ pub fn build_initial_simplex<U: Clone, V, const D: usize>(
         vertex_keys.push(vkey);
     }
 
-    if orientation < 0 {
+    if exact_orientation == Orientation::NEGATIVE {
         if vertex_keys.len() >= 2 {
             vertex_keys.swap(0, 1);
         } else {
@@ -881,8 +871,7 @@ mod tests {
             vertex!([1.0, 0.0, 0.0]).unwrap(),
         ];
 
-        let result =
-            crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices);
+        let result = build_initial_simplex::<(), (), 3>(&vertices);
 
         assert_matches!(
             result,
@@ -899,8 +888,7 @@ mod tests {
             vertex!([0.5, 0.5]).unwrap(),
         ];
 
-        let result =
-            crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices);
+        let result = build_initial_simplex::<(), (), 2>(&vertices);
 
         assert_matches!(
             result,
@@ -945,9 +933,7 @@ mod tests {
         let v3 = vertex!([0.0, 1.0]; data = 44_usize).unwrap();
 
         let vertices = vec![v1, v2, v3];
-        let tds =
-            crate::triangulation::construction::build_initial_simplex::<usize, (), 2>(&vertices)
-                .unwrap();
+        let tds = build_initial_simplex::<usize, (), 2>(&vertices).unwrap();
 
         assert_eq!(tds.number_of_vertices(), 3);
         assert_eq!(tds.number_of_simplices(), 1);
@@ -971,8 +957,7 @@ mod tests {
             vertex!([2.0, 0.0]).unwrap(),
         ];
 
-        let result =
-            crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices);
+        let result = build_initial_simplex::<(), (), 2>(&vertices);
 
         assert_matches!(
             result,
@@ -989,8 +974,7 @@ mod tests {
             vertex!([0.5, 0.5, 0.0]).unwrap(),
         ];
 
-        let result =
-            crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices);
+        let result = build_initial_simplex::<(), (), 3>(&vertices);
 
         assert_matches!(
             result,

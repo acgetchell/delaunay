@@ -27,7 +27,7 @@ fn downstream_command(repository: &Path) -> Command {
         .arg(repository.join("tests/fixtures/checkpoint_no_float_roundtrip/Cargo.toml"))
         .env(
             "CARGO_TARGET_DIR",
-            repository.join("target/checkpoint-no-float-roundtrip"),
+            Path::new(env!("CARGO_TARGET_TMPDIR")).join("checkpoint-no-float-roundtrip"),
         );
     command
 }

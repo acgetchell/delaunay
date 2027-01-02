@@ -5,9 +5,9 @@
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use delaunay::prelude::construction::{DelaunayTriangulationBuilder, Vertex};
-use delaunay::prelude::delaunayize::DelaunayRefinementBuilder;
+use delaunay::prelude::delaunayize::{DelaunayRefinementBuilder, RefinementError};
 use delaunay::prelude::geometry::{AdaptiveKernel, Point, RobustKernel};
-use delaunay::{RefinementError, Triangulation};
+use delaunay::prelude::triangulation::Triangulation;
 use std::hint::black_box;
 use uuid::Uuid;
 

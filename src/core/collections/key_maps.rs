@@ -38,42 +38,24 @@ pub type VertexUuidSet = FastHashSet<Uuid>;
 ///
 /// # Reverse Lookups
 ///
-/// For key → UUID lookups (less common), use direct topology access:
+/// For the reverse direction use
+/// [`vertex_uuid_from_key`](crate::DelaunayTriangulation::vertex_uuid_from_key).
+///
+/// # Examples
+///
 /// ```rust
-/// use delaunay::prelude::construction::*;
+/// use delaunay::prelude::collections::UuidToVertexKeyMap;
+/// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
 ///
-/// # #[derive(Debug, thiserror::Error)]
-/// # enum ReverseLookupExampleError {
-/// #     #[error(transparent)]
-/// #     Construction {
-/// #         #[from]
-/// #         source: DelaunayTriangulationConstructionError,
-/// #     },
-/// #     #[error(transparent)]
-/// #     Coordinate(#[from] delaunay::prelude::geometry::CoordinateConversionError),
-/// # }
-/// # fn main() -> Result<(), ReverseLookupExampleError> {
-/// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
-/// ];
-/// let dt: DelaunayTriangulation<_, _, _, 3> = DelaunayTriangulationBuilder::new(&vertices)
-///     .topology_guarantee(TopologyGuarantee::PLManifold)
-///     .build()?;
-/// println!("Topology guarantee: {:?}", dt.topology_guarantee());
-///
-/// let mut checked = 0;
-/// for (key, vertex) in dt.vertices() {
-///     let uuid = vertex.uuid();
-///     assert_eq!(dt.vertex_uuid_from_key(key), Some(uuid));
-///     assert_eq!(dt.vertex_key_from_uuid(&uuid), Some(key));
-///     checked += 1;
+/// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+/// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+/// let keys: UuidToVertexKeyMap = dt.vertex_uuids().map(|(key, id)| (id, key)).collect();
+/// assert_eq!(keys.len(), 3);
+/// for (id, key) in keys {
+///     assert_eq!(dt.vertex_uuid_from_key(key), Some(id));
+///     assert_eq!(dt.vertex_key_from_uuid(&id), Some(key));
 /// }
-/// assert_eq!(checked, vertices.len());
-/// # Ok(())
-/// # }
+/// # Ok::<(), DelaunayError>(())
 /// ```
 pub type UuidToVertexKeyMap = FastHashMap<Uuid, VertexKey>;
 
@@ -89,42 +71,24 @@ pub type UuidToVertexKeyMap = FastHashMap<Uuid, VertexKey>;
 ///
 /// # Reverse Lookups
 ///
-/// For key → UUID lookups (less common), use direct topology access:
+/// For the reverse direction use
+/// [`simplex_uuid_from_key`](crate::DelaunayTriangulation::simplex_uuid_from_key).
+///
+/// # Examples
+///
 /// ```rust
-/// use delaunay::prelude::construction::*;
+/// use delaunay::prelude::collections::UuidToSimplexKeyMap;
+/// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
 ///
-/// # #[derive(Debug, thiserror::Error)]
-/// # enum ReverseLookupExampleError {
-/// #     #[error(transparent)]
-/// #     Construction {
-/// #         #[from]
-/// #         source: DelaunayTriangulationConstructionError,
-/// #     },
-/// #     #[error(transparent)]
-/// #     Coordinate(#[from] delaunay::prelude::geometry::CoordinateConversionError),
-/// # }
-/// # fn main() -> Result<(), ReverseLookupExampleError> {
-/// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
-/// ];
-/// let dt: DelaunayTriangulation<_, _, _, 3> = DelaunayTriangulationBuilder::new(&vertices)
-///     .topology_guarantee(TopologyGuarantee::PLManifold)
-///     .build()?;
-/// assert_eq!(dt.topology_guarantee(), TopologyGuarantee::PLManifold);
-///
-/// let mut checked = 0;
-/// for (key, simplex) in dt.simplices() {
-///     let uuid = simplex.uuid();
-///     assert_eq!(dt.simplex_uuid_from_key(key), Some(uuid));
-///     assert_eq!(dt.simplex_key_from_uuid(&uuid), Some(key));
-///     checked += 1;
+/// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+/// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+/// let keys: UuidToSimplexKeyMap = dt.simplex_uuids().map(|(key, id)| (id, key)).collect();
+/// assert_eq!(keys.len(), 1);
+/// for (id, key) in keys {
+///     assert_eq!(dt.simplex_uuid_from_key(key), Some(id));
+///     assert_eq!(dt.simplex_key_from_uuid(&id), Some(key));
 /// }
-/// assert_eq!(checked, 1);
-/// # Ok(())
-/// # }
+/// # Ok::<(), DelaunayError>(())
 /// ```
 pub type UuidToSimplexKeyMap = FastHashMap<Uuid, SimplexKey>;
 

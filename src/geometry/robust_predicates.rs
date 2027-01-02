@@ -1,53 +1,73 @@
-//! Enhanced geometric predicates with improved numerical robustness.
+//! Robust in-sphere predicates and optional distance-based diagnostics.
 //!
-//! This module provides robust orientation and insphere predicates for
-//! Delaunay triangulation. The predicates layer exact arithmetic with optional
-//! diagnostic consistency checking and a conservative geometric fallback above
-//! the exact dimension envelope.
+//! Use [`super::predicates::simplex_orientation`] for exact orientation.
 
 #![forbid(unsafe_code)]
 
-use core::hint::cold_path;
-
 use super::predicates::{
-    InSphere, Orientation, insphere_distance, positive_insphere, relative_insphere_classification,
-    relative_insphere_signs, simplex_orientation,
+    InSphere, insphere_distance, positive_insphere, relative_insphere_classification,
+    relative_insphere_signs,
 };
+
 use crate::geometry::matrix::{DeterminantSign, MAX_STACK_MATRIX_DIM};
 use crate::geometry::point::Point;
 use crate::geometry::traits::coordinate::CoordinateConversionError;
 
-/// Result of consistency verification between different insphere methods.
+use core::hint::cold_path;
+use std::fmt;
+
+/// Outcome of comparing the determinant and distance in-sphere classifications.
+///
+/// [`verify_insphere_consistency`] and [`robust_insphere_checked`] treat a boundary result
+/// from either method as compatible. A failed distance calculation leaves the
+/// comparison unavailable. Neither case establishes exact agreement.
 ///
 /// # Examples
 ///
 /// ```rust
 /// use delaunay::prelude::geometry::ConsistencyResult;
 ///
-/// let result = ConsistencyResult::Consistent;
-/// assert!(result.is_consistent());
+/// let result = ConsistencyResult::Unverifiable;
+/// assert!(!result.has_contradiction());
+/// assert_ne!(result, ConsistencyResult::Consistent);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsistencyResult {
-    /// The two methods agree on the result
+    /// Both methods returned a classification and agreed or reported a boundary.
     Consistent,
-    /// The two methods disagree (potential numerical issue)
+    /// One method classified the point as inside and the other as outside.
     Inconsistent(InsphereConsistencyError),
-    /// Cannot verify consistency due to error in verification method
+    /// The distance calculation failed, so no comparison was possible.
     Unverifiable,
 }
 
 impl ConsistencyResult {
-    /// Returns true if the result indicates consistency (either Consistent or Unverifiable).
-    /// Only returns false for definite Inconsistent results.
+    /// Returns `true` only for [`Self::Inconsistent`].
+    ///
+    /// Match [`Self::Unverifiable`] separately if an unavailable comparison
+    /// requires a different response from a completed one.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::geometry::{ConsistencyResult, InSphere, InsphereConsistencyError};
+    ///
+    /// let error = InsphereConsistencyError::DirectContradiction {
+    ///     determinant_result: InSphere::INSIDE,
+    ///     distance_result: InSphere::OUTSIDE,
+    /// };
+    /// assert!(ConsistencyResult::Inconsistent(error).has_contradiction());
+    /// assert!(!ConsistencyResult::Consistent.has_contradiction());
+    /// assert!(!ConsistencyResult::Unverifiable.has_contradiction());
+    /// ```
     #[must_use]
-    pub const fn is_consistent(self) -> bool {
-        matches!(self, Self::Consistent | Self::Unverifiable)
+    pub const fn has_contradiction(self) -> bool {
+        matches!(self, Self::Inconsistent(_))
     }
 }
 
-impl std::fmt::Display for ConsistencyResult {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for ConsistencyResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Consistent => write!(f, "Consistent"),
             Self::Inconsistent(error) => write!(f, "{error}"),
@@ -93,16 +113,16 @@ pub enum InsphereConsistencyError {
 /// As in [`crate::geometry::predicates::insphere_lifted`], subtract the first
 /// simplex vertex `p₀` from `p₁, …, p_D` and then from `test_point`. For each
 /// displacement `v`, append its squared norm to form the row `[v, ‖v‖²]`.
-/// Normalize the determinant by the orientation from [`simplex_orientation`]
+/// Normalize the determinant by the orientation from [`super::predicates::simplex_orientation`]
 /// `effective_sign = raw_sign * (-1)^(D + 1) * orientation_sign`.
 /// A positive effective sign means [`InSphere::INSIDE`]; a negative one means
-/// [`InSphere::OUTSIDE`]. Thus, for [`Orientation::POSITIVE`], an inside point
+/// [`InSphere::OUTSIDE`]. Thus, for [`super::predicates::Orientation::POSITIVE`], an inside point
 /// has a negative raw determinant in even `D` and a positive one in odd `D`.
 /// Reversing simplex orientation reverses the raw determinant but preserves
 /// the classification. This convention uses the homogeneous `[coordinates, 1]`
 /// orientation matrix, not the ordinary edge-vector matrix.
 ///
-/// [`Orientation::DEGENERATE`] yields [`InSphere::BOUNDARY`] conservatively.
+/// [`super::predicates::Orientation::DEGENERATE`] yields [`InSphere::BOUNDARY`] conservatively.
 ///
 /// # Arguments
 ///
@@ -269,6 +289,9 @@ pub fn robust_insphere_checked<const D: usize>(
     check_insphere_result(simplex_points, test_point, result)
 }
 
+/// Preserves the robust classification unless the distance test contradicts it.
+/// Boundary results and unavailable comparisons cannot justify replacing a
+/// successful classification or reporting an inconsistency.
 fn check_insphere_result<const D: usize>(
     simplex_points: &[Point<D>],
     test_point: &Point<D>,
@@ -321,75 +344,42 @@ fn relative_exact_insphere<const D: usize>(
     }
 }
 
-/// Compute the exact orientation with the same contract as [`simplex_orientation`].
+/// Compares a determinant classification with [`insphere_distance`].
 ///
-/// [`la_stack::Matrix::det_sign_exact`] filters homogeneous matrices of order
-/// at most five, then uses exact integers for inconclusive signs. Dimensions
-/// 5–6 always use exact integers. Larger dimensions return an error.
+/// Supply the determinant result for the same simplex and query point. This
+/// function does not recompute the determinant. Use [`robust_insphere_checked`]
+/// to compute and check the classification in one call.
 ///
-/// # Errors
-///
-/// Returns an error if the input is invalid (wrong number of points) or if
-/// the geometric computation fails.
+/// A distance calculation can round to the boundary near a cospherical
+/// configuration. Treat either boundary as compatible and report only
+/// opposite strict classifications as [`ConsistencyResult::Inconsistent`].
+/// If the distance calculation fails, return [`ConsistencyResult::Unverifiable`]
+/// so the caller can distinguish missing evidence from agreement.
 ///
 /// # Examples
 ///
 /// ```rust
-/// use delaunay::prelude::geometry::Point;
-/// use delaunay::prelude::geometry::Orientation;
-/// use delaunay::prelude::geometry::robust_orientation;
-/// use delaunay::prelude::geometry::{Coordinate, CoordinateConversionError};
+/// use delaunay::prelude::geometry::{
+///     ConsistencyResult, Point, insphere_lifted, verify_insphere_consistency,
+/// };
 ///
-/// # fn main() -> Result<(), CoordinateConversionError> {
-/// let tri = vec![
+/// # fn main() -> delaunay::prelude::construction::DelaunayResult<()> {
+/// let triangle = [
 ///     Point::try_from([0.0, 0.0])?,
 ///     Point::try_from([1.0, 0.0])?,
 ///     Point::try_from([0.0, 1.0])?,
 /// ];
-/// let orientation = robust_orientation(&tri)?;
-/// assert_eq!(orientation, Orientation::POSITIVE);
+/// let query = Point::try_from([0.25, 0.25])?;
+/// let sign = insphere_lifted(&triangle, query)?;
+/// assert_eq!(
+///     verify_insphere_consistency(&triangle, &query, sign),
+///     ConsistencyResult::Consistent
+/// );
 /// # Ok(())
 /// # }
 /// ```
-pub fn robust_orientation<const D: usize>(
-    simplex_points: &[Point<D>],
-) -> Result<Orientation, CoordinateConversionError> {
-    simplex_orientation(simplex_points)
-}
-
-// ============================================================================
-// Helper Functions
-// ============================================================================
-
-/// Verify consistency of insphere result using alternative method.
-///
-/// This function provides an independent verification of the insphere result using
-/// the distance-based `insphere_distance` function. This helps detect numerical
-/// inconsistencies that might arise from near-degenerate configurations or precision
-/// issues in the determinant calculation.
-///
-/// # Algorithm
-///
-/// 1. Use `insphere_distance` to get an independent insphere result
-/// 2. Compare this result with the determinant-based result
-/// 3. Consider results consistent if they match or if either is `BOUNDARY`
-///
-/// # Tolerance for Consistency
-///
-/// The function is conservative about marking results as inconsistent:
-/// - Exact matches (`INSIDE`/`INSIDE`, `OUTSIDE`/`OUTSIDE`, `BOUNDARY`/`BOUNDARY`) are consistent
-/// - Any result involving `BOUNDARY` is considered consistent since it indicates degeneracy
-/// - Only direct contradictions (`INSIDE`/`OUTSIDE`) are marked as inconsistent
-///
-/// This approach prevents false negatives when dealing with legitimately degenerate
-/// or near-degenerate configurations.
-///
-/// # Returns
-///
-/// - [`ConsistencyResult::Consistent`] if the two methods agree
-/// - [`ConsistencyResult::Inconsistent`] if there's a direct contradiction
-/// - [`ConsistencyResult::Unverifiable`] if the verification method fails
-fn verify_insphere_consistency<const D: usize>(
+#[must_use]
+pub fn verify_insphere_consistency<const D: usize>(
     simplex_points: &[Point<D>],
     test_point: &Point<D>,
     determinant_result: InSphere,
@@ -408,11 +398,9 @@ fn verify_insphere_consistency<const D: usize>(
             (InSphere::INSIDE, InSphere::OUTSIDE) | (InSphere::OUTSIDE, InSphere::INSIDE) => {
                 // Log the inconsistency for debugging (in debug builds only)
                 #[cfg(debug_assertions)]
-                tracing::warn!(
-                    determinant_result = ?determinant_result,
+                tracing::warn!(target: "delaunay::predicates", determinant_result = ?determinant_result,
                     distance_result = ?distance_result,
-                    "Insphere consistency check failed"
-                );
+                    "Insphere consistency check failed");
                 ConsistencyResult::Inconsistent(InsphereConsistencyError::DirectContradiction {
                     determinant_result,
                     distance_result,
@@ -424,18 +412,23 @@ fn verify_insphere_consistency<const D: usize>(
 
 #[cfg(test)]
 mod tests {
-    use std::{assert_matches, error::Error};
-
-    use num_traits::NumCast;
-    use rand::{RngExt, SeedableRng};
-
     use super::*;
+
+    use crate::geometry::kernel::{Kernel, RobustKernel};
     use crate::geometry::matrix::{
-        LaError, LaVector, Matrix, matrix_set,
+        LaError, LaVector, Matrix, SingularityReason, matrix_set,
         test_support::{matrix_get, with_la_stack_matrix},
     };
-    use crate::geometry::predicates;
+    use crate::geometry::point::test_support::assert_nonfinite_point;
+    use crate::geometry::predicates::{Orientation, simplex_orientation};
     use crate::geometry::util::circumsphere::CircumcenterError;
+
+    use num_traits::NumCast;
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
+
+    use std::array::from_fn;
+    use std::{assert_matches, error::Error};
 
     fn matrix_block_is_finite<const N: usize>(matrix: &Matrix<N>, k: usize) -> bool {
         (0..k).all(|row| (0..k).all(|column| matrix_get(matrix, row, column).unwrap().is_finite()))
@@ -503,7 +496,7 @@ mod tests {
             Point::try_new([0.0, 1.0]).expect("finite point coordinates"),
         ];
         assert_eq!(
-            robust_orientation(&simplex_2d).unwrap(),
+            simplex_orientation(&simplex_2d).unwrap(),
             Orientation::POSITIVE
         );
         for point in [
@@ -523,7 +516,7 @@ mod tests {
             Point::try_new([0.0, 0.0, 1.0]).expect("finite point coordinates"),
         ];
         assert_eq!(
-            robust_orientation(&simplex_3d).unwrap(),
+            simplex_orientation(&simplex_3d).unwrap(),
             Orientation::POSITIVE
         );
         for point in [
@@ -544,7 +537,7 @@ mod tests {
             Point::try_new([0.0, 0.0, 0.0, 1.0]).expect("finite point coordinates"),
         ];
         assert_eq!(
-            robust_orientation(&simplex_4d).unwrap(),
+            simplex_orientation(&simplex_4d).unwrap(),
             Orientation::POSITIVE
         );
         for point in [
@@ -566,7 +559,7 @@ mod tests {
             Point::try_new([0.0, 0.0, 0.0, 0.0, 1.0]).expect("finite point coordinates"),
         ];
         assert_eq!(
-            robust_orientation(&simplex_5d).unwrap(),
+            simplex_orientation(&simplex_5d).unwrap(),
             Orientation::POSITIVE
         );
         for point in [
@@ -587,7 +580,10 @@ mod tests {
             Point::try_new([1.0, 0.0]).expect("finite point coordinates"),
             Point::try_new([0.0, 1.0]).expect("finite point coordinates"),
         ];
-        assert_eq!(robust_orientation(&simplex).unwrap(), Orientation::POSITIVE);
+        assert_eq!(
+            simplex_orientation(&simplex).unwrap(),
+            Orientation::POSITIVE
+        );
 
         let boundary = Point::try_new([1.0, 1.0]).expect("finite point coordinates");
         assert_eq!(
@@ -743,7 +739,7 @@ mod tests {
     }
 
     #[test]
-    fn test_robust_orientation() {
+    fn test_simplex_orientation() {
         let points = vec![
             Point::try_new([0.0, 0.0, 0.0]).expect("finite point coordinates"),
             Point::try_new([1.0, 0.0, 0.0]).expect("finite point coordinates"),
@@ -751,15 +747,15 @@ mod tests {
             Point::try_new([0.0, 0.0, 1.0]).expect("finite point coordinates"),
         ];
 
-        let result = robust_orientation(&points).unwrap();
+        let result = simplex_orientation(&points).unwrap();
 
         // Should detect orientation (exact result depends on coordinate system)
         assert_matches!(result, Orientation::POSITIVE | Orientation::NEGATIVE);
     }
 
     #[test]
-    fn test_robust_orientation_positive_triangle_2d() {
-        // Canonical CCW triangle to exercise the robust_orientation matrix path
+    fn test_simplex_orientation_positive_triangle_2d() {
+        // Canonical CCW triangle to exercise the simplex_orientation matrix path
         // and confirm the exact-sign helper returns POSITIVE.
         let points = vec![
             Point::try_new([0.0, 0.0]).expect("finite point coordinates"),
@@ -767,19 +763,21 @@ mod tests {
             Point::try_new([0.0, 1.0]).expect("finite point coordinates"),
         ];
 
-        let robust = robust_orientation(&points).unwrap();
-        let reference = predicates::simplex_orientation(&points).unwrap();
-
-        assert_eq!(robust, Orientation::POSITIVE);
-        assert_eq!(robust, reference);
+        assert_eq!(simplex_orientation(&points), Ok(Orientation::POSITIVE));
+        assert_eq!(RobustKernel::new().orientation(&points), Ok(1));
     }
 
     #[test]
     fn orientation_signs_agree_across_filter_and_exact_paths() {
         fn check<const D: usize>(mut points: Vec<Point<D>>, expected: Orientation) {
             let assert_sign = |points: &[Point<D>], sign| {
-                assert_eq!(predicates::simplex_orientation(points), Ok(sign));
-                assert_eq!(robust_orientation(points), Ok(sign));
+                assert_eq!(simplex_orientation(points), Ok(sign));
+                let expected_sign = match sign {
+                    Orientation::NEGATIVE => -1,
+                    Orientation::DEGENERATE => 0,
+                    Orientation::POSITIVE => 1,
+                };
+                assert_eq!(RobustKernel::new().orientation(points), Ok(expected_sign));
             };
             assert_sign(&points, expected);
             points.swap(1, 2);
@@ -798,10 +796,7 @@ mod tests {
         fn basis<const D: usize>() -> Vec<Point<D>> {
             (0..=D)
                 .map(|row| {
-                    Point::try_new(std::array::from_fn(
-                        |i| if row == i + 1 { 1.0 } else { 0.0 },
-                    ))
-                    .unwrap()
+                    Point::try_new(from_fn(|i| if row == i + 1 { 1.0 } else { 0.0 })).unwrap()
                 })
                 .collect()
         }
@@ -831,7 +826,7 @@ mod tests {
     }
 
     #[test]
-    fn test_robust_orientation_near_degenerate_2d_exact_sign() {
+    fn test_simplex_orientation_near_degenerate_2d_exact_sign() {
         // Near-degenerate triangle where adaptive f64 tolerance can collapse to DEGENERATE,
         // but exact determinant sign should remain POSITIVE.
         let eps = 2f64.powi(-50);
@@ -841,7 +836,7 @@ mod tests {
             Point::try_new([0.5, eps]).expect("finite point coordinates"),
         ];
 
-        let result = robust_orientation(&points).unwrap();
+        let result = simplex_orientation(&points).unwrap();
         assert_eq!(
             result,
             Orientation::POSITIVE,
@@ -850,7 +845,7 @@ mod tests {
     }
 
     #[test]
-    fn test_robust_orientation_near_degenerate_3d_not_degenerate() {
+    fn test_simplex_orientation_near_degenerate_3d_not_degenerate() {
         // Near-degenerate tetrahedron where exact sign should prevent false DEGENERATE.
         let eps = 2f64.powi(-50);
         let points = vec![
@@ -860,7 +855,7 @@ mod tests {
             Point::try_new([0.0, 0.0, eps]).expect("finite point coordinates"),
         ];
 
-        let result = robust_orientation(&points).unwrap();
+        let result = simplex_orientation(&points).unwrap();
         assert_ne!(
             result,
             Orientation::DEGENERATE,
@@ -1036,22 +1031,18 @@ mod tests {
 
         for (test_point, result, description) in test_cases {
             assert!(
-                verify_insphere_consistency(&points, &test_point, result).is_consistent(),
+                !verify_insphere_consistency(&points, &test_point, result).has_contradiction(),
                 "Failed for {description}"
             );
         }
 
-        // Test that BOUNDARY results are always considered consistent
+        // A determinant boundary is compatible with a completed distance test.
         let boundary_test_point =
             Point::try_new([0.3, 0.3, 0.3]).expect("finite point coordinates");
-        for expected_result in [InSphere::INSIDE, InSphere::OUTSIDE, InSphere::BOUNDARY] {
-            if expected_result == InSphere::BOUNDARY {
-                assert!(
-                    verify_insphere_consistency(&points, &boundary_test_point, expected_result,)
-                        .is_consistent()
-                );
-            }
-        }
+        assert_eq!(
+            verify_insphere_consistency(&points, &boundary_test_point, InSphere::BOUNDARY),
+            ConsistencyResult::Consistent
+        );
 
         // Test different dimensions
         let triangle_2d = vec![
@@ -1061,7 +1052,8 @@ mod tests {
         ];
         let test_2d = Point::try_new([1.0, 0.5]).expect("finite point coordinates");
         assert!(
-            verify_insphere_consistency(&triangle_2d, &test_2d, InSphere::BOUNDARY).is_consistent()
+            !verify_insphere_consistency(&triangle_2d, &test_2d, InSphere::BOUNDARY)
+                .has_contradiction()
         );
 
         // Test edge cases with extreme coordinates and error conditions
@@ -1090,13 +1082,13 @@ mod tests {
 
         for (edge_points, edge_test, description) in edge_cases {
             assert!(
-                verify_insphere_consistency(&edge_points, &edge_test, InSphere::BOUNDARY)
-                    .is_consistent(),
+                !verify_insphere_consistency(&edge_points, &edge_test, InSphere::BOUNDARY)
+                    .has_contradiction(),
                 "Failed for edge case: {description}"
             );
         }
 
-        assert!(Point::<3>::try_new([f64::NAN, 0.0, 0.0]).is_err());
+        assert_nonfinite_point::<3>([f64::NAN, 0.0, 0.0], 0);
 
         // Test error conditions that should return Unverifiable
         let error_cases = [
@@ -1131,8 +1123,8 @@ mod tests {
                 "Expected Unverifiable for: {error_description}"
             );
             assert!(
-                result.is_consistent(),
-                "Unverifiable should be considered consistent"
+                !result.has_contradiction(),
+                "an unavailable check cannot establish a contradiction"
             );
         }
     }
@@ -1249,7 +1241,7 @@ mod tests {
             for (canon_idx, quantized) in canonical_f64.iter().enumerate() {
                 let mut image_coords = [0.0_f64; 3];
                 for axis in 0..3 {
-                    let shift = <f64 as std::convert::From<i8>>::from(offset[axis]);
+                    let shift = <f64 as From<i8>>::from(offset[axis]);
                     let jitter = if is_canonical {
                         0.0
                     } else {
@@ -1273,7 +1265,7 @@ mod tests {
         seed: u64,
         sample_budget: usize,
     ) -> Option<PeriodicWitnessT3> {
-        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+        let mut rng = StdRng::seed_from_u64(seed);
         let n = expanded.len();
         if n < 5 {
             return None;
@@ -1305,8 +1297,8 @@ mod tests {
             };
             let det = relative_exact_insphere(&simplex, &test_point)
                 .unwrap_or_else(|err| panic!("{} exact predicate: {err:?}", detail()));
-            let distance = predicates::insphere_distance(&simplex, test_point);
-            let orientation = predicates::simplex_orientation(&simplex)
+            let distance = insphere_distance(&simplex, test_point);
+            let orientation = simplex_orientation(&simplex)
                 .unwrap_or_else(|err| panic!("{} orientation: {err:?}", detail()));
             if orientation == Orientation::DEGENERATE {
                 assert_eq!(det, InSphere::BOUNDARY, "{}", detail());
@@ -1315,7 +1307,7 @@ mod tests {
                         distance,
                         Err(CircumcenterError::LinearAlgebraFailure {
                             source: LaError::Singular {
-                                reason: crate::geometry::matrix::SingularityReason::Exact,
+                                reason: SingularityReason::Exact,
                                 ..
                             },
                         })
@@ -1373,7 +1365,7 @@ mod tests {
             "2D insphere should work"
         );
         assert!(
-            robust_orientation(&triangle_2d).is_ok(),
+            simplex_orientation(&triangle_2d).is_ok(),
             "2D orientation should work"
         );
 
@@ -1390,7 +1382,7 @@ mod tests {
             "3D insphere should work"
         );
         assert!(
-            robust_orientation(&tetrahedron_3d).is_ok(),
+            simplex_orientation(&tetrahedron_3d).is_ok(),
             "3D orientation should work"
         );
 
@@ -1408,7 +1400,7 @@ mod tests {
             "4D insphere should work"
         );
         assert!(
-            robust_orientation(&simplex_4d).is_ok(),
+            simplex_orientation(&simplex_4d).is_ok(),
             "4D orientation should work"
         );
 
@@ -1428,7 +1420,7 @@ mod tests {
             "5D insphere should work"
         );
         assert!(
-            robust_orientation(&simplex_5d).is_ok(),
+            simplex_orientation(&simplex_5d).is_ok(),
             "5D orientation should work"
         );
 
@@ -1436,7 +1428,7 @@ mod tests {
         // 2D error case - too few points
         let too_few_2d = vec![Point::try_new([0.0, 0.0]).expect("finite point coordinates")];
         let insphere_2d_err = robust_insphere(&too_few_2d, &test_2d);
-        let orientation_2d_err = robust_orientation(&too_few_2d);
+        let orientation_2d_err = simplex_orientation(&too_few_2d);
         let expected = CoordinateConversionError::InvalidSimplexPointCount {
             actual: 1,
             expected: 3,
@@ -1451,7 +1443,7 @@ mod tests {
             Point::try_new([1.0, 0.0, 0.0]).expect("finite point coordinates"),
         ];
         let insphere_3d_err = robust_insphere(&too_few_3d, &test_3d);
-        let orientation_3d_err = robust_orientation(&too_few_3d);
+        let orientation_3d_err = simplex_orientation(&too_few_3d);
         let expected = CoordinateConversionError::InvalidSimplexPointCount {
             actual: 2,
             expected: 4,
@@ -1467,7 +1459,14 @@ mod tests {
             Point::try_new([0.0, 1.0, 0.0, 0.0]).expect("finite point coordinates"),
         ];
         let insphere_4d_err = robust_insphere(&too_few_4d, &test_4d);
-        assert!(insphere_4d_err.is_err(), "4D should fail with 3 points");
+        assert_eq!(
+            insphere_4d_err,
+            Err(CoordinateConversionError::InvalidSimplexPointCount {
+                actual: 3,
+                expected: 5,
+                dimension: 4,
+            })
+        );
     }
 
     #[test]

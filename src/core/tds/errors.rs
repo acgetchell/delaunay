@@ -189,48 +189,32 @@ pub enum GeometricError {
     },
 }
 
-/// Example usage
+/// Identifies which facet supplied the vertex missing from its neighbor.
 ///
+/// Use the side in [`NeighborValidationError::SharedFacetMissingVertex`] to
+/// choose which simplex to inspect for the missing key.
+///
+/// # Examples
+///
+/// ```rust
+/// use delaunay::prelude::tds::{NeighborValidationError, SharedFacetMismatchSide, VertexKey, make_uuid};
+///
+/// fn missing_from_neighbor(error: &NeighborValidationError) -> bool {
+///     matches!(error, NeighborValidationError::SharedFacetMissingVertex {
+///         side: SharedFacetMismatchSide::SourceFacet, ..
+///     })
+/// }
+///
+/// let error = NeighborValidationError::SharedFacetMissingVertex {
+///     side: SharedFacetMismatchSide::SourceFacet,
+///     simplex_uuid: make_uuid(),
+///     facet_index: 0,
+///     neighbor_uuid: make_uuid(),
+///     mirror_index: 1,
+///     missing_vertex: VertexKey::from(slotmap::KeyData::from_ffi(10)),
+/// };
+/// assert!(missing_from_neighbor(&error));
 /// ```
-/// use delaunay::prelude::{construction::*, tds::*};
-///
-/// # #[derive(Debug, thiserror::Error)]
-/// # enum ExampleError {
-/// #     #[error(transparent)]
-/// #     Construction(#[from] delaunay::DelaunayTriangulationConstructionError),
-/// #     #[error(transparent)]
-/// #     Insertion(#[from] delaunay::prelude::insertion::InsertionError),
-/// #     #[error(transparent)]
-/// #     Tds(#[from] delaunay::prelude::tds::TdsError),
-/// #     #[error(transparent)]
-/// #     TdsConstruction(#[from] delaunay::prelude::tds::TdsConstructionError),
-/// #     #[error(transparent)]
-/// #     Invariant(#[from] delaunay::prelude::validation::InvariantError),
-/// #     #[error(transparent)]
-/// #     Facet(#[from] delaunay::prelude::tds::FacetError),
-/// #     #[error(transparent)]
-/// #     Simplex(#[from] delaunay::prelude::tds::SimplexValidationError),
-/// #     #[error(transparent)]
-/// #     Validation(#[from] delaunay::DelaunayTriangulationValidationError),
-/// #     #[error(transparent)]
-/// #     Coordinate(#[from] delaunay::prelude::geometry::CoordinateConversionError),
-/// # }
-/// # fn main() -> Result<(), ExampleError> {
-/// // Build a simple 3D triangulation
-/// let vertices = [
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
-/// ];
-/// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
-/// assert_eq!(dt.number_of_vertices(), 4);
-/// assert!(dt.is_valid_delaunay().is_ok());
-/// # Ok(())
-/// # }
-/// ```
-///
-/// Which side of a neighbor relationship is missing a shared-facet vertex.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SharedFacetMismatchSide {
@@ -568,9 +552,31 @@ pub enum NeighborValidationError {
         /// Neighbor pointer observed in the second simplex.
         second_neighbor: Option<SimplexKey>,
     },
-    /// A facet's vertex order could not be built for neighbor validation.
+    /// The two local facet orders do not define a permutation.
     #[error(
-        "Could not build facet order during {context}: simplex {simplex_uuid} (key {simplex_key:?}) facet {facet_index}: {source}"
+        "Cannot derive a facet permutation between {simplex_uuid}[{facet_index}] and {neighbor_uuid}[{mirror_index}]"
+    )]
+    FacetPermutationUnavailable {
+        /// First simplex.
+        simplex_uuid: Uuid,
+        /// First facet index.
+        facet_index: usize,
+        /// Neighboring simplex.
+        neighbor_uuid: Uuid,
+        /// Neighbor's facet index.
+        mirror_index: usize,
+    },
+    /// An existing simplex lacks a precomputed vertex set.
+    #[error("Missing precomputed vertex set for simplex {simplex_uuid} (key {simplex_key:?})")]
+    MissingVertexSet {
+        /// Simplex being checked.
+        simplex_uuid: Uuid,
+        /// Key absent from the precomputed index.
+        simplex_key: SimplexKey,
+    },
+    /// Local flip validation could not derive or compare the two facet orders.
+    #[error(
+        "Could not compare local flip facet orders for {simplex_uuid} (key {simplex_key:?})[{facet_index}] and {neighbor_uuid} (key {neighbor_key:?})[{mirror_index}]: {source}"
     )]
     FacetOrderUnavailable {
         /// Simplex whose facet order could not be built.
@@ -579,9 +585,13 @@ pub enum NeighborValidationError {
         simplex_uuid: Uuid,
         /// Facet index whose order could not be built.
         facet_index: usize,
-        /// Validation context.
-        context: String,
-        /// Underlying [`FlipError`] raised while deriving the facet order.
+        /// Key of the neighboring simplex.
+        neighbor_key: SimplexKey,
+        /// UUID of the neighboring simplex.
+        neighbor_uuid: Uuid,
+        /// Facet index in the neighbor.
+        mirror_index: usize,
+        /// Underlying [`FlipError`] raised while deriving or comparing the orders.
         #[source]
         source: Box<FlipError>,
     },
@@ -614,6 +624,125 @@ pub enum ReplacementConnectivity {
     Split,
     /// No reciprocal neighbor connects the patch to the retained mesh.
     Detached,
+}
+
+/// Disagreement between stored entities and their UUID-to-key index.
+///
+/// A missing entry has `actual: None`. A stale entry identifies the key the
+/// lookup returned as well as the key expected from storage.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UuidMappingError {
+    /// The index and storage have different sizes.
+    #[error("{entity:?} index has {actual} entries, expected {expected}")]
+    CountMismatch {
+        /// Index being checked.
+        entity: EntityKind,
+        /// Number of stored entities.
+        expected: usize,
+        /// Number of indexed UUIDs.
+        actual: usize,
+    },
+    /// The stored vertex's UUID does not map back to its key.
+    #[error("vertex UUID {uuid} maps to {actual:?}, expected {expected:?}")]
+    VertexKeyMismatch {
+        /// Stored vertex UUID.
+        uuid: Uuid,
+        /// Vertex key in storage.
+        expected: VertexKey,
+        /// Key returned by the UUID index, if present.
+        actual: Option<VertexKey>,
+    },
+    /// The stored simplex's UUID does not map back to its key.
+    #[error("simplex UUID {uuid} maps to {actual:?}, expected {expected:?}")]
+    SimplexKeyMismatch {
+        /// Stored simplex UUID.
+        uuid: Uuid,
+        /// Simplex key in storage.
+        expected: SimplexKey,
+        /// Key returned by the UUID index, if present.
+        actual: Option<SimplexKey>,
+    },
+}
+
+impl UuidMappingError {
+    /// Return the entity whose UUID index failed validation.
+    ///
+    /// ```
+    /// use delaunay::prelude::tds::{EntityKind, UuidMappingError};
+    ///
+    /// let error = UuidMappingError::CountMismatch {
+    ///     entity: EntityKind::Vertex, expected: 3, actual: 2,
+    /// };
+    /// assert_eq!(error.entity(), EntityKind::Vertex);
+    /// ```
+    #[must_use]
+    pub const fn entity(&self) -> EntityKind {
+        match self {
+            Self::CountMismatch { entity, .. } => *entity,
+            Self::VertexKeyMismatch { .. } => EntityKind::Vertex,
+            Self::SimplexKeyMismatch { .. } => EntityKind::Simplex,
+        }
+    }
+}
+
+/// Failures of the maintained vertex-to-simplices relation, independent of UUID
+/// mappings and the optional incident-simplex hint stored on a vertex.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VertexIncidenceIndexError {
+    /// Index cardinality disagrees with vertex storage.
+    #[error("Found {actual} vertex entries, expected {expected}")]
+    VertexCountMismatch {
+        /// Entries in the index.
+        actual: usize,
+        /// Vertices in storage.
+        expected: usize,
+    },
+    /// An entry already exists for a newly registered vertex.
+    #[error("Vertex {vertex_key:?} already has an index entry")]
+    DuplicateVertex {
+        /// Vertex registered twice.
+        vertex_key: VertexKey,
+    },
+    /// An indexed vertex no longer exists in storage.
+    #[error("Indexed vertex {vertex_key:?} is missing from storage")]
+    StaleVertex {
+        /// Dangling index key.
+        vertex_key: VertexKey,
+    },
+    /// A required vertex entry is absent.
+    #[error("No entry for vertex {vertex_key:?} (related simplex {simplex_key:?})")]
+    MissingVertex {
+        /// Vertex missing from the index.
+        vertex_key: VertexKey,
+        /// Simplex being registered, removed or checked, if applicable.
+        simplex_key: Option<SimplexKey>,
+    },
+    /// Removing a vertex would strand its indexed simplices.
+    #[error("Cannot remove vertex {vertex_key:?} with {count} incident simplices")]
+    VertexStillIncident {
+        /// Vertex being removed.
+        vertex_key: VertexKey,
+        /// Remaining incident simplices.
+        count: usize,
+    },
+    /// The same incidence was registered twice.
+    #[error("Vertex {vertex_key:?} already lists incident simplex {simplex_key:?}")]
+    DuplicateSimplex {
+        /// Vertex whose incidence is being checked.
+        vertex_key: VertexKey,
+        /// Indexed simplex.
+        simplex_key: SimplexKey,
+    },
+    /// A required incidence is missing.
+    #[error("Vertex {vertex_key:?} is missing incident simplex {simplex_key:?}")]
+    MissingSimplex {
+        /// Vertex whose incidence is being checked.
+        vertex_key: VertexKey,
+        /// Indexed simplex.
+        simplex_key: SimplexKey,
+    },
 }
 
 /// Errors that can occur during triangulation validation (post-construction).
@@ -776,12 +905,11 @@ pub enum TdsError {
         simplex2: Uuid,
     },
     /// Entity mapping inconsistency (vertex or simplex).
-    #[error("{entity:?} mapping inconsistency: {message}")]
+    #[error("UUID mapping inconsistency: {source}")]
     MappingInconsistency {
-        /// The type of entity with the mapping issue.
-        entity: EntityKind,
-        /// Description of the mapping inconsistency.
-        message: String,
+        /// Index count or UUID lookup that disagrees with storage.
+        #[source]
+        source: UuidMappingError,
     },
     /// Failed to retrieve vertex keys for a simplex during neighbor assignment.
     #[error("Failed to retrieve vertex keys for simplex {simplex_id}: {message}")]
@@ -857,6 +985,35 @@ pub enum TdsError {
         bound: usize,
         /// Description of what was being accessed.
         context: String,
+    },
+    /// The maintained vertex-to-simplices index is inconsistent.
+    #[error("Invalid vertex-to-simplices index: {source}")]
+    InvalidIncidenceIndex {
+        /// The exact index invariant and affected keys or counts.
+        #[source]
+        source: VertexIncidenceIndexError,
+    },
+    /// A vertex points to an existing simplex that omits it.
+    #[error(
+        "Vertex {vertex_key:?} points to incident simplex {simplex_key:?}, which does not contain that vertex"
+    )]
+    IncidentSimplexMismatch {
+        /// Vertex holding the invalid hint.
+        vertex_key: VertexKey,
+        /// Stored incident simplex.
+        simplex_key: SimplexKey,
+    },
+    /// Vertex removal finished with the removed vertex still in storage.
+    #[error("Removed vertex {vertex_key:?} still exists after vertex-removal finalization")]
+    RemovedVertexStillPresent {
+        /// Vertex that should have been removed.
+        vertex_key: VertexKey,
+    },
+    /// A simplex visited during orientation propagation lacks a flip assignment.
+    #[error("Missing orientation assignment for simplex {simplex_key:?}")]
+    MissingOrientationAssignment {
+        /// Simplex reached without an assignment.
+        simplex_key: SimplexKey,
     },
     /// Canonical vertex incidence still references a simplex that this mutation removed.
     #[error(
@@ -991,6 +1148,14 @@ pub enum TdsErrorKind {
     IncompleteConstruction,
     /// An index exceeded its valid bound.
     IndexOutOfBounds,
+    /// The maintained vertex-to-simplices index is inconsistent.
+    InvalidIncidenceIndex,
+    /// A vertex points to an existing simplex that omits it.
+    IncidentSimplexMismatch,
+    /// Vertex removal finished with the removed vertex still in storage.
+    RemovedVertexStillPresent,
+    /// A simplex visited during orientation propagation lacks a flip assignment.
+    MissingOrientationAssignment,
     /// Canonical incidence still referenced a removed simplex.
     RemovedSimplexStillIncident,
     /// Canonical incidence disagreed with simplex vertex membership.
@@ -1033,6 +1198,10 @@ impl From<&TdsError> for TdsErrorKind {
             TdsError::DimensionMismatch { .. } => Self::DimensionMismatch,
             TdsError::IncompleteConstruction { .. } => Self::IncompleteConstruction,
             TdsError::IndexOutOfBounds { .. } => Self::IndexOutOfBounds,
+            TdsError::InvalidIncidenceIndex { .. } => Self::InvalidIncidenceIndex,
+            TdsError::IncidentSimplexMismatch { .. } => Self::IncidentSimplexMismatch,
+            TdsError::RemovedVertexStillPresent { .. } => Self::RemovedVertexStillPresent,
+            TdsError::MissingOrientationAssignment { .. } => Self::MissingOrientationAssignment,
             TdsError::RemovedSimplexStillIncident { .. } => Self::RemovedSimplexStillIncident,
             TdsError::VertexIncidenceMismatch { .. } => Self::VertexIncidenceMismatch,
             TdsError::VertexIncidenceCountMismatch { .. } => Self::VertexIncidenceCountMismatch,
@@ -1088,12 +1257,32 @@ pub struct TdsMutationError(TdsError);
 
 impl TdsMutationError {
     /// Returns a reference to the underlying [`TdsError`].
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::tds::{TdsError, TdsMutationError};
+    ///
+    /// let cause = TdsError::InconsistentDataStructure { message: "bad neighbors".into() };
+    /// let failure = TdsMutationError::from(cause.clone());
+    /// assert_eq!(failure.as_tds_error(), &cause);
+    /// ```
     #[must_use]
     pub const fn as_tds_error(&self) -> &TdsError {
         &self.0
     }
 
     /// Consumes this wrapper and returns the underlying [`TdsError`].
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::tds::{TdsError, TdsMutationError};
+    ///
+    /// let cause = TdsError::InconsistentDataStructure { message: "bad neighbors".into() };
+    /// let failure = TdsMutationError::from(cause.clone());
+    /// assert_eq!(failure.into_inner(), cause);
+    /// ```
     #[must_use]
     pub fn into_inner(self) -> TdsError {
         self.0
@@ -1188,6 +1377,15 @@ pub struct TdsValidationReport {
 
 impl TdsValidationReport {
     /// Returns `true` if no violations were recorded.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::tds::TdsValidationReport;
+    ///
+    /// let report = TdsValidationReport { violations: Vec::new() };
+    /// assert!(report.is_empty());
+    /// ```
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.violations.is_empty()
@@ -1342,8 +1540,11 @@ mod tests {
         );
         assert_tds_error_kind(
             &TdsError::MappingInconsistency {
-                entity: EntityKind::Simplex,
-                message: "uuid mapping was stale".to_string(),
+                source: UuidMappingError::CountMismatch {
+                    entity: EntityKind::Simplex,
+                    expected: 1,
+                    actual: 0,
+                },
             },
             TdsErrorKind::MappingInconsistency,
         );

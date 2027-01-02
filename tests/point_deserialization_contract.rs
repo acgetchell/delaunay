@@ -5,8 +5,13 @@
 use delaunay::prelude::geometry::{
     Coordinate, CoordinateValidationError, InvalidCoordinateValue, Point,
 };
-use serde::de::{self, DeserializeSeed, SeqAccess, Visitor, value::SeqAccessDeserializer};
-use serde::{Deserialize, Deserializer};
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, DeserializeSeed, SeqAccess, Visitor, value::SeqAccessDeserializer},
+};
+use serde_json::error::Category as JsonErrorCategory;
+use std::array::from_fn;
+use std::slice::Iter;
 
 /// A numeric decoder that deliberately cannot infer a value's type.
 struct TypedCoordinate(f64);
@@ -49,7 +54,7 @@ impl<'de> Deserializer<'de> for TypedCoordinate {
 }
 
 /// Unlike a codec's tuple decoder, this sequence does not enforce tuple length.
-struct TypedCoordinates<'a>(std::slice::Iter<'a, f64>);
+struct TypedCoordinates<'a>(Iter<'a, f64>);
 
 impl<'de> SeqAccess<'de> for TypedCoordinates<'_> {
     type Error = de::value::Error;
@@ -86,8 +91,7 @@ fn assert_numeric_boundary<const D: usize>() {
     ];
     assert_eq!(Point::<D>::default().to_array().map(f64::to_bits), [0; D]);
     for offset in 0..values.len() {
-        let coordinates: [f64; D] =
-            std::array::from_fn(|index| values[(index + offset) % values.len()]);
+        let coordinates: [f64; D] = from_fn(|index| values[(index + offset) % values.len()]);
         let expected = Point::try_new(coordinates).expect("all fixture values are finite");
         let converted = Point::try_from(coordinates).expect("finite f64 conversion must succeed");
         let decoded = decode_typed::<D>(&coordinates).expect("typed coordinates must deserialize");
@@ -190,11 +194,7 @@ fn point_json_rejects_non_numeric_and_wrong_arity_values() {
     ] {
         let error = serde_json::from_str::<Point<2>>(json)
             .expect_err("only exactly two numeric coordinates are accepted");
-        assert_eq!(
-            error.classify(),
-            serde_json::error::Category::Data,
-            "{json}"
-        );
+        assert_eq!(error.classify(), JsonErrorCategory::Data, "{json}");
     }
 
     let point: Point<2> = serde_json::from_str("[1,-2.5]").expect("numeric JSON coordinates");

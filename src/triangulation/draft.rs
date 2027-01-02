@@ -15,6 +15,7 @@ use crate::triangulation::model::UnverifiedTriangulation;
 use crate::triangulation::realization::{
     TriangulationCertificationError, TriangulationRealizationValidationError,
 };
+use crate::triangulation::rollback::TriangulationRollbackTransaction;
 use crate::triangulation::validation::{
     TopologyCertificationEvidence, TopologyConstructionProvenance, TopologyGuarantee,
     ValidationPolicy,
@@ -35,7 +36,7 @@ type TransactionFailure<K, U, V, const D: usize> =
 ///
 /// [`TriangulationBuilder`]: crate::TriangulationBuilder
 #[derive(Clone, Debug)]
-pub struct TriangulationDraft<K, U, V, const D: usize> {
+pub(crate) struct TriangulationDraft<K, U, V, const D: usize> {
     triangulation: UnverifiedTriangulation<K, U, V, D>,
     selected_validation_policy: Option<ValidationPolicy>,
 }
@@ -159,37 +160,37 @@ where
                 .map_err(map_certification_error);
         }
 
-        let savepoint = matches!(rollback, Rollback::Draft)
-            .then(|| self.triangulation.tds.begin_rollback_savepoint());
-        let publication: Result<TopologyCertificationEvidence, TriangulationBuilderError> =
-            (|| {
-                self.triangulation
-                    .normalize_and_promote_positive_orientation()
-                    .map_err(
-                        |source| TriangulationBuilderError::OrientationNormalization {
-                            source: Box::new(source),
-                        },
-                    )?;
-                self.triangulation
-                    .validate_geometric_nondegeneracy()
-                    .map_err(|source| TriangulationBuilderError::GeometricNondegeneracy {
-                        source: Box::new(source),
-                    })?;
-                let topology_evidence = self
-                    .triangulation
-                    .certify_levels_three_four()
-                    .map_err(map_certification_error)?;
-                Ok(topology_evidence)
-            })();
-
-        if let Some(savepoint) = savepoint {
-            if publication.is_ok() {
-                self.triangulation.tds.commit_savepoint(savepoint);
-            } else {
-                self.triangulation.tds.rollback_savepoint(savepoint);
+        match rollback {
+            Rollback::Caller => Self::canonicalize_and_certify(&mut self.triangulation),
+            Rollback::Draft => {
+                let mut transaction =
+                    TriangulationRollbackTransaction::begin(&mut self.triangulation);
+                let evidence = Self::canonicalize_and_certify(transaction.triangulation_mut())?;
+                transaction.commit();
+                Ok(evidence)
             }
         }
-        publication
+    }
+
+    /// The draft guard or the consuming caller owns the complete mutation window.
+    fn canonicalize_and_certify(
+        triangulation: &mut Triangulation<K, U, V, D>,
+    ) -> Result<TopologyCertificationEvidence, TriangulationBuilderError> {
+        triangulation
+            .normalize_and_promote_orientation()
+            .map_err(
+                |source| TriangulationBuilderError::OrientationNormalization {
+                    source: Box::new(source),
+                },
+            )?;
+        triangulation
+            .validate_geometric_nondegeneracy()
+            .map_err(|source| TriangulationBuilderError::GeometricNondegeneracy {
+                source: Box::new(source),
+            })?;
+        triangulation
+            .certify_levels_three_four()
+            .map_err(map_certification_error)
     }
 }
 
@@ -241,13 +242,15 @@ mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::core::tds::TdsBuilder;
     use crate::geometry::kernel::AdaptiveKernel;
     use crate::topology::traits::topological_space::TopologyKind;
     use crate::triangulation::validation::TriangulationValidationError;
     use crate::validation_report::InvariantError;
     use crate::vertex;
-    use std::assert_matches;
+
+    use std::{assert_matches, ptr};
 
     #[test]
     fn explicit_connectivity_publishes_without_selecting_delaunay_connectivity() {
@@ -298,7 +301,7 @@ mod tests {
         let simplices = [vec![0, 1, 2]];
         let tds = TdsBuilder::new(&vertices, &simplices).build().unwrap();
         let (key, vertex) = tds.vertices().next().unwrap();
-        let address = std::ptr::from_ref(vertex.data().unwrap().as_ref());
+        let address = ptr::from_ref(vertex.data().unwrap().as_ref());
         let draft = TriangulationDraft::with_topology_context(
             tds,
             AdaptiveKernel::new(),
@@ -310,7 +313,7 @@ mod tests {
             .finish(TriangulationBuildMode::Canonicalizing)
             .expect_err("a collinear simplex cannot publish")
             .into_owner();
-        assert!(std::ptr::eq(
+        assert!(ptr::eq(
             address,
             restored.vertex(key).unwrap().data().unwrap().as_ref()
         ));

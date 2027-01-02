@@ -18,8 +18,7 @@ use crate::topology::traits::topological_space::{TopologicalSpace, TopologyKind}
 /// # Examples
 ///
 /// ```rust
-/// use delaunay::prelude::topology::spaces::EuclideanSpace;
-/// use delaunay::prelude::topology::spaces::TopologicalSpace;
+/// use delaunay::prelude::topology::spaces::{EuclideanSpace, TopologicalSpace};
 ///
 /// let space = EuclideanSpace::<3>::new();
 /// assert!(space.allows_boundary());
@@ -29,6 +28,16 @@ pub struct EuclideanSpace<const D: usize>;
 
 impl<const D: usize> EuclideanSpace<D> {
     /// Creates a new Euclidean space instance.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::topology::spaces::{EuclideanSpace, TopologicalSpace};
+    ///
+    /// let space = EuclideanSpace::<2>::new();
+    /// assert!(space.allows_boundary());
+    /// assert!(space.fundamental_domain().is_none());
+    /// ```
     #[must_use]
     pub const fn new() -> Self {
         Self

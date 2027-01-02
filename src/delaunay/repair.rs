@@ -10,15 +10,13 @@
 
 #![forbid(unsafe_code)]
 
-use crate::core::algorithms::flips::{
-    DelaunayRepairError, DelaunayRepairRun, repair_delaunay_with_flips_k2_k3_run,
-};
+use crate::core::algorithms::flips::{DelaunayRepairError, DelaunayRepairRun, run_k2_k3_repair};
 use crate::core::operations::{RepairDecision, TopologicalOperation};
 use crate::core::tds::SimplexKey;
-use crate::core::traits::data_type::DataType;
 use crate::delaunay_model::DelaunayTriangulation;
-use crate::geometry::kernel::{Kernel, RobustKernel};
+use crate::geometry::kernel::RobustKernel;
 use crate::triangulation::validation::TopologyGuarantee;
+
 use std::{fmt, num::NonZeroUsize};
 
 /// Mutating Delaunay operation that can invoke flip-based repair internally.
@@ -99,6 +97,17 @@ impl Default for DelaunayRepairPolicy {
 
 impl DelaunayRepairPolicy {
     /// Returns true if a repair pass should run after the given insertion count.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::repair::DelaunayRepairPolicy;
+    /// use std::num::NonZeroUsize;
+    ///
+    /// let policy = DelaunayRepairPolicy::EveryN(NonZeroUsize::MIN);
+    /// assert!(!policy.should_repair(0));
+    /// assert!(policy.should_repair(1));
+    /// ```
     #[inline]
     #[must_use]
     pub const fn should_repair(self, insertion_count: usize) -> bool {
@@ -164,6 +173,17 @@ pub enum DelaunayCheckPolicy {
 
 impl DelaunayCheckPolicy {
     /// Returns true if a global Delaunay validation pass should run after the given insertion count.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::repair::DelaunayCheckPolicy;
+    /// use std::num::NonZeroUsize;
+    ///
+    /// let policy = DelaunayCheckPolicy::EveryN(NonZeroUsize::MIN);
+    /// assert!(!policy.should_check(0));
+    /// assert!(policy.should_check(1));
+    /// ```
     #[inline]
     #[must_use]
     pub const fn should_check(self, insertion_count: usize) -> bool {
@@ -178,26 +198,19 @@ impl DelaunayCheckPolicy {
 // REPAIR (Minimal Bounds)
 // =============================================================================
 
-impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D>
-where
-    K: Kernel<D, Scalar = f64>,
-{
+impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// Replays repair with an exact-predicate kernel and returns the validation frontier.
     pub(crate) fn repair_delaunay_with_flips_robust_run(
         &mut self,
         seed_simplices: Option<&[SimplexKey]>,
         max_flips: Option<usize>,
-    ) -> Result<DelaunayRepairRun, DelaunayRepairError>
-    where
-        U: DataType,
-        V: DataType,
-    {
+    ) -> Result<DelaunayRepairRun, DelaunayRepairError> {
         let topology = self.tri.topology_guarantee();
         let global_topology = self.tri.global_topology();
         let kernel = RobustKernel::<f64>::new();
         self.invalidate_locate_hint_cache();
         let (tds, kernel) = (&mut self.tri.tds, &kernel);
-        repair_delaunay_with_flips_k2_k3_run(
+        run_k2_k3_repair(
             tds,
             kernel,
             seed_simplices,
@@ -206,9 +219,7 @@ where
             max_flips,
         )
     }
-}
 
-impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     // =============================================================================
     // REPAIR POLICY GATES (No Kernel Bounds)
     // =============================================================================
@@ -282,7 +293,7 @@ mod tests {
     };
     use crate::core::vertex::Vertex;
 
-    use crate::delaunay_test_support::init_tracing;
+    use crate::tests::test_tracing;
 
     use crate::vertex;
 
@@ -292,7 +303,7 @@ mod tests {
 
     #[test]
     fn test_should_run_delaunay_repair_for_skips_for_dimension_lt_2() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let vertices: Vec<Vertex<(), 1>> = vec![vertex!([0.0]).unwrap(), vertex!([1.0]).unwrap()];
         let dt: DelaunayTriangulation<_, (), (), 1> =
             DelaunayTriangulation::builder(&vertices).build().unwrap();
@@ -307,7 +318,7 @@ mod tests {
 
     #[test]
     fn test_should_run_delaunay_repair_for_skips_when_no_simplices() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let dt: DelaunayTriangulation<_, (), (), 2> = DelaunayTriangulation::empty();
 
         assert_eq!(dt.number_of_simplices(), 0);
@@ -320,7 +331,7 @@ mod tests {
 
     #[test]
     fn test_should_run_delaunay_repair_for_skips_when_policy_never() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let vertices: Vec<Vertex<(), 2>> = vec![
             vertex!([0.0, 0.0]).unwrap(),
             vertex!([1.0, 0.0]).unwrap(),
@@ -336,7 +347,7 @@ mod tests {
 
     #[test]
     fn test_should_run_delaunay_repair_for_respects_every_n_schedule() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let vertices: Vec<Vertex<(), 2>> = vec![
             vertex!([0.0, 0.0]).unwrap(),
             vertex!([1.0, 0.0]).unwrap(),
@@ -356,7 +367,7 @@ mod tests {
 
     #[test]
     fn repair_schedule_is_distinct_from_flip_admissibility() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let vertices: Vec<Vertex<(), 2>> = vec![
             vertex!([0.0, 0.0]).unwrap(),
             vertex!([1.0, 0.0]).unwrap(),
@@ -374,7 +385,7 @@ mod tests {
 
     #[test]
     fn test_non_insertion_mutation_repair_gate_ignores_insertion_cadence() {
-        init_tracing();
+        let _tracing = test_tracing("warn");
         let vertices: Vec<Vertex<(), 2>> = vec![
             vertex!([0.0, 0.0]).unwrap(),
             vertex!([1.0, 0.0]).unwrap(),

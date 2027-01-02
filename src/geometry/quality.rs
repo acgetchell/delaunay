@@ -352,8 +352,7 @@ fn simplex_points<K, U, V, const D: usize>(
     // Use SmallBuffer to avoid heap allocation (simplices have D+1 vertices, D ≤ MAX_PRACTICAL_DIMENSION_SIZE)
     let mut points = SmallBuffer::new();
     let mut lifts = Vec::new();
-    let crosses_seam =
-        offsets.is_some_and(|offsets| offsets.windows(2).any(|pair| pair[0] != pair[1]));
+    let crosses_seam = offsets.is_some_and(|offsets| offsets.array_windows().any(|[a, b]| a != b));
     let mut anchor = None;
     for (index, &vkey) in vertex_keys.iter().enumerate() {
         let mut point = tri
@@ -407,6 +406,16 @@ fn simplex_points<K, U, V, const D: usize>(
     Ok(SimplexPoints { points, lifts })
 }
 
+/// Count unordered pairs before traversal. Two u32 vertex counts multiply
+/// exactly in u64, even when the resulting edge count will not fit in u32.
+fn simplex_edge_count(vertices: usize) -> Result<u32, QualityError> {
+    let out_of_range = |_| QualityError::NumericConversion {
+        operation: QualityNumericOperation::EdgeCountConversion,
+    };
+    let n = u64::from(u32::try_from(vertices).map_err(out_of_range)?);
+    u32::try_from(n * n.saturating_sub(1) / 2).map_err(out_of_range)
+}
+
 /// Returns the scale-aware epsilon and average edge length for degeneracy detection.
 ///
 /// This helper centralizes the epsilon calculation logic used by both [`radius_ratio`]
@@ -427,32 +436,21 @@ fn simplex_points<K, U, V, const D: usize>(
 /// # Errors
 ///
 /// Returns [`QualityError::EdgeLength`] if a derived displacement or length is
-/// not representable, even when all input coordinates are finite. The running
-/// mean fallback returns [`QualityError::NumericConversion`] if its edge count
-/// cannot be represented as `u32`.
+/// not representable, even when all input coordinates are finite. Returns
+/// [`QualityError::NumericConversion`] if the edge count exceeds `u32::MAX`.
 fn scale_aware_epsilon<const D: usize>(points: &[Point<D>]) -> Result<(f64, f64), QualityError> {
     #[cfg(feature = "count-calls")]
     Operation::ScaleAwareEpsilon.record(Some(D));
-    let mut total = 0.0;
-    let mut edge_count = 0_u32;
-    for (i, point_i) in points.iter().enumerate() {
-        for (j, point_j) in points.iter().enumerate().skip(i + 1) {
-            total += edge_length(point_i, point_j).map_err(|source| QualityError::EdgeLength {
-                vertex_indices: [i, j],
-                source: Box::new(source),
-            })?;
-            edge_count += 1;
-        }
-    }
-
+    let edge_count = simplex_edge_count(points.len())?;
     // If there are no edges (e.g., D == 0), fall back to floor epsilon.
     if edge_count == 0 {
         return Ok((0.0, 1e-12));
     }
 
-    let count = f64::from(edge_count);
+    let mut total = 0.0;
+    for_each_edge_length(points, |length| total += length)?;
     let avg_edge_length = if total.is_finite() {
-        total / count
+        total / f64::from(edge_count)
     } else {
         // A finite mean need not have a representable sum of edge lengths.
         // Accumulate a running mean only on this cold overflow path.
@@ -477,32 +475,36 @@ fn edge_length<const D: usize>(first: &Point<D>, second: &Point<D>) -> Result<f6
     LaVector::try_new(differences)?.norm()
 }
 
+/// Visit each edge once in vertex order and preserve its indices on failure.
+fn for_each_edge_length<const D: usize>(
+    points: &[Point<D>],
+    mut visit: impl FnMut(f64),
+) -> Result<(), QualityError> {
+    for (i, first) in points.iter().enumerate() {
+        for (j, second) in points.iter().enumerate().skip(i + 1) {
+            let length = edge_length(first, second).map_err(|source| QualityError::EdgeLength {
+                vertex_indices: [i, j],
+                source: Box::new(source),
+            })?;
+            visit(length);
+        }
+    }
+    Ok(())
+}
+
 /// Computes a finite edge mean when the ordinary sum is unrepresentable.
 #[cold]
 fn mean_edge_length_after_sum_overflow<const D: usize>(
     points: &[Point<D>],
 ) -> Result<f64, QualityError> {
-    let edge_lengths = points.iter().enumerate().flat_map(|(i, first)| {
-        points
-            .iter()
-            .enumerate()
-            .skip(i + 1)
-            .map(move |(j, second)| {
-                edge_length(first, second).map_err(|source| QualityError::EdgeLength {
-                    vertex_indices: [i, j],
-                    source: Box::new(source),
-                })
-            })
-    });
-    edge_lengths
-        .enumerate()
-        .try_fold(0.0, |mean, (index, distance)| {
-            let distance = distance?;
-            let count = u32::try_from(index + 1).map_err(|_| QualityError::NumericConversion {
-                operation: QualityNumericOperation::EdgeCountConversion,
-            })?;
-            Ok(mean + (distance - mean) / f64::from(count))
-        })
+    let mut mean = 0.0;
+    let mut count = 0.0;
+    for_each_edge_length(points, |length| {
+        // simplex_edge_count has already bounded the count to u32.
+        count += 1.0;
+        mean += (length - mean) / count;
+    })?;
+    Ok(mean)
 }
 
 /// Computes the radius ratio quality metric for a simplex.
@@ -540,8 +542,7 @@ fn mean_edge_length_after_sum_overflow<const D: usize>(
 ///   corresponding measure fails, preserving the underlying geometry error.
 /// - [`QualityError::EdgeLength`] if a derived edge displacement or length is
 ///   not representable, even with finite stored coordinates.
-/// - [`QualityError::NumericConversion`] if the running-mean edge count cannot
-///   be represented.
+/// - [`QualityError::NumericConversion`] if the edge count exceeds `u32::MAX`.
 /// - [`QualityError::DegenerateSimplex`] if the inradius is below the
 ///   scale-aware tolerance, which includes an absolute `1e-12` length floor.
 ///
@@ -549,7 +550,6 @@ fn mean_edge_length_after_sum_overflow<const D: usize>(
 ///
 /// ```
 /// use delaunay::prelude::{construction::*, geometry::*};
-/// use delaunay::prelude::geometry::radius_ratio;
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -563,9 +563,9 @@ fn mean_edge_length_after_sum_overflow<const D: usize>(
 /// # fn main() -> Result<(), ExampleError> {
 /// // Create a 2D equilateral triangle
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0]?,
-///     delaunay::vertex![0.5, 0.866]?, // approximately sqrt(3)/2
+///     vertex![0.0, 0.0]?,
+///     vertex![1.0, 0.0]?,
+///     vertex![0.5, 0.866]?, // approximately sqrt(3)/2
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 /// let Some((simplex_key, _)) = dt.simplices().next() else {
@@ -660,8 +660,7 @@ pub fn radius_ratio<K, U, V, const D: usize>(
 ///   underlying geometry error.
 /// - [`QualityError::EdgeLength`] if a derived edge displacement or length is
 ///   not representable, even with finite stored coordinates.
-/// - [`QualityError::NumericConversion`] if the running-mean edge count cannot
-///   be represented.
+/// - [`QualityError::NumericConversion`] if the edge count exceeds `u32::MAX`.
 /// - [`QualityError::DegenerateSimplex`] if volume, average edge length, or
 ///   edge-length power is below its dimensionally matched tolerance.
 ///
@@ -669,7 +668,6 @@ pub fn radius_ratio<K, U, V, const D: usize>(
 ///
 /// ```
 /// use delaunay::prelude::{construction::*, geometry::*};
-/// use delaunay::prelude::geometry::normalized_volume;
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -683,9 +681,9 @@ pub fn radius_ratio<K, U, V, const D: usize>(
 /// # fn main() -> Result<(), ExampleError> {
 /// // Create a 2D triangle
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0]?,
+///     vertex![0.0, 0.0]?,
+///     vertex![1.0, 0.0]?,
+///     vertex![0.0, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 /// let Some((simplex_key, _)) = dt.simplices().next() else {
@@ -764,7 +762,7 @@ pub fn normalized_volume<K, U, V, const D: usize>(
     let normalized = if edge_length_power.is_finite() {
         volume / edge_length_power
     } else {
-        normalize_volume_after_edge_power_overflow::<D>(volume, avg_edge_length)
+        normalize_by_successive_division::<D>(volume, avg_edge_length)
     };
 
     Ok(normalized)
@@ -772,10 +770,7 @@ pub fn normalized_volume<K, U, V, const D: usize>(
 
 /// Normalizes without requiring the mean edge length raised to D to be representable.
 #[cold]
-fn normalize_volume_after_edge_power_overflow<const D: usize>(
-    volume: f64,
-    avg_edge_length: f64,
-) -> f64 {
+fn normalize_by_successive_division<const D: usize>(volume: f64, avg_edge_length: f64) -> f64 {
     // Overflow implies avg_edge_length > 1. Divide successively so the
     // finite volume only decreases, without an overflowing denominator.
     (0..D).fold(volume, |value, _| value / avg_edge_length)
@@ -784,6 +779,7 @@ fn normalize_volume_after_edge_power_overflow<const D: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::construction::{
         DelaunayConstructionFailure, DelaunayTriangulationConstructionError,
     };
@@ -794,8 +790,12 @@ mod tests {
     use crate::geometry::util::{CircumcenterFailureReason, DegenerateGeometry, DegenerateMeasure};
     use crate::topology::traits::topological_space::{GlobalTopology, ToroidalConstructionMode};
     use crate::vertex;
+
     use approx::assert_relative_eq;
     use slotmap::KeyData;
+    use uuid::Uuid;
+
+    use std::error::Error as StdError;
     use std::{assert_matches, iter::once};
 
     /// Extracts an f64 scalar payload from a typed diagnostic value for assertions.
@@ -1228,7 +1228,7 @@ mod tests {
             } if observed == vertex_key && context == "quality metric vertex lookup"
         );
 
-        let simplex_pair = [1, 2].map(uuid::Uuid::from_u128);
+        let simplex_pair = [1, 2].map(Uuid::from_u128);
         let unexpected = QualitySimplexVerticesError::from(TdsError::DuplicateSimplices {
             simplex_pairs: vec![simplex_pair],
             message: "same vertex set appears twice".to_string(),
@@ -1242,6 +1242,20 @@ mod tests {
                         if simplex_pairs == &[simplex_pair]
                 )
         );
+    }
+
+    /// Check the edge counter limit without allocating or traversing a huge simplex.
+    #[test]
+    fn simplex_edge_count_checks_the_u32_boundary_before_traversal() {
+        assert_eq!(simplex_edge_count(92_682), Ok(4_294_930_221));
+        for vertices in [92_683, usize::MAX] {
+            assert_eq!(
+                simplex_edge_count(vertices),
+                Err(QualityError::NumericConversion {
+                    operation: QualityNumericOperation::EdgeCountConversion,
+                })
+            );
+        }
     }
 
     #[test]
@@ -1402,7 +1416,7 @@ mod tests {
         assert_matches!(
             *source,
             CircumcenterError::LinearAlgebraFailure {
-                source: la_stack::LaError::Singular { .. }
+                source: LaError::Singular { .. }
             }
         );
         let QualityError::Volume { source } = normalized_volume(&tri, key).unwrap_err() else {
@@ -1954,7 +1968,7 @@ let simplex_key = dt.simplices().next().unwrap().0;
         let err = QualityError::NumericConversion {
             operation: QualityNumericOperation::EdgeCountConversion,
         };
-        assert!(std::error::Error::source(&err).is_none());
+        assert!(StdError::source(&err).is_none());
         assert!(format!("{err}").contains("Numeric conversion failed"));
     }
 
@@ -2008,7 +2022,7 @@ let simplex_key = dt.simplices().next().unwrap().0;
                     if simplex_key == key && vertex_key == expected_vertex && value == f64::INFINITY
             );
             assert!(
-                std::error::Error::source(&error)
+                StdError::source(&error)
                     .unwrap()
                     .downcast_ref::<GlobalTopologyModelError>()
                     .is_some()

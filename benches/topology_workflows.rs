@@ -1,42 +1,38 @@
-//! Small, reproducible public topology operations. All cases use a planar
-//! four-triangle fan so adjacency and incidence counts have simple oracles.
+//! Public topology operations on a four-triangle fan, seeded meshes, and T².
 //! Inputs and reusable indexes are constructed before Criterion starts timing.
 
 #![forbid(unsafe_code)]
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use delaunay::SuspicionFlags;
 use delaunay::prelude::collections::FastHashSet;
 use delaunay::prelude::construction::{DelaunayTriangulation, DelaunayTriangulationBuilder};
-use delaunay::prelude::geometry::{AdaptiveKernel, Point};
-use delaunay::prelude::pachner::TopologyOwner;
+use delaunay::prelude::geometry::{AdaptiveKernel, ExactPredicates};
+use delaunay::prelude::operations::SuspicionFlags;
 use delaunay::prelude::query::jaccard_distance;
 use delaunay::prelude::repair::DelaunayRepairPolicy;
-use delaunay::prelude::tds::{NeighborSlot, Tds, Vertex};
+use delaunay::prelude::tds::{NeighborSlot, Tds, TopologyOwner};
 use delaunay::prelude::validation::{TopologyGuarantee, ValidationPolicy};
 use std::hint::black_box;
-use uuid::Uuid;
 
 #[path = "common/bench_utils.rs"]
 pub mod bench_utils;
+#[path = "common/periodic.rs"]
+mod periodic;
+#[path = "common/profiling_fixtures.rs"]
+pub mod profiling_fixtures;
 use bench_utils::{OrAbort, OrAbortWithContext};
+use periodic::{site, t2_sites, torus};
+use profiling_fixtures::validated_fixture;
 
 type Fan = DelaunayTriangulation<AdaptiveKernel<f64>, (), (), 2>;
 type Storage = Tds<(), (), 2>;
 
 /// Use four triangles around a common vertex to expose both interior and boundary queries.
 fn fan() -> Fan {
-    let points =
-        [[0., 0.], [1., 0.], [0., 1.], [-1., 0.], [0., -1.]].map(|p| Point::try_new(p).or_abort());
-    let vertices: Vec<_> = points
+    let vertices: Vec<_> = [[0., 0.], [1., 0.], [0., 1.], [-1., 0.], [0., -1.]]
         .into_iter()
         .enumerate()
-        .map(|(i, p)| {
-            let id = Uuid::from_u128(
-                0x0000_0000_0000_4000_8000_0000_0000_0000 | u128::try_from(i).or_abort(),
-            );
-            Vertex::try_new_with_uuid(p, id, None).or_abort()
-        })
+        .map(|(i, p)| site(u128::try_from(i).or_abort(), p))
         .collect();
     let dt: Fan = DelaunayTriangulationBuilder::new(&vertices)
         .build()
@@ -355,5 +351,54 @@ fn topology(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, topology);
+/// Every simplex contributes one link edge for each omitted pair of slots.
+fn mesh_queries<const D: usize>(
+    c: &mut Criterion,
+    name: &str,
+    dt: &DelaunayTriangulation<AdaptiveKernel<f64>, (), (), D>,
+) where
+    AdaptiveKernel<f64>: ExactPredicates<D>,
+{
+    let data = dt.to_visualization_data().or_abort();
+    data.validate().or_abort();
+    let simplex_count = dt.number_of_simplices();
+    assert_eq!(data.adjacency.len(), simplex_count * (D + 1));
+    let queries: Vec<_> = dt
+        .ridges()
+        .map(|ridge| dt.ridge_query(&ridge.or_abort()).or_abort())
+        .collect();
+    let link_edges = || {
+        black_box(&queries)
+            .iter()
+            .map(|query| {
+                query
+                    .links()
+                    .or_abort()
+                    .iter()
+                    .map(|link| link.edges().len())
+                    .sum::<usize>()
+            })
+            .sum::<usize>()
+    };
+    assert_eq!(link_edges(), simplex_count * D * (D + 1) / 2);
+    let mut group = c.benchmark_group(format!("topology/mesh_{name}"));
+    group.bench_function("links", |b| b.iter(link_edges));
+    group.bench_function("validate_export", |b| {
+        b.iter(|| black_box(&data).validate().or_abort());
+    });
+    group.finish();
+}
+
+/// Exercise the same mesh queries on Euclidean simplices and a periodic quotient.
+fn meshes(c: &mut Criterion) {
+    mesh_queries(c, "2d", &validated_fixture::<2>(128, 42));
+    mesh_queries(c, "3d", &validated_fixture::<3>(48, 42));
+    mesh_queries(c, "4d", &validated_fixture::<4>(24, 42));
+    mesh_queries(c, "5d", &validated_fixture::<5>(16, 42));
+    let periodic = torus(&t2_sites());
+    periodic.validate().or_abort();
+    mesh_queries(c, "t2", &periodic);
+}
+
+criterion_group!(benches, topology, meshes);
 criterion_main!(benches);

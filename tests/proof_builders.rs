@@ -1,11 +1,15 @@
 //! Public contract tests for the layered proof builders.
 
+#![forbid(unsafe_code)]
+
 use delaunay::prelude::construction::DelaunayIncrementalBuilder;
 use delaunay::prelude::delaunayize::DelaunayRefinementBuilder;
 use delaunay::prelude::geometry::AdaptiveKernel;
 use delaunay::prelude::tds::{Tds, TdsBuilder, TdsBuilderError, VertexKey};
 use delaunay::prelude::triangulation::TriangulationBuilder;
 use delaunay::vertex;
+
+use std::assert_matches;
 
 fn inspect_incremental_builder_without_construction_bounds<K, U, V, const D: usize>(
     builder: &DelaunayIncrementalBuilder<K, U, V, D>,
@@ -64,7 +68,7 @@ fn tds_builder_reports_malformed_connectivity_with_typed_context() {
     ];
     let malformed = [vec![0, 1, 3]];
 
-    std::assert_matches!(
+    assert_matches!(
         TdsBuilder::new(&vertices, &malformed).build(),
         Err(TdsBuilderError::IndexOutOfBounds {
             simplex_index: 0,

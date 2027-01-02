@@ -13,7 +13,6 @@
 //! ```
 
 use delaunay::prelude::construction::{DelaunayResult, DelaunayTriangulationBuilder, vertex};
-use delaunay::prelude::insertion::InsertionOutcome;
 
 /// Demonstrates the successful insert-query-delete lifecycle.
 fn main() -> DelaunayResult<()> {
@@ -22,14 +21,11 @@ fn main() -> DelaunayResult<()> {
 
     let candidate = vertex![0.25, 0.25]?;
     let query_point = *candidate.point();
-    let (outcome, statistics) = triangulation.insert_best_effort_with_statistics(candidate)?;
-    let inserted_key = match outcome {
-        InsertionOutcome::Inserted { vertex_key, hint } => {
-            println!("Inserted vertex {vertex_key:?} with next-location hint {hint:?}");
-            vertex_key
-        }
-        InsertionOutcome::Skipped { error } => return Err(error.into()),
-    };
+    let (inserted, statistics) = triangulation.insert_with_statistics(candidate)?;
+    println!(
+        "Inserted vertex {:?} with next-location hint {:?}",
+        inserted.vertex_key, inserted.hint
+    );
 
     println!("  attempts: {}", statistics.attempts);
     println!("  perturbation used: {}", statistics.used_perturbation());
@@ -41,7 +37,7 @@ fn main() -> DelaunayResult<()> {
     let location = triangulation.locate(&query_point, None)?;
     println!("  point location after insertion: {location:?}");
 
-    let simplices_removed = triangulation.delete_vertex(inserted_key)?;
+    let simplices_removed = triangulation.delete_vertex(inserted.vertex_key)?;
     triangulation.validate()?;
     println!("Deleted the vertex and {simplices_removed} incident simplices");
     println!(

@@ -42,9 +42,11 @@ use crate::core::simplex::Simplex;
 use crate::core::tds::{SimplexKey, Tds, VertexKey};
 use crate::core::vertex::Vertex;
 use crate::topology::spaces::toroidal::{LiftedVertexId, lifted_vertex_id};
+
 use slotmap::Key;
-use std::{array::from_fn, collections::hash_set::IntoIter as HashSetIntoIter, fmt};
 use thiserror::Error;
+
+use std::{array::from_fn, collections::hash_set::IntoIter as HashSetIntoIter, fmt, ptr};
 
 /// Unique edges collected from one immutable TDS snapshot.
 ///
@@ -255,9 +257,9 @@ pub enum EdgeKeyError {
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = [
-///     delaunay::vertex![0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0]?,
+///     vertex![0.0, 0.0]?,
+///     vertex![1.0, 0.0]?,
+///     vertex![0.0, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 /// let Some((_simplex_key, simplex)) = dt.simplices().next() else {
@@ -310,9 +312,9 @@ impl<const D: usize> EdgeKey<D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((_simplex_key, simplex)) = dt.simplices().next() else {
@@ -501,8 +503,9 @@ impl<const D: usize> EdgeKey<D> {
     ///     vertex![1.0, 0.0]?,
     ///     vertex![0.0, 1.0]?,
     /// ];
-    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
-    /// let tds = dt.into_triangulation().into_tds();
+    /// let tds = DelaunayTriangulationBuilder::new(&vertices)
+    ///     .build_triangulation()?
+    ///     .into_tds();
     /// for (simplex_key, _) in tds.simplices() {
     ///     let edge = EdgeKey::try_from_simplex(&tds, simplex_key, [0, 1])?;
     ///     assert_eq!(edge.displacement(), [0, 0]);
@@ -533,6 +536,20 @@ impl<const D: usize> EdgeKey<D> {
     }
 
     /// Lattice displacement from the first canonical endpoint to the second.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// for edge in tri.edges() {
+    ///     assert_eq!(edge.displacement(), [0, 0]);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
     pub const fn displacement(self) -> [i16; D] {
         self.displacement
@@ -596,9 +613,9 @@ impl<const D: usize> EdgeKey<D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((_simplex_key, simplex)) = dt.simplices().next() else {
@@ -638,9 +655,9 @@ impl<const D: usize> EdgeKey<D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((_simplex_key, simplex)) = dt.simplices().next() else {
@@ -680,9 +697,9 @@ impl<const D: usize> EdgeKey<D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((_simplex_key, simplex)) = dt.simplices().next() else {
@@ -733,9 +750,9 @@ impl<const D: usize> EdgeKey<D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((_simplex_key, simplex)) = dt.simplices().next() else {
@@ -774,6 +791,25 @@ impl<const D: usize> EdgeKey<D> {
 /// `b`, and `c`. It is not the interior of the closed star relative to the
 /// whole triangle, which is the whole triangle. See the
 /// [terminology mapping](https://github.com/acgetchell/delaunay/blob/main/docs/topology.md#simplicial-terminology-and-notation).
+///
+/// # Examples
+///
+/// ```rust
+/// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+///
+/// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?, vertex![1.0, 1.5]?];
+/// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+/// let tri = dt.as_triangulation();
+/// let mut interior = 0;
+/// for key in tri.edges() {
+///     let edge = tri.edge_view(key)?;
+///     if edge.incident_simplices().len() == 2 {
+///         interior += 1;
+///     }
+/// }
+/// assert_eq!(interior, 1);
+/// # Ok::<(), DelaunayError>(())
+/// ```
 #[must_use]
 pub struct EdgeView<'tds, U, V, const D: usize> {
     tds: &'tds Tds<U, V, D>,
@@ -795,7 +831,6 @@ impl<'tds, U, V, const D: usize> EdgeView<'tds, U, V, D> {
     ///
     /// ```rust
     /// use delaunay::prelude::{construction::*, tds::*};
-    /// use delaunay::prelude::tds::EdgeKeyError;
     ///
     /// # #[derive(Debug, thiserror::Error)]
     /// # enum ExampleError {
@@ -808,9 +843,9 @@ impl<'tds, U, V, const D: usize> EdgeView<'tds, U, V, D> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     /// let Some((_simplex_key, simplex)) = dt.simplices().next() else {
@@ -846,6 +881,21 @@ impl<'tds, U, V, const D: usize> EdgeView<'tds, U, V, D> {
     }
 
     /// Returns the copyable runtime key represented by this view.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// for edge in tri.edges() {
+    ///     let view = tri.edge_view(edge)?;
+    ///     assert_eq!(view.key(), edge);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub const fn key(&self) -> EdgeKey<D> {
@@ -860,6 +910,21 @@ impl<'tds, U, V, const D: usize> EdgeView<'tds, U, V, D> {
     }
 
     /// Returns the endpoint keys in canonical order.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// for edge in tri.edges() {
+    ///     let view = tri.edge_view(edge)?;
+    ///     assert_eq!(view.endpoint_keys(), edge.endpoints());
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub const fn endpoint_keys(&self) -> (VertexKey, VertexKey) {
@@ -867,6 +932,22 @@ impl<'tds, U, V, const D: usize> EdgeView<'tds, U, V, D> {
     }
 
     /// Returns borrowed endpoint vertices in canonical key order.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// for edge in tri.edges() {
+    ///     let view = tri.edge_view(edge)?;
+    ///     let (left, right) = view.vertices();
+    ///     assert_ne!(left.uuid(), right.uuid());
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[inline]
     #[must_use]
     pub const fn vertices(&self) -> (&'tds Vertex<U, D>, &'tds Vertex<U, D>) {
@@ -909,6 +990,21 @@ impl<'tds, U, V, const D: usize> EdgeView<'tds, U, V, D> {
     /// Returns each simplex-local occurrence of this edge. Unlike the maximal
     /// simplex support, this retains multiplicity when a quotient simplex
     /// contains several translates of the same edge.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
+    /// let tri = dt.as_triangulation();
+    /// for edge in tri.edges() {
+    ///     let view = tri.edge_view(edge)?;
+    ///     assert_eq!(view.incident_occurrences().count(), 1);
+    /// }
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use = "this iterator is lazy and does nothing unless consumed"]
     pub fn incident_occurrences(&self) -> impl Iterator<Item = (SimplexKey, [usize; 2])> + '_ {
         self.incident_simplices
@@ -952,7 +1048,7 @@ impl<U, V, const D: usize> Clone for EdgeView<'_, U, V, D> {
 
 impl<U, V, const D: usize> PartialEq for EdgeView<'_, U, V, D> {
     fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self.tds, other.tds) && self.key == other.key
+        ptr::eq(self.tds, other.tds) && self.key == other.key
     }
 }
 
@@ -962,11 +1058,10 @@ impl<U, V, const D: usize> Eq for EdgeView<'_, U, V, D> {}
 mod tests {
     use super::*;
     use crate::core::tds::TdsBuilder;
+    use crate::core::test_support::{tds_with_square_vertices, triangle_tds};
     use crate::vertex;
-    use std::{
-        collections::{BTreeSet, HashSet},
-        ptr,
-    };
+    use std::collections::{BTreeSet, HashSet};
+    use std::f64::consts::TAU;
 
     impl<const D: usize> EdgeSet<D> {
         pub(crate) fn capacity(&self) -> usize {
@@ -1268,19 +1363,7 @@ mod tests {
 
     #[test]
     fn edge_view_enumerates_incident_simplices_from_incidence_index() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-        let v3 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [v0, v1, v2, v3]) = tds_with_square_vertices();
 
         let c0 = tds
             .insert_simplex_with_mapping(Simplex::try_new(vec![v0, v1, v2]).unwrap())
@@ -1313,7 +1396,7 @@ mod tests {
         });
         let ring: Vec<_> = (0..24)
             .map(|i| {
-                let (y, x) = (std::f64::consts::TAU * f64::from(i) / 24.).sin_cos();
+                let (y, x) = (TAU * f64::from(i) / 24.).sin_cos();
                 tds.insert_vertex_with_mapping(vertex!([x, y, 0.]).unwrap())
                     .unwrap()
             })
@@ -1344,19 +1427,7 @@ mod tests {
 
     #[test]
     fn edge_key_rejects_partial_missing_reverse_vertex_incidence() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-        let v3 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 1.0]).unwrap())
-            .unwrap();
+        let (mut tds, [v0, v1, v2, v3]) = tds_with_square_vertices();
 
         let retained_simplex = tds
             .insert_simplex_with_mapping(Simplex::try_new(vec![v0, v1, v2]).unwrap())
@@ -1417,19 +1488,7 @@ mod tests {
 
     #[test]
     fn edge_view_rejects_missing_reverse_vertex_incidence() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-        let simplex_key = tds
-            .insert_simplex_with_mapping(Simplex::try_new(vec![v0, v1, v2]).unwrap())
-            .unwrap();
+        let (mut tds, [v0, v1, _], simplex_key) = triangle_tds();
         let edge = EdgeKey::from_validated_endpoints(v0, v1);
         let (_first, second) = edge.endpoints();
 
@@ -1453,19 +1512,7 @@ mod tests {
 
     #[test]
     fn edge_view_rejects_missing_forward_vertex_incidence() {
-        let mut tds: Tds<(), (), 2> = Tds::empty();
-        let v0 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
-            .unwrap();
-        let v1 = tds
-            .insert_vertex_with_mapping(vertex!([1.0, 0.0]).unwrap())
-            .unwrap();
-        let v2 = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 1.0]).unwrap())
-            .unwrap();
-        let simplex_key = tds
-            .insert_simplex_with_mapping(Simplex::try_new(vec![v0, v1, v2]).unwrap())
-            .unwrap();
+        let (mut tds, [v0, v1, _], simplex_key) = triangle_tds();
         let edge = EdgeKey::from_validated_endpoints(v0, v1);
         let (first, _second) = edge.endpoints();
 

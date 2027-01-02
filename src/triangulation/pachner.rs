@@ -63,8 +63,8 @@ use crate::topology::traits::GlobalTopology;
 /// ];
 /// let mut dt = DelaunayTriangulationBuilder::new(&vertices)
 ///     .topology_guarantee(TopologyGuarantee::PLManifold)
-///     .build()?
-///     .into_triangulation();
+///     .build_triangulation()?;
+/// # assert_eq!(dt.number_of_simplices(), 1);
 /// let Some((simplex_key, _)) = dt.simplices().next() else {
 ///     return Ok(());
 /// };
@@ -177,8 +177,8 @@ impl<U, const D: usize> Eq for PachnerMove<U, D> {}
 /// let vertices = vec![vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices)
 ///     .topology_guarantee(TopologyGuarantee::PLManifold)
-///     .build()?
-///     .into_triangulation();
+///     .build_triangulation()?;
+/// # assert_eq!(dt.number_of_simplices(), 1);
 /// let Some((simplex_key, _)) = dt.simplices().next() else {
 ///     return Ok(());
 /// };
@@ -245,8 +245,8 @@ impl<U, const D: usize> PachnerProposal<U, D> {
     /// let vertices = vec![vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices)
     ///     .topology_guarantee(TopologyGuarantee::PLManifold)
-    ///     .build()?
-    ///     .into_triangulation();
+    ///     .build_triangulation()?;
+    /// # assert_eq!(dt.number_of_simplices(), 1);
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
     ///     return Ok(());
     /// };
@@ -279,8 +279,8 @@ impl<U, const D: usize> PachnerProposal<U, D> {
     /// let vertices = vec![vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices)
     ///     .topology_guarantee(TopologyGuarantee::PLManifold)
-    ///     .build()?
-    ///     .into_triangulation();
+    ///     .build_triangulation()?;
+    /// # assert_eq!(dt.number_of_simplices(), 1);
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
     ///     return Ok(());
     /// };
@@ -315,8 +315,8 @@ impl<U, const D: usize> PachnerProposal<U, D> {
     /// let vertices = vec![vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices)
     ///     .topology_guarantee(TopologyGuarantee::PLManifold)
-    ///     .build()?
-    ///     .into_triangulation();
+    ///     .build_triangulation()?;
+    /// # assert_eq!(dt.number_of_simplices(), 1);
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
     ///     return Ok(());
     /// };
@@ -359,8 +359,8 @@ impl<U, const D: usize> PachnerProposal<U, D> {
     /// let vertices = vec![vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices)
     ///     .topology_guarantee(TopologyGuarantee::PLManifold)
-    ///     .build()?
-    ///     .into_triangulation();
+    ///     .build_triangulation()?;
+    /// # assert_eq!(dt.number_of_simplices(), 1);
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
     ///     return Ok(());
     /// };
@@ -419,8 +419,8 @@ impl<U, const D: usize> PachnerProposal<U, D> {
     /// let vertices = vec![vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices)
     ///     .topology_guarantee(TopologyGuarantee::PLManifold)
-    ///     .build()?
-    ///     .into_triangulation();
+    ///     .build_triangulation()?;
+    /// # assert_eq!(dt.number_of_simplices(), 1);
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
     ///     return Ok(());
     /// };
@@ -473,8 +473,8 @@ impl<U, const D: usize> PachnerProposal<U, D> {
     /// let vertices = vec![vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
     /// let mut dt = DelaunayTriangulationBuilder::new(&vertices)
     ///     .topology_guarantee(TopologyGuarantee::PLManifold)
-    ///     .build()?
-    ///     .into_triangulation();
+    ///     .build_triangulation()?;
+    /// # assert_eq!(dt.number_of_simplices(), 1);
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
     ///     return Ok(());
     /// };
@@ -529,8 +529,8 @@ impl<U, const D: usize> PachnerProposal<U, D> {
 /// ];
 /// let mut dt = DelaunayTriangulationBuilder::new(&vertices)
 ///     .topology_guarantee(TopologyGuarantee::PLManifold)
-///     .build()?
-///     .into_triangulation();
+///     .build_triangulation()?;
+/// # assert_eq!(dt.number_of_simplices(), 1);
 /// let Some((simplex_key, _)) = dt.simplices().next() else {
 ///     return Ok(());
 /// };
@@ -627,8 +627,8 @@ impl<const D: usize> From<PachnerMoveResult<D>> for FlipInfo<D> {
 /// let vertices = vec![vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices)
 ///     .topology_guarantee(TopologyGuarantee::PLManifold)
-///     .build()?
-///     .into_triangulation();
+///     .build_triangulation()?;
+/// # assert_eq!(dt.number_of_simplices(), 1);
 /// let Some((simplex_key, _)) = dt.simplices().next() else {
 ///     return Ok(());
 /// };
@@ -683,20 +683,37 @@ impl<const D: usize> From<FlipFeasibility<D>> for PachnerMoveFeasibility<D> {
 /// proposal exposes the fluent dry-run and mutation terminal methods, so
 /// mutation still consumes a proof-bearing value and rejects cross-owner or
 /// stale proposals before runtime-local keys are interpreted.
+///
+/// # Examples
+///
+/// ```rust
+/// use delaunay::prelude::pachner::{PachnerMove, PachnerMoves};
+/// use delaunay::prelude::construction::{DelaunayError, DelaunayTriangulationBuilder, vertex};
+///
+/// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+/// let tri = DelaunayTriangulationBuilder::new(&vertices).build_triangulation()?;
+/// for (simplex_key, _) in tri.simplices() {
+///     let proposal = tri.propose_pachner(PachnerMove::K1Insert {
+///         simplex_key,
+///         vertex: vertex![0.25, 0.25]?,
+///     })?;
+///     assert_eq!(proposal.topology_generation(), tri.topology_generation());
+/// }
+/// # Ok::<(), DelaunayError>(())
+/// ```
 pub trait PachnerMoves<const D: usize>: BistellarFlips<D> + TopologyOwner {
     /// Parse a raw Pachner move request into a provenanced proposal.
     ///
-    /// This validates deterministic pre-mutation conditions, then stamps the
-    /// proposal with the current topology owner and generation. Mutating APIs
-    /// consume only proposals, not raw requests, so queued moves cannot silently
-    /// cross triangulation owners or topology versions.
+    /// Raw handles select the current owner's slots. Reordering a simplex can
+    /// change the face selected by a facet or ridge handle. Create the proposal
+    /// before queuing a move so the owner and generation checks protect it
+    /// across subsequent edits.
     ///
     /// # Errors
     ///
-    /// Returns [`FlipError`] from the selected flip primitive when the raw
-    /// request is stale, non-admissible, geometrically degenerate, or would
-    /// violate deterministic local topology checks. No proposal is minted on
-    /// error.
+    /// Returns [`FlipError`] if a handle fails to resolve, the move is
+    /// inadmissible or geometrically degenerate, or a deterministic local
+    /// topology check fails. No proposal is issued on error.
     ///
     /// # Examples
     ///
@@ -710,8 +727,8 @@ pub trait PachnerMoves<const D: usize>: BistellarFlips<D> + TopologyOwner {
     /// let vertices = vec![vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices)
     ///     .topology_guarantee(TopologyGuarantee::PLManifold)
-    ///     .build()?
-    ///     .into_triangulation();
+    ///     .build_triangulation()?;
+    /// # assert_eq!(dt.number_of_simplices(), 1);
     /// let Some((simplex_key, _)) = dt.simplices().next() else {
     ///     return Ok(());
     /// };
@@ -848,21 +865,23 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::assert_matches;
+    use super::*;
 
     use crate::core::simplex::Simplex;
     use crate::prelude::validation::ValidationPolicy;
     use crate::tds::Tds;
     use crate::topology::traits::topological_space::ToroidalConstructionMode;
-    use slotmap::KeyData;
-
-    use super::*;
     use crate::triangulation::Triangulation;
     use crate::{
         DelaunayTriangulationBuilder, TriangulationBuilder,
         geometry::kernel::{AdaptiveKernel, RobustKernel},
         vertex,
     };
+
+    use slotmap::KeyData;
+
+    use std::array::from_fn;
+    use std::assert_matches;
 
     type Tri2 = Triangulation<AdaptiveKernel<f64>, (), (), 2>;
     type RobustTri2 = Triangulation<RobustKernel<f64>, (), (), 2>;
@@ -1002,7 +1021,7 @@ mod tests {
         // The diagonal 4--1 flips to 0--5. In triangle [0, 4, 5] the
         // determinant is 2^-52, but rounding the image at x + 32 loses it.
         let mut tds = Tds::<(), (), 2>::empty();
-        let keys: [_; 12] = std::array::from_fn(|index| {
+        let keys: [_; 12] = from_fn(|index| {
             let point = match index {
                 4 => [0.25 + 2.0_f64.powi(-50), 0.125],
                 1 => [0.25, 0.375],
@@ -1062,7 +1081,7 @@ mod tests {
         let mut triangles: Vec<[usize; 3]> = tri
             .simplices()
             .map(|(_, simplex)| {
-                let mut face = std::array::from_fn(|i| {
+                let mut face = from_fn(|i| {
                     keys.iter()
                         .position(|&k| k == simplex.vertices()[i])
                         .unwrap()
@@ -1087,7 +1106,7 @@ mod tests {
     fn pachner_equality_distinguishes_move_kinds_and_targets() {
         let dt = k3_roundtrip_dt();
         let mut vertices = dt.vertices().map(|(key, _)| key);
-        let [a, b, c, d] = std::array::from_fn(|_| vertices.next().unwrap());
+        let [a, b, c, d] = from_fn(|_| vertices.next().unwrap());
         let mut facets = dt.facets().map(|facet| facet.unwrap().handle());
         let mut edges = dt.edges();
         let mut ridges = dt.ridge_handles().map(Result::unwrap);

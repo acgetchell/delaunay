@@ -34,46 +34,38 @@
 //!
 //! Tests are generated for dimensions 2D-5D using macros to reduce duplication.
 
+#![forbid(unsafe_code)]
+
+#[path = "common/high_dim_smoke.rs"]
+mod high_dim_smoke;
 #[macro_use]
 #[path = "common/proptest_config.rs"]
 mod proptest_config;
 #[path = "common/proptest_tracing.rs"]
 mod proptest_tracing;
-use proptest_tracing::{init_tracing, report_cases};
-
-use ::uuid::Uuid;
+#[path = "common/proptest_vertices.rs"]
+mod proptest_vertices;
+#[path = "../src/tests/tracing_support.rs"]
+mod tracing_support;
+#[path = "common/vertex_count.rs"]
+mod vertex_count;
 use delaunay::prelude::construction::{
     DelaunayTriangulation, DelaunayTriangulationBuilder, TopologyGuarantee, Vertex,
 };
 use delaunay::prelude::geometry::*;
 use delaunay::prelude::tds::SimplexKey;
-use delaunay::vertex;
-use delaunay::vertices_from_points;
+use delaunay::{vertex, vertices_from_points};
+
+use ::uuid::Uuid;
 use proptest::prelude::*;
-use proptest::test_runner::{Config, TestCaseError, TestRunner};
-use proptest_config::with_default_cases;
+use proptest::test_runner::TestCaseError;
+use proptest_vertices::{finite_coordinate, finite_vertices};
+use tracing_support::test_tracing;
+use vertex_count::unique_vertex_count;
+
 use std::array::from_fn;
-use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
-
-// =============================================================================
-// TEST CONFIGURATION
-// =============================================================================
-
-/// Strategy for generating finite f64 coordinates
-fn finite_coordinate() -> impl Strategy<Value = f64> {
-    (-100.0..100.0).prop_filter("must be finite", |x: &f64| x.is_finite())
-}
-
-/// Counts coordinate-distinct generated vertices before construction.
-fn unique_vertex_count<const D: usize>(vertices: &[Vertex<(), D>]) -> usize {
-    vertices
-        .iter()
-        .map(|vertex| vertex.point().coords().map(f64::to_bits))
-        .collect::<HashSet<_>>()
-        .len()
-}
+use std::collections::HashMap;
 
 // =============================================================================
 // HELPER FUNCTIONS
@@ -128,43 +120,82 @@ fn checked_simplex_radius_ratio<const D: usize>(
     Ok(ratio)
 }
 
-/// Compare quality metrics between two triangulations by matching simplices via vertex UUIDs.
-///
-/// This helper function matches simplices between an original and transformed triangulation
-/// by mapping vertex UUIDs, then compares their quality metrics using the provided
-/// comparison function.
-///
-/// # Arguments
-/// * `dt_orig` - Original triangulation
-/// * `dt_transformed` - Transformed triangulation (translated, scaled, rotated, etc.)
-/// * `uuid_map` - Mapping from original vertex UUIDs to transformed vertex UUIDs
-/// * `_metric_name` - Name of the metric being tested (for error messages)
-/// * `_dimension` - Dimensionality (for error messages)
-/// * `compare_fn` - Function to compute and compare quality metrics for matched simplices.
-///   Returns `Ok(())` if metrics match within tolerance, `Err(TestCaseError)` otherwise.
-///
-/// # Returns
-/// * `Ok(())` - Every simplex was successfully matched and compared
-/// * `Err(TestCaseError)` - A simplex match was missing or a metric comparison failed
-///
-/// # Purpose
-/// This function centralizes the UUID-based simplex matching logic used across multiple
-/// transformation invariance tests (translation, scaling, rotation). It eliminates
-/// ~200 lines of duplicated code by extracting the common pattern:
-/// 1. Iterate through simplices in original triangulation
-/// 2. Map their vertex UUIDs to transformed triangulation
-/// 3. Find matching simplex in transformed triangulation
-/// 4. Compare quality metrics between matched simplices
-///
-/// Degenerate Delaunay inputs can have more than one valid simplex set, but
-/// these invariance properties require a full one-to-one simplex match before
-/// comparing metrics. A missing match is treated as a property failure.
+#[derive(Clone, Copy, Debug)]
+enum QualityMetric {
+    RadiusRatio,
+    NormalizedVolume,
+}
+
+/// Transform each vertex and record its new identity together, in input order.
+fn assert_metric_invariance<const D: usize>(
+    vertices: &[Vertex<(), D>],
+    metric: QualityMetric,
+    transformation: &str,
+    mut transform: impl FnMut([f64; D]) -> [f64; D],
+) -> Result<(), TestCaseError>
+where
+    AdaptiveKernel<f64>: ExactPredicates<D>,
+{
+    let build = |input: &[Vertex<(), D>], stage: &str| {
+        DelaunayTriangulationBuilder::new(input)
+            .topology_guarantee(TopologyGuarantee::PLManifold)
+            .build()
+            .map_err(|error| {
+                TestCaseError::fail(format!(
+                    "{D}D {transformation} {metric:?} {stage} construction failed: {error:?}"
+                ))
+            })
+    };
+    let original = build(vertices, "source")?;
+    let (transformed, uuid_map): (Vec<Vertex<(), D>>, HashMap<_, _>) = vertices
+        .iter()
+        .map(|vertex| {
+            let coords = transform(*vertex.point().coords());
+            let moved = vertex!(coords).expect("bounded transform has finite coordinates");
+            let mapping = (vertex.uuid(), moved.uuid());
+            (moved, mapping)
+        })
+        .unzip();
+    let transformed = build(&transformed, "transformed")?;
+    let (floor, tolerance) = match metric {
+        QualityMetric::RadiusRatio => (1.0, 0.05),
+        QualityMetric::NormalizedVolume => (1e-6, 0.01),
+    };
+    let measure = |dt: &DelaunayTriangulation<AdaptiveKernel<f64>, (), (), D>, key, stage: &str| {
+        match metric {
+            QualityMetric::RadiusRatio => radius_ratio(dt.as_triangulation(), key),
+            QualityMetric::NormalizedVolume => normalized_volume(dt.as_triangulation(), key),
+        }
+        .map_err(|error| {
+            TestCaseError::fail(format!(
+                "{D}D {transformation} {stage} {metric:?} failed for simplex {key:?}: {error:?}"
+            ))
+        })
+    };
+    compare_transformed_simplices(&original, &transformed, &uuid_map, |orig_key, trans_key| {
+        let before = measure(&original, orig_key, "source")?;
+        let after = measure(&transformed, trans_key, "transformed")?;
+        let relative_difference = (before - after).abs() / before.max(floor);
+        prop_assert!(
+            relative_difference < tolerance,
+            "{}D {:?} should be invariant under {}: {} vs {} (diff: {})",
+            D,
+            metric,
+            transformation,
+            before,
+            after,
+            relative_difference
+        );
+        Ok(())
+    })
+}
+
+/// Match simplices by unordered vertex UUIDs and compare in original simplex order.
+/// Removing each signature on use enforces a one-to-one match even for degenerate inputs.
 fn compare_transformed_simplices<const D: usize, F>(
     dt_orig: &DelaunayTriangulation<AdaptiveKernel<f64>, (), (), D>,
     dt_transformed: &DelaunayTriangulation<AdaptiveKernel<f64>, (), (), D>,
     uuid_map: &HashMap<Uuid, Uuid>,
-    _metric_name: &str,
-    _dimension: usize,
     mut compare_fn: F,
 ) -> Result<(), TestCaseError>
 where
@@ -177,70 +208,51 @@ where
         transformed_simplex_count,
         "transformed triangulation must have the same simplex count for a one-to-one match"
     );
-    let mut matched_simplices = 0usize;
-    let mut matched_transformed = Vec::with_capacity(transformed_simplex_count);
-
-    // Iterate through all simplices in original triangulation
-    for (orig_key, orig_simplex) in dt_orig.simplices() {
-        let transformed_uuids = orig_simplex
+    let mut unmatched = HashMap::with_capacity(transformed_simplex_count);
+    for (key, simplex) in dt_transformed.simplices() {
+        let mut signature = simplex
             .vertices()
             .iter()
             .map(|&vertex_key| {
-                let vertex = dt_orig.vertex(vertex_key).ok_or_else(|| {
+                dt_transformed
+                    .vertex_uuid_from_key(vertex_key)
+                    .ok_or_else(|| {
+                        TestCaseError::fail(format!("missing transformed vertex {vertex_key:?}"))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        signature.sort_unstable();
+        prop_assert!(
+            unmatched.insert(signature, key).is_none(),
+            "duplicate transformed simplex at {key:?}"
+        );
+    }
+
+    for (orig_key, simplex) in dt_orig.simplices() {
+        let mut signature = simplex
+            .vertices()
+            .iter()
+            .map(|&vertex_key| {
+                let uuid = dt_orig.vertex_uuid_from_key(vertex_key).ok_or_else(|| {
                     TestCaseError::fail(format!("missing original vertex {vertex_key:?}"))
                 })?;
-                let uuid = vertex.uuid();
                 uuid_map.get(&uuid).copied().ok_or_else(|| {
                     TestCaseError::fail(format!("missing transformed UUID mapping for {uuid}"))
                 })
             })
-            .collect::<Result<Vec<_>, TestCaseError>>()?;
-
-        let mut matched_key = None;
-        for (trans_key, trans_simplex) in dt_transformed.simplices() {
-            let mut trans_simplex_uuids = Vec::with_capacity(trans_simplex.number_of_vertices());
-            for &vertex_key in trans_simplex.vertices() {
-                let vertex = dt_transformed.vertex(vertex_key).ok_or_else(|| {
-                    TestCaseError::fail(format!("missing transformed vertex {vertex_key:?}"))
-                })?;
-                trans_simplex_uuids.push(vertex.uuid());
-            }
-            // Check if simplices have same vertices (by UUID)
-            if transformed_uuids.len() == trans_simplex_uuids.len()
-                && transformed_uuids
-                    .iter()
-                    .all(|u| trans_simplex_uuids.contains(u))
-            {
-                matched_key = Some(trans_key);
-                break;
-            }
-        }
-
-        let trans_key = matched_key.ok_or_else(|| {
+            .collect::<Result<Vec<_>, _>>()?;
+        signature.sort_unstable();
+        let trans_key = unmatched.remove(&signature).ok_or_else(|| {
             TestCaseError::fail(format!(
                 "missing transformed simplex matching original simplex {orig_key:?}"
             ))
         })?;
-        prop_assert!(
-            !matched_transformed.contains(&trans_key),
-            "transformed simplex {trans_key:?} matched more than one original simplex"
-        );
-        matched_transformed.push(trans_key);
         compare_fn(orig_key, trans_key)?;
-        matched_simplices += 1;
     }
-
-    prop_assert_eq!(
-        matched_simplices,
-        orig_simplex_count,
-        "every original simplex should have a transformed counterpart"
+    prop_assert!(
+        unmatched.is_empty(),
+        "every transformed simplex must be matched"
     );
-    prop_assert_eq!(
-        matched_simplices,
-        transformed_simplex_count,
-        "every transformed simplex should be matched exactly once"
-    );
-
     Ok(())
 }
 
@@ -264,22 +276,15 @@ where
         .collect();
     let mut compared_pairs = Vec::new();
 
-    compare_transformed_simplices(
-        &dt,
-        &dt,
-        &uuid_map,
-        "UUID mapping",
-        D,
-        |orig, transformed| {
-            compared_pairs.push((orig, transformed));
-            Ok(())
-        },
-    )
+    compare_transformed_simplices(&dt, &dt, &uuid_map, |orig, transformed| {
+        compared_pairs.push((orig, transformed));
+        Ok(())
+    })
     .expect("complete identity mapping should compare the simplex");
     assert_eq!(compared_pairs.len(), 1);
     assert_eq!(compared_pairs[0].0, compared_pairs[0].1);
 
-    let error = compare_transformed_simplices(&dt, &dt, &uuid_map, "UUID mapping", D, |_, _| {
+    let error = compare_transformed_simplices(&dt, &dt, &uuid_map, |_, _| {
         Err(TestCaseError::fail("metric comparison failed"))
     })
     .unwrap_err();
@@ -290,17 +295,10 @@ where
     let missing_uuid = vertices[D].uuid();
     assert!(uuid_map.remove(&missing_uuid).is_some());
     compared_pairs.clear();
-    let error = compare_transformed_simplices(
-        &dt,
-        &dt,
-        &uuid_map,
-        "UUID mapping",
-        D,
-        |orig, transformed| {
-            compared_pairs.push((orig, transformed));
-            Ok(())
-        },
-    )
+    let error = compare_transformed_simplices(&dt, &dt, &uuid_map, |orig, transformed| {
+        compared_pairs.push((orig, transformed));
+        Ok(())
+    })
     .unwrap_err();
     assert!(matches!(error, TestCaseError::Fail(reason)
             if reason.to_string() == format!("missing transformed UUID mapping for {missing_uuid}")));
@@ -463,10 +461,7 @@ macro_rules! test_quality_properties {
                 $(#[$attr])*
                 #[test]
                 fn [<prop_radius_ratio_positive_ $dim d>](
-                    vertices in prop::collection::vec(
-                        prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
-                        $min_vertices..=$max_vertices
-                    ).prop_map(|v| vertices_from_points(&v))
+                    vertices in finite_vertices::<$dim>($min_vertices..=$max_vertices)
                 ) {
                     let dt = DelaunayTriangulationBuilder::new(&vertices)
                         .topology_guarantee(TopologyGuarantee::PLManifold)
@@ -497,259 +492,52 @@ macro_rules! test_quality_properties {
                 $(#[$attr])*
                 #[test]
                 fn [<prop_radius_ratio_translation_invariant_ $dim d>](
-                    vertices in prop::collection::vec(
-                        prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
-                        $min_vertices..=$max_vertices
-                    ).prop_map(|v| vertices_from_points(&v)),
+                    vertices in finite_vertices::<$dim>($min_vertices..=$max_vertices),
                     translation in prop::array::[<uniform $dim>](finite_coordinate())
                 ) {
-                    let dt = DelaunayTriangulationBuilder::new(&vertices)
-                        .topology_guarantee(TopologyGuarantee::PLManifold)
-                        .build()
-                        .map_err(|error| TestCaseError::fail(format!(
-                            "{}D translated radius-ratio source construction failed: {error:?}",
-                            $dim,
-                        )))?;
-                        // Translate all vertices
-                        let translated_vertices: Vec<_> = vertices
-                            .iter()
-                            .map(|v| {
-                                let coords = *v.point().coords();
-                                let mut translated = [0.0f64; $dim];
-                                for i in 0..$dim {
-                                    translated[i] = coords[i] + translation[i];
-                                }
-                                Point::try_new(translated).expect("finite point coordinates")
-                            })
-                            .collect::<Vec<_>>();
-
-                        let translated_vertices = vertices_from_points(&translated_vertices);
-
-                        let dt_translated = DelaunayTriangulationBuilder::new(&translated_vertices)
-                            .topology_guarantee(TopologyGuarantee::PLManifold)
-                            .build()
-                            .map_err(|error| TestCaseError::fail(format!(
-                                "{}D translated radius-ratio construction failed: {error:?}",
-                                $dim,
-                            )))?;
-                            // Build mapping from original UUIDs to translated UUIDs
-                            let uuid_map: HashMap<_, _> = vertices.iter()
-                                .zip(translated_vertices.iter())
-                                .map(|(orig, trans)| (orig.uuid(), trans.uuid()))
-                                .collect();
-
-                            // Compare simplices using helper function
-                            compare_transformed_simplices(
-                                &dt,
-                                &dt_translated,
-                                &uuid_map,
-                                "radius_ratio",
-                                $dim,
-                                |orig_key, trans_key| {
-                                    let tri = dt.as_triangulation();
-                                    let tri_translated = dt_translated.as_triangulation();
-                                    let ratio_orig = radius_ratio(tri, orig_key).map_err(|error| {
-                                        TestCaseError::fail(format!(
-                                            "{}D source radius ratio failed for simplex {orig_key:?}: {error:?}",
-                                            $dim,
-                                        ))
-                                    })?;
-                                    let ratio_trans = radius_ratio(tri_translated, trans_key).map_err(|error| {
-                                        TestCaseError::fail(format!(
-                                            "{}D translated radius ratio failed for simplex {trans_key:?}: {error:?}",
-                                            $dim,
-                                        ))
-                                    })?;
-                                        let rel_diff = ((ratio_orig - ratio_trans).abs()
-                                            / ratio_orig.max(1.0))
-                                        .min(1.0);
-                                        prop_assert!(
-                                            rel_diff < 0.05,
-                                            "{}D radius ratio should be translation-invariant: {} vs {} (diff: {})",
-                                            $dim,
-                                            ratio_orig,
-                                            ratio_trans,
-                                            rel_diff
-                                        );
-                                    Ok(())
-                                },
-                            )?;
+                    assert_metric_invariance(
+                        &vertices,
+                        QualityMetric::RadiusRatio,
+                        "translation",
+                        |coords| from_fn(|axis| coords[axis] + translation[axis]),
+                    )?;
                 }
 
                 /// Property: Normalized volume is translation-invariant
                 $(#[$attr])*
                 #[test]
                 fn [<prop_normalized_volume_translation_invariant_ $dim d>](
-                    vertices in prop::collection::vec(
-                        prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
-                        $min_vertices..=$max_vertices
-                    ).prop_map(|v| vertices_from_points(&v)),
+                    vertices in finite_vertices::<$dim>($min_vertices..=$max_vertices),
                     translation in prop::array::[<uniform $dim>](finite_coordinate())
                 ) {
-                    let dt = DelaunayTriangulationBuilder::new(&vertices)
-                        .topology_guarantee(TopologyGuarantee::PLManifold)
-                        .build()
-                        .map_err(|error| TestCaseError::fail(format!(
-                            "{}D translated normalized-volume source construction failed: {error:?}",
-                            $dim,
-                        )))?;
-                        // Translate all vertices
-                        let translated_vertices: Vec<_> = vertices
-                            .iter()
-                            .map(|v| {
-                                let coords = *v.point().coords();
-                                let mut translated = [0.0f64; $dim];
-                                for i in 0..$dim {
-                                    translated[i] = coords[i] + translation[i];
-                                }
-                                Point::try_new(translated).expect("finite point coordinates")
-                            })
-                            .collect::<Vec<_>>();
-
-                        let translated_vertices = vertices_from_points(&translated_vertices);
-
-                        let dt_translated = DelaunayTriangulationBuilder::new(&translated_vertices)
-                            .topology_guarantee(TopologyGuarantee::PLManifold)
-                            .build()
-                            .map_err(|error| TestCaseError::fail(format!(
-                                "{}D translated normalized-volume construction failed: {error:?}",
-                                $dim,
-                            )))?;
-                            // Build UUID mapping
-                            let uuid_map: HashMap<_, _> = vertices.iter()
-                                .zip(translated_vertices.iter())
-                                .map(|(orig, trans)| (orig.uuid(), trans.uuid()))
-                                .collect();
-
-                            // Compare simplices using helper function
-                            compare_transformed_simplices(
-                                &dt,
-                                &dt_translated,
-                                &uuid_map,
-                                "normalized_volume",
-                                $dim,
-                                |orig_key, trans_key| {
-                                    let tri = dt.as_triangulation();
-                                    let tri_translated = dt_translated.as_triangulation();
-                                    let vol_orig = normalized_volume(tri, orig_key).map_err(|error| {
-                                        TestCaseError::fail(format!(
-                                            "{}D source normalized volume failed for simplex {orig_key:?}: {error:?}",
-                                            $dim,
-                                        ))
-                                    })?;
-                                    let vol_trans = normalized_volume(tri_translated, trans_key).map_err(|error| {
-                                        TestCaseError::fail(format!(
-                                            "{}D translated normalized volume failed for simplex {trans_key:?}: {error:?}",
-                                            $dim,
-                                        ))
-                                    })?;
-                                        let rel_diff = ((vol_orig - vol_trans).abs()
-                                            / vol_orig.max(1e-6))
-                                        .min(1.0);
-                                        prop_assert!(
-                                            rel_diff < 0.01,
-                                            "{}D normalized volume should be translation-invariant: {} vs {} (diff: {})",
-                                            $dim,
-                                            vol_orig,
-                                            vol_trans,
-                                            rel_diff
-                                        );
-                                    Ok(())
-                                },
-                            )?;
+                    assert_metric_invariance(
+                        &vertices,
+                        QualityMetric::NormalizedVolume,
+                        "translation",
+                        |coords| from_fn(|axis| coords[axis] + translation[axis]),
+                    )?;
                 }
 
                 /// Property: Normalized volume is scale-invariant (uniform scaling)
                 $(#[$attr])*
                 #[test]
                 fn [<prop_normalized_volume_scale_invariant_ $dim d>](
-                    vertices in prop::collection::vec(
-                        prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
-                        $min_vertices..=$max_vertices
-                    ).prop_map(|v| vertices_from_points(&v)),
+                    vertices in finite_vertices::<$dim>($min_vertices..=$max_vertices),
                     scale in 0.1f64..10.0f64
                 ) {
-                    let dt = DelaunayTriangulationBuilder::new(&vertices)
-                        .topology_guarantee(TopologyGuarantee::PLManifold)
-                        .build()
-                        .map_err(|error| TestCaseError::fail(format!(
-                            "{}D scaled normalized-volume source construction failed: {error:?}",
-                            $dim,
-                        )))?;
-                        // Scale all vertices uniformly
-                        let scaled_vertices: Vec<_> = vertices
-                            .iter()
-                            .map(|v| {
-                                let coords = *v.point().coords();
-                                let mut scaled = [0.0f64; $dim];
-                                for i in 0..$dim {
-                                    scaled[i] = coords[i] * scale;
-                                }
-                                Point::try_new(scaled).expect("finite point coordinates")
-                            })
-                            .collect::<Vec<_>>();
-
-                        let scaled_vertices = vertices_from_points(&scaled_vertices);
-
-                        let dt_scaled = DelaunayTriangulationBuilder::new(&scaled_vertices)
-                            .topology_guarantee(TopologyGuarantee::PLManifold)
-                            .build()
-                            .map_err(|error| TestCaseError::fail(format!(
-                                "{}D scaled normalized-volume construction failed: {error:?}",
-                                $dim,
-                            )))?;
-                            // Build UUID mapping
-                            let uuid_map: HashMap<_, _> = vertices.iter()
-                                .zip(scaled_vertices.iter())
-                                .map(|(orig, scaled)| (orig.uuid(), scaled.uuid()))
-                                .collect();
-
-                            // Compare simplices using helper function
-                            compare_transformed_simplices(
-                                &dt,
-                                &dt_scaled,
-                                &uuid_map,
-                                "normalized_volume",
-                                $dim,
-                                |orig_key, scaled_key| {
-                                    let tri = dt.as_triangulation();
-                                    let tri_scaled = dt_scaled.as_triangulation();
-                                    let vol_orig = normalized_volume(tri, orig_key).map_err(|error| {
-                                        TestCaseError::fail(format!(
-                                            "{}D source normalized volume failed for simplex {orig_key:?}: {error:?}",
-                                            $dim,
-                                        ))
-                                    })?;
-                                    let vol_scaled = normalized_volume(tri_scaled, scaled_key).map_err(|error| {
-                                        TestCaseError::fail(format!(
-                                            "{}D scaled normalized volume failed for simplex {scaled_key:?}: {error:?}",
-                                            $dim,
-                                        ))
-                                    })?;
-                                        let rel_diff = ((vol_orig - vol_scaled).abs()
-                                            / vol_orig.max(1e-6))
-                                        .min(1.0);
-                                        prop_assert!(
-                                            rel_diff < 0.01,
-                                            "{}D normalized volume should be scale-invariant: {} vs {} (diff: {})",
-                                            $dim,
-                                            vol_orig,
-                                            vol_scaled,
-                                            rel_diff
-                                        );
-                                    Ok(())
-                                },
-                            )?;
+                    assert_metric_invariance(
+                        &vertices,
+                        QualityMetric::NormalizedVolume,
+                        "uniform scaling",
+                        |coords| coords.map(|value| value * scale),
+                    )?;
                 }
 
                 /// Property: Each metric respects its own dimensionally correct cutoff
                 $(#[$attr])*
                 #[test]
                 fn [<prop_degeneracy_consistency_ $dim d>](
-                    vertices in prop::collection::vec(
-                        prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| Point::try_new(coords).expect("finite point coordinates")),
-                        $min_vertices..=$max_vertices
-                    ).prop_map(|v| vertices_from_points(&v))
+                    vertices in finite_vertices::<$dim>($min_vertices..=$max_vertices)
                 ) {
                     let dt = DelaunayTriangulationBuilder::new(&vertices)
                         .topology_guarantee(TopologyGuarantee::PLManifold)
@@ -940,90 +728,35 @@ macro_rules! gen_high_dim_facet_topology_smoke {
         pastey::paste! {
             #[test]
             fn [<prop_high_dim_facet_topology_active_smoke_ $dim d>]() {
-                #[derive(Debug, Default)]
-                struct SmokeStats {
-                    generated: usize,
-                    accepted: usize,
-                    rejected_too_few_unique: usize,
-                    construction_failures: usize,
-                }
-
-                let config = Config {
-                    max_shrink_iters: 16,
-                    ..with_default_cases(6)
-                };
-                init_tracing();
-                let target_cases = config.cases;
-                let mut runner = TestRunner::new(config);
+                let _tracing = test_tracing("warn");
                 let strategy = prop::collection::vec(
                     prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| vertex!(coords).unwrap()),
                     $min_vertices..=$max_vertices,
                 );
-                let stats = RefCell::new(SmokeStats::default());
-
-                let run_result = runner.run(&strategy, |vertices| {
-                    let mut stats = stats.borrow_mut();
-                    stats.generated += 1;
-
-                    if unique_vertex_count(&vertices) <= $dim {
-                        stats.rejected_too_few_unique += 1;
-                        return Err(TestCaseError::reject(format!(
-                            "{}D: fewer than {} coordinate-distinct generated vertices",
-                            $dim,
-                            $dim + 1,
-                        )));
-                    }
-
-                    let dt = match DelaunayTriangulation::builder(&vertices)
-                        .topology_guarantee(TopologyGuarantee::PLManifold)
-                        .build()
-                    {
-                        Ok(dt) => dt,
-                        Err(err) => {
-                            stats.construction_failures += 1;
-                            return Err(TestCaseError::fail(format!(
-                                "{}D: construction failed in active facet-topology smoke test after input admission: {err:?}",
-                                $dim
-                            )));
-                        }
-                    };
-
-                    let tri = dt.as_triangulation();
-                    let simplex_keys: Vec<_> = tri.simplices().map(|(key, _)| key).collect();
-                    let issues = tri.has_local_facet_issues(&simplex_keys)?;
-                    prop_assert!(
-                        !issues,
-                        "{}D active facet-topology smoke should have no over-shared facets",
-                        $dim
-                    );
-
-                    let empty_issues = tri.has_local_facet_issues(&[])?;
-                    prop_assert!(
-                        !empty_issues,
-                        "{}D active facet-topology smoke empty scope should have no issues",
-                        $dim
-                    );
-
-                    stats.accepted += 1;
-                    Ok(())
-                });
-
-                let stats = stats.into_inner();
-                report_cases(
+                high_dim_smoke::run(
                     concat!("prop_high_dim_facet_topology_active_smoke_", stringify!($dim), "d"),
-                    target_cases,
-                    stats.generated,
-                    stats.accepted,
-                    &stats,
-                    run_result,
-                );
-                let expected_accepted = usize::try_from(target_cases)
-                    .expect("configured proptest case count should fit usize");
-                assert_eq!(
-                    stats.accepted,
-                    expected_accepted,
-                    "prop_high_dim_facet_topology_active_smoke_{}d should accept every configured case after input admission",
-                    $dim
+                    &strategy,
+                    |vertices| DelaunayTriangulation::builder(vertices)
+                        .topology_guarantee(TopologyGuarantee::PLManifold)
+                        .build(),
+                    |dt| {
+                        let tri = dt.as_triangulation();
+                        let simplex_keys: Vec<_> = tri.simplices().map(|(key, _)| key).collect();
+                        let issues = tri.has_local_facet_issues(&simplex_keys)?;
+                        prop_assert!(
+                            !issues,
+                            "{}D active facet-topology smoke should have no over-shared facets",
+                            $dim
+                        );
+
+                        let empty_issues = tri.has_local_facet_issues(&[])?;
+                        prop_assert!(
+                            !empty_issues,
+                            "{}D active facet-topology smoke empty scope should have no issues",
+                            $dim
+                        );
+                        Ok(())
+                    },
                 );
             }
         }

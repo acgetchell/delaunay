@@ -8,6 +8,8 @@
 //! cargo run --features diagnostics --example diagnostics
 //! ```
 
+#![forbid(unsafe_code)]
+
 #[cfg(feature = "diagnostics")]
 use delaunay::prelude::construction::{
     DelaunayResult, DelaunayTriangulation, DelaunayTriangulationBuilder,
@@ -17,8 +19,9 @@ use delaunay::prelude::construction::{
 use delaunay::prelude::geometry::AdaptiveKernel;
 #[cfg(feature = "diagnostics")]
 use delaunay::prelude::triangulation::Triangulation;
+
 #[cfg(feature = "diagnostics")]
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{EnvFilter, fmt};
 
 #[cfg(feature = "diagnostics")]
 fn main() -> DelaunayResult<()> {
@@ -45,7 +48,7 @@ fn main() {
 #[cfg(feature = "diagnostics")]
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    let _ = fmt().with_env_filter(filter).try_init();
 }
 
 /// Shows the shape of an empty diagnostics report for a valid triangulation.

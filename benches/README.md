@@ -42,7 +42,7 @@ unexpected IDs. Each phase executes its own correctness gate before either
 phase is timed. The native command also saves `retained`; its benchmark,
 estimate, sample and Tukey bytes must equal the fresh files.
 
-For the v0.8.5 comparison, both phases set `CARGO_PROFILE_PERF_TRIM_PATHS=all`
+When comparing this checkout against v0.8.5, both phases set `CARGO_PROFILE_PERF_TRIM_PATHS=all`
 and use the default feature set. The [release probe](../tooling/python/ci/release_build_policy.py)
 recognizes two exact RRT manifest fingerprints. They differ only in the
 disabled `count-calls` feature and the `dev` and `release` path-trimming defaults.
@@ -78,9 +78,18 @@ just performance-prepare
 just performance-release
 just performance-readme --preview
 just performance-readme
-# Rerender the retained current report, without native benchmark commands:
-just performance-doc
 ```
+
+To check the selected report offline, run `just performance-doc --check`.
+Use `just performance-doc` to render it again. Both commands require the
+measurement plan recorded in the selected run to match
+[`tooling/measurement-release-signal.toml`](../tooling/measurement-release-signal.toml).
+If you see `scheduled acquisition declaration changed`, compare the plan with
+the `declaration` in the selected `run.json`. For example, the v0.8.5 release
+predates the current build-policy probe and path-trimming settings.
+Inspect that report at its release revision. Keep its evidence intact and
+follow the [release guide](../docs/RELEASING.md#13-acquire-and-back-up-benchmarks)
+to acquire a new comparison when preparing the next release.
 
 Release promotion is strict: different release labels, complete scientific
 coverage and ratio eligibility are required. Equal-label working-tree runs need
@@ -330,7 +339,7 @@ operations abort on error so a failed path cannot silently publish a fast result
 | `circumsphere_containment.rs` | Circumsphere predicates and solves | 2D-5D predicates, 3D LU/exact solves | ~5 min | Predicate/circumcenter tuning |
 | `cold_path_predicates.rs` | Track predicate paths | Hot, centered, exact and robust 2D–5D cases, 7D distance fallback | Manual | Predicate tuning |
 | `coordinate_workflows.rs` | Parse, hash, quantize, wrap and deduplicate coordinates | 2D–5D, including tiny distances | Manual | Preprocessing |
-| `hilbert_ordering.rs` | Bound parsing, indices, permutations and sorting | 2D–5D, fixed and runtime bounds | Manual | Hilbert ordering |
+| `hilbert_ordering.rs` | Bounds, quantization, indices and sorting | 2D–5D, 64 unique points and 4,096 points with ties | Manual | Hilbert ordering |
 | `delaunay_repair.rs` | Flip-based Delaunay repair plus transaction-pressure cases | 2D-5D repair-convergent fixtures | ~2-5 min | Repair tuning |
 | `pachner_stress.rs` | Unified Pachner move API stress | Accepted 4D microcases plus forward/inverse round trips | Manual | Pachner move workflow tuning |
 | `pl_manifold_repair.rs` | Over-shared facet and targeted topology repair | 2D/3D synthetic repair fixtures | <1 min | PL-manifold repair tuning |
@@ -343,13 +352,13 @@ operations abort on error so a failed path cannot silently publish a fast result
 | `circumsphere_queries.rs` | Batched circumsphere queries | 3D 1k/10k/30k | Filter explicitly | Manual only |
 | `hull_queries.rs` | Boundary and hull extraction, snapshot certification | 3D 10k and small 2D–6D fixtures | Filter explicitly | Manual only |
 | `insertion_rollback.rs` | Rejected public insertion and rollback | 3D conflict predicate, 16 and 128 vertices | <1 min | Insertion rollback tuning |
-| `realization_validation.rs` | [Exact geometry](#comparing-la-stack-versions) and validation | 2D–8D and periodic T^2 | ~1-8 min | Manual tuning |
+| `realization_validation.rs` | [Exact geometry](#comparing-la-stack-versions) and spherical topology | 2D–8D, S^2, S^3, T^2 | ~1-8 min | Manual tuning |
 | `delete_vertex.rs` | Vertex deletion and rollback cost | 2D/3D seeded cases; 4D/5D inverse-k1; 2D-5D rollback | ~1-5 min | Vertex deletion |
 | `locate.rs` | Point-location facet-walk latency (no-hint vs exact-hint) | 2D-5D fixed cases | ~1-3 min | Locate/walk tuning |
 | `math_kernels.rs` | Geometry and topology kernels | 180 cases, geometry 2D–6D, others 2D–5D | Several minutes | Manual kernel investigations |
 | `tds_clone.rs` | Owner clone and topology-view cost | Deterministic 2D-5D triangulations | ~1-3 min | Rollback and incidence baselines |
 | `topology_guarantee_construction.rs` | Cost of PL-manifold validation audit cadences | 2D-5D construction cases | ~45-60 min | Manual topology policy work |
-| `topology_workflows.rs` | Adjacency, incidence, links and policy decisions | 2D four-triangle fan | Manual | Query and storage costs |
+| `topology_workflows.rs` | Adjacency, links, export validation and policies | 2D fan, seeded 2D–5D meshes and `T^2` | Manual | Query and storage costs |
 
 ### Checkpoint Serialization Workload Identity
 
@@ -410,7 +419,8 @@ timing; the measured public deletion retains its own invariant checks.
 | Compare stored GitHub Release benchmark assets | `just performance-github-assets [current-tag baseline-tag]` |
 | Measure, retain, validate, and promote release docs | `just performance-prepare`, then `just performance-release` |
 | Publish the retained comparison snapshot to the README | `just performance-readme` |
-| Promote docs from a retained comparison JSON/evidence pair | `just performance-doc` |
+| Check or rerender the [selected report](#release-comparison-artifacts) under its recorded plan | `just performance-doc --check` or `just performance-doc` |
+| Retry promotion of the measured release pair after a report failure | `just performance-promote` |
 | Allocation-contract microbenchmarks | `just bench-allocations` |
 | Release performance summary | `just bench-perf-summary` |
 | Durable latest-version benchmark baseline | GitHub Release asset `delaunay-vX.Y.Z-criterion-baseline.tar.gz` |
@@ -603,11 +613,28 @@ retains its flag spelling but counts workload steps: one forward/inverse pair in
 direct `pachner-stress` binary has larger soak-test defaults: 10,000 vertices in
 3D or 1,000 in 4D, 100,000 steps, and validation every 1,000 steps.
 
+For a small standalone run, enable the Cargo `cli` feature and select the
+diagnostic binary explicitly.
+
+```bash
+cargo run --locked --profile perf --features cli --bin pachner-stress -- \
+  --dimension 3d --vertices 5 --attempts 2 --seed 7 \
+  --progress-csv target/pachner_stress/demo/progress.csv \
+  --summary-json target/pachner_stress/demo/summary.json
+```
+
 The default `round-trip` mode commits a forward move and its inverse when a
 candidate is locally valid. The `random-walk` mode commits accepted moves over
-an evolving triangulation. Both modes write progress CSV and summary JSON under
-`target/pachner_stress/` and also emit parseable stdout telemetry: one
-`pachner_stress_source` line for the prepared triangulation,
+an evolving triangulation. The recipes request CSV and JSON files under
+`target/pachner_stress/`. When invoking the binary directly, each output flag
+is optional. Choose distinct new or regular files. Destination symlinks are
+rejected. After initial topology validation, the binary replaces the CSV with
+a flushed header and streams progress rows. A later failure can leave a partial
+run in the CSV. The JSON summary is published only after the run succeeds.
+
+Use `--quiet` to suppress stdout telemetry while keeping requested files and
+stderr diagnostics. Otherwise stdout includes `pachner_stress_stage` lines
+during setup, one `pachner_stress_source` line for the prepared triangulation,
 `pachner_stress_progress` lines after each validation cadence, and a final
 `pachner_stress_metric` line with proposal attempts, accepted mutations,
 proposal rejections, validation time, and final topology size. Summary and
@@ -717,8 +744,9 @@ cargo bench --locked --profile perf --features count-calls \
   --bench construction_scaling -- --count-calls=2
 ```
 
-The flag runs one seeded workflow and writes CSV to stdout. It bypasses
-Criterion sampling. The workflow builds a mesh from 24 points, inserts
+Use the flag alone, once per invocation. Combining it with a filter, a second
+profile request or a Criterion option is invalid. The standalone command writes
+CSV to stdout and bypasses Criterion sampling. The workflow builds a mesh from 24 points, inserts
 another point, validates all five levels, then evaluates normalized volume
 and radius ratio on every simplex. Each phase starts with fresh counters.
 Read the per-case seed from the CSV `seed` column. The
@@ -758,6 +786,11 @@ For Criterion runs with `--features bench-logging`, set
 Use `delaunay::bench::allocation=info` for the edge reservation comparison.
 The harness scopes its subscriber to setup and restores the previous
 dispatcher before measurement.
+
+`DELAUNAY_BENCH_SEED` defaults to 42. Scaling cases derive a seed from the
+base seed, dimension and point count. Hull, circumsphere, allocation and
+validation component fixtures use the base seed directly. The separate
+circumsphere query points retain their fixed seed of 123.
 
 | Former group | Classification | Focused destination / retained cases |
 |--------------|----------------|-------------------------------------|
@@ -802,6 +835,8 @@ Default scale counts remain 1k/5k/10k in 2D and 3D, 1k/3k in 4D, and
 The 5D 1,000-point allocation case can take hours even in development mode.
 `BENCH_SAMPLE_SIZE`, `BENCH_WARMUP_SECS` and `BENCH_MEASUREMENT_TIME` configure
 manual timing. `BENCH_PERCENTILE` selects the allocation summary percentile.
+Omit settings to use the defaults. The harness reports malformed values by
+name. See the [accepted values and limits](../docs/dev/debug_env_vars.md#profiling-suite).
 
 The RSS diagnostic samples the current process in KiB with `memory-stats`. It
 reads `/proc/self/statm` on Linux, Mach task resident size on macOS, and the

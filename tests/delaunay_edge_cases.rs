@@ -8,10 +8,17 @@
 //!
 //! Converted from legacy `Tds::new()` tests to use the new `DelaunayTriangulation` API.
 
-use delaunay::construction::DelaunayConstructionRetryFailure;
+#![forbid(unsafe_code)]
+
+#[path = "common/construction_failure.rs"]
+mod construction_failure;
+#[path = "../src/tests/tracing_support.rs"]
+mod tracing_support;
+use tracing_support::test_tracing;
+
+use construction_failure::is_geometric_degeneracy_or_retry_exhausted;
 use delaunay::prelude::construction::{
-    DelaunayConstructionFailure, DelaunayTriangulation, DelaunayTriangulationBuilder,
-    DelaunayTriangulationConstructionError, TopologyGuarantee, Vertex,
+    DelaunayTriangulation, DelaunayTriangulationBuilder, TopologyGuarantee, Vertex,
 };
 use delaunay::prelude::delaunayize::DelaunayRefinementBuilder;
 use delaunay::prelude::generators::{
@@ -28,54 +35,11 @@ const fn nonzero(value: usize) -> NonZeroUsize {
     NonZeroUsize::new(value).expect("test point count must be non-zero")
 }
 
-fn init_tracing() {
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        let default_filter = if cfg!(feature = "diagnostics") {
-            "info"
-        } else {
-            "warn"
-        };
-        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter));
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_test_writer()
-            .try_init();
-    });
-}
-
-/// Return whether construction failed with a direct geometric degeneracy error.
-const fn is_geometric_degeneracy_error(error: &DelaunayTriangulationConstructionError) -> bool {
-    matches!(
-        error,
-        DelaunayTriangulationConstructionError::Triangulation {
-            source: DelaunayConstructionFailure::GeometricDegeneracy { .. }
-        }
-    )
-}
-
-/// Accept direct degeneracy failures and retry exhaustion wrapping that same typed source.
-fn is_geometric_degeneracy_or_retry_exhausted(
-    error: &DelaunayTriangulationConstructionError,
-) -> bool {
-    match error {
-        DelaunayTriangulationConstructionError::Triangulation {
-            source: DelaunayConstructionFailure::ShuffledRetryExhausted { source, .. },
-        } => matches!(
-            source.as_ref(),
-            DelaunayConstructionRetryFailure::Construction { source }
-                if is_geometric_degeneracy_error(source)
-        ),
-        other => is_geometric_degeneracy_error(other),
-    }
-}
-
 macro_rules! test_debug_info {
     ($($arg:tt)*) => {{
         #[cfg(feature = "diagnostics")]
         {
-            init_tracing();
+            let _tracing = test_tracing(if cfg!(feature = "diagnostics") { "info" } else { "warn" });
             tracing::info!($($arg)*);
         }
         #[cfg(not(feature = "diagnostics"))]
@@ -139,7 +103,11 @@ test_regression_config!(
     reason = "large literal documents the exact stress-case coordinate"
 )]
 fn debug_issue_120_empty_circumsphere_5d() {
-    init_tracing();
+    let _tracing = test_tracing(if cfg!(feature = "diagnostics") {
+        "info"
+    } else {
+        "warn"
+    });
     let vertices = vec![
         vertex!([
             18.781125710207355,
@@ -614,7 +582,11 @@ fn test_multiple_interior_points_3d() {
 
 #[test]
 fn test_square_with_center_2d() {
-    init_tracing();
+    let _tracing = test_tracing(if cfg!(feature = "diagnostics") {
+        "info"
+    } else {
+        "warn"
+    });
     // Square vertices with center point
     let vertices = vec![
         vertex!([0.0, 0.0]).unwrap(),

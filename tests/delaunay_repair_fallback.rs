@@ -4,32 +4,21 @@
 //! Delaunay violations, the deterministic rebuild heuristic is triggered and
 //! successfully produces a valid Delaunay triangulation.
 
+#![forbid(unsafe_code)]
+
 use delaunay::prelude::construction::{DelaunayTriangulation, TopologyGuarantee};
 use delaunay::prelude::delaunayize::DelaunayRefinementBuilder;
 use delaunay::prelude::pachner::{PachnerMove, PachnerMoves};
 use delaunay::vertex;
 
 #[cfg(feature = "diagnostics")]
-fn init_tracing() {
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_test_writer()
-            .try_init();
-    });
-}
-
-#[cfg(not(feature = "diagnostics"))]
-const fn init_tracing() {}
+#[path = "../src/tests/tracing_support.rs"]
+mod tracing_support;
 
 macro_rules! test_debug_info {
     ($($arg:tt)*) => {{
         #[cfg(feature = "diagnostics")]
         {
-            init_tracing();
             tracing::info!($($arg)*);
         }
         #[cfg(not(feature = "diagnostics"))]
@@ -42,7 +31,8 @@ macro_rules! test_debug_info {
 /// Test that the public advanced repair API exercises heuristic rebuild fallback.
 #[test]
 fn repair_fallback_produces_valid_triangulation() {
-    init_tracing();
+    #[cfg(feature = "diagnostics")]
+    let _tracing = tracing_support::test_tracing("info");
     let vertices = vec![
         vertex!([0.0, 0.0]).unwrap(),
         vertex!([4.0, 0.0]).unwrap(),

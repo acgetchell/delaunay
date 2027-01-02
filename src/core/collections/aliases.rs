@@ -6,8 +6,10 @@
 #![forbid(unsafe_code)]
 
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
+use slotmap::dense::Iter as DenseIter;
 use slotmap::{DenseSlotMap, Key};
 use smallvec::SmallVec;
+use std::collections::hash_map::RandomState;
 
 /// Compact index type for facet positions within a simplex.
 ///
@@ -73,7 +75,7 @@ pub(crate) struct StorageMap<K: Key, V> {
 /// those tombstones from ordinary topology traversal.
 #[derive(Debug)]
 pub(crate) struct StorageKeys<'a, K: Key, V> {
-    inner: slotmap::dense::Iter<'a, K, Option<V>>,
+    inner: DenseIter<'a, K, Option<V>>,
 }
 
 impl<K: Key, V> Clone for StorageKeys<'_, K, V> {
@@ -126,6 +128,8 @@ impl<K: Key, V> StorageMap<K, V> {
 
     /// Removes one live value and invalidates its key immediately.
     pub(crate) fn remove(&mut self, key: K) -> Option<V> {
+        // Only finalize_tombstone may release a journal's reserved slot.
+        self.get(key)?;
         let value = self.slots.remove(key).flatten()?;
         self.live_len = self.live_len.saturating_sub(1);
         Some(value)
@@ -286,8 +290,7 @@ pub type FastHashMap<K, V> = FxHashMap<K, V>;
 ///
 /// assert_eq!(buckets.get(&[12, 34]), Some(&1));
 /// ```
-pub type SecureHashMap<K, V> =
-    std::collections::HashMap<K, V, std::collections::hash_map::RandomState>;
+pub type SecureHashMap<K, V> = std::collections::HashMap<K, V, RandomState>;
 
 /// DoS-resistant [`HashSet`](std::collections::HashSet) for keys derived from caller-provided data.
 ///
@@ -312,7 +315,7 @@ pub type SecureHashMap<K, V> =
 ///
 /// assert!(buckets.contains(&[12, 34]));
 /// ```
-pub type SecureHashSet<T> = std::collections::HashSet<T, std::collections::hash_map::RandomState>;
+pub type SecureHashSet<T> = std::collections::HashSet<T, RandomState>;
 
 /// Fast non-cryptographic hasher alias for internal collections.
 ///
@@ -426,12 +429,13 @@ pub const MAX_PRACTICAL_DIMENSION_SIZE: usize = 8;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use slotmap::DefaultKey;
 
     #[test]
     fn storage_key_clones_preserve_cursor_and_skip_tombstones() {
         struct NonClonePayload;
 
-        let mut storage: StorageMap<slotmap::DefaultKey, NonClonePayload> = StorageMap::with_key();
+        let mut storage: StorageMap<DefaultKey, NonClonePayload> = StorageMap::with_key();
         let first = storage.insert(NonClonePayload);
         let removed = storage.insert(NonClonePayload);
         let middle = storage.insert(NonClonePayload);
@@ -459,7 +463,7 @@ mod tests {
 
     #[test]
     fn storage_finalizing_a_live_slot_preserves_value_and_length() {
-        let mut storage: StorageMap<slotmap::DefaultKey, String> = StorageMap::with_key();
+        let mut storage: StorageMap<DefaultKey, String> = StorageMap::with_key();
         let key = storage.insert("live payload".to_string());
 
         assert!(!storage.finalize_tombstone(key));
@@ -473,7 +477,7 @@ mod tests {
 
     #[test]
     fn storage_tombstone_restore_preserves_key_payload_and_live_iteration() {
-        let mut storage: StorageMap<slotmap::DefaultKey, String> = StorageMap::with_key();
+        let mut storage: StorageMap<DefaultKey, String> = StorageMap::with_key();
         let first = storage.insert("first".to_string());
         let removed = storage.insert("removed".to_string());
         let last = storage.insert("last".to_string());
@@ -490,6 +494,8 @@ mod tests {
         assert_eq!(storage.keys().collect::<Vec<_>>(), vec![first, last]);
         assert_eq!(storage.values().count(), storage.len());
         assert!(storage.tombstone(removed).is_none());
+        // A second removal sees an absent key, but rollback still owns the slot.
+        assert!(storage.remove(removed).is_none());
 
         storage.restore_tombstone(removed, payload).unwrap();
 
@@ -505,7 +511,7 @@ mod tests {
 
     #[test]
     fn storage_restore_rejects_live_and_missing_keys_without_replacing_payloads() {
-        let mut storage: StorageMap<slotmap::DefaultKey, String> = StorageMap::with_key();
+        let mut storage: StorageMap<DefaultKey, String> = StorageMap::with_key();
         let live = storage.insert("live".to_string());
         let missing = storage.insert("removed".to_string());
         assert_eq!(storage.remove(missing).as_deref(), Some("removed"));
@@ -523,7 +529,7 @@ mod tests {
 
     #[test]
     fn storage_finalization_invalidates_old_keys_without_affecting_replacements() {
-        let mut storage: StorageMap<slotmap::DefaultKey, String> = StorageMap::with_key();
+        let mut storage: StorageMap<DefaultKey, String> = StorageMap::with_key();
         let old = storage.insert("old".to_string());
         let payload = storage.tombstone(old).unwrap();
         assert_eq!(storage.len(), 0);

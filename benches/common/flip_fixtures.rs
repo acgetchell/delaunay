@@ -10,6 +10,8 @@
 //! the local reversibility expected from the Pachner-move references in
 //! `REFERENCES.md`.
 
+#![forbid(unsafe_code)]
+
 /// Stable 2D PL-manifold configuration used for explicit bistellar flips.
 ///
 /// The square hull plus well-separated interior vertices is the control case for
@@ -45,13 +47,6 @@ pub const STABLE_POINTS_3D: &[[f64; 3]] = &[
 ///
 /// The unit 4-simplex hull plus clustered but non-degenerate interior vertices
 /// is the control case for 4D k=1/k=2/k=3 roundtrip benchmarks.
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    allow(
-        dead_code,
-        reason = "4D fixture certification is gated behind slow-tests in the integration suite"
-    )
-)]
 pub const STABLE_POINTS_4D: &[[f64; 4]] = &[
     [0.0, 0.0, 0.0, 0.0],
     [1.0, 0.0, 0.0, 0.0],
@@ -71,13 +66,6 @@ pub const STABLE_POINTS_4D: &[[f64; 4]] = &[
 ///
 /// The unit 5-simplex hull plus clustered but non-degenerate interior vertices
 /// is the control case for 5D k=1/k=2/k=3 roundtrip benchmarks.
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    allow(
-        dead_code,
-        reason = "5D fixture certification is gated behind slow-tests in the integration suite"
-    )
-)]
 pub const STABLE_POINTS_5D: &[[f64; 5]] = &[
     [0.0, 0.0, 0.0, 0.0, 0.0],
     [1.0, 0.0, 0.0, 0.0, 0.0],
@@ -101,13 +89,6 @@ pub const STABLE_POINTS_5D: &[[f64; 5]] = &[
 /// two points lie on opposite sides of that facet. Unlike the denser stable
 /// fixture, their connecting edge is absent, so the k=2 move and its inverse
 /// are both admissible.
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    allow(
-        dead_code,
-        reason = "5D fixture certification is gated behind slow-tests in the integration suite"
-    )
-)]
 pub const STABLE_K2_POINTS_5D: &[[f64; 5]] = &[
     [0.0, 0.0, 0.0, 0.0, 0.0],
     [1.0, 0.0, 0.0, 0.0, 0.0],
@@ -158,13 +139,6 @@ pub const ADVERSARIAL_POINTS_3D: &[[f64; 3]] = &[
 /// Combines a D+2 cospherical set from the simplex vertices plus one extra
 /// hypercube corner, near-boundary interior points, nearly degenerate interior
 /// clustering, and a large-coordinate hull point.
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    allow(
-        dead_code,
-        reason = "4D fixture certification is gated behind slow-tests in the integration suite"
-    )
-)]
 pub const ADVERSARIAL_POINTS_4D: &[[f64; 4]] = &[
     [0.0, 0.0, 0.0, 0.0],
     [1.0, 0.0, 0.0, 0.0],
@@ -186,13 +160,6 @@ pub const ADVERSARIAL_POINTS_4D: &[[f64; 4]] = &[
 /// Combines a D+2 cospherical set from the simplex vertices plus one extra
 /// hypercube corner, near-boundary interior points, nearly degenerate interior
 /// clustering, and a large-coordinate hull point.
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    allow(
-        dead_code,
-        reason = "5D fixture certification is gated behind slow-tests in the integration suite"
-    )
-)]
 pub const ADVERSARIAL_POINTS_5D: &[[f64; 5]] = &[
     [0.0, 0.0, 0.0, 0.0, 0.0],
     [1.0, 0.0, 0.0, 0.0, 0.0],
@@ -216,13 +183,6 @@ pub const ADVERSARIAL_POINTS_5D: &[[f64; 5]] = &[
 /// This keeps the k=2 support sparse and admissible while placing one shared
 /// facet vertex at a nonzero `1e-9` coordinate, so the benchmark exercises the
 /// adversarial near-boundary regime without an unrelated dense-circuit search.
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    allow(
-        dead_code,
-        reason = "5D fixture certification is gated behind slow-tests in the integration suite"
-    )
-)]
 pub const ADVERSARIAL_K2_POINTS_5D: &[[f64; 5]] = &[
     [1.0e-9, 0.0, 0.0, 0.0, 0.0],
     [1.0, 0.0, 0.0, 0.0, 0.0],
@@ -231,21 +191,4 @@ pub const ADVERSARIAL_K2_POINTS_5D: &[[f64; 5]] = &[
     [0.0, 0.0, 0.0, 1.0, 0.0],
     [0.2, 0.2, 0.2, 0.2, 0.85],
     [0.2, 0.2, 0.2, 0.2, -0.85],
-];
-
-/// Intentionally invalid 3D fixture used to prove benchmark setup rejects
-/// degenerate inputs instead of silently sanitizing them.
-///
-/// All points are coplanar (`z = 0`), so no faithful 3D simplex realization can
-/// be formed.
-#[allow(
-    dead_code,
-    reason = "negative fixture is imported by integration tests, not every benchmark target"
-)]
-pub const DEGENERATE_POINTS_3D: &[[f64; 3]] = &[
-    [0.0, 0.0, 0.0],
-    [1.0, 0.0, 0.0],
-    [0.0, 1.0, 0.0],
-    [1.0, 1.0, 0.0],
-    [0.5, 0.25, 0.0],
 ];

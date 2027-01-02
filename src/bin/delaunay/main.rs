@@ -8,16 +8,16 @@ mod config;
 mod generate;
 mod spherical_hero;
 mod validation_demo;
+#[path = "../shared/vertex_count.rs"]
+mod vertex_count;
 
 use std::process::ExitCode;
 
-fn main() -> ExitCode {
-    let command = match config::DelaunayCliArgs::from_args().into_validated() {
-        Ok(command) => command,
-        Err(error) => return config::exit_with_error(error),
-    };
+use cli_output::exit_with_error;
+use config::ValidatedDelaunayCommand;
 
-    command
-        .run()
-        .map_or_else(config::exit_with_error, |()| ExitCode::SUCCESS)
+fn main() -> ExitCode {
+    ValidatedDelaunayCommand::try_from_args()
+        .and_then(|command| command.run())
+        .map_or_else(exit_with_error, |()| ExitCode::SUCCESS)
 }

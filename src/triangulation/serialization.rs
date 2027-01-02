@@ -9,7 +9,10 @@
 
 #![forbid(unsafe_code)]
 
-use crate::core::tds::{MAX_CBOR_PAYLOAD_DEPTH, RawTdsSnapshot, Tds, ValidatedTdsSerialization};
+use crate::core::tds::{
+    MAX_CBOR_PAYLOAD_DEPTH, RawExactSlots, RawTdsSnapshot, Tds, TdsSnapshot,
+    ValidatedTdsSerialization,
+};
 use crate::core::traits::data_type::{DataDeserialize, DataSerialize};
 use crate::geometry::kernel::Kernel;
 use crate::topology::traits::topological_space::{GlobalTopology, ToroidalConstructionMode};
@@ -40,14 +43,23 @@ impl<'de> Deserialize<'de> for CheckedPayload {
     }
 }
 
+/// Preserve the reason until the outer Serde codec takes ownership of the error.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+enum PayloadShapeError {
+    #[error(
+        "triangulation payload contains ambiguous CBOR null/unit data; use an explicitly tagged payload enum"
+    )]
+    AmbiguousNull,
+    #[error("triangulation payload exceeds the CBOR nesting limit of {limit}")]
+    NestingLimit { limit: usize },
+}
+
 /// Apply the same representation constraints on both sides of the snapshot.
-fn validate_payload(value: &CborValue) -> Result<(), &'static str> {
+fn validate_payload(value: &CborValue) -> Result<(), PayloadShapeError> {
     let mut has_null = false;
     check_payload(value, MAX_CBOR_PAYLOAD_DEPTH, &mut has_null)?;
     if has_null {
-        return Err(
-            "triangulation payload contains ambiguous CBOR null/unit data; use an explicitly tagged payload enum",
-        );
+        return Err(PayloadShapeError::AmbiguousNull);
     }
     Ok(())
 }
@@ -58,11 +70,13 @@ fn check_payload(
     value: &CborValue,
     remaining: usize,
     has_null: &mut bool,
-) -> Result<(), &'static str> {
+) -> Result<(), PayloadShapeError> {
     match value {
         CborValue::Null => *has_null = true,
         CborValue::Array(_) | CborValue::Map(_) | CborValue::Tag(_, _) if remaining == 0 => {
-            return Err("triangulation payload exceeds the CBOR nesting limit");
+            return Err(PayloadShapeError::NestingLimit {
+                limit: MAX_CBOR_PAYLOAD_DEPTH,
+            });
         }
         CborValue::Array(values) => {
             for item in values {
@@ -90,16 +104,36 @@ fn capture_payload<T: Serialize, E: ser::Error>(
     Ok(StoredPayload { value })
 }
 
-#[derive(Serialize, Deserialize)]
+/// Shared snapshot and checkpoint spelling of [`TopologyGuarantee`].
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum StoredGuarantee {
+pub(crate) enum TopologyGuaranteeWire {
     Pseudomanifold,
     PlManifold,
 }
 
-#[derive(Serialize, Deserialize)]
+impl From<TopologyGuarantee> for TopologyGuaranteeWire {
+    fn from(value: TopologyGuarantee) -> Self {
+        match value {
+            TopologyGuarantee::Pseudomanifold => Self::Pseudomanifold,
+            TopologyGuarantee::PLManifold => Self::PlManifold,
+        }
+    }
+}
+
+impl From<TopologyGuaranteeWire> for TopologyGuarantee {
+    fn from(value: TopologyGuaranteeWire) -> Self {
+        match value {
+            TopologyGuaranteeWire::Pseudomanifold => Self::Pseudomanifold,
+            TopologyGuaranteeWire::PlManifold => Self::PLManifold,
+        }
+    }
+}
+
+/// Shared snapshot and checkpoint spelling of [`ValidationPolicy`].
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum StoredPolicy {
+pub(crate) enum ValidationPolicyWire {
     Never,
     ExplicitOnly,
     OnSuspicion,
@@ -107,11 +141,54 @@ enum StoredPolicy {
     DebugOnly,
 }
 
-#[derive(Serialize, Deserialize)]
+impl From<ValidationPolicy> for ValidationPolicyWire {
+    fn from(value: ValidationPolicy) -> Self {
+        match value {
+            ValidationPolicy::Never => Self::Never,
+            ValidationPolicy::ExplicitOnly => Self::ExplicitOnly,
+            ValidationPolicy::OnSuspicion => Self::OnSuspicion,
+            ValidationPolicy::Always => Self::Always,
+            ValidationPolicy::DebugOnly => Self::DebugOnly,
+        }
+    }
+}
+
+impl From<ValidationPolicyWire> for ValidationPolicy {
+    fn from(value: ValidationPolicyWire) -> Self {
+        match value {
+            ValidationPolicyWire::Never => Self::Never,
+            ValidationPolicyWire::ExplicitOnly => Self::ExplicitOnly,
+            ValidationPolicyWire::OnSuspicion => Self::OnSuspicion,
+            ValidationPolicyWire::Always => Self::Always,
+            ValidationPolicyWire::DebugOnly => Self::DebugOnly,
+        }
+    }
+}
+
+/// Shared snapshot and checkpoint spelling of [`ToroidalConstructionMode`].
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum StoredToroidalMode {
+pub(crate) enum ToroidalConstructionModeWire {
     PeriodicImagePoint,
     Explicit,
+}
+
+impl From<ToroidalConstructionMode> for ToroidalConstructionModeWire {
+    fn from(value: ToroidalConstructionMode) -> Self {
+        match value {
+            ToroidalConstructionMode::PeriodicImagePoint => Self::PeriodicImagePoint,
+            ToroidalConstructionMode::Explicit => Self::Explicit,
+        }
+    }
+}
+
+impl From<ToroidalConstructionModeWire> for ToroidalConstructionMode {
+    fn from(value: ToroidalConstructionModeWire) -> Self {
+        match value {
+            ToroidalConstructionModeWire::PeriodicImagePoint => Self::PeriodicImagePoint,
+            ToroidalConstructionModeWire::Explicit => Self::Explicit,
+        }
+    }
 }
 
 #[expect(
@@ -119,16 +196,16 @@ enum StoredToroidalMode {
     reason = "Serde generates an empty field enum for each topology that rejects all extra fields"
 )]
 mod topology_wire {
-    use super::StoredToroidalMode;
+    use super::{RawExactSlots, ToroidalConstructionModeWire};
     use serde::{Deserialize, Serialize};
 
     #[derive(Serialize, Deserialize)]
     #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-    pub(super) enum StoredTopology {
+    pub(super) enum StoredTopology<const D: usize> {
         Euclidean {},
         Toroidal {
-            period_bits: Vec<u64>,
-            mode: StoredToroidalMode,
+            period_bits: RawExactSlots<u64, D>,
+            mode: ToroidalConstructionModeWire,
         },
         Spherical {},
         Hyperbolic {},
@@ -139,13 +216,13 @@ use topology_wire::StoredTopology;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SnapshotWire {
+struct SnapshotWire<const D: usize> {
     schema_version: u32,
     dimension: usize,
     tds: Vec<u8>,
-    topology_guarantee: StoredGuarantee,
-    global_topology: StoredTopology,
-    validation_policy: StoredPolicy,
+    topology_guarantee: TopologyGuaranteeWire,
+    global_topology: StoredTopology<D>,
+    validation_policy: ValidationPolicyWire,
 }
 
 /// Decoded Levels 1–2 storage and context for strict Level 4 restoration.
@@ -160,6 +237,8 @@ struct SnapshotWire {
 /// Present payloads containing null/unit values are rejected on save and load
 /// because CBOR cannot distinguish all nested `Option` states. Use explicit
 /// tagged enums for those values; an absent entity payload remains supported.
+///
+/// See [`Self::try_into_triangulation`] for a complete round trip with an explicit kernel.
 #[derive(Debug)]
 pub struct TriangulationSnapshot<U, V, const D: usize> {
     tds: Tds<U, V, D>,
@@ -238,42 +317,36 @@ where
         )?;
         let mut tds = Vec::new();
         ciborium::ser::into_writer(&wrapped.into_raw(), &mut tds).map_err(ser::Error::custom)?;
-        SnapshotWire {
+        SnapshotWire::<D> {
             schema_version: TRIANGULATION_SNAPSHOT_SCHEMA_VERSION,
             dimension: D,
             tds,
-            topology_guarantee: match self.topology_guarantee {
-                TopologyGuarantee::Pseudomanifold => StoredGuarantee::Pseudomanifold,
-                TopologyGuarantee::PLManifold => StoredGuarantee::PlManifold,
-            },
+            topology_guarantee: self.topology_guarantee.into(),
             global_topology: match self.global_topology {
                 GlobalTopology::Euclidean => StoredTopology::Euclidean {},
                 GlobalTopology::Toroidal { domain, mode } => StoredTopology::Toroidal {
-                    period_bits: domain
-                        .periods()
-                        .iter()
-                        .map(|period| period.to_bits())
-                        .collect(),
-                    mode: match mode {
-                        ToroidalConstructionMode::PeriodicImagePoint => {
-                            StoredToroidalMode::PeriodicImagePoint
-                        }
-                        ToroidalConstructionMode::Explicit => StoredToroidalMode::Explicit,
-                    },
+                    period_bits: domain.periods().map(f64::to_bits).into(),
+                    mode: mode.into(),
                 },
                 GlobalTopology::Spherical => StoredTopology::Spherical {},
                 GlobalTopology::Hyperbolic => StoredTopology::Hyperbolic {},
             },
-            validation_policy: match self.validation_policy {
-                ValidationPolicy::Never => StoredPolicy::Never,
-                ValidationPolicy::ExplicitOnly => StoredPolicy::ExplicitOnly,
-                ValidationPolicy::OnSuspicion => StoredPolicy::OnSuspicion,
-                ValidationPolicy::Always => StoredPolicy::Always,
-                ValidationPolicy::DebugOnly => StoredPolicy::DebugOnly,
-            },
+            validation_policy: self.validation_policy.into(),
         }
         .serialize(serializer)
     }
+}
+
+/// Require a single complete image with consistent UUID relationships on each pass.
+fn parse_tds_image<U: DataDeserialize, V: DataDeserialize, const D: usize, E: de::Error>(
+    mut image: &[u8],
+) -> Result<TdsSnapshot<StoredPayload<U>, StoredPayload<V>, D>, E> {
+    let raw: RawTdsSnapshot<StoredPayload<U>, StoredPayload<V>, D> =
+        ciborium::de::from_reader(&mut image).map_err(E::custom)?;
+    if !image.is_empty() {
+        return Err(E::custom("trailing bytes in triangulation TDS image"));
+    }
+    raw.parse().map_err(E::custom)
 }
 
 impl<'de, U, V, const D: usize> Deserialize<'de> for TriangulationSnapshot<U, V, D>
@@ -285,8 +358,7 @@ where
     where
         De: Deserializer<'de>,
     {
-        type Checked = StoredPayload<CheckedPayload>;
-        let wire = SnapshotWire::deserialize(deserializer)?;
+        let wire = SnapshotWire::<D>::deserialize(deserializer)?;
         if wire.schema_version != TRIANGULATION_SNAPSHOT_SCHEMA_VERSION {
             return Err(de::Error::custom(format_args!(
                 "unsupported triangulation snapshot version {}",
@@ -302,19 +374,11 @@ where
         let global_topology = match wire.global_topology {
             StoredTopology::Euclidean {} => GlobalTopology::Euclidean,
             StoredTopology::Toroidal { period_bits, mode } => {
-                let periods: [u64; D] = period_bits.try_into().map_err(|bits: Vec<u64>| {
-                    de::Error::custom(format_args!("expected {D} periods, got {}", bits.len()))
+                let periods = period_bits.try_as_array().map_err(|actual| {
+                    de::Error::custom(format_args!("expected {D} periods, got {actual}"))
                 })?;
-                GlobalTopology::try_toroidal(
-                    periods.map(f64::from_bits),
-                    match mode {
-                        StoredToroidalMode::PeriodicImagePoint => {
-                            ToroidalConstructionMode::PeriodicImagePoint
-                        }
-                        StoredToroidalMode::Explicit => ToroidalConstructionMode::Explicit,
-                    },
-                )
-                .map_err(de::Error::custom)?
+                GlobalTopology::try_toroidal(periods.map(f64::from_bits), mode.into())
+                    .map_err(de::Error::custom)?
             }
             StoredTopology::Spherical {} => GlobalTopology::Spherical,
             StoredTopology::Hyperbolic {} => GlobalTopology::Hyperbolic,
@@ -322,36 +386,16 @@ where
         // Inspect the same immutable image before decoding user types. Discard
         // the inspection tree first. Ciborium's Value decoder normalizes bignum
         // tags and accepts fewer byte-string representations than its wire decoder.
-        let _: RawTdsSnapshot<Checked, Checked, D> =
-            ciborium::de::from_reader(wire.tds.as_slice()).map_err(de::Error::custom)?;
-        let mut remaining = wire.tds.as_slice();
-        let raw: RawTdsSnapshot<StoredPayload<U>, StoredPayload<V>, D> =
-            ciborium::de::from_reader(&mut remaining).map_err(de::Error::custom)?;
-        if !remaining.is_empty() {
-            return Err(de::Error::custom(
-                "trailing bytes in triangulation TDS image",
-            ));
-        }
-        let tds = raw
-            .parse()
-            .map_err(de::Error::custom)?
+        parse_tds_image::<CheckedPayload, CheckedPayload, D, De::Error>(&wire.tds)?;
+        let tds = parse_tds_image::<U, V, D, De::Error>(&wire.tds)?
             .map_payloads(|payload| payload.value, |payload| payload.value)
             .into_tds()
             .map_err(de::Error::custom)?;
         Ok(Self {
             tds,
-            topology_guarantee: match wire.topology_guarantee {
-                StoredGuarantee::Pseudomanifold => TopologyGuarantee::Pseudomanifold,
-                StoredGuarantee::PlManifold => TopologyGuarantee::PLManifold,
-            },
+            topology_guarantee: wire.topology_guarantee.into(),
             global_topology,
-            validation_policy: match wire.validation_policy {
-                StoredPolicy::Never => ValidationPolicy::Never,
-                StoredPolicy::ExplicitOnly => ValidationPolicy::ExplicitOnly,
-                StoredPolicy::OnSuspicion => ValidationPolicy::OnSuspicion,
-                StoredPolicy::Always => ValidationPolicy::Always,
-                StoredPolicy::DebugOnly => ValidationPolicy::DebugOnly,
-            },
+            validation_policy: wire.validation_policy.into(),
         })
     }
 }
@@ -375,14 +419,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::core::tds::TdsBuilder;
     use crate::geometry::kernel::RobustKernel;
     use crate::triangulation::builder::TriangulationBuilderError;
     use crate::triangulation::realization::TriangulationRealizationValidationError;
     use crate::triangulation::validation::ValidationConfigurationError;
     use crate::{DelaunayTriangulationBuilder, vertex};
+
     use ciborium::tag::Required;
-    use serde_json::Value;
+    use serde_json::{Error as JsonError, Value};
 
     type TaggedBytes<const TAG: u64> = Vec<Required<CborValue, TAG>>;
 
@@ -417,7 +463,7 @@ mod tests {
     fn snapshot_with_payload(payload: &CborValue) -> Value {
         let tri = sample::<2>();
         let validated = ValidatedTdsSerialization::try_new(&tri.tds).unwrap();
-        let capture = |_: &u32| capture_payload::<_, serde_json::Error>(payload).unwrap();
+        let capture = |_: &u32| capture_payload::<_, JsonError>(payload).unwrap();
         let image = validated.snapshot().unwrap().map_payloads(capture, capture);
         let mut bytes = Vec::new();
         ciborium::ser::into_writer(&image.into_raw(), &mut bytes).unwrap();
@@ -511,7 +557,7 @@ mod tests {
         for _ in 0..248 {
             value = CborValue::Array(vec![value]);
         }
-        let captured = capture_payload::<_, serde_json::Error>(&value).unwrap();
+        let captured = capture_payload::<_, JsonError>(&value).unwrap();
         let mut bytes = Vec::new();
         ciborium::ser::into_writer(&captured, &mut bytes).unwrap();
         let restored: StoredPayload<CborValue> =
@@ -520,7 +566,18 @@ mod tests {
         for _ in 248..300 {
             value = CborValue::Array(vec![value]);
         }
-        assert!(capture_payload::<_, serde_json::Error>(&value).is_err());
+        assert_eq!(
+            validate_payload(&CborValue::Null),
+            Err(PayloadShapeError::AmbiguousNull)
+        );
+        let mixed = CborValue::Array(vec![CborValue::Null, value.clone()]);
+        assert_eq!(
+            validate_payload(&mixed),
+            Err(PayloadShapeError::NestingLimit {
+                limit: MAX_CBOR_PAYLOAD_DEPTH
+            })
+        );
+        assert!(capture_payload::<_, JsonError>(&value).is_err());
     }
 
     #[test]
@@ -532,7 +589,7 @@ mod tests {
             CborValue::Tag(42, Box::new(CborValue::Null)),
         ];
         for payload in payloads {
-            let result = capture_payload::<_, serde_json::Error>(&payload);
+            let result = capture_payload::<_, JsonError>(&payload);
             let error = result
                 .err()
                 .expect("nested null must not be silently collapsed");
@@ -549,7 +606,7 @@ mod tests {
                 CborValue::Tag(42, Box::new(CborValue::from(9))),
             ]),
         )]);
-        let captured = capture_payload::<_, serde_json::Error>(&payload).unwrap();
+        let captured = capture_payload::<_, JsonError>(&payload).unwrap();
         let mut bytes = Vec::new();
         ciborium::ser::into_writer(&captured, &mut bytes).unwrap();
         let restored: StoredPayload<CborValue> =
@@ -621,6 +678,21 @@ mod tests {
             if matches!(source.as_ref(), TriangulationRealizationValidationError::NegativeSimplexOrientation { .. }))
         );
         assert_eq!(serde_json::to_value(failure.owner()).unwrap(), expected);
+    }
+
+    #[test]
+    fn snapshot_reports_period_arity_without_parsing_surplus_coordinates() {
+        let mut invalid = serde_json::to_value(sample::<2>()).unwrap();
+        let unit = 1.0_f64.to_bits();
+        invalid["global_topology"] = serde_json::json!({
+            "kind": "toroidal", "mode": "explicit", "period_bits": [unit, unit, null, unit],
+        });
+        let error =
+            serde_json::from_value::<TriangulationSnapshot<u32, u32, 2>>(invalid).unwrap_err();
+        assert!(
+            error.to_string().contains("expected 2 periods, got 4"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -740,6 +812,47 @@ mod tests {
                 .expect_err("incompatible topology fields must fail decoding");
             assert!(error.to_string().contains("unknown field"), "{error}");
         }
+    }
+
+    #[test]
+    fn snapshot_rejects_duplicate_vertex_before_payload_decoding() {
+        let mut wire = serde_json::to_value(sample::<2>()).unwrap();
+        let bytes: Vec<u8> = serde_json::from_value(wire["tds"].take()).unwrap();
+        let mut image: CborValue = ciborium::de::from_reader(bytes.as_slice()).unwrap();
+        let (_, records) = image
+            .as_map_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|(key, _)| key.as_text() == Some("vertices"))
+            .unwrap();
+        let vertices = records.as_array_mut().unwrap();
+        vertices.push(vertices[0].clone());
+        let mut bytes = Vec::new();
+        ciborium::ser::into_writer(&image, &mut bytes).unwrap();
+        wire["tds"] = serde_json::json!(bytes);
+
+        // Even an incompatible user decoder must see no malformed snapshot.
+        let error =
+            serde_json::from_value::<TriangulationSnapshot<String, String, 2>>(wire).unwrap_err();
+        assert!(
+            error.to_string().contains("Duplicate vertex UUID"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn snapshot_rejects_trailing_image_before_payload_decoding() {
+        let mut wire = serde_json::to_value(sample::<2>()).unwrap();
+        wire["tds"].as_array_mut().unwrap().push(Value::from(0));
+        // The stored u32 cannot decode as String. Framing must fail first.
+        let error =
+            serde_json::from_value::<TriangulationSnapshot<String, String, 2>>(wire).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("trailing bytes in triangulation TDS image"),
+            "{error}"
+        );
     }
 
     #[test]

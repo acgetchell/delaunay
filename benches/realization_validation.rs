@@ -1,9 +1,11 @@
-//! Criterion benchmarks for exact geometry, Level 4 realization and periodic Level 5 validation.
+//! Exact geometry, spherical topology, Level 4 realization and periodic Level 5 validation.
 //!
 //! The narrow-phase cases isolate exact shared-face intersection decisions,
 //! while the whole-triangulation cases measure the public Level 4 validator on
 //! deterministic Euclidean Delaunay triangulations. Fixture construction and
 //! invariant checks stay outside Criterion's measured closures.
+
+#![forbid(unsafe_code)]
 
 use std::hint::black_box;
 
@@ -12,20 +14,22 @@ use criterion::{
     BenchmarkGroup, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
 };
 use delaunay::prelude::construction::{
-    DelaunayIncrementalBuilder, DelaunayTriangulation, DelaunayTriangulationBuilder, Vertex,
+    DelaunayIncrementalBuilder, DelaunayTriangulation, DelaunayTriangulationBuilder,
+    SphericalDelaunayBuilder, Vertex, vertex, vertices_from_points,
 };
 use delaunay::prelude::generators::generate_random_points_in_range_seeded;
 use delaunay::prelude::geometry::{
     AdaptiveKernel, CoordinateRange, ExactPredicates, InSphere, LabeledSimplexRealization, Point,
-    SimplexIntersectionFailure, circumcenter, validate_simplex_intersection,
+    SimplexIntersectionFailure, circumcenter, insphere, validate_simplex_intersection,
 };
-use delaunay::prelude::query::insphere;
-use delaunay::{vertex, vertices_from_points};
 
 /// Shared benchmark setup error helpers.
 #[path = "common/bench_utils.rs"]
 pub mod bench_utils;
+#[path = "common/periodic.rs"]
+mod periodic;
 use bench_utils::{OrAbort, abort_benchmark};
+use periodic::{t2_sites, torus};
 
 const REALISTIC_SEED: u64 = 0x482;
 
@@ -351,21 +355,7 @@ fn bench_realization_validation(c: &mut Criterion) {
 /// This fixture covers the public periodic construction workflow in 2D; the
 /// exact periodic property tests separately cover the arithmetic in 2D–5D.
 fn bench_periodic_realization_validation(c: &mut Criterion) {
-    let vertices: Vec<_> = (1..=7)
-        .map(|index| {
-            let index = f64::from(index);
-            vertex!([
-                0.9_f64.mul_add((index * 0.618_033_988_749_894_8).fract(), 0.05),
-                0.9_f64.mul_add((index * 0.414_213_562_373_095_03).fract(), 0.05),
-            ])
-            .or_abort()
-        })
-        .collect();
-    let triangulation = DelaunayTriangulationBuilder::new(&vertices)
-        .try_toroidal([1.0; 2])
-        .or_abort()
-        .build()
-        .or_abort();
+    let triangulation = torus(&t2_sites());
     triangulation.validate().or_abort();
     c.bench_function("periodic_property_validation/t2_7v", |b| {
         b.iter(|| black_box(black_box(&triangulation).delaunay_violation_report(None)).or_abort());
@@ -379,6 +369,26 @@ fn bench_periodic_realization_validation(c: &mut Criterion) {
     });
 }
 
+/// The normalized axes and negative diagonal enclose the origin in an ambient
+/// simplex. Its boundary has D+2 facets in each supported spherical dimension.
+fn bench_spherical_topology<const D: usize>(c: &mut Criterion) {
+    c.bench_function(&format!("spherical_topology/s{D}"), |b| {
+        let axes = (0..=D).map(|axis| {
+            let mut point = vec![0.0; D + 1];
+            point[axis] = 1.0;
+            point
+        });
+        let points = axes.chain(std::iter::once(vec![-1.0; D + 1]));
+        let triangulation = SphericalDelaunayBuilder::<D>::try_new(points)
+            .or_abort()
+            .build()
+            .or_abort();
+        assert_eq!(triangulation.number_of_simplices(), D + 2);
+        triangulation.validate().or_abort();
+        b.iter(|| black_box(&triangulation).validate_topology().or_abort());
+    });
+}
+
 criterion_group!(
     benches,
     bench_exact_geometry,
@@ -386,6 +396,8 @@ criterion_group!(
     bench_realization_lp,
     bench_realization_high_dimension,
     bench_realization_validation,
-    bench_periodic_realization_validation
+    bench_periodic_realization_validation,
+    bench_spherical_topology::<2>,
+    bench_spherical_topology::<3>
 );
 criterion_main!(benches);

@@ -111,37 +111,30 @@ where
     T: Eq + Hash,
     S: BuildHasher,
 {
-    // f64 can exactly represent integers up to 2^53
-    // Use u128 for portability to 32-bit platforms where usize << 53 would overflow
-    const MAX_SAFE_INT_U128: u128 = 1u128 << 53;
+    let (intersection, union) = intersection_union_sizes(a, b);
+    jaccard_from_sizes(intersection, union)
+}
 
-    if a.is_empty() && b.is_empty() {
+/// The index and its diagnostic report share the empty-set convention and
+/// the same exact-integer boundary on both 32-bit and 64-bit targets.
+fn jaccard_from_sizes(intersection: usize, union: usize) -> Result<f64, JaccardComputationError> {
+    const MAX_EXACT: u128 = 1_u128 << 53;
+    if union == 0 {
         return Ok(1.0);
     }
-
-    let (intersection, union) = intersection_union_sizes(a, b);
-
-    // Check for safe conversion before casting
-    if (intersection as u128) > MAX_SAFE_INT_U128 || (union as u128) > MAX_SAFE_INT_U128 {
+    if intersection as u128 > MAX_EXACT || union as u128 > MAX_EXACT {
         return Err(JaccardComputationError::SetSizeTooLarge {
             intersection,
             union,
         });
     }
 
-    // Safe to cast: we've verified values are within safe range
     #[expect(
         clippy::cast_precision_loss,
-        reason = "Safe: intersection/union are bounded to 2^53 before casting to f64"
+        reason = "Both counts are at most 2^53 before the conversions"
     )]
-    let inter_f64 = intersection as f64;
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "Safe: intersection/union are bounded to 2^53 before casting to f64"
-    )]
-    let union_f64 = union as f64;
-
-    Ok(inter_f64 / union_f64)
+    let index = intersection as f64 / union as f64;
+    Ok(index)
 }
 
 /// Jaccard distance between two sets: 1.0 - Jaccard index.
@@ -204,7 +197,6 @@ where
 ///
 /// ```
 /// use delaunay::prelude::{construction::*, query::*};
-/// use delaunay::prelude::query::extract_vertex_coordinate_set;
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -215,10 +207,10 @@ where
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 /// let coord_set = extract_vertex_coordinate_set(dt.as_triangulation());
@@ -265,7 +257,6 @@ const fn canonical_edge(u: u128, v: u128) -> (u128, u128) {
 ///
 /// ```
 /// use delaunay::prelude::{construction::*, query::*};
-/// use delaunay::prelude::query::extract_edge_set;
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -278,10 +269,10 @@ const fn canonical_edge(u: u128, v: u128) -> (u128, u128) {
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 /// let edge_set = extract_edge_set(dt.as_triangulation())?;
@@ -343,7 +334,6 @@ pub fn extract_edge_set<K, U, V, const D: usize>(
 ///
 /// ```
 /// use delaunay::prelude::{construction::*, query::*};
-/// use delaunay::prelude::query::extract_facet_identifier_set;
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -356,10 +346,10 @@ pub fn extract_edge_set<K, U, V, const D: usize>(
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
 /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
 /// let facet_set = extract_facet_identifier_set(dt.as_triangulation())?;
@@ -412,7 +402,6 @@ pub fn extract_facet_identifier_set<K, U, V, const D: usize>(
 ///
 /// ```
 /// use delaunay::prelude::{construction::*, query::*};
-/// use delaunay::prelude::query::{ConvexHull, extract_hull_facet_set};
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -425,10 +414,10 @@ pub fn extract_facet_identifier_set<K, U, V, const D: usize>(
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices: Vec<_> = vec![
-///     delaunay::vertex![0.0, 0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0, 0.0]?,
-///     delaunay::vertex![0.0, 0.0, 1.0]?,
+///     vertex![0.0, 0.0, 0.0]?,
+///     vertex![1.0, 0.0, 0.0]?,
+///     vertex![0.0, 1.0, 0.0]?,
+///     vertex![0.0, 0.0, 1.0]?,
 /// ];
 /// let dt: DelaunayTriangulation<_, (), (), 3> =
 ///     DelaunayTriangulationBuilder::new(&vertices).build()?;
@@ -497,45 +486,13 @@ where
     T: Eq + Hash + Debug,
     S: BuildHasher,
 {
-    // f64 can exactly represent integers up to 2^53
-    // Use u128 for portability to 32-bit platforms where usize << 53 would overflow
-    const MAX_SAFE_INT_U128: u128 = 1u128 << 53;
-
     let size_a = a.len();
     let size_b = b.len();
-
-    // Compute intersection and union using shared helper
     let (intersection, union) = intersection_union_sizes(a, b);
+    let jaccard = jaccard_from_sizes(intersection, union)?;
 
-    // Compute Jaccard index using safe conversion
-    let jaccard = if union == 0 {
-        1.0
-    } else {
-        if (intersection as u128) > MAX_SAFE_INT_U128 || (union as u128) > MAX_SAFE_INT_U128 {
-            return Err(JaccardComputationError::SetSizeTooLarge {
-                intersection,
-                union,
-            });
-        }
-
-        // Safe to cast: we've verified values are within safe range
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "Safe: intersection/union are bounded to 2^53 before casting to f64"
-        )]
-        let inter_f64 = intersection as f64;
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "Safe: intersection/union are bounded to 2^53 before casting to f64"
-        )]
-        let union_f64 = union as f64;
-
-        inter_f64 / union_f64
-    };
-
-    // Sample symmetric difference (elements unique to each set)
-    let only_in_a: Vec<_> = a.iter().filter(|x| !b.contains(x)).take(5).collect();
-    let only_in_b: Vec<_> = b.iter().filter(|x| !a.contains(x)).take(5).collect();
+    let only_in_a: SmallBuffer<_, 5> = a.difference(b).take(5).collect();
+    let only_in_b: SmallBuffer<_, 5> = b.difference(a).take(5).collect();
 
     Ok(format!(
         "\n╭─ Jaccard Similarity Report ─────────────────────────────\n\
@@ -778,6 +735,22 @@ mod tests {
         assert_matches!(err, FacetError::BoundaryFacetRetrievalFailed { .. });
     }
 
+    /// Counts up to and including 2^53 convert exactly, but the next integer would round.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn jaccard_counts_require_exact_integer_conversion() {
+        let limit = 1_usize << 53;
+        assert_relative_eq!(jaccard_from_sizes(limit, limit).unwrap(), 1.0);
+        let union = limit + 1;
+        assert_eq!(
+            jaccard_from_sizes(limit, union),
+            Err(JaccardComputationError::SetSizeTooLarge {
+                intersection: limit,
+                union,
+            })
+        );
+    }
+
     #[test]
     fn test_format_jaccard_report_includes_metrics_and_handles_empty_sets() {
         let empty: HashSet<i32> = HashSet::new();
@@ -793,6 +766,8 @@ mod tests {
         let report = format_jaccard_report(&a, &b, "A", "B").unwrap();
         assert!(report.contains("Intersection: 1"));
         assert!(report.contains("Union: 4"));
+        assert!(report.contains("Jaccard Index: 0.250000"));
+        assert!(report.contains("Only in B (first 5): [4]"));
     }
 
     #[test]

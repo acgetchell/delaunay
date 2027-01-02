@@ -301,6 +301,7 @@ pub enum TdsBuilderError {
 /// ```rust
 /// use delaunay::prelude::geometry::CoordinateConversionError;
 /// use delaunay::prelude::tds::{TdsBuilder, TdsBuilderError};
+/// use delaunay::prelude::construction::vertex;
 ///
 /// # #[derive(Debug, thiserror::Error)]
 /// # enum ExampleError {
@@ -311,9 +312,9 @@ pub enum TdsBuilderError {
 /// # }
 /// # fn main() -> Result<(), ExampleError> {
 /// let vertices = [
-///     delaunay::vertex![0.0, 0.0]?,
-///     delaunay::vertex![1.0, 0.0]?,
-///     delaunay::vertex![0.0, 1.0]?,
+///     vertex![0.0, 0.0]?,
+///     vertex![1.0, 0.0]?,
+///     vertex![0.0, 1.0]?,
 /// ];
 /// let simplices = [vec![0, 1, 2]];
 ///
@@ -358,12 +359,13 @@ impl<'a, U, const D: usize> TdsBuilder<'a, U, D> {
     ///
     /// ```rust
     /// use delaunay::prelude::tds::TdsBuilder;
+    /// use delaunay::prelude::construction::vertex;
     ///
     /// # fn main() -> Result<(), delaunay::prelude::geometry::CoordinateConversionError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let simplices = [vec![0, 1, 2]];
     /// let builder = TdsBuilder::new(&vertices, &simplices);
@@ -392,12 +394,38 @@ impl<'a, U, const D: usize> TdsBuilder<'a, U, D> {
 
 impl<'a, U, V, const D: usize> TdsBuilder<'a, U, D, V> {
     /// Returns the number of raw input vertices in this request.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, vertex};
+    /// use delaunay::prelude::tds::TdsBuilder;
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let simplices = [vec![0, 1, 2]];
+    /// let builder = TdsBuilder::new(&vertices, &simplices);
+    /// assert_eq!(builder.vertex_count(), 3);
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
     pub const fn vertex_count(&self) -> usize {
         self.input.vertices().len()
     }
 
     /// Returns the number of raw maximal-simplex specifications in this request.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::{DelaunayError, vertex};
+    /// use delaunay::prelude::tds::TdsBuilder;
+    ///
+    /// let vertices = [vertex![0.0, 0.0]?, vertex![1.0, 0.0]?, vertex![0.0, 1.0]?];
+    /// let simplices = [vec![0, 1, 2]];
+    /// let builder = TdsBuilder::new(&vertices, &simplices);
+    /// assert_eq!(builder.simplex_count(), 1);
+    /// # Ok::<(), DelaunayError>(())
+    /// ```
     #[must_use]
     pub const fn simplex_count(&self) -> usize {
         self.input.simplices().len()
@@ -413,6 +441,7 @@ impl<'a, U, V, const D: usize> TdsBuilder<'a, U, D, V> {
     /// ```rust
     /// use delaunay::prelude::geometry::CoordinateConversionError;
     /// use delaunay::prelude::tds::{Tds, TdsBuilder, TdsBuilderError};
+    /// use delaunay::prelude::construction::vertex;
     ///
     /// # #[derive(Debug, thiserror::Error)]
     /// # enum ExampleError {
@@ -423,9 +452,9 @@ impl<'a, U, V, const D: usize> TdsBuilder<'a, U, D, V> {
     /// # }
     /// # fn main() -> Result<(), ExampleError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// let simplices = [vec![0, 1, 2]];
     /// let tds: Tds<(), usize, 2> = TdsBuilder::new(&vertices, &simplices)
@@ -466,12 +495,13 @@ impl<'a, U, V, const D: usize> TdsBuilder<'a, U, D, V> {
     /// ```rust
     /// use delaunay::prelude::geometry::CoordinateConversionError;
     /// use delaunay::prelude::tds::TdsBuilder;
+    /// use delaunay::prelude::construction::vertex;
     ///
     /// # fn main() -> Result<(), CoordinateConversionError> {
     /// let vertices = [
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
+    ///     vertex![0.0, 0.0]?,
+    ///     vertex![1.0, 0.0]?,
+    ///     vertex![0.0, 1.0]?,
     /// ];
     /// assert!(TdsBuilder::new(&vertices, &[vec![0, 1, 3]]).build().is_err());
     /// # Ok(())
@@ -647,7 +677,7 @@ impl<'a, U, V, const D: usize> TdsBuilder<'a, U, D, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::tds::TriangulationConstructionState;
+    use crate::core::tds::{EntityKind, TriangulationConstructionState};
     use crate::vertex;
     use std::assert_matches;
 
@@ -734,7 +764,7 @@ mod tests {
             }) if matches!(
                 source.as_ref(),
                 TdsConstructionError::DuplicateUuid {
-                    entity: crate::core::tds::EntityKind::Vertex,
+                    entity: EntityKind::Vertex,
                     uuid,
                 } if *uuid == repeated_uuid
             )

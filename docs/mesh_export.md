@@ -174,6 +174,12 @@ the goal is validated Rust hydration.
 
 ## Downstream Extension
 
+Omit `attributes` to represent an absent payload on metadata, a vertex, a
+simplex, or an adjacency record. When the field is present, Rust decodes its
+value as the selected attribute type. An explicit JSON `null` therefore
+round-trips as `Some(())` for unit attributes or `Some(None)` for nullable
+attributes. A type that requires a number or an object rejects `null`.
+
 The Rust records are generic over optional attribute payloads:
 
 ```rust
